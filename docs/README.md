@@ -2,8 +2,8 @@
 
 ## Current preview
 
-The documented download baseline is [dev.139](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.139).
-It contains Core **2.0.5-dev.38** and Observer/CLI/MCP/Monitor **2.0.5-dev.139**.
+The documented download baseline is [dev.140](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.140).
+It contains Core **2.0.5-dev.39** and Observer/CLI/MCP/Monitor **2.0.5-dev.140**.
 Its macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive have each
 passed their platform's guarded publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,

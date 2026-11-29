@@ -147,7 +147,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
     prepared_options.out_root = candidate.path;
     const auto source_fence = [&] { core::require_worktree_stable(options, inventory); };
     refresh_progress(progress, "candidate-build");
-    const auto generated = prepare_with_source_fence(verify_authority, source_fence, [&] {
+    auto generated = prepare_with_source_fence(verify_authority, source_fence, [&] {
         return core::generate_outputs(options.profile, options.root);
     });
     std::uintmax_t generated_bytes = 0;
@@ -158,13 +158,16 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         generated_bytes += content.size();
     }
     shin::generated_io::publish_snapshot(candidate.path, core::kGeneratedDir, generated.files);
-    refresh_progress(progress, "candidate-validation");
+    refresh_progress(progress, "candidate-inputs");
     std::vector<std::string> validation_args{"--strict", "--summary"};
     if (grant && !marker.empty()) {
         validation_args.push_back("--marker");
         validation_args.push_back(marker);
     }
-    const auto before_validation = core::generation_fingerprint(prepared_options);
+    const auto before_validation = prepare_with_source_fence(verify_authority, source_fence, [&] {
+        return core::generation_fingerprint(prepared_options, &inventory);
+    });
+    refresh_progress(progress, "candidate-validation");
     const auto checked = prepare_with_source_fence(verify_authority, source_fence, [&] {
         return grant ? core_result([&] { return validate_refresh_candidate(prepared_options, config.profile_dir, validation_args, verify_authority, source_fence); }) :
                        bootstrap_readiness(prepared_options);
@@ -207,6 +210,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         accept_revision && grant->approved_profile_hash() != options.profile.config_hash ? options.profile.config_hash : "");
     shin::generated_io::publish_snapshot(options.out_root, core::kGeneratedDir, generated.files);
     if (grant) grant->committed(candidate_snapshot);
+    generated.files.clear();
     // Transfer only the exact validated byte/dependency closure. The destination
     // remains protected by its writer fence; neither this proof nor its hash grants rights.
     const auto source_lock = core::lock_index_for_read(candidate.path);

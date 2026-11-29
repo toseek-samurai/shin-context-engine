@@ -573,6 +573,9 @@ class LocalServiceTests(unittest.TestCase):
             history = self.history(lambda h: any(r['error_code'] == 'refresh-timeout' for r in h.get('refresh_diagnostics', [])))
             persisted = next(r for r in history['refresh_diagnostics'] if r['error_code'] == 'refresh-timeout')
             self.assertEqual(persisted['last_stage'], timed_out[-1]['last_stage'])
+            peaks = timed_out[-1]['work']['worker_rss_peak_bytes']
+            self.assertGreater(peaks[timed_out[-1]['last_stage']], 0)
+            self.assertEqual(persisted['work']['worker_rss_peak_bytes'], peaks)
             fcntl.flock(lock, fcntl.LOCK_UN)
         # A confirmed timeout stays visible until a successful requalification.
         deadline = time.monotonic() + 15

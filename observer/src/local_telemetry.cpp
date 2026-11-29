@@ -389,7 +389,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         const auto number = value.get<double>();
         return std::isfinite(number) && number >= 0.0 && number <= max_refresh_ms ? value : Json(nullptr);
     };
-    static const std::array<const char*, 32> work_fields{{"source_files", "source_bytes", "source_chunks",
+    static const std::array<const char*, 33> work_fields{{"source_files", "source_bytes", "source_chunks",
         "source_cache_builds", "source_read_scan_ms", "source_chunking_ms", "source_index_ms", "source_persist_ms",
         "qualification_reused_output_bytes", "qualification_reused_output_files",
         "qualification_snapshot_ms", "qualification_generation_ms", "qualification_profile_ms",
@@ -399,7 +399,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         "validation_eval_ms", "validation_pack-eval_ms", "validation_adoption-check_ms",
         "source_transfer_ms", "source_transfer_verify_ms", "source_transfer_snapshot_ms",
         "validation_generation_runs", "validation_reuses", "validation_verified_source_files", "validation_verified_source_bytes",
-        "metadata_reconciliation_ms"}};
+        "metadata_reconciliation_ms", "worker_elapsed_ms"}};
     Json work = Json::object();
     const auto supplied_work = report.value("work", Json());
     if (supplied_work.is_object()) {
@@ -417,6 +417,18 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         if (miss_reasons.contains(miss)) work["idle_checkpoint_miss"] = miss;
         const auto dropped = diagnostic_code(supplied_work.value("idle_checkpoint_dropped", Json()));
         if (dropped == "descriptor-budget" || dropped == "metadata-budget") work["idle_checkpoint_dropped"] = dropped;
+        const auto rss = supplied_work.value("worker_rss_peak_bytes", Json());
+        if (rss.is_object()) {
+            Json peaks = Json::object();
+            for (const auto& [stage, bytes] : rss.items()) {
+                if (local_refresh_stage(stage) && bytes.is_number_unsigned() && bytes.get<std::uint64_t>() <= 1'000'000'000'000'000ULL)
+                    peaks[stage] = bytes;
+            }
+            if (!peaks.empty()) {
+                work["worker_rss_peak_bytes"] = std::move(peaks);
+                if (work.dump().size() > kRefreshWorkLimitBytes) work.erase("worker_rss_peak_bytes");
+            }
+        }
     }
     const auto phase = report.value("phase", "unknown");
     Json row{{"project_id", project}, {"outcome", outcome}, {"phase", phases_allowed.contains(phase) ? phase : "unknown"},

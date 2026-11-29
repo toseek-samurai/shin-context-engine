@@ -45,12 +45,19 @@ std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files) {
 } // namespace
 
 GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const VerifiedSnapshot* observed_snapshot,
-                                          bool audit_automatic_sources)
+                                          bool audit_automatic_sources, const WorktreeInventory* expected_sources)
     : root_(options.root), out_root_(options.out_root),
       profile_hash_(profile_config_hash(options.profile)),
       source_audit_(audit_automatic_sources && options.profile.automatic_project_files
           ? std::optional(DoctorSourceAudit{}) : std::nullopt),
       sources_(observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr)) {
+    if (expected_sources && (sources_.documents != expected_sources->documents ||
+        sources_.source_facts != expected_sources->source_facts ||
+        sources_.exclusions.revision != expected_sources->exclusions.revision ||
+        sources_.exclusions.directories != expected_sources->exclusions.directories ||
+        sources_.source_fact_candidate_files != expected_sources->source_fact_candidate_files ||
+        sources_.source_fact_capped_files != expected_sources->source_fact_capped_files))
+        throw_source_changed_during_verification("verify-source-metadata");
     const auto paths = expected_generated_relative_files(options);
     verify_snapshot_filesystem(out_root_, {paths.begin(), paths.end()});
     if (observed_snapshot && (observed_snapshot->out_root != out_root_ ||
@@ -98,8 +105,8 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
     verify_unchanged(options);
 }
 
-std::string generation_fingerprint(const RuntimeOptions& options) {
-    return GenerationAdmission(options).fingerprint();
+std::string generation_fingerprint(const RuntimeOptions& options, const WorktreeInventory* expected_sources) {
+    return GenerationAdmission(options, nullptr, false, expected_sources).fingerprint();
 }
 
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::reuse(

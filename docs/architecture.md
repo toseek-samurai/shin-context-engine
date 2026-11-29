@@ -141,6 +141,12 @@ repeated verification work.
 Small policy and authority files are still read; the diagnostic verification
 flags describe the work performed, not raw operating-system I/O counters.
 
+Before candidate validation, the generation fingerprint checks its fresh source
+inventory against the one admitted for the build. A mismatch abandons the
+candidate. Other scopes keep their refresh checkpoints on a normal source-race
+reply. Refresh diagnostics include sampled peak RSS per stage for the refresh
+process and worker elapsed time on idle checkpoint hits.
+
 A cold on-demand reader starts a separate process. Before serving its first
 request, it rechecks the qualified generation, including a fresh worktree
 inventory through `GenerationAdmission::reuse`, then opens its query session.

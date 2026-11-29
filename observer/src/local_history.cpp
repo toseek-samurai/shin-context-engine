@@ -2,6 +2,7 @@
 #include "shin/observer/local_history_files.h"
 #include "shin/observer/local_service_platform.h"
 #include "shin/observer/observer.h"
+#include "local_refresh_stages.h"
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
@@ -96,7 +97,7 @@ public:
         } else return;
         for (const auto& item : row.items())
             if (item.value().is_string() && item.value().get_ref<const std::string&>().size() >
-                (item.key() == "refresh_work" ? 2048U : item.key() == "refresh_phases" ? 512U : 96U)) return;
+                (item.key() == "refresh_work" ? kRefreshWorkLimitBytes : item.key() == "refresh_phases" ? 512U : 96U)) return;
         std::lock_guard lock(mutex);
         if (failed || queue.size() >= 256) { ++dropped; return; }
         queue.push_back(std::move(row));

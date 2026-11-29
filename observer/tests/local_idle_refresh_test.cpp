@@ -565,6 +565,46 @@ void source_and_membership_changes(LocalRefreshWorker& worker, LocalProjectReque
     check(!hit(worker.execute(payload(request), [] { return false; })), "deleted source was missed");
     check(warm(worker, request).at("observation").at("snapshot_id") != added.at("observation").at("snapshot_id"), "deleted source remained published");
 }
+void superseded_candidate_stops_before_validation(const fs::path& base, const fs::path& profiles,
+                                                  const LocalProjectRequest& other) {
+    auto request = project(base, profiles, "superseded-candidate", 14);
+    LocalRefreshWorker worker;
+    const auto previous = warm(worker, request).at("observation").at("snapshot_id");
+    const auto other_checkpoint = warm(worker, other).at("observation").at("snapshot_id");
+    const auto source = request.root / "quota.cpp";
+    write(source, "int quotaLimit() { return 28; }\n");
+    const auto pending = worker.execute(payload(request), [] { return false; });
+    check(pending.value("phase", "") == "coalescing", "candidate was prepared before coalescing");
+
+    auto changed = payload(request, pending.at("observation").at("worktree_id"));
+    changed["diagnostics"] = true;
+    bool injected = false;
+    bool entered_validation = false;
+    const auto result = worker.execute(changed, [] { return false; }, [&](const Json& frame) {
+        const auto stage = frame.value("stage", "");
+        if (stage == "candidate-build") {
+            write(source, "int quotaLimit() { return 42; }\n");
+            injected = true;
+        }
+        if (stage == "candidate-validation") entered_validation = true;
+    });
+    check(injected && !entered_validation, "source changed before the candidate was validated");
+    check(!result.value("ok", false) && result.at("error").at("code") == "file-changed-during-verification",
+        "superseded candidate did not report a source race");
+    const auto unchanged = current(worker, other);
+    check(hit(unchanged) && unchanged.at("observation").at("snapshot_id") == other_checkpoint,
+        "superseded candidate discarded another scope's checkpoint");
+
+    const auto workspace = request.home / "projects" / digest(request.root.string());
+    const auto binding = parse_json(read_text(workspace / "state.json", 65536, true));
+    check(binding.at("prepared_snapshot") == previous, "superseded candidate advanced the binding");
+    check(current(worker, request).at("observation").at("snapshot_id") != previous,
+        "new source did not qualify after cancellation");
+    request.command = "query";
+    request.query = "quotaLimit";
+    check(local_project(request).at("source_context").get<std::string>().find("return 42") != std::string::npos,
+        "refreshed context did not use the latest source");
+}
 void authority_and_output_changes(LocalRefreshWorker& worker, const LocalProjectRequest& request) {
     (void)warm(worker, request);
     const auto workspace = request.home / "projects" / digest(request.root.string());
@@ -629,6 +669,8 @@ int main(int argc, char** argv) {
         response_budget(first);
         stage = "source changes";
         source_and_membership_changes(worker, first);
+        stage = "superseded candidate";
+        superseded_candidate_stops_before_validation(fixture.path, profiles, second);
         stage = "authority and output";
         authority_and_output_changes(worker, first);
         stage = "canonical authority";

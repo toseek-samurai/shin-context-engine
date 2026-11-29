@@ -27,7 +27,7 @@ private:
 
 // An observation is not a certificate. The caller may persist its fingerprint
 // only around a successful full qualification of the same unchanged generation.
-std::string generation_fingerprint(const RuntimeOptions& options);
+std::string generation_fingerprint(const RuntimeOptions& options, const WorktreeInventory* expected_sources = nullptr);
 
 // Process-owned admission from a trusted, kit/policy-bound qualification receipt.
 // No CLI flag imports receipts. The caller holds the publication lock throughout
@@ -66,7 +66,7 @@ public:
 
 private:
     explicit GenerationAdmission(const RuntimeOptions& options, const VerifiedSnapshot* observed_snapshot = nullptr,
-                                 bool audit_automatic_sources = false);
+                                 bool audit_automatic_sources = false, const WorktreeInventory* expected_sources = nullptr);
     void verify_unchanged(const RuntimeOptions& options, bool complete_inventory = false) const;
     void verify_binding(const RuntimeOptions& options) const;
     void verify_sources(const RuntimeOptions& options, bool complete_inventory = false) const;
@@ -86,7 +86,7 @@ private:
     std::function<bool()> unchanged_source_membership_;
     std::uintmax_t reused_output_bytes_ = 0;
     std::size_t reused_output_files_ = 0;
-    friend std::string generation_fingerprint(const RuntimeOptions&);
+    friend std::string generation_fingerprint(const RuntimeOptions&, const WorktreeInventory*);
 };
 
 } // namespace shin::context

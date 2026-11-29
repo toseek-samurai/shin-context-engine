@@ -201,9 +201,20 @@ public:
         LocalSuspendObservation suspension;
         Json work = Json::object();
         Json phases = Json::object();
+        Json rss_peaks = Json::object();
+        bool superseded_reply = false;
         std::string last_stage;
         auto last_progress = started;
+        auto next_rss_sample = started;
         auto last_elapsed_ms = 0.0;
+        const auto sample_worker_rss = [&](Clock::time_point now) noexcept {
+            if (!refresh_process || last_stage.empty() || now < next_rss_sample) return;
+            next_rss_sample = now + std::chrono::milliseconds(500);
+            try {
+                const auto rss = refresh_process->rss_bytes();
+                if (rss) rss_peaks[last_stage] = std::max(*rss, rss_peaks.value(last_stage, std::uint64_t{0}));
+            } catch (...) { return; }
+        };
         const auto finish_stage = [&](Clock::time_point now, std::optional<double> measured_ms) {
             if (last_stage.empty()) return;
             const auto duration = measured_ms.value_or(
@@ -219,11 +230,14 @@ public:
             const double wall_ms = std::max({sleep_ms, std::chrono::duration<double, std::milli>(
                 std::chrono::system_clock::now() - wall_started).count(),
                 std::chrono::duration<double, std::milli>(Clock::now() - started).count()});
-            try { telemetry.refresh_result(request.root, {{"outcome", outcome},
-                {"duration_ms", wall_ms},
-                {"active_ms", suspension.available() ? Json(std::max(0.0, wall_ms - sleep_ms)) : Json(nullptr)},
-                {"sleep_ms", suspension.available() ? Json(sleep_ms) : Json(nullptr)},
-                {"error_code", code}, {"phase", phase}, {"last_stage", last_stage}, {"phases", phases}, {"work", work}}); }
+            try {
+                if (!rss_peaks.empty()) work["worker_rss_peak_bytes"] = std::move(rss_peaks);
+                telemetry.refresh_result(request.root, {{"outcome", outcome},
+                    {"duration_ms", wall_ms},
+                    {"active_ms", suspension.available() ? Json(std::max(0.0, wall_ms - sleep_ms)) : Json(nullptr)},
+                    {"sleep_ms", suspension.available() ? Json(sleep_ms) : Json(nullptr)},
+                    {"error_code", code}, {"phase", phase}, {"last_stage", last_stage}, {"phases", phases}, {"work", work}});
+            }
             catch (...) { return; /* Diagnostics never change project authority or refresh results. */ }
         };
         try {
@@ -248,6 +262,7 @@ public:
         bool deadline_expired = false;
         const auto pump = [&] {
             poll();
+            sample_worker_rss(Clock::now());
             if (stopping || stopped()) return true;
             deadline_expired = budget.expired();
             return deadline_expired;
@@ -265,9 +280,11 @@ public:
             const auto now = Clock::now();
             if (!budget.observe(stage, value, now)) return;
             finish_stage(now, std::max(0.0, value - last_elapsed_ms));
+            if (last_stage != stage) next_rss_sample = now;
             last_stage = stage;
             last_elapsed_ms = value;
             last_progress = now;
+            sample_worker_rss(now);
         };
         try {
             result = worker.receive(budget.operation_deadline(), pump, receive_progress,
@@ -281,9 +298,13 @@ public:
                 throw Error("refresh-timeout", "Refresh stalled for 60 seconds in one stage or exceeded its 3-minute operation deadline.");
             throw;
         }
-        if (result.contains("error"))
-            throw Error(result.at("error").at("code"), result.at("error").at("message"),
-                        result.at("error").value("diagnostic", Json()));
+        if (result.contains("error")) {
+            const auto& refusal = result.at("error");
+            Error error(refusal.at("code"), refusal.at("message"), refusal.value("diagnostic", Json()));
+            superseded_reply = result.at("ok") == false &&
+                (error.code == "file-changed-during-verification" || error.code == "refresh-superseded");
+            throw error;
+        }
         if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
             throw Error("refresh-worker-failed", "Invalid refresh worker response.");
         // Preparation is never performed in a caller's query path. The child
@@ -313,7 +334,9 @@ public:
         persist(code.empty() ? "success" : "error", code, result.value("phase", "unknown"));
         return result;
         } catch (const Error& error) {
-            refresh_process.reset();
+            // A complete source-race reply retired its own scope in the worker.
+            // Keep checkpoints for other roots alive through this normal retry.
+            if (!superseded_reply) refresh_process.reset();
             persist(error.code == "refresh-suspended" ? "paused" : "error", error.code,
                     error.code == "refresh-suspended" ? "coalescing" : "unknown");
             throw;

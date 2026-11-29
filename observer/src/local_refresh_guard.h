@@ -250,7 +250,8 @@ auto prepare_with_source_fence(Authority&& authority, Verify&& verify_source,
                                Prepare&& prepare) -> decltype(prepare()) {
     try { return prepare(); }
     catch (const shin::context::CliError& error) {
-        if (error.code() == "source-read-hash-mismatch" || error.code() == "stale-index") {
+        if (error.code() == "file-changed-during-verification") authority();
+        else if (error.code() == "source-read-hash-mismatch" || error.code() == "stale-index") {
             authority();
             verify_source();
         }

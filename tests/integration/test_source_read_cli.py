@@ -245,6 +245,7 @@ class SourceReadCliTests(unittest.TestCase):
         profile["sourceFactExtensions"].append(".ts")
         profile_path.write_text(json.dumps(profile))
         route = "/api/inventory/configurations"
+        unfinished_route = "/api/warehouse/unfinished"
         opaque = "R5q8M4k6Pd3y" "B7a3Hx9Np2Ft"
         lines = [
             "const secret = await transport.api.post('" + route + "', {\n",
@@ -253,7 +254,7 @@ class SourceReadCliTests(unittest.TestCase):
             "  },\n",
             "});\n",
             "// Endpoint: " + route + "\n",
-            "const token = await transport.api.post('/api/warehouse/unfinished', {\n",
+            "const token = await transport.api.post('" + unfinished_route + "', {\n",
         ]
         target = "src/request.ts"
         (self.root / target).write_bytes("".join(lines).encode())

@@ -22,16 +22,16 @@ class ColdAdmissionTests(unittest.TestCase):
 
     def test_cold_demand_wakes_idle_requalification(self):
         self.start()
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + 45
         while True:
             status = self.raw('service-status')['result']
             row = status['telemetry']['project_states'][0]
-            if row['phase'] == 'current' and row.get('retry_after_ms') == 15000:
+            if row['phase'] == 'current' and row.get('retry_after_ms') == 30000:
                 break
             self.assertLess(time.monotonic(), deadline, status)
             time.sleep(.03)
         # Lose only this disposable process, leaving sources, authority and the
-        # qualified publication untouched. An idle refresh is nearly 15s away.
+        # qualified publication untouched. An idle refresh is nearly 30s away.
         reader = status['resident_projects'][0]
         os.kill(reader['pid'], signal.SIGTERM)
         deadline = time.monotonic() + 2

@@ -50,8 +50,9 @@ class LocalWatchTests(unittest.TestCase):
     def test_idle_checks_back_off_and_native_edits_wake_refresh(self):
         self.init()
         child = self.start()
-        idle = self.wait_state(lambda s: s['phase'] == 'current' and s.get('retry_after_ms', 0) >= 8000, child, seconds=25)
+        idle = self.wait_state(lambda s: s['phase'] == 'current' and s.get('retry_after_ms', 0) == 30000, child, seconds=45)
         self.assertTrue(idle['change_monitor_healthy'])
+        self.assertEqual(idle['idle_max_delay_ms'], 60000)
         start = time.monotonic()
         (self.root / 'limits.js').write_text('export function readLimit() { return 901; }\n')
         current = self.wait_state(lambda s: s['phase'] == 'current' and s['publications'] == 1, child, seconds=8)

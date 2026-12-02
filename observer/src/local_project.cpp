@@ -21,6 +21,7 @@
 #include "local_route_guard.h"
 #include "local_index_rebuild.h"
 #include "local_refresh_session.h"
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
@@ -1920,6 +1921,11 @@ Json local_project(const LocalProjectRequest& request) {
 }
 
 namespace {
+// Keep the early retries short. Only a settled, continuously monitored private
+// index steps past the regular 15-second reconciliation delay.
+constexpr std::array<unsigned, 7> kIdleDelaysMs{1000, 2000, 4000, 8000, 15000, 30000, 60000};
+constexpr unsigned kRegularIdleLimit = 4;
+
 class LocalWatch {
 public:
     LocalWatch(LocalProjectRequest input, const std::function<bool()>& stopped, LocalRefresh execute, std::function<void()> wake)
@@ -2010,7 +2016,7 @@ public:
             due = std::min(due, last_completed + std::chrono::seconds(1));
     }
 
-    void sample(const std::function<void()>& checking = {}) {
+    void sample(bool continuous, const std::function<void()>& checking) {
         const auto start = std::chrono::steady_clock::now();
         if (!changes->healthy()) last_monitor_error = changes->failure_reason();
         if (!changes->healthy() && start >= next_monitor_retry) {
@@ -2094,15 +2100,18 @@ public:
         const bool idle = !monitor_requalification && (state.at("phase") == "current" || state.at("phase") == "partial") && result.value("ok", false) &&
             !result.value("rebuilt", false) && !result.value("recovery_pending", false) &&
             !result.contains("error") && changes->healthy() && changes->sequence() == epoch;
-        idle_checks = idle ? std::min(4U, idle_checks + 1) : 0;
+        const bool extended_idle = continuous && monitor_stable && state.at("phase") == "current" &&
+            state.at("refresh_authority") == "private-bootstrap";
+        const auto idle_limit = extended_idle ? static_cast<unsigned>(kIdleDelaysMs.size() - 1) : kRegularIdleLimit;
+        idle_checks = idle ? std::min(idle_limit, idle_checks + 1) : 0;
         state["retry_after_ms"] = failures ? std::min(30000U, 1000U << failures) :
-            std::min(15000U, 1000U << idle_checks);
+            kIdleDelaysMs[idle_checks];
         state["change_monitor_healthy"] = changes->healthy() && !monitor_requalification;
         state["change_monitor_restarts"] = monitor_restarts;
         state["change_monitor_recoveries"] = monitor_recoveries;
         state["last_change_monitor_error"] = last_monitor_error;
         state["idle_checks"] = idle_checks;
-        state["idle_max_delay_ms"] = 15000;
+        state["idle_max_delay_ms"] = kIdleDelaysMs[idle_limit];
         state["last_tick_duration_ms"] = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         controller->save(state);
@@ -2344,7 +2353,7 @@ Json watch_local_projects(const LocalProjectRequest& input, const std::vector<fs
             const auto report_state = [&] {
                 if (report) report(fs::path(selected->state.at("root").get<std::string>()), selected->state);
             };
-            try { selected->sample([&] { report_state(); if (service_poll) service_poll(); }); }
+            try { selected->sample(samples == 0, [&] { report_state(); if (service_poll) service_poll(); }); }
             catch (const Error& error) { selected->storage_failed(&error); }
             catch (const std::exception&) { selected->storage_failed(); }
             report_state();

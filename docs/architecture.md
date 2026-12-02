@@ -123,8 +123,11 @@ supply bounded lexical evidence and managed selection is independent of extensio
 Observer dev.75 adds an idle refresh path shared by Windows, macOS and Linux.
 Package availability follows guarded CI publication. The local service retains
 one owned serial refresh process rather than starting one for every timer tick.
-Native changes still wake the controller; its periodic reconciliation remains
-bounded by the existing 15-second idle wait.
+In development source, a continuously watched private index can step from
+15 to 30 and 60 seconds between reconciliations after consecutive unchanged
+checks with a healthy native watcher. File events and pending reader demand
+can advance the next check. Loss of observation restores the short cadence,
+and periodic reconciliation covers missed events and external dependencies.
 
 After full qualification, a process-local checkpoint can avoid full corpus reads
 and content rehashing while native source/output observation is healthy. Each
@@ -203,8 +206,7 @@ The next coalescing, retry, admission, framing, reader or refresh deadline drive
 a one-shot timer. Registry reconciliation, telemetry and memory checks retain
 their one-second cadence. Lifecycle checks still precede request dispatch and
 qualification; idle lifecycle maintenance uses the one-second control heartbeat.
-Full idle source reconciliation remains bounded by 15 seconds. CLI stop signals
-and the SCM stop event wake the loop.
+CLI stop signals and the SCM stop event wake the loop.
 Native callers supplying only an opaque cancellation predicate retain the former
 20 ms probe bound. Storage maintenance waits on its existing five-minute interval
 with stop-token cancellation instead of waking every 100 ms. None of these

@@ -17,7 +17,7 @@ void require_not_cancelled(const ServiceCancelled& cancelled) {
 }
 Json exchange_local_request(const LocalProjectRequest& request, const std::function<bool()>& cancelled,
                             const std::string& observer_version, const std::string& core_version,
-                            const VerifiedMcpRuntime* mcp_runtime = nullptr) {
+                            const VerifiedMcpRuntime* mcp_runtime = nullptr, bool retained_charts = false) {
     const auto started = Clock::now();
     require_not_cancelled(cancelled);
     const auto deadline = Clock::now() + std::chrono::seconds(35);
@@ -37,6 +37,7 @@ Json exchange_local_request(const LocalProjectRequest& request, const std::funct
     input.update({{"command", request.command}, {"root", control ? "" : fs::canonical(request.root).string()},
         {"query", request.query}, {"path", request.path}, {"record", request.record}, {"snapshot", request.snapshot}});
     if (request.diagnostic) input["diagnostic"] = true;
+    if (retained_charts) input["status_projection"] = "retained-charts";
     if (request.command == "status" && !request.wait_for_ready) input["wait_for_ready"] = false;
     if (request.readiness_wait_ms) input["readiness_wait_ms"] = request.readiness_wait_ms;
     if (!request.session_id.empty()) input["session_id"] = request.session_id;
@@ -61,6 +62,44 @@ Json exchange_local_request(const LocalProjectRequest& request, const std::funct
 } // namespace
 Json request_local_service(const LocalProjectRequest& request, const std::function<bool()>& cancelled) {
     return exchange_local_request(request, cancelled, SHIN_OBSERVER_VERSION, SHIN_VERSION);
+}
+Json request_local_monitor_status(const fs::path& home, const std::function<bool()>& cancelled) {
+    LocalProjectRequest request;
+    request.home = home;
+    request.command = "service-status";
+    auto result = request_local_service(request, cancelled);
+    auto& telemetry = result.at("telemetry");
+    auto& omitted = telemetry.at("projection").at("omitted_rows");
+    constexpr auto minute_path = "/history/minute_timeline";
+    constexpr auto hour_path = "/history/timeline";
+    if (!omitted.contains(minute_path) && !omitted.contains(hour_path)) return result;
+
+    try {
+        auto detail = exchange_local_request(request, cancelled, SHIN_OBSERVER_VERSION, SHIN_VERSION, nullptr, true);
+        const auto& chart_projection = detail.at("telemetry").at("projection").at("omitted_rows");
+        auto& charts = detail.at("telemetry").at("history");
+        auto& history = telemetry.at("history");
+        // Only combine the two projections of the same captured history.
+        if (detail.at("instance_id") != result.at("instance_id") || charts.at("status") != "ready" ||
+            charts.at("captured_at_ms") != history.at("captured_at_ms") ||
+            chart_projection.contains(minute_path) || chart_projection.contains(hour_path))
+            return result;
+        auto& minutes = charts.at("minute_timeline");
+        auto& hours = charts.at("timeline");
+        if (!minutes.is_array() || minutes.size() > 61 || !hours.is_array() || hours.size() > 169)
+            return result;
+        auto& old_minutes = history.at("minute_timeline");
+        auto& old_hours = history.at("timeline");
+        old_minutes = std::move(minutes);
+        old_hours = std::move(hours);
+        omitted.erase(minute_path);
+        omitted.erase(hour_path);
+    } catch (const Error&) {
+        // Keep the original bounded status when chart history cannot be read.
+    } catch (const Json::exception&) {
+        // A malformed optional projection does not invalidate the main status.
+    }
+    return result;
 }
 Json request_verified_mcp_service(const LocalProjectRequest& request, const VerifiedMcpRuntime& runtime,
                                  const std::function<bool()>& cancelled) {

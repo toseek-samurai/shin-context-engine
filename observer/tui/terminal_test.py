@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the terminal adapter and a disposable service through a pseudo-terminal."""
 import fcntl
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -98,6 +99,59 @@ def ce(home, *args):
     return json.loads(result.stdout)
 
 
+def check_retained_chart_fallback(home, observed):
+    home.mkdir(mode=0o700)
+    service = home / 'service'
+    service.mkdir(mode=0o700)
+    status = deepcopy(observed)
+    captured = int(time.time() * 1000)
+    telemetry = status['telemetry']
+    telemetry['history'] = {'status': 'ready', 'captured_at_ms': captured,
+                            'minute_timeline': [], 'timeline': []}
+    telemetry['projection'] = {'truncated': True, 'omitted_rows': {
+        '/history/minute_timeline': 1, '/history/timeline': 1,
+    }}
+    bucket = [1, 0, 0, 80, 1, 80, 123 * 1048576, 1, 0]
+    charts = {'ok': True, 'instance_id': status['instance_id'], 'telemetry': {'history': {
+        'status': 'ready', 'captured_at_ms': captured,
+        'minute_timeline': [[captured // 60000 * 60000, *bucket, 'run']],
+        'timeline': [[captured // 3600000 * 3600000, *bucket]],
+    }}}
+    earlier = deepcopy(charts)
+    earlier['telemetry']['history']['captured_at_ms'] -= 1
+    endpoint = service / 'rpc.sock'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(endpoint))
+        endpoint.chmod(0o600)
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def respond(result, projection=None):
+            connection, _ = listener.accept()
+            with connection, connection.makefile('rb') as stream:
+                connection.settimeout(3)
+                req = json.loads(stream.readline(16384))
+                assert req['command'] == 'service-status' and req.get('status_projection') == projection, req
+                reply = {key: req[key] for key in ('schema_version', 'request_id', 'observer_version', 'core_version')}
+                connection.sendall((json.dumps({**reply, 'ok': True, 'result': result}) + '\n').encode())
+
+        terminal = Terminal(home, '--language', 'en')
+        try:
+            terminal.resize(42, 118)
+            respond(status)
+            respond(earlier, 'retained-charts')
+            terminal.expect('LIVE')
+            terminal.key(b'h')
+            terminal.expect('Measurements omitted from this response')
+            respond(status)
+            respond(charts, 'retained-charts')
+            terminal.expect('Last: 123.0 MiB')
+            terminal.key(b'h')
+            terminal.expect('Last: 123.0 MiB')
+        finally:
+            terminal.close()
+
+
 with tempfile.TemporaryDirectory(prefix='shin-tui-', dir='/tmp') as temporary:
     base = Path(temporary).resolve()
     home, root = base / 'state', base / 'Example Project Пример'
@@ -174,6 +228,7 @@ with tempfile.TemporaryDirectory(prefix='shin-tui-', dir='/tmp') as temporary:
     try:
         ce(home, 'query', 'requestLimit', '--root', str(root))
         before = ce(home, 'service-status')
+        check_retained_chart_fallback(base / 'chart-projection', before)
         registry = (home / 'registry/state.json').read_bytes()
         source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         usage_home = base / 'usage'

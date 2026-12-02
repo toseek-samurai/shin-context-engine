@@ -662,6 +662,15 @@ private:
         client.model_id = request.value("model_id", "");
         client.parent_request_id = request.value("parent_request_id", "");
         client.snapshot = request.at("snapshot").get<std::string>();
+        if (command == "service-status" && request.contains("status_projection")) {
+            auto value = reply(id);
+            value["ok"] = true;
+            value["result"] = {{"ok", true}, {"instance_id", instance_id},
+                {"telemetry", {{"history", telemetry.retained_chart_history()}}}};
+            bound_local_service_status(value["result"]);
+            client.output = value.dump() + '\n';
+            return;
+        }
         if (command == "service-status" || command == "service-stop") {
             auto value = reply(id);
             value["ok"] = true;

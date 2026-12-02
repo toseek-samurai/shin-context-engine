@@ -145,9 +145,8 @@ private:
             std::size_t revision;
             { std::lock_guard lock(mutex_); revision = revision_; }
             try {
-                request_.command = "service-status";
                 const auto deadline = Clock::now() + std::chrono::seconds(2);
-                auto result = request_local_service(request_, [&] { return stop.stop_requested() || Clock::now() >= deadline; });
+                auto result = request_local_monitor_status(request_.home, [&] { return stop.stop_requested() || Clock::now() >= deadline; });
                 const auto& telemetry = result.at("telemetry");
                 const auto& rows = telemetry.at("project_states");
                 if (telemetry.at("schema_version") != "shin.local-service-telemetry.v1" || !rows.is_array() || rows.size() > 16 ||

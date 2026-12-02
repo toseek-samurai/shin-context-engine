@@ -1192,6 +1192,18 @@ class LocalServiceTests(unittest.TestCase):
             self.assertTrue(telemetry['history']['request_cohorts_truncated'])
         self.assertGreater(len(telemetry['samples']), 0)
         self.assertGreaterEqual(len(telemetry['request_metrics']['recent']), 16)
+        charts_reply = self.raw('service-status', status_projection='retained-charts')
+        self.assertTrue(charts_reply['ok'], charts_reply)
+        charts = charts_reply['result']
+        self.assertEqual(charts['instance_id'], status['instance_id'])
+        self.assertLessEqual(len(json.dumps(charts, separators=(',', ':')).encode()), 60 * 1024)
+        self.assertNotIn('projects', charts)
+        self.assertFalse(charts['telemetry']['projection']['truncated'])
+        retained = charts['telemetry']['history']
+        self.assertGreaterEqual(len(retained['timeline']), 167)
+        self.assertGreaterEqual(len(retained['minute_timeline']), 59)
+        refused = self.raw('status', status_projection='retained-charts')
+        self.assertEqual(refused['error']['code'], 'service-request-invalid')
         with self.connect() as client:
             client.sendall((json.dumps(self.frame('service-status')) + '\n').encode())
             # Expose partial writes instead of continuously emptying the receive queue.

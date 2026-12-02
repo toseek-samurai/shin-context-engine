@@ -80,11 +80,8 @@ private:
         std::size_t loaded_revision = 0;
         while (!stop.stop_requested()) {
             try {
-                LocalProjectRequest request;
-                request.home = home;
-                request.command = "service-status";
                 const auto deadline = Clock::now() + std::chrono::seconds(2);
-                auto result = request_local_service(request, [&] { return stop.stop_requested() || Clock::now() >= deadline; });
+                auto result = request_local_monitor_status(home, [&] { return stop.stop_requested() || Clock::now() >= deadline; });
                 const auto& telemetry = result.at("telemetry");
                 if (telemetry.at("schema_version") != "shin.local-service-telemetry.v1" ||
                     !telemetry.at("project_states").is_array() || telemetry.at("project_states").size() > 16 ||

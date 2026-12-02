@@ -443,6 +443,16 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
     if (history) history->append("refresh", row);
 }
 
+Json LocalTelemetry::retained_chart_history() const {
+    if (!history) return {{"status", "disabled"}};
+    auto saved = history->snapshot();
+    Json result{{"status", saved.at("status")}};
+    if (result.at("status") == "ready")
+        for (const auto* key : {"captured_at_ms", "minute_timeline", "timeline"})
+            result[key] = std::move(saved.at(key));
+    return result;
+}
+
 Json LocalTelemetry::snapshot() const {
     const auto now = Clock::now();
     auto rows = Json::array();

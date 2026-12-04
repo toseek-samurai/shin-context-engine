@@ -125,8 +125,8 @@ int main() try {
         }
         await([&] { return journal.snapshot().value("attempts", 0) == 5; });
         const auto sessions = journal.snapshot().at("session_rows");
-        for (const auto& session : sessions) for (const auto& call : session.at("timeline"))
-            check(!call.contains("read_origin"), "unverified read must not be attributed to the returned file list");
+        for (const auto& session : sessions) for (const auto& event : session.at("timeline"))
+            check(!event.contains("read_origin"), "unverified read must not be attributed to the returned file list");
     }
     {
         ensure_private_directory(f.base/"usage");

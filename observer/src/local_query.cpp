@@ -376,12 +376,25 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
     result["query_persisted"] = false;
     result["work_performed"] = {{"full_generations", core::generation_execution_count() - generations}, {"resident_hit", true},
         {"selected_files", paths.size()}, {"selected_source_bytes", bytes}, {"request_sequence", ++state.requests}};
-    // Numerical read identity comes only from a successfully verified source.
+    // Journal identities come only from successfully verified sources.
     // Salt the file with this installation and project; unrelated generation
     // changes must not turn unchanged bytes into a new file version.
+    const auto journal_file_id = [&](const std::string& path) {
+        return digest("shin-read-file-v1:" + request.home.string() + ":" + state.config.root.string() + ":" + path);
+    };
+    if (request.command == "query" && !request.session_id.empty()) {
+        std::set<std::string> returned;
+        if (!state.partial) for (const auto& body : source.at("context").at("bodies"))
+            returned.insert(journal_file_id(body.at("path").get_ref<const std::string&>()));
+        for (const auto& evidence : result.at("document_context").at("evidence")) {
+            const auto path = evidence.value("path", std::string{});
+            if (paths.contains(path)) returned.insert(journal_file_id(path));
+        }
+        result["work_performed"]["query_file_ids"] = std::move(returned);
+    }
     if (request.command == "read" && !request.path.empty() && paths.size() == 1 && paths.contains(request.path) &&
         result.value("native_read_complete", Json()) == true) {
-        const auto file = digest("shin-read-file-v1:" + request.home.string() + ":" + state.config.root.string() + ":" + request.path);
+        const auto file = journal_file_id(request.path);
         result["work_performed"]["read_identity"] = {{"file_id",file},
             {"version_id",digest(file + ":" + state.sources.at(request.path)->at("content_hash").get<std::string>())}};
     }

@@ -57,6 +57,9 @@ public:
         if (result.value("snapshot_id", Json()).is_string())
             it->second.row["generation_id"] = digest(result.at("snapshot_id").get<std::string>());
         const auto work = result.value("work_performed", Json::object());
+        if (it->second.row.at("method") == "query" && result.value("ok", false) && work.is_object() &&
+            work.contains("query_file_ids"))
+            it->second.row["query_file_ids"] = work.at("query_file_ids");
         if (it->second.row.at("method") == "read" && result.value("ok",false) && work.is_object()) {
             const auto identity = work.value("read_identity",Json::object());
             const auto opaque = [](const Json& value) {

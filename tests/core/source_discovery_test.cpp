@@ -384,6 +384,38 @@ void large_automatic_source_checks(const fs::path& parent) {
            "actual fragment count routes a byte-bounded project without losing its final source");
 }
 
+void compound_identifier_checks(const fs::path& parent) {
+    Fixture f(parent);
+    std::string summary = "// ";
+    for (int i = 0; i < 14; ++i) summary += "Queued work is summarized in the dashboard at the end of each shift. ";
+    f.write("src/dispatch.cpp", summary + R"(
+// Shipment processing.
+struct Entry { int worker_epoch; int owner_id; int parcel_id; };
+bool retry(const Entry& entry, const Entry& expected) {
+    return entry.worker_epoch == expected.worker_epoch &&
+           entry.owner_id == expected.owner_id &&
+           entry.parcel_id == expected.parcel_id;
+}
+)");
+    for (int i = 0; i < 12; ++i)
+        f.write("src/report" + std::to_string(i) + ".cpp",
+                "// Retry shipment check report: worker example epoch owner example id parcel example id.\n"
+                "int report() { return 0; }\n");
+    f.publish();
+    SourceDiscoveryIndex index(f.options);
+    for (const auto* query : {
+        "Where does the shipment retry check worker_epoch, owner_id, and parcel_id?",
+        "Где проверяются worker_epoch, owner_id и parcel_id перед повторной отправкой?"
+    }) {
+        const auto result = index.context(f.options, query);
+        const auto& first = result.at("context").at("bodies").at(0);
+        expect(first.at("path") == "src/dispatch.cpp" &&
+               first.at("text").get<std::string>().find("entry.worker_epoch == expected.worker_epoch") != std::string::npos &&
+               first.at("text").get<std::string>().find("entry.parcel_id == expected.parcel_id") != std::string::npos,
+               "compound identifiers locate the predicate, not a report listing the component words");
+    }
+}
+
 void natural_language_checks(const fs::path& parent) {
     Fixture f(parent);
     f.write("src/retry.cpp", "// Retry failed requests after a network timeout.\nint retryRequest() { return 1; }\n");
@@ -718,6 +750,7 @@ void context_checks(const fs::path& parent) {
     const Json legacy = {{"path", file}, {"line", 2}, {"kind", "source-reference"}, {"target", "First"},
         {"resolved_path", file}, {"status", "resolved"}, {"text", "First"}};
     expect(parse_link_row(legacy.dump()).target_start_line == 0, "old graph rows have no invented target range");
+
     auto valid = legacy;
     valid.update({{"target_start_line", 4}, {"target_end_line", 5}, {"target_range_origin", "rsx-opening-tag"}});
     expect(parse_link_row(valid.dump()).target_end_line == 5, "target range round trip");
@@ -732,9 +765,11 @@ void context_checks(const fs::path& parent) {
     java.options.profile.source_fact_extensions = {".java"};
     const std::string consumer = "import types.Needed;\nclass Consumer {}\n";
     const std::string needed = "public class Needed { public int value() { return 7; } }\n";
-    const std::string types = "package types;\n" + needed + "/*" + std::string(5000, 'p') + "*/\n";
+    const std::string package = "package types;\n";
+    const std::string types = package + needed + "/*" + std::string(5000, 'p') + "*/\nclass OtherType {}\n";
     java.write("src/Consumer.java", consumer);
     java.write("src/Needed.java", types);
+    java.write("src/OtherConsumer.java", "import types.OtherType;\nclass OtherConsumer {}\n");
     java.publish();
     RetrievalSession java_session(java.options, RetrievalSessionOpenMode::verified_snapshot);
     const auto java_context = collect_source_context(java.options, java_session.freshness().snapshot_id,
@@ -742,6 +777,22 @@ void context_checks(const fs::path& parent) {
         {{"src/Consumer.java", fnv1a64(consumer)}, {"src/Needed.java", fnv1a64(types)}});
     expect(java_context.at("bodies").size() == 2 && java_context.at("bodies")[1].at("text") == needed &&
            java_context.at("bodies")[1].at("range_origin") == "syntax-declaration", "same collector reads Java AST declaration ranges");
+    SourceDiscoveryIndex usage_index(java.options);
+    for (const auto* query : {"Who uses the Needed type?", "Кто использует класс Needed?"}) {
+        const auto result = usage_index.context(java.options, query);
+        const auto& links = result.at("context").at("relations");
+        expect(std::any_of(links.begin(), links.end(), [](const Json& edge) {
+            return edge.at("direction") == "incoming" && edge.at("path") == "src/Consumer.java" &&
+                   edge.at("source_line") == 1 && edge.at("target_path") == "src/Needed.java";
+        }), "usage query includes the verified import site");
+    }
+    const auto usage_context = collect_source_context(java.options, java_session.freshness().snapshot_id,
+        Json::array({candidate("src/Needed.java", types, package.size(), package.size() + needed.size())}),
+        {{"src/Needed.java", fnv1a64(types)}, {"src/Consumer.java", fnv1a64(consumer)}}, std::vector<std::string>{});
+    const auto& use = usage_context.at("bodies").at(1);
+    expect(usage_context.at("relations").size() == 1 && use.at("path") == "src/Consumer.java" &&
+           use.at("range_origin") == "declared-reference-site" && use.at("start_line") == 1 &&
+           use.at("text") == "import types.Needed;\n", "incoming ranges exclude unrelated declarations in the same file");
 }
 
 void disk_checks(const fs::path& parent) {
@@ -978,6 +1029,7 @@ int main(int argc, char** argv) {
         }
         if (argc != 2) return 2;
         shin::context::check(argv[1]);
+        shin::context::compound_identifier_checks(argv[1]);
         shin::context::natural_language_checks(argv[1]);
         shin::context::web_source_checks(argv[1]);
         shin::context::automatic_source_checks(argv[1]);

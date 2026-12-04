@@ -25,6 +25,7 @@ struct SessionActivityEvent {
     std::string project_id{}, model{}, error_code{};
     std::optional<double> duration_ms{};
     std::string key{};
+    std::string read_origin{};
 };
 struct SessionActivityEntry {
     std::string id, calls, errors, tasks;
@@ -203,6 +204,12 @@ inline SessionActivity session_activity(const nlohmann::json& telemetry, const n
             observation.project_id = checked_text("project_id", "0123456789abcdef");
             observation.model = checked_text("model_id", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:/-");
             observation.error_code = checked_text("error_code", "abcdefghijklmnopqrstuvwxyz0123456789-");
+            if (observation.method == "read" && tone == SessionEventTone::success) {
+                const auto origin = call.value("read_origin", Json());
+                if (origin == "search-result") observation.read_origin = tr("File from search results");
+                if (origin == "other-file") observation.read_origin = tr("File outside search results");
+                if (!observation.read_origin.empty()) observation.label += " · " + observation.read_origin;
+            }
             observation.key = session_event_key(call, "call_id", "call", id, observation.at_ms, observation.method);
             const auto duration = call.value("duration_ms", Json());
             if (duration.is_number() && std::isfinite(duration.get<double>()) && duration.get<double>() >= 0)

@@ -477,6 +477,8 @@ int run(int argc, char** argv, char** environment) {
             }
             mcp::CallToolResult output;
             activity.result(context.GetRequest().id, result);
+            if (const auto work = result.find("work_performed"); work != result.end() && work->is_object())
+                work->erase("query_file_ids");
             output.is_error = result.at("ok") != true;
             output.content.push_back(mcp::TextContent{"text", result.dump()});
             return output;

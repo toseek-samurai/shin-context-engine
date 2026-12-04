@@ -4,5 +4,6 @@
 namespace shin::context {
 // Called only inside the source provider's publication lock and live checks.
 Json collect_source_context(const RuntimeOptions& options, const std::string& snapshot,
-                            const Json& candidates, const std::map<std::string, std::string>& sources);
+                            const Json& candidates, const std::map<std::string, std::string>& sources,
+                            const std::optional<std::vector<std::string>>& incoming_terms = std::nullopt);
 }

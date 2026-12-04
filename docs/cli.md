@@ -387,6 +387,11 @@ caller task labels, recovery requests and recent invocation outcomes. Calls can
 supply `task_key` and `intent` (`explore`, `follow-up`, `context-recovery`); labels
 are optional and do not impose quotas or create inferred tasks.
 
+From dev.143, a linked read can show **File from search results**
+or **File outside search results** when the search and read share a project,
+session and snapshot. The local journal compares opaque file IDs. Shell and IDE
+reads fall outside journal coverage.
+
 The registered Codex collector also projects explicit host compaction and turn
 markers. This metadata is bounded and contains no prompt, summary or source text.
 A model in client history is shown separately from a model reported in a call;

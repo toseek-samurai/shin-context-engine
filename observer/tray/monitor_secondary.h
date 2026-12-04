@@ -102,6 +102,7 @@ void session_journal(const shin::ui::SessionActivity& activity, const Json& proj
         const auto title = journal_operation(event);
         auto detail = event.at_ms > 0 ? clock_label(event.at_ms) : "—";
         if (journal_project.empty() && !project.empty()) detail += " · " + project;
+        if (!event.read_origin.empty()) detail += " · " + event.read_origin;
         const auto source = !session.client.empty() ? session.client :
             !event.model.empty() ? event.model : std::string(shin::ui::tr("Session")) + " " + session.id.substr(0, 8);
         detail += " · " + source;

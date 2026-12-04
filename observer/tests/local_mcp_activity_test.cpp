@@ -94,7 +94,7 @@ int main() try {
         check(row.at("analysis").at("reads").at("unknown_reads") == 1,"legacy read was guessed or deleted");
         const auto& event = row.at("timeline").at(0);
         check(event.at("call_id") == digest("old-call") && event.at("project_id") == digest("project") &&
-            event.at("duration_ms") == 1, "journal event lost its identity or duration");
+            event.at("duration_ms") == 1 && !event.contains("read_origin"), "legacy journal event must keep its data without guessing read origin");
         Json read{{"call_id",digest("new-read")},{"session_id",digest("chat")},{"project_id",digest("project")},
             {"at_ms",at+1},{"method","read"},{"outcome","success"},{"write_state","written"},
             {"read_file_id",digest("file")},{"read_version_id",digest("version")}};
@@ -103,6 +103,30 @@ int main() try {
         check(upgraded.snapshot().at("session_rows")[0].at("analysis").at("reads").at("files") == 1,"new read label lost");
         read["call_id"] = digest("inspect-label"); read["method"] = "inspect"; upgraded.append(read);
         await([&] { return upgraded.snapshot().value("attempts",0) == 3; });
+    }
+    {
+        LocalMcpActivity journal(f.base / "read-origins", true);
+        const Json query{{"call_id", digest("query")}, {"service_request_id", digest("request")}, {"at_ms", at},
+            {"session_id", digest("chat")}, {"project_id", digest("project")}, {"generation_id", digest("generation")},
+            {"method", "query"}, {"outcome", "success"}, {"write_state", "written"},
+            {"query_file_ids", Json::array({digest("returned-file")})}};
+        journal.append(query);
+        auto read = query;
+        read["method"] = "read";
+        read["parent_request_id"] = query.at("service_request_id");
+        read["read_file_id"] = digest("returned-file");
+        read["read_version_id"] = digest("version");
+        read["at_ms"] = at + 1;
+        for (const auto* field : {"generation_id", "project_id", "session_id", "write_state"}) {
+            auto mismatch = read;
+            mismatch["call_id"] = digest(field);
+            mismatch[field] = std::string_view(field) == "write_state" ? "failed" : digest(field);
+            journal.append(mismatch);
+        }
+        await([&] { return journal.snapshot().value("attempts", 0) == 5; });
+        const auto sessions = journal.snapshot().at("session_rows");
+        for (const auto& session : sessions) for (const auto& call : session.at("timeline"))
+            check(!call.contains("read_origin"), "unverified read must not be attributed to the returned file list");
     }
     {
         ensure_private_directory(f.base/"usage");

@@ -145,6 +145,15 @@ int main() {
         require(journal[0].tone == shin::ui::SessionEventTone::neutral && journal[0].at_ms == 7000);
         require(journal[1].tone == shin::ui::SessionEventTone::pending && journal[1].method == "read");
         require(journal[2].tone == shin::ui::SessionEventTone::error);
+        auto& timeline = event_states["mcp_activity"]["session_rows"][0]["timeline"];
+        timeline.push_back({{"method","read"},{"outcome","success"},{"at_ms",8000},{"read_origin","search-result"}});
+        timeline.push_back({{"method","read"},{"outcome","success"},{"at_ms",9000},{"read_origin","other-file"}});
+        const auto reads = shin::ui::session_activity(event_states,sessions.usage).sessions[0].events;
+        require(reads[0].read_origin == "File outside search results" &&
+                reads[1].label.find("File from search results") != std::string::npos);
+        shin::ui::set_language(shin::ui::Language::ru);
+        require(shin::ui::session_activity(event_states,sessions.usage).sessions[0].events[1].read_origin == "Файл из выдачи");
+        shin::ui::set_language(shin::ui::Language::en);
         // Fill the service projection, including more host markers than the
         // desktop can show. Display bounds must not change the source totals.
         auto full = sessions.service.at("telemetry");

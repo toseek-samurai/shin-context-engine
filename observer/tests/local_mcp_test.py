@@ -746,6 +746,7 @@ class McpTests(unittest.TestCase):
         self.finish_adapter(client)
 
     def test_explicit_chat_identity_and_query_follow_up_are_private(self):
+        (self.root / 'clock.js').write_text('export function clockMinutes() { return 60; }\n')
         self.start()
         child = self.adapter()
         args = {'query': 'readLimit', 'session_id': 'PRIVATE-CHAT-123', 'model_id': 'fixture-model-v1'}
@@ -755,6 +756,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(trace['model_attribution'], 'caller-reported')
         self.assertEqual(trace['model_id'], 'fixture-model-v1')
         self.assertEqual(len(trace['request_id']), 64)
+        self.assertNotIn('query_file_ids', query['work_performed'])
         result = self.tool(child, 'shin_read', {'path': 'limits.js', 'snapshot': query['snapshot_id'],
             'session_id': args['session_id'], 'parent_request_id': trace['request_id']})
         self.assertTrue(result['ok'], result)
@@ -776,6 +778,30 @@ class McpTests(unittest.TestCase):
         bad = self.tool(child, 'shin_read', {'path': 'limits.js', 'snapshot': query['snapshot_id'],
             'session_id': args['session_id'], 'parent_request_id': 'x' * 64})
         self.assertFalse(bad['ok'])
+        other = self.tool(child, 'shin_read', {'path': 'clock.js', 'snapshot': query['snapshot_id'],
+            'session_id': args['session_id'], 'parent_request_id': trace['request_id']})
+        self.assertTrue(other['ok'], other)
+        self.finish_adapter(child)
+        rows = self.activity_rows()
+        parent = next(row for row in rows if row['service_request_id'] == trace['request_id'])
+        returned = json.loads(parent['query_file_ids'])
+        self.assertIn(result['work_performed']['read_identity']['file_id'], returned)
+        self.assertNotIn(other['work_performed']['read_identity']['file_id'], returned)
+        expected_origins = {row['call_id']: origin for row in rows
+            for reply, origin in ((result, 'search-result'), (other, 'other-file'))
+            if row['service_request_id'] == reply['request_trace']['request_id']}
+        self.assertEqual(len(expected_origins), 2)
+
+        def origins(state):
+            return {event['call_id']: event['read_origin']
+                for session in state['telemetry'].get('mcp_activity', {}).get('session_rows', [])
+                for event in session['timeline'] if 'read_origin' in event}
+
+        state = self.wait_service_state(lambda state: len(origins(state)) >= 2)
+        self.assertEqual(origins(state), expected_origins)
+        raw = (self.home / 'mcp-history/telemetry.sqlite').read_bytes()
+        for private in (b'limits.js', b'clock.js', b'PRIVATE-CHAT-123'):
+            self.assertNotIn(private, raw)
 
     def test_followup_uses_only_same_session_query_and_preserves_explicit_snapshot(self):
         self.start()

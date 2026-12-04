@@ -93,8 +93,50 @@ std::vector<std::string> source_query_terms(const std::vector<std::string>& toke
     return result;
 }
 
+std::vector<std::string> source_query_compound_identifiers(std::string_view query) {
+    // unicode61 splits both the query and the indexed source on underscores.
+    // A quoted compound preserves adjacent components as one ranking signal.
+    constexpr std::size_t maximum = 8;
+    const auto identifier_byte = [](unsigned char byte) { return is_ascii_alnum(byte) || byte == '_'; };
+    std::vector<std::string> phrases;
+    for (std::size_t at = 0; at < query.size() && phrases.size() < maximum;) {
+        if (!identifier_byte(static_cast<unsigned char>(query[at]))) { ++at; continue; }
+        const auto begin = at++;
+        while (at < query.size() && identifier_byte(static_cast<unsigned char>(query[at]))) ++at;
+        const auto word = query.substr(begin, at - begin);
+        const auto first = word.find_first_not_of('_');
+        if (first == std::string_view::npos) continue;
+        const auto symbol = word.substr(first, word.find_last_not_of('_') - first + 1);
+        if (is_ascii_digit(static_cast<unsigned char>(symbol.front())) || symbol.size() > 128 ||
+            symbol.find('_') == std::string_view::npos) continue;
+        std::string phrase;
+        for (unsigned char byte : symbol) {
+            if (byte == '_') {
+                if (phrase.back() != ' ') phrase += ' ';
+            } else phrase += static_cast<char>(ascii_lower(byte));
+        }
+        append_unique_string(phrases, phrase);
+    }
+    return phrases;
+}
+
 bool source_query_distinct_paths_first(const std::vector<std::string>& tokens) {
     // Count the original vocabulary, before translation hints expand one word.
     return std::count_if(tokens.begin(), tokens.end(), [](const auto& token) { return !stop_word(token); }) >= 4;
+}
+
+bool source_query_incoming_references(const std::vector<std::string>& tokens) {
+    const auto has = [&](std::string_view token) {
+        return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
+    };
+    static constexpr auto requests = std::to_array<std::string_view>({
+        "caller", "callers", "callsites", "dependents", "usages",
+        "вызывает", "вызывают", "вызовы", "вызовов", "использует", "используют", "ссылается", "ссылаются", "затронет"
+    });
+    return std::any_of(requests.begin(), requests.end(), has) ||
+        (has("call") && (has("site") || has("sites"))) ||
+        ((has("who") || has("what") || has("which")) &&
+            (has("calls") || has("uses") || has("imports") || has("references"))) ||
+        (has("where") && has("used"));
 }
 }

@@ -9,6 +9,7 @@ constexpr std::size_t kContextBytes = 32 * 1024;
 constexpr std::size_t kRelatedFileBytes = 4096;
 constexpr std::size_t kRelatedBodies = 4;
 constexpr std::size_t kLinks = 16;
+constexpr std::size_t kIncomingSites = 2;
 constexpr std::size_t kSourceBytes = 4 * 1024 * 1024;
 
 void require_context(bool condition) {
@@ -19,11 +20,13 @@ void require_context(bool condition) {
 }
 
 Json collect_source_context(const RuntimeOptions& options, const std::string& snapshot,
-                            const Json& candidates, const std::map<std::string, std::string>& sources) {
+                            const Json& candidates, const std::map<std::string, std::string>& sources,
+                            const std::optional<std::vector<std::string>>& incoming_terms) {
     require_context(candidates.is_array() && candidates.size() <= 8);
     Json context = {{"policy", "selected-source-and-declared-target-ranges-v4"},
         {"answer_complete", false}, {"compiler_semantics", false}, {"readiness_assessed", false},
-        {"relation_scope", "resolved-declared-links-only; ambiguous-and-unresolved-not-expanded"},
+        {"relation_scope", incoming_terms ? "selected-ranges-and-incoming-declared-references"
+                                          : "resolved-declared-links-only; ambiguous-and-unresolved-not-expanded"},
         {"bodies", Json::array()}, {"relations", Json::array()}, {"omissions", Json::array()},
         {"relation_inventories", Json::array()}, {"eligible_relations", 0},
         {"limits", {{"max_serialized_bytes", kContextBytes}, {"max_related_files", kRelatedBodies},
@@ -102,26 +105,45 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     }();
     require_context(inspection.freshness().snapshot_id == snapshot);
     const auto graph = load_source_graph(options);
-    std::vector<const LinkRow*> retained;
-    for (const auto& seed : seeds) {
+    struct RelatedLink { const LinkRow* link; bool incoming; };
+    std::vector<RelatedLink> retained;
+    std::size_t incoming_count = 0;
+    const auto names_target = [&](const LinkRow& link) {
+        if (link.target_start_line <= 0) return false;
+        const auto separator = link.target.find_last_of(".:");
+        auto name = separator == std::string::npos ? link.target : link.target.substr(separator + 1);
+        std::transform(name.begin(), name.end(), name.begin(), ascii_lower);
+        return std::find(incoming_terms->begin(), incoming_terms->end(), name) != incoming_terms->end();
+    };
+    const auto select_relations = [&](const std::string& seed, bool incoming) {
+        const auto& adjacency = incoming ? graph.incoming : graph.outgoing;
+        const auto edges = adjacency.find(seed);
+        if (edges == adjacency.end()) return;
         std::size_t total = 0, returned = 0;
-        const auto outgoing = graph.outgoing.find(seed);
-        if (outgoing == graph.outgoing.end()) continue;
-        for (const auto index : outgoing->second) {
+        const bool named_target = incoming && std::any_of(edges->second.begin(), edges->second.end(),
+            [&](std::size_t index) { return names_target(graph.links.at(index)); });
+        for (const auto index : edges->second) {
             const auto& link = graph.links.at(index);
             if (!source_relation_kind(link.kind)) continue;
-            const auto line = static_cast<std::size_t>(link.line);
-            const bool selected_owner = std::any_of(candidates.begin(), candidates.end(), [&](const Json& c) {
-                return c.at("path") == seed && c.at("start_line").get<std::size_t>() <= line &&
-                       line <= c.at("end_line").get<std::size_t>();
+            // Incoming references must point to a declaration. A name in the
+            // question selects that declaration even if a neighboring source
+            // range ranked above it.
+            if (incoming && link.target_start_line <= 0) continue;
+            const int first = incoming ? link.target_start_line : link.line;
+            const int last = incoming ? link.target_end_line : link.line;
+            const bool selected_owner = named_target ? names_target(link) : std::any_of(candidates.begin(), candidates.end(), [&](const Json& c) {
+                return c.at("path") == seed && c.at("start_line").get<int>() <= last &&
+                       first <= c.at("end_line").get<int>();
             });
             if (!selected_owner) continue;
             ++total;
             context["eligible_relations"] = context.at("eligible_relations").get<std::size_t>() + 1;
-            if (context["relations"].size() == kLinks) continue;
+            if (context["relations"].size() == kLinks || (incoming && incoming_count == kIncomingSites)) continue;
+            if (incoming) ++incoming_count;
             ++returned;
-            context["relations"].push_back({{"direction", "outgoing"}, {"path", link.resolved_path},
-                {"source_path", seed}, {"source_line", line}, {"target_path", link.resolved_path},
+            context["relations"].push_back({{"direction", incoming ? "incoming" : "outgoing"},
+                {"path", incoming ? link.path : link.resolved_path},
+                {"source_path", link.path}, {"source_line", link.line}, {"target_path", link.resolved_path},
                 {"kind", link.kind}, {"status", link.status}});
             if (link.target_start_line > 0) {
                 auto& edge = context["relations"].back();
@@ -130,25 +152,31 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                 edge["target_range_origin"] = link.target_range_origin;
                 edge["target_symbol"] = link.target;
             }
-            retained.push_back(&link);
+            retained.push_back({&link, incoming});
         }
-        context["relation_inventories"].push_back({{"path", seed}, {"scope", "selected-source-ranges"},
+        context["relation_inventories"].push_back({{"path", seed},
+            {"scope", incoming ? "incoming-declared-references" : "selected-source-ranges"},
             {"returned", returned}, {"total", total}, {"omitted", total - returned}, {"complete", total == returned}});
-    }
+    };
+    if (incoming_terms) for (const auto& seed : seeds) select_relations(seed, true);
+    for (const auto& seed : seeds) select_relations(seed, false);
     // Keep existing payload delivery ahead of newly available declaration ranges.
-    std::stable_partition(retained.begin(), retained.end(), [](const LinkRow* link) { return link->target_start_line == 0; });
+    std::stable_partition(retained.begin() + static_cast<std::ptrdiff_t>(incoming_count), retained.end(),
+                          [](const RelatedLink& related) { return related.link->target_start_line == 0; });
     std::set<std::tuple<std::string, int, int>> related;
     std::size_t attempted_related = 0;
-    for (const auto* link : retained) {
-        const auto& path = link->resolved_path;
-        if (!related.emplace(path, link->target_start_line, link->target_end_line).second) continue;
-        const bool declaration = link->target_start_line > 0;
+    for (const auto& [link, incoming] : retained) {
+        const auto& path = incoming ? link->path : link->resolved_path;
+        const int first = incoming ? link->line : link->target_start_line;
+        const int last = incoming ? link->line : link->target_end_line;
+        if (!related.emplace(path, first, last).second) continue;
+        const bool ranged = first > 0;
         const auto omit_related = [&](const char* reason) {
             omit(path, reason, "related");
-            if (declaration) {
+            if (ranged) {
                 auto& item = context["omissions"].back();
-                item["start_line"] = link->target_start_line;
-                item["end_line"] = link->target_end_line;
+                item["start_line"] = first;
+                item["end_line"] = last;
                 item["target_symbol"] = link->target;
             }
         };
@@ -157,8 +185,8 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         const auto& materialized = read(path);
         const auto& content = materialized.text;
         const auto offsets = source_line_offsets(content);
-        const auto text = declaration ? source_physical_range(content, offsets, link->target_start_line, link->target_end_line) : content;
-        const auto begin = declaration ? offsets.at(static_cast<std::size_t>(link->target_start_line - 1)) : 0;
+        const auto text = ranged ? source_physical_range(content, offsets, first, last) : content;
+        const auto begin = ranged ? offsets.at(static_cast<std::size_t>(first - 1)) : 0;
         const auto end = begin + text.size();
         const bool covered = std::any_of(context["bodies"].begin(), context["bodies"].end(), [&](const Json& body) {
             return body.at("path") == path && body.at("byte_start").get<std::size_t>() <= begin &&
@@ -168,13 +196,14 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         if (attempted_related == kRelatedBodies) { omit_related("related-body-budget"); continue; }
         ++attempted_related;
         if (materialized.redaction.intersects(begin, end) && trim(text).empty()) { omit_related("redacted"); continue; }
-        if (text.size() > kRelatedFileBytes) { omit_related(declaration ? "related-range-too-large" : "related-file-too-large"); continue; }
-        const auto end_line = declaration ? static_cast<std::size_t>(link->target_end_line) : content.empty() ? std::size_t{1} :
+        if (text.size() > kRelatedFileBytes) { omit_related(ranged ? "related-range-too-large" : "related-file-too-large"); continue; }
+        const auto end_line = ranged ? static_cast<std::size_t>(last) : content.empty() ? std::size_t{1} :
             static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), content.size() - 1) - offsets.begin());
         append_body({{"path", path}, {"source_content_hash", sources.at(path)}, {"span_hash", fnv1a64(text)},
-            {"byte_start", begin}, {"byte_end", end}, {"start_line", declaration ? link->target_start_line : 1}, {"end_line", end_line},
+            {"byte_start", begin}, {"byte_end", end}, {"start_line", ranged ? first : 1}, {"end_line", end_line},
             {"source_path", link->path}, {"source_line", link->line}, {"target_symbol", link->target},
-            {"range_origin", declaration ? link->target_range_origin : "whole-related-file"}}, text, offsets, "related");
+            {"range_origin", incoming ? "declared-reference-site" : ranged ? link->target_range_origin : "whole-related-file"}},
+            text, offsets, "related");
     }
     context["relations_omitted"] = context.at("eligible_relations").get<std::size_t>() - context["relations"].size();
     context["materialization_source_bytes"] = source_bytes;

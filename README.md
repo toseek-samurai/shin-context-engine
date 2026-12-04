@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Qualified dev.140 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.140)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.140)
+[![Qualified dev.142 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.142)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.142)
 
 **Local code and documentation context for coding agents.**
 
@@ -13,9 +13,9 @@ Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
 [Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
-[Download preview dev.140](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.140)
+[Download preview dev.142](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.142)
 
-**Development preview.** The documented download baseline is dev.140, with
+**Development preview.** The documented download baseline is dev.142, with
 qualified macOS, Windows and Linux packages. There is no stable release yet.
 [Source, package identities and platform support](docs/README.md#current-preview).
 
@@ -24,7 +24,7 @@ qualified macOS, Windows and Linux packages. There is no stable release yet.
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.140/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.142/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -101,11 +101,12 @@ agent connections and history. Indexes live in the private data home.
 
 Monitor uses dark **Sand**, with English and Russian. macOS opens a menu bar
 popup. Windows has a notification-area quick panel and a full desktop Monitor.
-The screenshots show the dev.136 layout from a source build.
+The macOS screenshots use the dev.142 renderer.
 
 <img src="docs/images/monitor-overview.png" width="520" alt="Shin Overview shows line charts for memory, requests and search time, with project availability below">
 
-- **Overview** shows project availability and line charts for memory, requests and search time.
+- **Overview** shows project availability and charts for memory, requests and
+  search time. Select a period to inspect the last hour, day or week.
 - **Projects** shows availability, search analytics and agent access for each folder. Project settings groups exclusions, storage and disconnection.
 - **Journal** lists recorded calls across projects or for the selected project. Agent tokens have their own view.
 - **Settings** groups language, startup, updates, storage and history recording. **About Shin** shows the kit and component versions.
@@ -127,9 +128,8 @@ row for its session and available details. [What is recorded](docs/cli.md#sessio
 
 </details>
 
-Screenshots show synthetic data and a representative layout, not live usage or
-benchmark results. [Native EN/RU gallery and capture versions](docs/images/README.md) ·
-[Windows screenshots and behavior](docs/windows-desktop.md).
+Screenshots use synthetic projects and measurements. [Native EN/RU gallery and capture versions](docs/images/README.md) ·
+[Windows setup and earlier screenshots](docs/windows-desktop.md).
 
 ## Also in your terminal
 

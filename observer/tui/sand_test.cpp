@@ -304,8 +304,8 @@ int main(int argc, char** argv) {
         }
         state = {}; state.tab = 6;
         snapshot.updates.phase = tui::UpdatePhase::offer;
-        snapshot.updates.offer = {{"current_version", "2.0.5-dev.45"}, {"version", "2.0.5-dev.99"}, {"revision", "r1"},
-            {"release_url", "https://github.com/example/project/releases/tag/v2.0.5-dev.99"}};
+        snapshot.updates.offer = {{"current_version", SHIN_OBSERVER_VERSION}, {"version", "2.1.0-dev.1"}, {"revision", "r1"},
+            {"release_url", "https://github.com/example/project/releases/tag/v2.1.0-dev.1"}};
         result = render(snapshot, state);
         require(result.plain.find("A Shin update is available") != std::string::npos &&
             result.plain.find("[i Install]") != std::string::npos, "update offer or explicit action missing");

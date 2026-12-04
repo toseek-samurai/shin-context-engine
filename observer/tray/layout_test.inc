@@ -335,7 +335,7 @@ int main(int argc, char** argv) {
                     }
                     if (kind == "sessions")
                         projects.push_back({{"id", std::string(64, 'c')}, {"name", "Example API"}});
-                    view.data = {{"version", SHIN_OBSERVER_VERSION}, {"core_version", "2.0.5-dev.37"},
+                    view.data = {{"version", SHIN_OBSERVER_VERSION}, {"core_version", SHIN_VERSION},
                         {"registry_error", ""}, {"enrollment_errors", Json::object()}, {"query_workers", 0},
                         {"resident_projects", Json::array()}, {"telemetry", {{"project_states", projects},
                         {"history", {{"status", kind == "unknown-history" ? "unavailable" : "ready"}, {"rows", 14000},

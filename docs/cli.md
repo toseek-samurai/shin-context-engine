@@ -50,6 +50,8 @@ one hour and 24 hours. Retained request counts are per minute/hour, while memory
 and search time are interval averages. Missing observations stay gaps. Monitor
 and TUI join memory points only when adjacent minute buckets identify the same
 service run. Hourly memory buckets appear as individual points.
+Since dev.141, the UI retrieves saved chart measurements separately when a
+large service status response shortens its history.
 Colors, symbols and text distinguish ready, on-demand, preparing and blocked
 search. A `!` next to a ready or on-demand status marks a search or documentation
 warning. Partial source coverage has its own column. Enter opens the cause,
@@ -188,6 +190,10 @@ inventory fits again, normal background refresh and quality checks resume.
 Snapshot corruption, changed authority and unsupported policy remain refusals.
 Monitor and the terminal explain this partial state; the copied diagnostic
 includes the bounded inventory counts.
+
+From dev.142, quiet projects with a private Shin index and healthy native
+observation can go up to a minute between scheduled reconciliations. File events
+advance the scheduled check. Periodic checks cover missed notifications.
 
 A pending read wakes an idle project's background qualification and receives
 priority between refreshes. Only one refresh runs at a time; due background work

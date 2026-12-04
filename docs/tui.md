@@ -15,10 +15,9 @@ and Settings. Left/Right or `[` / `]` selects a page in Activity or Settings; ea
 section remembers its last page. Changing a page cancels pending update
 confirmation, while an installation already in progress continues.
 
-Every image below comes from the actual FTXUI renderer with synthetic data.
-Project names, paths, token counts, model labels and timings are examples,
-not measurements of a real project or a performance claim. Your terminal
-controls the font and available colors.
+The dev.142 FTXUI renderer produced these images with synthetic projects,
+paths, activity, timings and update offers. Your terminal controls the font
+and available colors.
 
 [Keyboard controls and usage](cli.md#interactive-terminal-monitor) ·
 [Capture sources and reproduction](images/README.md#terminal-views)
@@ -52,9 +51,9 @@ show local start/end times. A lone measurement has a visible point marker.
 Hourly memory observations remain separate points because those buckets cannot
 identify service restarts. They are not joined into a continuous curve.
 
-Large telemetry replies preserve a minute of live samples and recent requests
-before removing bulky diagnostics. If essential status still needs that space,
-the chart reports omitted measurements explicitly; omissions never become zeroes.
+Large service status replies prioritize live samples and recent requests.
+Since dev.141, the one-hour and 24-hour views fetch saved chart measurements
+separately when the service status response shortens their history.
 
 ![Overview with memory graph and independent search and coverage states](images/tui-overview.svg)
 
@@ -69,11 +68,10 @@ Use arrows or `j`/`k` to select a row, then Enter to see the reason.
 
 ## Project details
 
-Details show the cause, next step and excluded files when they are reported.
-This example excludes one synthetic credential-like file while keeping the rest
-of the project searchable.
+Details show the cause, next step and reported source restrictions. This example
+shows hidden lines in one synthetic file. Surrounding lines remain searchable.
 
-![Partial-coverage detail with a cause, next step and excluded example file](images/tui-project.svg)
+![Partial-coverage detail with hidden lines, a reason and the next step](images/tui-project.svg)
 
 ## Activity: response time
 
@@ -119,6 +117,8 @@ General contains the language action and connection guidance. Press `l` to chang
 `--language en` / `--language ru`. Automatic selection follows the terminal locale.
 
 ![The same overview rendered in Russian](images/tui-overview-ru.svg)
+
+[General settings in Russian](images/tui-settings-ru.svg).
 
 ## Settings: updates
 

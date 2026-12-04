@@ -1,11 +1,9 @@
 # UI screenshots
 
-The macOS gallery was captured on **2026-11-20** with Observer dev.136 and
-Core dev.37. The terminal Projects SVG was captured from the same source
-build at 80×24. The other terminal SVGs come from the dev.98 source build.
-Windows PNGs come from the published dev.98 ZIP (Core dev.18), rendered
-in a signed-in session. Project names, activity, paths and measurements are
-synthetic. [Windows tray and desktop Monitor](../windows-desktop.md#windows-quick-status-and-desktop-monitor).
+The macOS and terminal galleries were rendered on **2026-12-03** from the
+dev.142 UI source with Core dev.39. Project names, activity, paths and
+measurements are synthetic. [Source tag](https://github.com/toseek-samurai/shin-context-engine/tree/v2.0.5-dev.142) ·
+[Windows tray and desktop Monitor](../windows-desktop.md#windows-quick-status-and-desktop-monitor).
 
 ## macOS Monitor
 
@@ -29,10 +27,10 @@ icons and scaling. [Capabilities by platform](../README.md#capabilities-by-platf
 | `monitor-sessions-ru.png` | `sessions-520x680-fit.png` (RU) |
 | `monitor-about.png` / `monitor-about-ru.png` | `about-520x680-fit.png` (EN / RU) |
 
-After building the macOS kit with testing enabled, render again:
+Run the layout test from a macOS Observer build with Monitor and testing enabled:
 
 ```sh
-/tmp/shin-observer-kit/tray/shin-tray-layout-tests \
+TZ=UTC /tmp/shin-observer-kit/tray/shin-tray-layout-tests \
   /tmp/shin-monitor-screenshots -ShinHome /shin-monitor-test-home en fit
 ```
 
@@ -145,7 +143,7 @@ captures are private and do not belong in this gallery.
 After building Observer with testing enabled, refresh the gallery with:
 
 ```sh
-/path/to/build/shin-tui-render-tests /path/to/disposable-captures
+TZ=UTC /path/to/build/shin-tui-render-tests /path/to/disposable-captures
 python3 observer/tui/capture.py --gallery /path/to/disposable-captures docs/images
 ```
 

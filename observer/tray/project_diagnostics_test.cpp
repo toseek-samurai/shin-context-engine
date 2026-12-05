@@ -6,6 +6,58 @@
 #include <limits>
 #include <vector>
 
+shin::ui::MonitorConnection connected_monitor() {
+    shin::ui::MonitorConnection connection;
+    connection.received(shin::ui::MonitorConnection::Clock::now());
+    return connection;
+}
+
+void monitor_connection_status() {
+    using namespace shin::ui;
+    using namespace std::chrono_literals;
+    MonitorConnection connection;
+    const Json project{{"phase", "current"}, {"query_ready", true}};
+    const auto check_updating = [&] {
+        const auto presentation = project_presentation(project, connection);
+        assert(connection.updating() && !connection.connected());
+        assert(!presentation.searchable());
+        assert(diagnostic_overview(project, presentation).title ==
+            (language() == Language::ru ? "Обновляем статус" : "Updating status"));
+    };
+    check_updating();
+    const auto start = MonitorConnection::Clock::time_point{} + 10s;
+    connection.received(start);
+    connection.check_freshness(start + 6s);
+    assert(project_presentation(project, connection).searchable());
+    connection.check_freshness(start + 6s + 1ms);
+    check_updating();
+    assert(connection.last_error() == "service-response-expired");
+    assert(connection.consecutive_failures() == 0);
+
+    connection.failed("service-timeout");
+    check_updating();
+    connection.failed("service-disconnected");
+    check_updating();
+    connection.failed("service-unavailable");
+    const auto offline = project_presentation(project, connection);
+    assert(!offline.searchable());
+    assert(diagnostic_overview(project, offline).title == tr("Service offline"));
+    auto report = Json::parse(diagnostic_summary(project, Json::object(), connection, "test"));
+    assert(report.at("connection_state") == "offline");
+    assert(report.at("connection_code") == "service-unavailable");
+    assert(report.at("consecutive_poll_failures") == 3);
+
+    connection.received(start + 11s);
+    assert(project_presentation(project, connection).searchable());
+    report = Json::parse(diagnostic_summary(project, Json::object(), connection, "test"));
+    assert(report.at("connection_state") == "connected");
+    assert(report.at("connection_code") == "");
+    assert(report.at("last_connection_code") == "service-unavailable");
+    assert(report.at("consecutive_poll_failures") == 0);
+    connection.failed("service-timeout");
+    check_updating();
+}
+
 void documentation_warning_overview() {
     using namespace shin::ui;
     const bool russian = language() == Language::ru;
@@ -18,7 +70,7 @@ void documentation_warning_overview() {
         assert(overview.summary.find(russian ? "Неработающих ссылок в документации: 2" : "Broken documentation links: 2") != std::string::npos);
         assert(overview.summary.find(russian ? "Доступным контекстом можно пользоваться." : "Available context remains usable.") != std::string::npos);
         assert(!active_issue(project));
-        const auto report = Json::parse(diagnostic_summary(project, Json::object(), true, "", "2.0.5"));
+        const auto report = Json::parse(diagnostic_summary(project, Json::object(), connected_monitor(), "2.0.5"));
         assert(report.at("documentation_warnings") == 2);
         assert(diagnostic_overview(project, false).title == tr("Service offline"));
         auto blocked = project;
@@ -30,7 +82,7 @@ void documentation_warning_overview() {
         assert(diagnostic_overview(partial, true).title == tr("Context partially available"));
         project["documentation_warnings"] = 0;
         assert(diagnostic_overview(project, true).title == tr(std::string(query_phase) == "standby" ? "Ready on demand" : "Context is current"));
-        assert(Json::parse(diagnostic_summary(project, Json::object(), true, "", "2.0.5")).at("documentation_warnings") == 0);
+        assert(Json::parse(diagnostic_summary(project, Json::object(), connected_monitor(), "2.0.5")).at("documentation_warnings") == 0);
     }
 }
 
@@ -42,7 +94,7 @@ void search_warning_overview() {
     assert(diagnostic_overview(project, true).title == tr("Ready with search warnings"));
     assert(project_state(project, true) == ProjectState::current);
     assert(!active_issue(project));
-    assert(Json::parse(diagnostic_summary(project, Json::object(), true, "", "test")).contains("quality_warning"));
+    assert(Json::parse(diagnostic_summary(project, Json::object(), connected_monitor(), "test")).contains("quality_warning"));
     project["active_issue"] = true;
     assert(project_state(project, true) == ProjectState::blocked);
     assert(diagnostic_overview(project, true).title != tr("Ready with search warnings"));
@@ -180,7 +232,7 @@ int check_language() try {
     assert(!retained_project(project, Json{{"status", "unavailable"}, {"projects", saved_history.at("projects")}}));
     assert(diagnostic_history_status(Json::object(), true) == shin::ui::tr("Previous check details unavailable"));
     const Json missing_history{{"telemetry", {{"history", {{"status", "ready"}, {"projects", Json::array()}}}}}};
-    assert(Json::parse(diagnostic_summary(project, missing_history, true, "", "2.0.4")).at("retained_errors").is_null());
+    assert(Json::parse(diagnostic_summary(project, missing_history, connected_monitor(), "2.0.4")).at("retained_errors").is_null());
     assert(diagnostic_overview(Json{{"phase", "current"}, {"query_ready", false}, {"query_phase", "preparing"}}, true).title == shin::ui::tr("Preparing search"));
     project["query_ready"] = true;
     assert(project_state(project, true) == ProjectState::current);
@@ -305,7 +357,7 @@ int check_language() try {
     assert(diagnostic_overview(limited, false).title == shin::ui::tr("Service offline"));
     limited["source_coverage"]["source_counts"] = {{"candidate_files", 11}, {"capped_files", 1},
         {"source_facts", 10}, {"raw", "SENTINEL_SOURCE_BODY"}};
-    const auto limited_report = Json::parse(diagnostic_summary(limited, Json::object(), true, "", "2.0.5"));
+    const auto limited_report = Json::parse(diagnostic_summary(limited, Json::object(), connected_monitor(), "2.0.5"));
     assert(limited_report.at("source_coverage").at("source_counts").at("capped_files") == 1);
     assert(limited_report.dump().find("SENTINEL") == std::string::npos);
     assert(error_code(Json{{"code", "NEW_UNRECOGNIZED_CODE"}}, "code") == "NEW_UNRECOGNIZED_CODE");
@@ -331,7 +383,9 @@ int check_language() try {
     Json service{{"version", "2.0-observer"}, {"core_version", "2.0-core"},
         {"telemetry", {{"captured_at_ms", 100000}, {"query", "SENTINEL_QUERY_SECRET"}}},
         {"source_body", "SENTINEL_SOURCE_SECRET"}};
-    const auto summary = diagnostic_summary(project, service, false, "service-timeout", "0.4");
+    MonitorConnection connection;
+    connection.failed("service-timeout");
+    const auto summary = diagnostic_summary(project, service, connection, "0.4");
     const auto parsed = Json::parse(summary);
     assert(summary.size() < 4096);
     assert(summary.find("SENTINEL") == std::string::npos);
@@ -349,7 +403,7 @@ int check_language() try {
     assert(parsed.at("validation_diagnostic").at("gates").at(0).at("reasons") == Json::array({"index-not-current"}));
     project["name"] = std::string(10000, 'x');
     project["root"] = std::string(10000, 'x');
-    assert(diagnostic_summary(project, service, true, "", "0.4").size() < 4096);
+    assert(diagnostic_summary(project, service, connected_monitor(), "0.4").size() < 4096);
     assert(count(Json{{"failures", -1}}, "failures") == 0);
     assert(count(Json{}, "failures") == 0);
     assert(count(Json{{"failures", std::numeric_limits<std::uint64_t>::max()}}, "failures") == std::numeric_limits<std::uint64_t>::max());
@@ -364,6 +418,8 @@ int check_language() try {
 
 int main() {
     for (auto language : {shin::ui::Language::en, shin::ui::Language::ru}) {
-        shin::ui::set_language(language); if (check_language()) return 1;
+        shin::ui::set_language(language);
+        monitor_connection_status();
+        if (check_language()) return 1;
     }
 }

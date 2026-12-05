@@ -14,7 +14,8 @@ void render_project_analytics(const ViewState& view, const Json& project, const 
     action_button(log, project_journal);
     ImGui::PushFont(nullptr, 13);
     ImGui::TextColored(muted, "%s", shin::ui::tr(retained ? "Searches · retained history" : "Searches · this run"));
-    if (!view.connected) ImGui::TextColored(amber, "%s", shin::ui::tr("No fresh service response"));
+    if (!view.connected()) ImGui::TextColored(view.connection.updating() ? blue : amber, "%s",
+        shin::ui::service_connection_label(view.connection));
     if (summary.truncated || summary.invalid) ImGui::TextWrapped("%s", shin::ui::tr("Only part of the request history is available."));
     ImGui::PopFont();
     if (ImGui::BeginTable("project-metrics", 3, ImGuiTableFlags_SizingStretchSame)) {
@@ -55,7 +56,7 @@ void render_project_analytics(const ViewState& view, const Json& project, const 
         const double at = row.at("elapsed_ms").get<double>();
         const ImVec2 point{origin.x + 2 + static_cast<float>((at - end + span) / span) * std::max(1.0f, width - 4),
             origin.y + height - static_cast<float>(*sample.value() / maximum) * (height - 16)};
-        const auto color = ImGui::GetColorU32(view.connected ? blue : muted);
+        const auto color = ImGui::GetColorU32(view.connected() ? blue : muted);
         if (connected_point && at >= previous_at && at - previous_at <= 60000) {
             draw->AddQuadFilled(previous, point, {point.x, origin.y + height}, {previous.x, origin.y + height}, alpha_color(blue, .08f));
             draw->AddLine(previous, point, color, 1.8f);
@@ -75,7 +76,7 @@ void render_project_analytics(const ViewState& view, const Json& project, const 
 void render_project_settings(const ViewState& view, const std::string& name, const std::string& root) {
     using shin::ui::tr;
     const bool busy = project_management_busy.load() || project_disconnection.busy();
-    const bool enabled = view.connected && !diagnostic_root.empty() && !busy;
+    const bool enabled = view.connected() && !diagnostic_root.empty() && !busy;
     if (project_view == ProjectPage::disconnect) {
         const bool disconnecting = project_disconnection.pending_for(diagnostic_project, root);
         page_title(tr("Disconnect this project from Shin?"));
@@ -121,7 +122,7 @@ void render_project_settings(const ViewState& view, const std::string& name, con
     if (width >= 410) ImGui::SameLine();
     action_button(tr("Technical report"), 39);
     ImGui::Separator();
-    if (!view.connected) ImGui::TextWrapped("%s", tr("Disconnection is available when the service is connected."));
+    if (!view.connected()) ImGui::TextWrapped("%s", tr("Disconnection is available when the service is connected."));
     ImGui::PushStyleColor(ImGuiCol_Text, red);
     action_button(tr("Disconnect project…"), confirm_disconnect, 0, enabled);
     ImGui::PopStyleColor();
@@ -131,7 +132,7 @@ void render_agent_access(const ViewState& view, const std::string& root) {
     using namespace shin::ui;
     heading(tr("Agent access"));
     ImGui::PushFont(nullptr, 12);
-    if (!view.connected || root.empty() || (view.agent_access_root == root && !view.agent_access)) {
+    if (!view.connected() || root.empty() || (view.agent_access_root == root && !view.agent_access)) {
         ImGui::TextColored(muted, "%s", tr("Agent access could not be checked"));
     } else if (view.agent_access_root != root) {
         ImGui::TextColored(muted, "%s", tr("Checking agent access…"));
@@ -163,20 +164,20 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
     if (!profile_review_open) profile_review_root = root;
     if (root.size() <= 4096 && !root.empty() && fs::path(root).is_absolute() &&
         std::none_of(root.begin(), root.end(), [](unsigned char c) { return c < 32 || c == 127; })) diagnostic_root = root;
-    diagnostic_copy = diagnostic_summary(project, view.data, view.connected, view.error,
-        platform_version());
-    const auto presentation = project_presentation(project, view.connected);
+    diagnostic_copy = diagnostic_summary(project, view.data, view.connection, platform_version());
+    const auto presentation = project_presentation(project, view.connection);
     const auto state = presentation.state;
     const auto overview = diagnostic_overview(project, presentation);
-    const auto recovery = recovery_options(project, view.connected);
+    const auto recovery = recovery_options(project, view.connected());
     const bool partial_coverage = presentation.partial;
     const bool advisory = presentation.searchable() && presentation.advisory();
     const auto name = text_field(project, "name");
     diagnostic_name = name;
     const auto prior_code = historical_code(project);
-    auto current_code = view.connected ? error_code(project, "error_code") : error_code(Json{{"code", view.error}}, "code");
-    if (current_code.empty() && active_issue(project)) current_code = prior_code;
-    const auto explanation = current_code.empty() || (view.connected && active_issue(project) &&
+    auto current_code = view.connected() ? error_code(project, "error_code") :
+        error_code(Json{{"code", view.connection.last_error()}}, "code");
+    if (view.connected() && current_code.empty() && active_issue(project)) current_code = prior_code;
+    const auto explanation = view.connection.updating() || current_code.empty() || (view.connected() && active_issue(project) &&
         (current_code == "refresh-validation-failed" || current_code == "project-check-failed"))
         ? Explanation{overview.summary, overview.next} : explain(current_code);
     if (profile_review_open) {
@@ -185,12 +186,13 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
     }
     diagnostic_report_text = name + "\n\n" + overview.title + "\n" + explanation.cause +
         shin::ui::tr("\n\nNext step\n") + (recovery.next.empty() ? explanation.next : recovery.next) + shin::ui::tr("\n\nHistory\n") +
-        diagnostic_history_status(project, view.connected) +
+        diagnostic_history_status(project, view.connected()) +
         (prior_code.empty() ? "" : shin::ui::tr("\nLast code: ") + prior_code + "\n" + explain(prior_code).cause) +
         shin::ui::tr("\n\nTechnical details of the last observation\n") + diagnostic_copy;
     const auto* retained = retained_project(project, history);
-    const double elapsed = view.received == Clock::time_point{} ? 0 :
-        std::chrono::duration<double, std::milli>(Clock::now() - view.received).count();
+    const auto received = view.connection.last_response();
+    const double elapsed = received == Clock::time_point{} ? 0 :
+        std::chrono::duration<double, std::milli>(Clock::now() - received).count();
     const auto age = age_text(age_ms(project, "last_success_age_ms", elapsed));
     const float width = ImGui::GetContentRegionAvail().x;
     if (project_view == ProjectPage::settings || project_view == ProjectPage::exclusions || project_view == ProjectPage::disconnect) {
@@ -243,7 +245,7 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
     const auto metadata = [&] {
         ImGui::PushFont(nullptr, 12);
         if (!root.empty()) text(root, muted, 58);
-        if (view.connected) {
+        if (view.connected()) {
             const auto check = std::string(tr("Last source check: ")) + age;
             if (!root.empty() && ImGui::CalcTextSize(root.c_str()).x + ImGui::CalcTextSize(check.c_str()).x + 14 < width)
                 ImGui::SameLine();
@@ -257,7 +259,7 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
     if (diagnostic_history_first) {
         ImGui::Separator();
         text(tr("Project history"), ink, 54);
-        text(diagnostic_history_status(project, view.connected), ink, 55);
+        text(diagnostic_history_status(project, view.connected()), ink, 55);
         text(tr("Historical counters do not imply a current error."), muted, 56);
         if (retained) text(std::string(tr("Retained requests: ")) + std::to_string(count(*retained, "requests")), ink, 57);
         action_button(tr("Copy report"), 36);
@@ -275,7 +277,8 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
             else if (recovery.action == RecoveryAction::search) action_button(tr("Review search checks"), 120);
             else if (recovery.action == RecoveryAction::storage) action_button(tr("Storage and cleanup…"), 83);
             else if (recovery.action == RecoveryAction::folder) action_button(tr("Show project folder"), 38, 0, !diagnostic_root.empty());
-            else if (recovery.action == RecoveryAction::report) action_button(tr("Copy report"), 36, 0, !diagnostic_copy.empty());
+            else if (!view.connected() || recovery.action == RecoveryAction::report)
+                action_button(tr("Copy report"), 36, 0, !diagnostic_copy.empty());
         };
         if (layout_height() <= 280) repair();
         text(explanation.cause, state == ProjectState::blocked ? red : advisory || partial_coverage ? amber : ink, 55);
@@ -285,7 +288,7 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
             text(summary, amber, notice_id++);
         const auto next = recovery.next.empty() ? explanation.next : recovery.next;
         if (!next.empty()) text(next, muted, 57);
-        if (view.connected && partial_coverage) {
+        if (view.connected() && partial_coverage) {
             const auto& coverage = project.at("source_coverage");
             const auto files = coverage.value("files", Json::array());
             if (files.is_array() && !files.empty()) {

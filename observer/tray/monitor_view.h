@@ -32,13 +32,13 @@ using namespace shin::observer;
 using Clock = std::chrono::steady_clock;
 struct ViewState {
     Json data;
-    bool connected = false;
-    std::string error;
-    Clock::time_point received{};
+    shin::ui::MonitorConnection connection;
     std::shared_ptr<const Json> usage = std::make_shared<Json>(Json{{"status", "unconfigured"}});
     std::shared_ptr<ProfileReviewChannel> profile_review;
     std::string agent_access_root;
     std::shared_ptr<const Json> agent_access;
+
+    bool connected() const { return connection.connected(); }
 };
 struct ClientSettingsLocation { fs::path executable, user_home; char** environment = nullptr; };
 
@@ -64,12 +64,9 @@ public:
     }
     ViewState snapshot() {
         std::lock_guard lock(mutex);
+        state.connection.check_freshness(Clock::now());
         auto value = state;
         value.profile_review = profile_review;
-        if (value.connected && Clock::now() - value.received > std::chrono::seconds(6)) {
-            value.connected = false;
-            value.error = "service-response-expired";
-        }
         return value;
     }
     std::atomic<bool> visible{false};
@@ -79,8 +76,8 @@ private:
         Clock::time_point access_due{};
         std::size_t loaded_revision = 0;
         while (!stop.stop_requested()) {
+            const auto deadline = Clock::now() + std::chrono::seconds(2);
             try {
-                const auto deadline = Clock::now() + std::chrono::seconds(2);
                 auto result = request_local_monitor_status(home, [&] { return stop.stop_requested() || Clock::now() >= deadline; });
                 const auto& telemetry = result.at("telemetry");
                 if (telemetry.at("schema_version") != "shin.local-service-telemetry.v1" ||
@@ -152,7 +149,8 @@ private:
                     }
                 }
                 std::lock_guard lock(mutex);
-                state.data = std::move(result); state.connected = true; state.error.clear(); state.received = Clock::now();
+                state.data = std::move(result);
+                state.connection.received(Clock::now());
                 const auto rows = state.data.at("telemetry").at("project_states");
                 const auto review = profile_review->snapshot();
                 if (review.status == "accepted-waiting") {
@@ -172,8 +170,7 @@ private:
                         failures = shin::ui::count(row, "failures");
                         has_issue = shin::ui::active_issue(row);
                         success_age_available = row.contains("last_success_age_ms");
-                        const double elapsed = state.received == Clock::time_point{} ? 0 :
-                            std::chrono::duration<double, std::milli>(Clock::now() - state.received).count();
+                        const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - state.connection.last_response()).count();
                         success_age = shin::ui::age_ms(row, "last_success_age_ms", elapsed);
                         if (row.contains("source_coverage") && row.at("source_coverage").is_object()) {
                             partial = row.at("source_coverage").value("state", std::string{}) == "partial";
@@ -194,13 +191,16 @@ private:
                         !found || conflicted, has_issue, phase, partial, partial_files, std::move(partial_details));
                 }
             } catch (const Error& error) {
+                if (stop.stop_requested()) return;
                 std::lock_guard lock(mutex);
-                state.connected = false;
-                state.error = error.code;
+                state.connection.failed(error.code == "service-request-cancelled" && Clock::now() >= deadline
+                    ? "service-timeout" : error.code);
+            } catch (const Json::exception&) {
+                std::lock_guard lock(mutex);
+                state.connection.failed("telemetry-invalid");
             } catch (...) {
                 std::lock_guard lock(mutex);
-                state.connected = false;
-                state.error = "service-status-unavailable";
+                state.connection.failed("service-status-unavailable");
             }
             if (auto action = profile_review->take()) {
                 const auto action_started = Clock::now();
@@ -212,8 +212,9 @@ private:
                     const Json rows = state.data.is_object() && state.data.contains("telemetry") &&
                         state.data.at("telemetry").is_object()
                         ? state.data.at("telemetry").value("project_states", Json::array()) : Json::array();
-                    const double elapsed = state.received == Clock::time_point{} ? 0 :
-                        std::chrono::duration<double, std::milli>(action_started - state.received).count();
+                    const auto received = state.connection.last_response();
+                    const double elapsed = received == Clock::time_point{} ? 0 :
+                        std::chrono::duration<double, std::milli>(action_started - received).count();
                     for (const auto& row : rows) {
                         if (row.value("root", std::string{}) != action->root) continue;
                         baseline_found = true;
@@ -263,7 +264,7 @@ private:
             std::size_t requested_access = 0;
             {
                 std::lock_guard lock(mutex);
-                if (visible && state.connected && !access_root.empty() && !clients.executable.empty() &&
+                if (visible && state.connected() && !access_root.empty() && !clients.executable.empty() &&
                     (state.agent_access_root != access_root || Clock::now() >= access_due)) {
                     root = access_root;
                     requested_access = access_revision;
@@ -711,9 +712,9 @@ void render_request_timing(const ViewState& view, const Json& telemetry) {
     const auto ms = [](const shin::ui::TimingMean& value) {
         const auto mean = value.value(); return mean ? number(*mean, shin::ui::tr("ms")) : std::string("—");
     };
-    if (!view.connected || !summary.available || summary.requests == 0) {
+    if (!view.connected() || !summary.available || summary.requests == 0) {
         ImGui::PushFont(nullptr, 13);
-        ImGui::TextColored(muted, "%s", !view.connected ? shin::ui::tr("No fresh measurements") :
+        ImGui::TextColored(muted, "%s", !view.connected() ? shin::ui::tr("No fresh measurements") :
             !summary.available ? shin::ui::tr("Details unavailable") : summary.invalid ? shin::ui::tr("Measurements incomplete") : shin::ui::tr("No search queries"));
         ImGui::PopFont();
         measurement_details();
@@ -1022,8 +1023,9 @@ void render_profile_review(const ViewState& view, const std::string& current_roo
         ImGui::EndChild();
         return;
     }
-    if (!view.connected) {
-        profile_review_message(shin::ui::tr("No service connection. Wait for reconnection and refresh the summary."), amber);
+    if (!view.connected()) {
+        profile_review_message(shin::ui::tr(view.connection.updating() ? "Waiting for a fresh service response." :
+            "No service connection. Wait for reconnection and refresh the summary."), amber);
         ImGui::EndChild();
         profile_review_button(shin::ui::tr("Refresh summary"), 73, true, width);
         return;
@@ -1158,7 +1160,7 @@ void render_projects(const ViewState& view, const Json& telemetry, const Json& h
     const float width = ImGui::GetContentRegionAvail().x;
     if (!tiny) page_title(shin::ui::tr("Your projects"));
     if (const auto* result = project_disconnection.result()) ImGui::TextWrapped("%s", disconnect_result_text(*result, true).c_str());
-    const bool connection_problem = view.connected && shin::observer::project_connection_problem(view.data);
+    const bool connection_problem = view.connected() && shin::observer::project_connection_problem(view.data);
     if (connection_problem) {
         ImGui::PushStyleColor(ImGuiCol_Text, red);
         ImGui::TextWrapped("%s", shin::ui::tr("Some project connections could not be loaded. Check the service report."));
@@ -1194,7 +1196,7 @@ void render_projects(const ViewState& view, const Json& telemetry, const Json& h
         const auto id = project.at("id").get<std::string>();
         const auto name = shin::ui::text_field(project, "name");
         const auto root = shin::ui::text_field(project, "root", 4096);
-        const auto presentation = shin::ui::project_presentation(project, view.connected);
+        const auto presentation = shin::ui::project_presentation(project, view.connection);
         const auto state = presentation.state;
         const auto overview = shin::ui::diagnostic_overview(project, presentation);
         const bool partial = presentation.partial;
@@ -1203,9 +1205,10 @@ void render_projects(const ViewState& view, const Json& telemetry, const Json& h
         const auto state_label = partial || warning || !available_context ? overview.title :
             state == shin::ui::ProjectState::standby ? std::string(shin::ui::tr("Ready on demand")) : std::string(shin::ui::tr("Ready to use"));
         const auto color = available_context && (partial || warning) ? amber : project_color(state, project);
-        const double elapsed = view.received == Clock::time_point{} ? 0 : std::chrono::duration<double, std::milli>(Clock::now() - view.received).count();
+        const auto received = view.connection.last_response();
+        const double elapsed = received == Clock::time_point{} ? 0 : std::chrono::duration<double, std::milli>(Clock::now() - received).count();
         const auto age = std::string(shin::ui::tr("Successful: ")) + shin::ui::age_text(shin::ui::age_ms(project, "last_success_age_ms", elapsed));
-        const auto memory = shin::ui::resident_memory(residents, root, view.connected);
+        const auto memory = shin::ui::resident_memory(residents, root, view.connected());
         const auto memory_text = memory ? number(*memory, "") : "—";
         std::uint64_t calls = 0;
         for (const auto& row : history.value("projects", Json::array())) if (row.at("id") == id) calls = shin::ui::count(row, "requests");
@@ -1247,7 +1250,8 @@ void render_projects(const ViewState& view, const Json& telemetry, const Json& h
             static_cast<unsigned long long>(shin::ui::count(project, "failures")));
         ImGui::PopID();
     }
-    if (projects.empty()) ImGui::TextWrapped("%s", shin::ui::tr(view.connected ? "No connected projects" : "Project list unavailable"));
+    if (projects.empty()) ImGui::TextWrapped("%s", shin::ui::tr(view.connection.updating() ? "Waiting for a fresh service response." :
+        view.connected() ? "No connected projects" : "Project list unavailable"));
     ImGui::EndChild();
     ImGui::PopStyleVar(); ImGui::PopStyleColor();
     std::uint64_t requests = 0;
@@ -1369,13 +1373,13 @@ float render(const ViewState& view, float height_limit = 0) {
     const float mark_size = tiny ? 22.0f : 26.0f;
     draw_brand({title_origin.x, title_origin.y + (title_height - mark_size) / 2}, mark_size);
     const float title_x = title_origin.x + mark_size + 10;
-    const auto service_description = view.connected ? shin::ui::tr("Service connected") : shin::ui::tr("No fresh service response");
-    const auto service_label = view.connected ? service_description : shin::ui::tr("No connection");
+    const auto service_description = shin::ui::service_connection_label(view.connection);
+    const auto service_label = view.connected() || view.connection.updating() ? service_description : shin::ui::tr("No connection");
     ImGui::PushFont(nullptr, compact ? 12.0f : 14.0f);
     const auto label_width = ImGui::CalcTextSize(service_label).x;
     const float status_right = size.x - ImGui::GetStyle().WindowPadding.x;
     const ImVec2 status_origin{status_right - label_width - 17, title_origin.y + (title_height - ImGui::GetFontSize()) / 2};
-    const auto color = view.connected ? green : red;
+    const auto color = view.connected() ? green : view.connection.updating() ? blue : red;
     draw->AddCircleFilled({status_origin.x + 3, status_origin.y + ImGui::GetFontSize() / 2}, 3, ImGui::GetColorU32(color));
     draw->AddText({status_origin.x + 17, status_origin.y}, ImGui::GetColorU32(color), service_label);
     ui_actions.push_back({service_description, "", status_origin, {status_right - status_origin.x, ImGui::GetFontSize()}, 50, true, true});
@@ -1416,7 +1420,7 @@ float render(const ViewState& view, float height_limit = 0) {
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
 #if defined(__APPLE__) || defined(_WIN32)
     if (projects.empty() && dashboard_view < 2 &&
-        (!view.connected || (data.value("registry_error", "").empty() && data.value("enrollment_errors", Json::object()).empty()))) {
+        (!view.connected() || (data.value("registry_error", "").empty() && data.value("enrollment_errors", Json::object()).empty()))) {
         page_title(shin::ui::tr("Connect your first project"));
         ImGui::TextWrapped("%s", shin::ui::tr("Choose a project to start using Shin. Setup also helps connect your coding agent."));
         primary_button(shin::ui::tr("Set up Shin…"), 85);

@@ -220,14 +220,15 @@ int main(int argc, char** argv) {
             unsigned rendered = 0;
             for (const auto maximum_size : {ImVec2{520, 680}, ImVec2{620, 810}, ImVec2{400, 560}, ImVec2{448, 620}, ImVec2{432, 460}, ImVec2{360, 440}, ImVec2{280, 340}, ImVec2{280, 240}}) {
                 if (fit_test && maximum_size.x != 520) continue;
-                for (const auto* scenario : {"project-analytics", "project-analytics-empty", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "redacted-lines", "profile-partial", "blocked", "secret-blocked", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states",
+                for (const auto* scenario : {"project-analytics", "project-analytics-empty", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "redacted-lines", "profile-partial", "blocked", "secret-blocked", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
                      "projection-partial", "timing-live-partial", "timing-live", "timing-retained", "timing-missing", "timing-offline", "timing-empty", "timing-partial",
                      "overview", "overview-hourly", "overview-warning", "overview-warning-short", "search-warning", "search-warning-details", "search-warning-invalid", "search-warning-opened", "settings", "settings-history", "about", "project-settings", "project-disconnect", "language-live-en", "language-live-ru", "language-live-auto", "sessions", "sessions-project", "sessions-partial", "sessions-full", "sessions-full-end", "sessions-empty", "sessions-notes", "sessions-details", "sessions-reorder-back", "sessions-unavailable", "sessions-omitted", "models", "models-partial", "models-stale", "models-details", "route-review", "profile-review", "profile-review-loading", "profile-review-error",
                      "profile-review-stale", "profile-review-waiting", "profile-review-success", "profile-review-partial", "profile-review-failed", "profile-review-disabled"}) {
                     const std::string kind = scenario;
                     if (!fit_test && kind == "overview-warning-short") continue;
                     const bool test_journal_input = kind == "sessions-reorder-back";
-                    if ((test_journal_input || kind == "overview-hourly") && maximum_size.x != 520) continue;
+                    const bool test_status_updating = kind.ends_with("-status-updating");
+                    if ((test_journal_input || test_status_updating || kind == "overview-hourly") && maximum_size.x != 520) continue;
                     auto limit = maximum_size;
                     if (kind == "overview-warning-short") limit.y = 420;
                     auto size = limit;
@@ -274,7 +275,12 @@ int main(int argc, char** argv) {
                         {"name", "Shin-Context-Engine-a-very-long-project-name"}});
                     if (kind == "warming") project.update({{"query_ready", false}, {"query_phase", "preparing"}});
                     ViewState view;
-                    view.connected = kind != "first-run" && kind != "offline" && kind != "timing-offline";
+                    if (kind == "offline" || kind == "timing-offline" || kind == "project-analytics-offline") {
+                        for (int failure = 0; failure < 3; ++failure) view.connection.failed("service-disconnected");
+                    } else if (kind != "first-run") {
+                        view.connection.received(Clock::now());
+                    }
+                    if (test_status_updating) view.connection.failed("service-timeout");
                     view.agent_access_root = "/fixture/workspace";
                     view.agent_access = std::make_shared<Json>(Json::array({
                         {{"label", "Codex"}, {"access_state", "configured"}},
@@ -316,8 +322,6 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (kind == "first-run") { dashboard_view = 0; timing_open = false; selected.clear(); }
-                    view.received = Clock::now();
-                    view.error = view.connected ? "" : "service-disconnected";
                     Json projects = kind == "first-run" ? Json::array() : Json::array({project});
                     if (kind.starts_with("projects") || kind == "project-states") for (int i = 1; i < (kind == "projects-last-page" ? 10 : 9); ++i) {
                         auto other = base; other["id"] = "project-" + std::to_string(i);
@@ -464,7 +468,6 @@ int main(int argc, char** argv) {
                     }
                     if (kind.starts_with("project-analytics")) {
                         auto& telemetry = view.data["telemetry"];
-                        view.connected = kind != "project-analytics-offline";
                         auto& recent = telemetry["request_metrics"]["recent"];
                         recent = Json::array();
                         if (kind != "project-analytics-empty") {
@@ -598,6 +601,15 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("live switch lost ImGui state or retained an old accessibility label");
                     }
                     const auto context = kind + " " + std::to_string(static_cast<int>(size.x)) + "x" + std::to_string(static_cast<int>(size.y));
+                    if (test_status_updating) {
+                        const auto updating = shin::ui::tr("Updating status");
+                        const auto offline = shin::ui::tr("Service offline");
+                        if (std::count_if(ui_actions.begin(), ui_actions.end(), [&](const auto& action) {
+                                return action.label.find(updating) != std::string::npos;
+                            }) < 2 || std::any_of(ui_actions.begin(), ui_actions.end(), [&](const auto& action) {
+                                return action.label.find(offline) != std::string::npos;
+                            })) throw std::runtime_error("A missed poll did not show the status updating: " + context);
+                    }
                     if (test_journal_input && (journal_entry || dashboard_view != 2 || activity_view != 2))
                         throw std::runtime_error("clicking Back did not return to the journal: " + context);
                     if (fit_test && kind == "overview" && (size.y <= 400 ||

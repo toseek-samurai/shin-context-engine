@@ -143,7 +143,8 @@ void render_sessions(const ViewState& view, const Json& telemetry) {
     if (journal_entry) { render_journal_entry(activity); return; }
     const int mode = !activity.available ? 0 : activity.sessions.empty() ? 1 : 2;
     if (mode != session_content_mode) { ImGui::SetScrollY(0); session_content_mode = mode; }
-    if (!view.connected) session_text(tr("Offline · last received data"), "sessions-offline", 12, amber);
+    if (!view.connected()) session_text(tr(view.connection.updating() ? "Updating status · last received data" : "Offline · last received data"),
+        "sessions-offline", 12, view.connection.updating() ? blue : amber);
     if (!activity.available) {
         session_text(tr("Session activity is unavailable."), "sessions-unavailable", 16);
         session_text(tr(activity.projection_limited ? "Only part of the session history is available." :
@@ -217,8 +218,8 @@ void render_about(const ViewState& view) {
     ImGui::EndGroup();
     const std::array<std::pair<const char*, std::string>, 6> rows{{
         {tr("Monitor"), SHIN_OBSERVER_VERSION},
-        {tr("Service"), view.connected ? text_field(view.data, "version", 64) : tr("No response")},
-        {"Core", view.connected ? text_field(view.data, "core_version", 64) : "—"},
+        {tr("Service"), view.connected() ? text_field(view.data, "version", 64) : service_connection_label(view.connection)},
+        {"Core", view.connected() ? text_field(view.data, "core_version", 64) : "—"},
         {tr("Channel"), "Preview"},
         {tr("Installation"), installation_label()},
         {tr("License"), "Apache-2.0"},
@@ -265,7 +266,7 @@ void render_settings(const ViewState& view, const Json& telemetry, const Json& h
     if (settings_view == SettingsPage::history) {
         action_button(tr("Back"), back_to_settings);
         page_title(tr("Recording history"));
-        history_state(history, view.connected, telemetry.value("projection", Json::object()).value("truncated", false));
+        history_state(history, view.connected(), telemetry.value("projection", Json::object()).value("truncated", false));
         ImGui::TextWrapped("%s", tr("Agent token history is separate from calls to Shin. Totals may be incomplete."));
         action_button(tr("Choose agent history…"), 43);
         return;

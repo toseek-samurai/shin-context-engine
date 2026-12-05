@@ -397,7 +397,7 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
     ImGui::NewFrame();
     float fitted_height = 0;
     try { fitted_height = render(snapshot, monitor_panel_height_limit); } catch (...) { ImGui::EndFrame(); return; }
-    monitor->show_agent_access(dashboard_view == 1 && snapshot.connected ? diagnostic_root : std::string{});
+    monitor->show_agent_access(dashboard_view == 1 && snapshot.connected() ? diagnostic_root : std::string{});
     const NSInteger frame_rate = monitor_motion.active ? 60 : 20;
     if (view.preferredFramesPerSecond != frame_rate) view.preferredFramesPerSecond = frame_rate;
     NSMutableArray* accessible = [NSMutableArray array];
@@ -628,7 +628,7 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
     detach.target = self;
     NSMenuItem* cleanup = [menu addItemWithTitle:ui_text("Disconnect and clean…") action:@selector(beginProjectDisconnectAndClean:) keyEquivalent:@""];
     cleanup.target = self;
-    if (project_management_busy.load() || !monitor || !monitor->snapshot().connected) {
+    if (project_management_busy.load() || !monitor || !monitor->snapshot().connected()) {
         detach.enabled = NO; cleanup.enabled = NO;
     }
     const auto action = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& item) { return item.chart == 84; });
@@ -1340,15 +1340,16 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
             os_log(OS_LOG_DEFAULT, "ShinMonitor status-item: %{public}s", geometry.UTF8String);
         }
         const auto value = monitor->snapshot();
-        self.item.button.toolTip = value.connected ? ui_text("Shin: service connected") : ui_text("Shin: no fresh service response");
+        self.item.button.toolTip = ui_text(value.connection.updating() ? "Shin: updating status" :
+            value.connected() ? "Shin: service connected" : "Shin: no fresh service response");
         bool attention = false;
-        if (value.connected) {
+        if (value.connected()) {
             attention = !value.data.at("registry_error").get<std::string>().empty() || !value.data.at("enrollment_errors").empty();
             for (const auto& row : value.data.at("telemetry").at("project_states"))
                 attention = attention || shin::ui::active_issue(row);
         }
-        const auto count = value.connected ? value.data.at("telemetry").at("project_states").size() : 0;
-        if (value.connected) self.item.button.toolTip = [NSString stringWithFormat:
+        const auto count = value.connected() ? value.data.at("telemetry").at("project_states").size() : 0;
+        if (value.connected()) self.item.button.toolTip = [NSString stringWithFormat:
             attention ? ui_text("Shin: projects: %lu, attention required") :
                         ui_text("Shin: observed projects: %lu"), static_cast<unsigned long>(count)];
         if(!release_update_version.empty())self.item.button.toolTip=[NSString stringWithFormat:ui_text("Shin update available: %@"),diagnostic_text_content(release_update_version)];

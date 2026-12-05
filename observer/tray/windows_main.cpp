@@ -291,7 +291,7 @@ float render_frame(const ViewState& state,bool automatic=false,float test_height
         float height_limit=(test_mode&&automatic)?dashboard_height_limit(dpi):0;
         if(test_mode&&automatic&&test_height_limit>0) height_limit=std::min(height_limit,test_height_limit);
         preferred_height=render(state,height_limit);
-        if (monitor) monitor->show_agent_access(dashboard_view == 1 && state.connected ? diagnostic_root : std::string{});
+        if (monitor) monitor->show_agent_access(dashboard_view == 1 && state.connected() ? diagnostic_root : std::string{});
     }
     ImGui::Render();
     constexpr float clear[]{background.x,background.y,background.z,1};
@@ -385,7 +385,8 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wparam,LPARAM lpara
         case WM_TIMER:
             if(wparam==1 && monitor && !test_mode) {
                 const auto state=monitor->snapshot();
-                wcscpy_s(tray.szTip,state.connected?wide(shin::ui::tr("Shin: service connected")).c_str():wide(shin::ui::tr("Shin: no fresh service response")).c_str());
+                wcscpy_s(tray.szTip, wide(shin::ui::tr(state.connection.updating() ? "Shin: updating status" :
+                    state.connected() ? "Shin: service connected" : "Shin: no fresh service response")).c_str());
                 if(!Shell_NotifyIconW(NIM_MODIFY,&tray)) register_icon();
                 if(IsWindowVisible(quick_popup)) refresh_quick_panel();
             } return 0;
@@ -482,7 +483,7 @@ std::set<int> reachable_settings_actions(const ViewState& state, ImVec2 size,boo
 }
 
 unsigned documentation_warning_render(ViewState state, const fs::path& output, ImVec2 size) {
-    state.connected=true;
+    state.connection.received(Clock::now());
     state.data["telemetry"]["project_states"][0]["documentation_warnings"]=2;
     const auto previous_language=shin::ui::language();
     unsigned frames=0;
@@ -734,7 +735,7 @@ void desktop_size_test(const fs::path& output,const ViewState& state) {
 void documentation_main_views(ViewState state,const fs::path& output) {
     const auto previous_language=shin::ui::language();
     const int previous_preference=language_preference;
-    state.connected=true;state.received=Clock::now();
+    state.connection.received(Clock::now());
     auto& telemetry=state.data["telemetry"];
     const auto base_project=telemetry["project_states"][0];
     telemetry["project_states"]=Json::array();
@@ -785,12 +786,13 @@ void documentation_main_views(ViewState state,const fs::path& output) {
 }
 
 ViewState synthetic_view() {
-    ViewState state; state.connected=true;
+    ViewState state;
     const Json project{{"id","shin"},{"name","Shin Context Engine"},{"root","C:\\Projects\\Shin"},
         {"phase","current"},{"active_issue",false},{"error_code",""},{"publications",12},{"preparations",12},{"last_tick_ms",42},{"authority","local"},{"query_ready",true}};
     state.data={{"version",SHIN_OBSERVER_VERSION},{"registry_error",""},{"enrollment_errors",Json::object()},
         {"query_workers",0},{"telemetry",{{"project_states",Json::array({project})},{"history",{{"status","ready"}}}}}};
-    state.received=Clock::now();return state;
+    state.connection.received(Clock::now());
+    return state;
 }
 
 int render_test(const fs::path& output, bool shell) {
@@ -808,12 +810,16 @@ int render_test(const fs::path& output, bool shell) {
         // No successful reply has ever arrived: different from a disconnected
         // monitor that still holds its last good snapshot.
         for(const auto [view,activity]:views) {
-            dashboard_view=view; activity_view=activity; timing_open=view==2 && activity==0; ViewState cold; cold.error="service-unavailable";
+            dashboard_view=view; activity_view=activity; timing_open=view==2 && activity==0;
+            ViewState cold;
+            cold.connection.failed("service-unavailable");
             for(int frame=0;frame<3;++frame) render_frame(cold);
             save_frame(output/("cold-"+std::to_string(++cold_frames)+".png"));
         }
         for(const auto [view,activity]:views) for(bool online:{false,true}) {
-            dashboard_view=view; activity_view=activity; timing_open=view==2 && activity==0;state.connected=online;
+            dashboard_view=view; activity_view=activity; timing_open=view==2 && activity==0;
+            state.connection.received(Clock::now());
+            if (!online) for (int failure = 0; failure < 3; ++failure) state.connection.failed("service-disconnected");
             for(int frame=0;frame<3;++frame) render_frame(state);
             check_action_bounds(size);
             check_action_ids();

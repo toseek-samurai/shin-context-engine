@@ -1,5 +1,6 @@
 #pragma once
 #include "language.h"
+#include "monitor_connection.h"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -197,6 +198,7 @@ struct ProjectPresentation {
     ProjectState state;
     bool partial, search_warning;
     std::uint64_t documentation_warnings;
+    bool status_updating = false;
 
     bool searchable() const { return state == ProjectState::current || state == ProjectState::standby; }
     bool advisory() const { return search_warning || documentation_warnings != 0; }
@@ -211,6 +213,16 @@ struct ProjectPresentation {
 inline ProjectPresentation project_presentation(const Json& project, bool connected) {
     return {project_state(project, connected), connected && partial_coverage(project),
         connected && quality_warning(project), connected ? count(project, "documentation_warnings") : 0};
+}
+
+inline ProjectPresentation project_presentation(const Json& project, const MonitorConnection& connection) {
+    if (connection.updating()) return {ProjectState::checking, false, false, 0, true};
+    return project_presentation(project, connection.connected());
+}
+
+inline const char* service_connection_label(const MonitorConnection& connection) {
+    if (connection.connected()) return tr("Service connected");
+    return connection.updating() ? tr("Updating status") : tr("Service offline");
 }
 
 struct ProjectAvailability { std::size_t ready = 0, blocked = 0, notices = 0; };
@@ -248,6 +260,8 @@ inline std::vector<std::string> additional_advisory_summaries(const ProjectPrese
 
 inline DiagnosticOverview diagnostic_overview(const Json& project, const ProjectPresentation& presentation) {
     const auto state = presentation.state;
+    if (presentation.status_updating)
+        return {tr("Updating status"), tr("Waiting for a fresh service response."), {}};
     if (presentation.searchable() && project.contains("source_coverage") &&
         project.at("source_coverage").is_object() &&
         text_field(project.at("source_coverage"), "reason") == "source-observation-limited")
@@ -399,9 +413,11 @@ inline float centered_item_y(float row_height, float item_height) {
 }
 
 // Explicit allowlist: never serialize the service reply, events, usage or last_result.
-inline std::string diagnostic_summary(const Json& project, const Json& service, bool connected,
-                                      const std::string& connection_code, const std::string& monitor_version) {
+inline std::string diagnostic_summary(const Json& project, const Json& service,
+                                      const MonitorConnection& connection, const std::string& monitor_version) {
     const auto telemetry = service.value("telemetry", Json::object());
+    const bool connected = connection.connected();
+    const auto last_connection_code = error_code(Json{{"code", connection.last_error()}}, "code");
     Json summary{{"schema_version", "shin.monitor-diagnostic.v1"},
         {"project", text_field(project, "name")}, {"project_id", text_field(project, "id", 96)},
         {"root", text_field(project, "root", 768)}, {"monitor_version", text_field(Json{{"version", monitor_version}}, "version", 64)},
@@ -409,7 +425,9 @@ inline std::string diagnostic_summary(const Json& project, const Json& service, 
         {"connected", connected}, {"phase", text_field(project, "phase", 64)},
         {"last_completed_phase", text_field(project, "last_completed_phase", 64)},
         {"active_issue_last_observed", active_issue(project)}, {"error_code", error_code(project, "error_code")},
-        {"last_error_code", historical_code(project)}, {"connection_code", error_code(Json{{"code", connection_code}}, "code")},
+        {"last_error_code", historical_code(project)}, {"connection_code", connected ? "" : last_connection_code},
+        {"connection_state", connected ? "connected" : connection.updating() ? "updating" : "offline"},
+        {"last_connection_code", last_connection_code}, {"consecutive_poll_failures", connection.consecutive_failures()},
         {"authority", text_field(project, "authority", 96)}};
     summary["documentation_warnings"] = count(project, "documentation_warnings");
     if (quality_warning(project)) summary["quality_warning"] = {{"state", "degraded"},

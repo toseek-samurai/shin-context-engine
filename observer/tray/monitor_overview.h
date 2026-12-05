@@ -108,8 +108,8 @@ void render_overview(const ViewState& view, const Json& telemetry, const Json& h
             peak = std::max(peak.value_or(0), *rss / 1048576);
     const bool compact = layout_height() < 570 || ImGui::GetIO().DisplaySize.x < 420;
     const bool minimal_charts = layout_height() <= 440;
-    const bool visible = view.connected || !telemetry.empty();
-    const bool live_memory = view.connected && !samples.empty() && samples.back().at("rss_bytes").is_number();
+    const bool visible = view.connected() || !telemetry.empty();
+    const bool live_memory = view.connected() && !samples.empty() && samples.back().at("rss_bytes").is_number();
     const auto memory = live_memory ? number(samples.back().at("rss_bytes").get<double>() / 1048576, tr("MiB")) : "—";
     const bool time_known = visible && (history_hours ? !reduced && retained.mean_search_ms.has_value() :
         metrics.value("query_sample_count", 0ULL) > 0 && metrics.value("query_p50_ms", Json()).is_number());
@@ -125,8 +125,8 @@ void render_overview(const ViewState& view, const Json& telemetry, const Json& h
     ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4,
         right - period_width));
     view_tab(period, 44, false, period_width);
-    if (!view.connected && !telemetry.empty())
-        ImGui::TextColored(muted, "%s", tr("Offline · last received data"));
+    if (!view.connected() && !telemetry.empty())
+        ImGui::TextColored(muted, "%s", tr(view.connection.updating() ? "Updating status · last received data" : "Offline · last received data"));
     if (reduced) ImGui::TextColored(amber, "%s", tr("Reduced detail"));
     begin_surface("overview-memory", ImVec4{.159f, .166f, .130f, 1});
     if (ImGui::BeginTable("memory-summary", 2, ImGuiTableFlags_SizingStretchProp)) {
@@ -139,8 +139,8 @@ void render_overview(const ViewState& view, const Json& telemetry, const Json& h
         ImGui::EndTable();
     }
     const float memory_height = minimal_charts ? 52.0f : compact ? 79.0f : 106.0f;
-    if (history_hours) history_chart(retained, HistoryMetric::memory, view.connected, memory_height);
-    else graph(samples, 0, view.connected, memory_height);
+    if (history_hours) history_chart(retained, HistoryMetric::memory, view.connected(), memory_height);
+    else graph(samples, 0, view.connected(), memory_height);
     end_surface();
 
     ImGui::Separator();
@@ -149,38 +149,38 @@ void render_overview(const ViewState& view, const Json& telemetry, const Json& h
     if (ImGui::BeginTable("overview-activity", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableNextColumn();
         metric(tr("Requests"), requests, ink, activity_value_size);
-        if (!minimal_charts && history_hours) history_chart(retained, HistoryMetric::requests, view.connected, activity_height);
+        if (!minimal_charts && history_hours) history_chart(retained, HistoryMetric::requests, view.connected(), activity_height);
         else if (!history_hours) ImGui::TextColored(muted, "%s", tr("Current service run"));
         ImGui::TableNextColumn();
         metric(tr(history_hours ? "Search time, mean" : "Search, p50"), duration, ink, activity_value_size);
-        if (!minimal_charts && history_hours) history_chart(retained, HistoryMetric::search_time, view.connected, activity_height);
-        else if (!minimal_charts) graph(recent, 2, view.connected, activity_height);
+        if (!minimal_charts && history_hours) history_chart(retained, HistoryMetric::search_time, view.connected(), activity_height);
+        else if (!minimal_charts) graph(recent, 2, view.connected(), activity_height);
         ImGui::EndTable();
     }
 }
 
 void render_readiness(const ViewState& view, const Json& projects) {
     using namespace shin::ui;
-    const auto availability = project_availability(projects, view.connected);
+    const auto availability = project_availability(projects, view.connected());
     const Json* attention = nullptr;
     int priority = 0;
     for (const auto& row : projects) {
-        const int rank = project_presentation(row, view.connected).attention_priority();
+        const int rank = project_presentation(row, view.connected()).attention_priority();
         if (rank > priority) { attention = &row; priority = rank; }
     }
     ImGui::Separator();
     action_button(tr("Projects"), open_project_list);
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    if (view.connected) {
+    if (view.connected()) {
         ImGui::TextColored(muted, tr("Search available · %zu of %zu"), availability.ready, projects.size());
         if (availability.notices) ImGui::TextColored(muted, tr("Projects with notices · %zu"), availability.notices);
     } else ImGui::TextWrapped("%s", tr("Current project readiness is unknown"));
-    if (view.connected && project_connection_problem(view.data))
+    if (view.connected() && project_connection_problem(view.data))
         ImGui::TextWrapped("%s", tr("Some project connections could not be loaded. Check the service report."));
-    if (!view.connected || !attention) return;
+    if (!view.connected() || !attention) return;
     const auto target = attention->value("id", "");
-    const auto explanation = diagnostic_overview(*attention, view.connected);
+    const auto explanation = diagnostic_overview(*attention, view.connected());
     action_button(text_field(*attention, "name"), 121, 0, !target.empty(), target);
     if (ImGui::GetContentRegionAvail().x > 250) ImGui::SameLine();
     if (ImGui::GetContentRegionAvail().x > 45) {

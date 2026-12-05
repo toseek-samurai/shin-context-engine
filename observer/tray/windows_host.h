@@ -118,10 +118,11 @@ void refresh_quick_panel() {
     };
     set(quick_heading, L"Shin Monitor");
     const auto state = preview_mode ? synthetic_view() : monitor ? monitor->snapshot() : ViewState{};
-    std::string status = shin::ui::tr(state.connected ? "Shin: service connected" : "Shin: no fresh service response");
+    std::string status = shin::ui::tr(state.connection.updating() ? "Shin: updating status" :
+        state.connected() ? "Shin: service connected" : "Shin: no fresh service response");
     const auto data = state.data.is_object() ? state.data : Json::object();
     const auto projects = data.value("telemetry", Json::object()).value("project_states", Json::array());
-    if (state.connected) status += "\r\n" + std::string(shin::ui::tr("Projects")) + ": " + std::to_string(projects.size());
+    if (state.connected()) status += "\r\n" + std::string(shin::ui::tr("Projects")) + ": " + std::to_string(projects.size());
     set(quick_status, wide(status));
     set(quick_version, wide(std::string(shin::ui::tr("Current version")) + " · v" + SHIN_OBSERVER_VERSION));
     set(quick_open, wide(shin::ui::tr("Open Monitor")));

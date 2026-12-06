@@ -76,12 +76,26 @@
         ".ipp",
         ".inl"
       ],
-      "unsupportedBySyntaxParser": "Other extensions, including .c, use their existing source-fact path or remain outside this syntax contract. Objective-C-family header selection is specified above.",
+      "unsupportedBySyntaxParser": "Unrecognized formats retain the existing lexical source-fact path. Objective-C-family header selection is specified above.",
       "objectiveC": [
         ".m"
       ],
       "objectiveCpp": [
         ".mm"
+      ],
+      "nativeC": [
+        ".c"
+      ],
+      "kotlin": [
+        ".kt",
+        ".kts"
+      ],
+      "csharp": [
+        ".cs"
+      ],
+      "python": [
+        ".py",
+        ".pyi"
       ]
     },
     "validDeclarations": {
@@ -132,13 +146,8 @@
       "unsupportedImportSyntax": "Imports that are not recognized plain quoted relative literals are skipped entirely. A recognized relative literal with no indexed candidate is unresolved; unsupported syntax is not converted into an unresolved row."
     },
     "fallback": {
-      "languages": [
-        "C",
-        "C#",
-        "Kotlin"
-      ],
-      "mode": "existing lexical source-fact extraction",
-      "guarantee": "These languages do not receive Tree-sitter exact declaration ranges from this contract. Their lexical ranges remain source observations and can be incomplete or broader than a compiler declaration. The development-only C++ extension is owned by nativeCppDevelopment; older release baselines remain historical."
+      "mode": "existing lexical source-fact extraction and bounded text fragments",
+      "guarantee": "Unsupported and incomplete syntax retains text coverage. Valid observed declarations can publish exact ranges."
     },
     "nativeObjectiveCDevelopment": {
       "introducedIn": "Core 2.0.5-dev.12; shin-generator-v24-objective-cpp",
@@ -178,7 +187,8 @@
       "source-include",
       "source-payload",
       "source-reference",
-      "source-import"
+      "source-import",
+      "source-call"
     ],
     "retool": {
       "include": "Static Retool Include src observations emit source-include.",
@@ -219,7 +229,18 @@
       "declaredDocumentLinks": "declared",
       "structuralSourceRelations": "source-observed"
     },
-    "provenance": "Relations are generated evidence from the published snapshot. Declared document links retain declared provenance; structural source-* relations retain source-observed provenance. Neither proves compiler resolution, runtime reachability, or executed behavior."
+    "provenance": "Relations are generated evidence from the published snapshot. Declared document links retain declared provenance; structural source-* relations retain source-observed provenance. Neither proves compiler resolution, runtime reachability, or executed behavior.",
+    "python": {
+      "scope": "Literal package-relative from imports resolve one indexed Python module and one unambiguous top-level declaration.",
+      "calls": "A direct call through a uniquely imported local name emits source-call; the import emits source-import. Competing bindings and wildcard imports suppress call edges.",
+      "delivery": "Related source locators expose relation_kind. Usage queries prefer call sites within their existing incoming evidence budget."
+    },
+    "buildAndSql": {
+      "gradle": "Literal module names bind their settings declarations within the current build. Direct libs accessors bind default version-catalog aliases in the same build.",
+      "sql": "Unique SQL table and view declarations bind direct static references. CTE names take precedence within their statement; ambiguous names remain ambiguous.",
+      "workflows": "A single simple literal command can link a GitHub Actions, GitLab CI or Buildkite step to an indexed local shell script.",
+      "dockerfile": "Literal COPY --from references bind earlier named stages in the same Dockerfile."
+    }
   },
   "selectionAndUse": {
     "snapshot": "Generated-index consumers read one verified published snapshot. Source-scan is not a substitute for this relation graph in the change-aware impact command.",

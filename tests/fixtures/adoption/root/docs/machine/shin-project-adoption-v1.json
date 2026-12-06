@@ -10,7 +10,7 @@
   },
   "engine": {
     "minimumVersion": "1.14.0",
-    "generatorIdentity": "shin-generator-v26-source-redaction"
+    "generatorIdentity": "shin-generator-v27-structured-source"
   },
   "profile": {
     "id": "fixture",

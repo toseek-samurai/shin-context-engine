@@ -103,7 +103,8 @@ install(FILES "${SHIN_OBSERVER_ROOT}/../third_party/nlohmann/LICENSE.MIT"
 install(FILES "${SHIN_OBSERVER_ROOT}/../third_party/simdjson/LICENSE-APACHE-2.0"
     "${SHIN_OBSERVER_ROOT}/../third_party/simdjson/LICENSE-MIT"
     DESTINATION share/shin-observer/licenses/simdjson)
-foreach(dependency tree-sitter tree-sitter-java tree-sitter-typescript tree-sitter-cpp)
+include("${SHIN_OBSERVER_ROOT}/../shared/cmake/SourceGrammars.cmake")
+foreach(dependency tree-sitter tree-sitter-java tree-sitter-typescript tree-sitter-cpp ${SHIN_ADDITIONAL_SOURCE_GRAMMARS})
     install(FILES "${SHIN_OBSERVER_ROOT}/../third_party/${dependency}/LICENSE"
         "${SHIN_OBSERVER_ROOT}/../third_party/${dependency}/UPSTREAM.json"
         DESTINATION "share/shin-observer/licenses/${dependency}")

@@ -411,7 +411,7 @@ void SourceDiscoveryIndex::Impl::build_source_chunks(sqlite3* raw) {
         if (!redact_source(content, path).reason.empty()) ++redacted_files;
         read_scan_ms += elapsed_ms_since(read_started);
         const auto chunk_started = SteadyClock::now();
-        const auto plan = chunk_source_syntax(content, fs::path(path).extension().string());
+        const auto plan = chunk_source_syntax(content, path);
         require(plan.coverage_complete, "source-discovery-incomplete-source");
         const auto offsets = source_line_offsets(content);
         chunking_ms += elapsed_ms_since(chunk_started);
@@ -515,7 +515,7 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         require(content.size() == bytes, "source-cache-source-mismatch");
         (void)redact_source(content, path);
         work.bytes += bytes;
-        const auto plan = chunk_source_syntax(content, fs::path(path).extension().string());
+        const auto plan = chunk_source_syntax(content, path);
         require(plan.coverage_complete, "source-discovery-incomplete-source");
         if (plan.chunks.size() > kRows - work.chunks) { work_limited = true; break; }
         work.chunks += plan.chunks.size();

@@ -27,7 +27,7 @@ def load(name, path):
 
 entry = load("semantic_entry", ROOT / "tools/shin_semantic.py")
 fixture_support = load("observer_fixture", ROOT / "observer/tests/integration_test.py")
-from shin_semantic.artifact import Artifact, Rejected, decode, encode, publication_id, read, root_identity, sha
+from shin_semantic.artifact import Artifact, Rejected, decode, encode, file_sha, publication_id, read, root_identity, sha
 from shin_semantic.compact import expand_read
 from shin_semantic.model import MODEL
 from shin_semantic import runtime
@@ -57,7 +57,7 @@ class FixtureTests(unittest.TestCase):
         self.model_dir = self.base / "missing-model"
         self.config_path = self.base / "route.json"
         self.config = {"schema_version": "shin.semantic-route.v1", "core_binary": str(CORE),
-                       "core_sha256": sha(CORE.read_bytes()), "root": str(self.fixture.root),
+                       "core_sha256": file_sha(CORE, 64 * 1024 * 1024), "root": str(self.fixture.root),
                        "root_identity": root_identity(self.fixture.root), "project": "fixture", "profile": "observer-fixture",
                        "profile_path": str(self.fixture.profile_path), "profile_sha256": sha(self.fixture.profile_path.read_bytes()),
                        "out_dir": str(self.fixture.out), "artifact_dir": str(self.artifact_dir),
@@ -924,7 +924,7 @@ if __name__ == "__main__":
         report = {"schema_version": "shin.semantic-runtime-tests.v1", "ok": program.result.wasSuccessful(),
                   "tests": program.result.testsRun, "skipped": len(program.result.skipped),
                   "failures": len(program.result.failures), "errors": len(program.result.errors),
-                  "core_sha256": sha(CORE.read_bytes()), "real_model_requested": MODEL_DIR is not None,
+                  "core_sha256": file_sha(CORE, 64 * 1024 * 1024), "real_model_requested": MODEL_DIR is not None,
                   "implementation_sha256": {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in files}}
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_bytes(encode(report) + b"\n")

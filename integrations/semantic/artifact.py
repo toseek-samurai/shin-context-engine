@@ -1,5 +1,6 @@
 """Admission of one explicitly pinned, immutable semantic generation."""
 
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -67,16 +68,33 @@ def relative(value):
             and str(PurePosixPath(value)) == value and value != ".")
 
 
-def read(path, limit, private=False):
+@contextmanager
+def bounded_file(path, limit, private=False):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 <= info.st_size <= limit, "unsafe-or-excessive-file")
         if private:
             require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600, "unsafe-private-file")
+        yield stream
+
+
+def read(path, limit, private=False):
+    with bounded_file(path, limit, private) as stream:
         data = stream.read(limit + 1)
         require(len(data) <= limit, "file-byte-budget")
         return data
+
+
+def file_sha(path, limit):
+    digest = hashlib.sha256()
+    remaining = limit
+    with bounded_file(path, limit) as stream:
+        while block := stream.read(min(256 * 1024, remaining + 1)):
+            remaining -= len(block)
+            require(remaining >= 0, "file-byte-budget")
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def publication_id(data):

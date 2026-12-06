@@ -1,0 +1,14 @@
+set(SHIN_ADDITIONAL_SOURCE_GRAMMARS
+    tree-sitter-python
+    tree-sitter-groovy
+    tree-sitter-c-sharp
+    tree-sitter-css
+    tree-sitter-yaml
+    tree-sitter-hcl
+    tree-sitter-gotmpl
+    tree-sitter-c
+    tree-sitter-kotlin
+    tree-sitter-sql
+    tree-sitter-dockerfile
+    tree-sitter-bash
+    tree-sitter-toml)

@@ -7,7 +7,7 @@ import resource
 import subprocess
 import sys
 
-from .artifact import Artifact, Rejected, SHA, SLUG, canonical, decode, encode, read, require, root_identity, sha
+from .artifact import Artifact, Rejected, SHA, SLUG, canonical, decode, encode, file_sha, read, require, root_identity, sha
 from . import model
 from .selection import navigate
 
@@ -30,7 +30,7 @@ def validate_base_route(config):
 def verify_base_route(config):
     require(root_identity(canonical(config["root"])) == config["root_identity"], "root-identity-changed")
     require(sha(read(canonical(config["profile_path"]), 1024 * 1024)) == config["profile_sha256"], "profile-changed")
-    require(sha(read(canonical(config["core_binary"]), 64 * 1024 * 1024)) == config["core_sha256"], "core-binary-changed")
+    require(file_sha(canonical(config["core_binary"]), 64 * 1024 * 1024) == config["core_sha256"], "core-binary-changed")
 
 
 class Session:

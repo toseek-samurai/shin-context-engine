@@ -231,10 +231,12 @@ void add_source_fact_row(std::vector<FactRow>& rows,
                          const std::string& status = "active",
                          const std::string& authority_level = "source-fact",
                          int end_line = -1);
+struct SyntaxFacts;
 void enrich_language_source_facts(const Profile& profile,
                                   const std::string& path,
                                   const std::string& language,
                                   const std::vector<std::string>& lines,
+                                  const SyntaxFacts& syntax,
                                   std::vector<FactRow>& rows);
 bool source_fact_extractor_known(std::string_view extractor) noexcept;
 bool should_skip_source_fact_dir(const std::string& name);
@@ -244,9 +246,10 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  std::vector<FactRow>& rows, SourceRelationInputs& relations,
                                  const std::vector<std::string>& selected_paths, bool file_routing = false);
 void apply_syntax_source_facts(const Profile& profile, const std::string& path,
-                               const std::string& content, const std::vector<std::string>& lines,
+                               const SyntaxFacts& syntax, const std::vector<std::string>& lines,
                                std::string& language, std::vector<FactRow>& rows,
-                               SourceRelationInputs& relations);
+                               SourceRelationInputs& relations,
+                               const std::vector<std::string>& selected_paths);
 void scan_retool_source_facts(const Profile& profile,
                               const fs::path& root,
                               const std::string& path,

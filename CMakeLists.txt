@@ -37,6 +37,7 @@ option(SHIN_CONTEXT_BUILD_CLI "Build the shin-context CLI executable and its CTe
 option(SHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER "Build the optional offline semantic source exporter" OFF)
 option(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY "Build the explicit native source-candidate provider (SQLite FTS5)" ${WIN32})
 
+include(shared/cmake/SourceGrammars.cmake)
 add_library(shin-syntax-vendor STATIC
     third_party/tree-sitter/src/lib.c
     third_party/tree-sitter-java/src/parser.c
@@ -49,6 +50,16 @@ add_library(shin-syntax-vendor STATIC
     third_party/tree-sitter-typescript/tsx/src/parser.c
     third_party/tree-sitter-typescript/tsx/src/scanner.c
 )
+foreach(grammar IN LISTS SHIN_ADDITIONAL_SOURCE_GRAMMARS)
+    set(grammar_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${grammar}/src")
+    target_sources(shin-syntax-vendor PRIVATE "${grammar_source}/parser.c")
+    if(EXISTS "${grammar_source}/scanner.c")
+        set(scanner "${grammar_source}/scanner.c")
+        target_sources(shin-syntax-vendor PRIVATE "${scanner}")
+        set_source_files_properties("${scanner}" PROPERTIES COMPILE_OPTIONS
+            "-I${grammar_source};$<$<NOT:$<C_COMPILER_ID:MSVC>>:-Werror=strict-prototypes>")
+    endif()
+endforeach()
 set_target_properties(shin-syntax-vendor PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_compile_definitions(shin-syntax-vendor PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE=1)
 if(MSVC)
@@ -104,6 +115,10 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/scoped_retrieval.cpp
     src/source_relations.cpp
     src/source_syntax.cpp
+    src/structure_syntax.cpp
+    src/program_structure.cpp
+    src/build_structure.cpp
+    src/sql_structure.cpp
     src/objc_syntax.cpp
     src/syntax_source_facts.cpp
     src/impact.cpp
@@ -280,7 +295,7 @@ if(SHIN_CONTEXT_BUILD_CLI)
             DESTINATION "${CMAKE_INSTALL_DATADIR}/shin-context/licenses/nlohmann")
     install(FILES third_party/simdjson/LICENSE-APACHE-2.0 third_party/simdjson/LICENSE-MIT
             DESTINATION "${CMAKE_INSTALL_DATADIR}/shin-context/licenses/simdjson")
-    foreach(SYNTAX_DEP tree-sitter tree-sitter-java tree-sitter-typescript tree-sitter-cpp tree-sitter-objcpp)
+    foreach(SYNTAX_DEP tree-sitter tree-sitter-java tree-sitter-typescript tree-sitter-cpp tree-sitter-objcpp ${SHIN_ADDITIONAL_SOURCE_GRAMMARS})
         install(FILES third_party/${SYNTAX_DEP}/LICENSE third_party/${SYNTAX_DEP}/UPSTREAM.json
                 DESTINATION "${CMAKE_INSTALL_DATADIR}/shin-context/licenses/${SYNTAX_DEP}")
     endforeach()

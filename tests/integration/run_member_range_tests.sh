@@ -157,11 +157,12 @@ assert_syntax_header src/incomplete-range.ts ts-syntax-incomplete incomplete-syn
 assert_lexical_fact src/over-cap.ts ts-function overCapHeader
 assert_syntax_header src/over-cap.ts ts-syntax-incomplete incomplete-syntax 1
 
-# C# and Kotlin remain lexical; C++ uses the syntax path.
-assert_lexical_fact src/MemberRanges.cs csharp-class CsharpRange
-assert_lexical_fact src/MemberRanges.cs csharp-method MultilineMember
-assert_lexical_fact src/MemberRanges.kt kotlin-class KotlinRange
-assert_lexical_fact src/MemberRanges.kt kotlin-function multilineMember
+# C#, Kotlin, and C++ expose exact ranges.
+assert_syntax_fact src/MemberRanges.cs csharp-class CsharpRange 1 13
+assert_syntax_fact src/MemberRanges.cs csharp-method MultilineMember 2 7
+assert_syntax_fact src/MemberRanges.cs csharp-constructor CsharpRange 9 12
+assert_syntax_fact src/MemberRanges.kt kotlin-class KotlinRange 1 12
+assert_syntax_fact src/MemberRanges.kt kotlin-function multilineMember 2 7
 assert_syntax_fact src/member_ranges.cpp cpp-class CppRange 1 8
 assert_syntax_fact src/member_ranges.cpp cpp-function multilineMember 3 7
 assert_syntax_fact src/member_ranges.cpp cpp-function oneLine 10 10

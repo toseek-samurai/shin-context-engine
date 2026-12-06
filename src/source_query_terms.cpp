@@ -131,12 +131,13 @@ bool source_query_incoming_references(const std::vector<std::string>& tokens) {
     };
     static constexpr auto requests = std::to_array<std::string_view>({
         "caller", "callers", "callsites", "dependents", "usages",
-        "вызывает", "вызывают", "вызовы", "вызовов", "использует", "используют", "ссылается", "ссылаются", "затронет"
+        "вызывает", "вызывают", "вызывается", "вызываются", "вызовы", "вызовов",
+        "использует", "используют", "ссылается", "ссылаются", "затронет"
     });
     return std::any_of(requests.begin(), requests.end(), has) ||
         (has("call") && (has("site") || has("sites"))) ||
         ((has("who") || has("what") || has("which")) &&
             (has("calls") || has("uses") || has("imports") || has("references"))) ||
-        (has("where") && has("used"));
+        (has("where") && (has("used") || has("called")));
 }
 }

@@ -91,7 +91,9 @@ void recovery_and_bounds() {
     require(large.supported && !large.complete && large.declarations.empty(), "source cap not retained");
     const auto macros = inspect_source_syntax("#if FIRST\nint first() {}\n#else\nint second() {}\n#endif\n", ".cpp");
     require(macros.complete && has(macros, "first") && has(macros, "second"), "conditional source observations lost");
-    require(!inspect_source_syntax("int plain() {}", ".c").supported, "C route changed");
+    const auto c = inspect_source_syntax("static int plain(\n    int value\n) {\n    return value;\n}\n", ".c");
+    require(c.supported && c.complete && c.language == "c" && has(c, "plain"),
+            "C source must use its own grammar and publish a named function");
     std::string many;
     for (int i = 0; i < 50000; ++i) many += "int value;\n";
     const auto capped = inspect_source_syntax(many, ".cpp");

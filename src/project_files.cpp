@@ -20,7 +20,7 @@ bool safe_project_path(const std::string& relative) {
 }
 bool skip_directory(const std::string& name) {
     static const std::set<std::string> configuration_dirs = {
-        ".github", ".gitlab", ".circleci", ".config", ".changeset", ".storybook", ".devcontainer", ".mvn"
+        ".github", ".gitlab", ".circleci", ".buildkite", ".config", ".changeset", ".storybook", ".devcontainer", ".mvn"
     };
     if (name.starts_with('.')) return !configuration_dirs.contains(name);
     // Many projects keep their actual scripts in bin/. Classify the files.
@@ -40,6 +40,8 @@ bool managed_control_path(const std::string& path) {
 }
 
 bool sensitive_filename(const std::string& lower) {
+    // Recognized project configuration still goes through the text and secret checks.
+    if (lower == ".gitlab-ci.yml" || lower == ".gitlab-ci.yaml" || lower == ".yamllint") return false;
     return lower.starts_with('.') || lower.starts_with("id_rsa") || lower.starts_with("id_ed25519") ||
         lower.starts_with("id_ecdsa") || lower == "credentials" || lower == "credentials.json" ||
         lower == "kubeconfig" || lower == "ntuser.dat";

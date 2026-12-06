@@ -55,19 +55,42 @@ int main() {
         require(has_fallback, "oversized leaf not marked fallback");
         const auto capped = chunk_source_syntax(units, ".cpp", 16, 1);
         require(!capped.coverage_complete && capped.chunks.size() == 1 && capped.chunks[0].end < units.size(), "cap hidden");
-        const auto unsupported = chunk_source_syntax("select a from b;", ".sql", 8);
+        const auto unsupported = chunk_source_syntax("select a from b;", ".custom", 8);
         require(!unsupported.supported && !unsupported.syntax_complete && unsupported.coverage_complete, "unsupported claims syntax");
         for (const auto& part : unsupported.chunks) require(part.fallback, "unsupported not marked fallback");
         const std::string web = "/* keyboard focus */\r\n.lookup:focus-within { outline: 2px solid var(--accent); }\r\n"
             "<section class=\"lookup\" @onclick=\"Select\">Поиск 🌐</section>\r\n";
         for (const auto* extension : {".css", ".scss", ".html", ".htm", ".razor", ".cshtml"}) {
             const auto plan = chunk_source_syntax(web, extension, 64);
-            require(!plan.supported && !plan.syntax_complete && plan.coverage_complete, "web text claims compiler syntax");
+            require(plan.supported == (std::string_view(extension) == ".css") &&
+                    !plan.syntax_complete && plan.coverage_complete, "mixed web text loses fallback");
             for (const auto& part : plan.chunks) require(part.fallback, "web text lost fallback provenance");
             cover(web, extension, 64);
             const auto truncated = chunk_source_syntax(web, extension, 16, 1);
             require(!truncated.coverage_complete, "web text cap hidden");
         }
+        const std::pair<const char*, const char*> new_formats[] = {
+            {"ops/task.py", "class Policy:\n    def retry(self):\n        return 1\n"},
+            {"Jenkinsfile", "pipeline {\n agent any\n stages { stage('verify') { steps { echo 'ok' } } }\n}\n"},
+            {"ops/Worker.cs", "public class Worker { public int Count() => 1; }\n"},
+            {"ui/focus.css", ":focus-visible { outline: var(--ring); }\n"},
+            {".gitlab-ci.yml", "verify:\n  script: [echo verified]\n"},
+            {"infra/core.tf", "variable \"region\" { type = string }\n"},
+            {"edge/templates/deployment.yaml", "replicas: {{ .Values.rollout.replicas }}\n"},
+            {"worker.c", "int work(int argc) { return argc; }\n"},
+            {"app/Handler.kt", "class Handler {\n    fun work(input: Int): Int = input\n}\n"},
+            {"migrations/table.sql", "CREATE TABLE inventory.widgets (id bigint PRIMARY KEY);\n"},
+            {"Dockerfile", "FROM alpine AS build\nFROM scratch\nCOPY --from=build /out /in\n"},
+            {"scripts/verify.sh", "verify() { echo ok; }\n"},
+            {"gradle/libs.versions.toml", "[libraries]\nhttp-client = \"example:client:1\"\n"}
+        };
+        for (const auto& [path, code] : new_formats) {
+            const auto plan = chunk_source_syntax(code, path, 128);
+            if (!plan.supported || !plan.syntax_complete || !plan.coverage_complete)
+                throw std::runtime_error(std::string("Grammar failed to parse representative source: ") + path);
+            cover(code, path, 128);
+        }
+        cover("class Handler { fun work(input: Int): Int = input }\n", "app/Handler.kt", 32);
         const auto broken = chunk_source_syntax("int main( { ???", ".cpp", 8);
         require(broken.supported && !broken.syntax_complete && broken.coverage_complete, "broken syntax claims complete");
         cover("int main( { ???", ".cpp", 8);

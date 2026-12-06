@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "name": "tree-sitter-hcl",
+  "repository": "https://github.com/tree-sitter-grammars/tree-sitter-hcl",
+  "version": "v1.2.0",
+  "commit": "fad991865fee927dd1de5e172fb3f08ac674d914",
+  "license": "MIT",
+  "archive": "https://codeload.github.com/tree-sitter-grammars/tree-sitter-hcl/tar.gz/fad991865fee927dd1de5e172fb3f08ac674d914",
+  "archiveSha256": "f52f12e6a4fe991a2aa75de00f768df1aab026f6ca92eee10ca2da9ef1058ecb",
+  "vendoredPaths": [
+    "LICENSE",
+    "src/parser.c",
+    "src/node-types.json",
+    "src/tree_sitter/alloc.h",
+    "src/tree_sitter/array.h",
+    "src/tree_sitter/parser.h",
+    "src/scanner.c"
+  ],
+  "sourceSha256BeforeLocalPatches": {
+    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "src/parser.c": "09ebb173def18078ed193fc933052f5942b39859eea27ff9301f721e96c7803a",
+    "src/node-types.json": "d86638c95d20335b960abb62f6758ab53f78fd0efbe4b6669473b5a20dfd1fb5",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+    "src/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
+    "src/scanner.c": "846b6e63d4b352c6cf9de1255ca100100e52b1a3f8a7b9805c501bbc83d41966"
+  },
+  "localPatches": [
+    {
+      "paths": [
+        "src/scanner.c"
+      ],
+      "change": "Declare the C11 scanner factory with (void) to match generated callbacks."
+    },
+    {
+      "paths": [
+        "src/scanner.c"
+      ],
+      "change": "Declare the internal string_new helper with (void) for the strict C11 scanner build."
+    }
+  ]
+}

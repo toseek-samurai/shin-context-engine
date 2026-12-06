@@ -183,6 +183,25 @@ formats can supply structured evidence. Other text supplies bounded lexical
 excerpts with source locations. Adding a README, defining a source layout or
 writing a project profile, adoption marker or evaluation suite is unnecessary.
 
+C, C#, Python, Kotlin, Groovy, and shell scripts supply syntax ranges for
+declarations. CSS supplies selector and custom-property ranges, and Jenkinsfiles
+supply named stages. Relative Python imports and direct calls through
+unambiguous imported names point to local declarations. The response identifies
+imports and calls separately. Gradle Kotlin and Groovy scripts can link literal
+module references to settings declarations and `libs.*` to the build's version
+catalog. SQL can link PostgreSQL table and view names in statements to unique
+source declarations. SQL links describe source evidence without consulting a
+database or its runtime search path.
+
+YAML supplies key paths, workflow job dependencies and unambiguous Kubernetes
+ConfigMap references. A single literal shell invocation in a supported GitHub
+Actions, GitLab CI or Buildkite step can point to the indexed script. Dockerfile
+`COPY --from` can point to an earlier named stage in that file. Helm templates
+can link literal helper names and direct `.Values` paths to declarations in the
+same chart. Terraform links static HCL references within their module directory.
+The links describe published source ranges. Incomplete files, dynamic forms and
+unknown formats remain searchable through text fragments.
+
 Shin reads `.gitignore` in the chosen folder and its subdirectories. Patterns
 match paths case-sensitively, including tracked files that match a rule. A nested
 `.gitignore` refines rules for its subtree. Git's index, global excludes and
@@ -560,7 +579,7 @@ there is no historical index reader, format conversion or version-pair allowlist
 Downgrades are not normal updates. Transactional rollback uses the verified
 previous payload retained by the installation journal.
 
-The current generator is `shin-generator-v26-source-redaction`. A fresh kit
+The current generator is `shin-generator-v27-structured-source`. A fresh kit
 keeps the enrolled project folders, agent settings, grants and history. It
 rebuilds managed evidence from current files with its own discovery rules and
 each project's `.gitignore` files and optional root `.shinignore`. Existing client selections continue

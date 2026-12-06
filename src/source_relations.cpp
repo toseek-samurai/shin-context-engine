@@ -37,8 +37,11 @@ void require_relation_fields(const LinkRow& link) {
 }  // namespace
 
 bool source_relation_kind(std::string_view kind) noexcept {
-    return kind == "source-include" || kind == "source-payload" ||
-           kind == "source-reference" || kind == "source-import";
+    return kind == "source-include" || kind == "source-payload" || named_source_relation_kind(kind);
+}
+
+bool named_source_relation_kind(std::string_view kind) noexcept {
+    return kind == "source-reference" || kind == "source-import" || kind == "source-call";
 }
 
 std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationInputs>& inputs,
@@ -47,10 +50,22 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
     std::map<Key, std::vector<const SourceBinding*>> bindings;
     std::vector<LinkRow> links;
     std::size_t input_count = 0;
+    std::set<std::pair<std::string_view, std::string_view>> imported_python_symbols;
     for (const SourceRelationInputs& input : inputs) {
-        input_count += input.direct.size() + input.bindings.size() + input.references.size() + input.imports.size();
+        input_count += input.direct.size() + input.references.size() + input.imports.size();
         require_relation_budget(input_count);
+        for (const auto& reference : input.references) {
+            if (reference.scope.starts_with(kPythonSymbolScope))
+                imported_python_symbols.emplace(reference.scope, reference.target_symbol);
+        }
+    }
+    for (const SourceRelationInputs& input : inputs) {
         for (const SourceBinding& binding : input.bindings) {
+            // Keep declaration facts for search. The graph needs only Python
+            // exports reached by an observed local import or call.
+            if (binding.scope.starts_with(kPythonSymbolScope) &&
+                !imported_python_symbols.contains({binding.scope, binding.symbol})) continue;
+            require_relation_budget(++input_count);
             if (!binding.scope.empty() && !binding.symbol.empty() &&
                 indexed_paths.contains(binding.declaration_path)) {
                 bindings[{binding.scope, binding.symbol}].push_back(&binding);
@@ -81,7 +96,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                 status = "ambiguous";
             }
             if (status != "resolved") target.clear();
-            if (reference.kind != "source-reference" && reference.kind != "source-import") {
+            if (!named_source_relation_kind(reference.kind)) {
                 throw std::logic_error("Invalid named source relation kind.");
             }
             links.push_back({reference.path, reference.kind, reference.target_symbol,

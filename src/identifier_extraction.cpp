@@ -1,4 +1,5 @@
 #include "context_internal.h"
+#include "source_syntax.h"
 
 namespace shin::context {
 
@@ -208,12 +209,25 @@ void enrich_language_source_facts(const Profile& profile,
                                   const std::string& path,
                                   const std::string& language,
                                   const std::vector<std::string>& lines,
+                                  const SyntaxFacts& syntax,
                                   std::vector<FactRow>& rows) {
     constexpr std::size_t kMaxIdentifiersPerFact = 256;
     constexpr int kFallbackWindowLines = 24;
     constexpr std::size_t kMaxIdentifiersPerWindow = 96;
+    // A decoded Retool workflow already has native records for Brief. Its
+    // text remains searchable through source discovery.
+    if ((language == "yaml" || language == "sql") && std::any_of(rows.begin(), rows.end(), [](const FactRow& row) {
+            return row.source == "source-fact:retool";
+        })) return;
     const std::vector<std::string> sanitized = sanitize_identifier_source_lines(lines);
-    const std::vector<SourceIdentifierOccurrence> occurrences = collect_source_identifiers(sanitized);
+    auto occurrences = collect_source_identifiers(sanitized);
+    if (language == "yaml") {
+        // Keep qualified keys searchable with their source windows. Individual
+        // keys don't need standalone rows to provide exact relationship ranges.
+        for (const auto& key : syntax.declarations) {
+            if (key.name.size() <= 128) occurrences.push_back({key.name, key.line});
+        }
+    }
     std::vector<std::size_t> scope_rows;
     for (std::size_t index = 0; index < rows.size(); ++index) {
         FactRow& row = rows[index];

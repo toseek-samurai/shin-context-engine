@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "name": "tree-sitter-gotmpl",
+  "repository": "https://github.com/ngalaiko/tree-sitter-go-template",
+  "version": "06b2fd2ac32a7be71cdcf925eeeb868a68e2acde",
+  "commit": "06b2fd2ac32a7be71cdcf925eeeb868a68e2acde",
+  "license": "MIT",
+  "archive": "https://codeload.github.com/ngalaiko/tree-sitter-go-template/tar.gz/06b2fd2ac32a7be71cdcf925eeeb868a68e2acde",
+  "archiveSha256": "aa5091511e7f01851d6ac0bd1521b36bb02d322e4ff5bf300999c0cb96a83280",
+  "vendoredPaths": [
+    "LICENSE",
+    "src/parser.c",
+    "src/node-types.json",
+    "src/tree_sitter/alloc.h",
+    "src/tree_sitter/array.h",
+    "src/tree_sitter/parser.h"
+  ],
+  "sourceSha256BeforeLocalPatches": {
+    "LICENSE": "44ee910db99318d5d0b74b0d187ab2c8cbc411ca0be632ad9300e54036a9d822",
+    "src/parser.c": "dd16c791d5f7c9e1ac4982ba500f0d94765521dad3917dbb9cdbb5b77716910c",
+    "src/node-types.json": "2c58e0e1a1be23d9001f7cc6b1b7d475e2916e93dbd9020a57087bdcc31213e1",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+    "src/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2"
+  }
+}

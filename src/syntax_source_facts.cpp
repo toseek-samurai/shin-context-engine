@@ -14,7 +14,8 @@ bool primary_ts_declaration(const FactRow& row) {
 
 bool primary_cpp_declaration(const FactRow& row) {
     return row.record_type == "cpp-function" || row.record_type == "cpp-class" ||
-        row.record_type == "cpp-struct" || row.record_type == "cpp-enum" || row.record_type == "cpp-namespace";
+        row.record_type == "cpp-struct" || row.record_type == "cpp-enum" || row.record_type == "cpp-namespace" ||
+        row.record_type == "c-function" || row.record_type == "c-struct" || row.record_type == "c-enum";
 }
 
 std::vector<std::string> import_candidates(const std::string& path, const std::string& target) {
@@ -46,24 +47,132 @@ void set_syntax_range(FactRow& row, const SyntaxDeclaration& declaration) {
     row.range_origin = "syntax";
 }
 
+std::optional<std::string> configuration_root(const std::string& path, const std::vector<std::string>& selected_paths,
+                                              std::initializer_list<std::string_view> names) {
+    for (auto directory = fs::path(path).parent_path();;) {
+        for (const auto name : names) {
+            if (std::binary_search(selected_paths.begin(), selected_paths.end(), (directory / name).generic_string()))
+                return directory.generic_string();
+        }
+        if (directory.empty()) return std::nullopt;
+        directory = directory.parent_path();
+    }
+}
+
+std::string relative_python_module(const fs::path& file, std::string_view module,
+                                  const std::vector<std::string>& selected_paths) {
+    auto directory = file.parent_path();
+    const auto separator = module.find_first_not_of('.');
+    const auto levels = separator == std::string_view::npos ? module.size() : separator;
+    if (levels == 0) return {};
+    for (std::size_t level = 1; level < levels; ++level) {
+        if (directory.empty()) return {};
+        directory = directory.parent_path();
+    }
+    module.remove_prefix(levels);
+    if (module.empty()) return (directory / "__init__.py").generic_string();
+    std::string components(module);
+    std::replace(components.begin(), components.end(), '.', '/');
+    const auto base = directory / components;
+    const auto plain = base.generic_string() + ".py";
+    const auto package = (base / "__init__.py").generic_string();
+    const bool has_plain = std::binary_search(selected_paths.begin(), selected_paths.end(), plain);
+    const bool has_package = std::binary_search(selected_paths.begin(), selected_paths.end(), package);
+    if (has_plain == has_package) return {};
+    return has_plain ? plain : package;
+}
+
+void apply_structure_relations(const SyntaxFacts& syntax, const std::string& path,
+                               const std::vector<std::string>& selected_paths, SourceRelationInputs& relations) {
+    const auto file = fs::path(path);
+    const auto directory = file.parent_path().generic_string();
+    const bool chart_values = syntax.language == "yaml" && file.filename() == "values.yaml";
+    const auto chart = (syntax.language == "gotmpl" || chart_values) ?
+        configuration_root(path, selected_paths, {"Chart.yaml"}) : std::nullopt;
+    const bool chart_template = chart && path.starts_with(chart->empty() ? "templates/" : *chart + "/templates/");
+    const bool gradle_script = path.ends_with(".gradle") || path.ends_with(".gradle.kts");
+    const auto gradle_root = gradle_script ? configuration_root(path, selected_paths,
+        {"settings.gradle", "settings.gradle.kts"}) : std::nullopt;
+    if (chart_values && chart && *chart == directory) {
+        for (const auto& key : syntax.declarations) {
+            if (key.kind == "key" && key.name.find("[]") == std::string::npos) {
+                relations.bindings.push_back({"helm-value:" + *chart, key.name, path, "", key.line,
+                                              key.end_line, "syntax-declaration"});
+            }
+        }
+    }
+    for (const auto& entry : syntax.relations) {
+        std::string scope;
+        switch (entry.domain) {
+            case SyntaxRelationDomain::workflow:
+                scope = "workflow:" + path;
+                break;
+            case SyntaxRelationDomain::kubernetes_config:
+                // Without an explicit namespace, scope names to adjacent manifests.
+                scope = entry.name.find('/') == std::string::npos ? "kube-local:" + directory : "kube-namespaced";
+                break;
+            case SyntaxRelationDomain::helm_template:
+            case SyntaxRelationDomain::helm_value:
+                if (!chart_template) continue;
+                scope = (entry.domain == SyntaxRelationDomain::helm_template ? "helm-template:" : "helm-value:") + *chart;
+                break;
+            case SyntaxRelationDomain::terraform:
+                scope = file.extension() == ".tf" ? "terraform:" + directory : "hcl:" + path;
+                break;
+            case SyntaxRelationDomain::python_symbol: {
+                const auto target = entry.definition ? path : relative_python_module(file, entry.qualifier, selected_paths);
+                if (target.empty()) continue;
+                scope = std::string(kPythonSymbolScope) + target;
+                break;
+            }
+            case SyntaxRelationDomain::gradle_module:
+                if (!gradle_root) continue;
+                scope = "gradle-module:" + *gradle_root;
+                break;
+            case SyntaxRelationDomain::gradle_catalog:
+                scope = "gradle-catalog:" + (entry.definition
+                    ? file.parent_path().parent_path().generic_string() : gradle_root.value_or(""));
+                break;
+            case SyntaxRelationDomain::sql_object:
+                scope = "sql-object";
+                break;
+            case SyntaxRelationDomain::workflow_script: {
+                const auto script = (fs::path(entry.qualifier) / entry.name).lexically_normal().generic_string();
+                relations.direct.push_back({path, entry.kind, entry.name, entry.name, "", script, entry.line});
+                continue;
+            }
+            case SyntaxRelationDomain::docker_stage:
+                scope = "docker-stage:" + path;
+                break;
+        }
+        if (entry.definition) {
+            relations.bindings.push_back({std::move(scope), entry.name, path, "", entry.line,
+                                          entry.end_line, "syntax-declaration"});
+        } else {
+            relations.references.push_back({std::move(scope), path, entry.name, entry.line, entry.kind});
+        }
+    }
+}
+
 }  // namespace
 
 void apply_syntax_source_facts(const Profile& profile, const std::string& path,
-                               const std::string& content, const std::vector<std::string>& lines,
+                               const SyntaxFacts& syntax, const std::vector<std::string>& lines,
                                std::string& language, std::vector<FactRow>& rows,
-                               SourceRelationInputs& relations) {
-    const SyntaxFacts syntax = inspect_source_syntax(content, extension_of(path));
+                               SourceRelationInputs& relations,
+                               const std::vector<std::string>& selected_paths) {
     if (!syntax.supported) return;
-    const bool cpp_family = language == "cpp" || language == "objc" || language == "objcpp";
+    const bool cpp_family = language == "c" || language == "cpp" || language == "objc" || language == "objcpp";
     const bool lexical_only = !syntax.complete && syntax.error_nodes == 0 && syntax.declarations.empty();
     if (!lexical_only) {
         std::erase_if(rows, [&](const FactRow& row) { return row.path == path &&
             (primary_ts_declaration(row) || (cpp_family && primary_cpp_declaration(row))); });
     }
     if (!syntax.language.empty()) language = syntax.language;
+    const std::string source = "source-fact:" + language;
     // Retain export/test retrieval metadata, but never infer its body by looking for the next brace.
     for (FactRow& row : rows) {
-        if (row.path != path || (row.source != "source-fact:" + language &&
+        if (row.path != path || (row.source != source &&
             !(cpp_family && row.source == "source-fact:cpp"))) continue;
         row.range_origin = "lexical";
         for (const SyntaxDeclaration& declaration : syntax.declarations) {
@@ -76,13 +185,17 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
         }
     }
     for (const SyntaxDeclaration& declaration : syntax.declarations) {
-        const auto existing = std::find_if(rows.begin(), rows.end(), [&](const FactRow& row) {
-            return row.path == path && row.source == "source-fact:" + language &&
-                row.symbol_name == declaration.name && row.range_origin == "syntax" &&
-                row.start_line == declaration.start_line &&
-                (row.record_type == "ts-hook" || row.record_type == "ts-component");
-        });
-        if (declaration.kind != "arrow-function" || existing == rows.end()) {
+        if (language == "yaml") continue;
+        const bool has_enriched_fact = (language == "csharp" || language == "kotlin" || declaration.kind == "arrow-function") &&
+            std::any_of(rows.begin(), rows.end(), [&](const FactRow& row) {
+                return row.path == path && row.source == source &&
+                    row.symbol_name == declaration.name && row.range_origin == "syntax" &&
+                    row.start_line == declaration.start_line &&
+                    (row.record_type == "ts-hook" || row.record_type == "ts-component" ||
+                     (language == "csharp" && row.record_type == "csharp-" + declaration.kind) ||
+                     (language == "kotlin" && row.record_type == "kotlin-" + declaration.kind));
+            });
+        if (!has_enriched_fact) {
             const std::string header = cpp_family ? declaration.header : preview_from_line_range(lines,
                 static_cast<std::size_t>(declaration.start_line - 1),
                 static_cast<std::size_t>(declaration.line), 420);
@@ -121,6 +234,7 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
             relations.references.push_back({"java-qualified-type", path, import.target, import.line, "source-import"});
         }
     }
+    apply_structure_relations(syntax, path, selected_paths, relations);
     if (!syntax.complete) {
         add_source_fact_row(rows, profile, path, 1, language, "syntax-incomplete", "incomplete-syntax",
                             "Partial syntax observation: malformed source or bounded parser limit; ranges cover only observed valid declarations.");

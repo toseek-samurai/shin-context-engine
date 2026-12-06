@@ -41,7 +41,7 @@ std::string source_search_projection(std::string_view text) {
 
 std::string source_routing_terms(const std::string& path, const std::string& content, std::size_t& chunks) {
     if (content.empty()) return {};
-    const auto plan = chunk_source_syntax(content, extension_of(path));
+    const auto plan = chunk_source_syntax(content, path);
     if (!plan.coverage_complete)
         throw_index_error("source-discovery-incomplete-source", "Source routing requires complete bounded source windows.");
     chunks = plan.chunks.size();

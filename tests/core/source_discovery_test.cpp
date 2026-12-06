@@ -5,6 +5,7 @@
 #include "source_cache.h"
 #include "source_context.h"
 #include "source_routing.h"
+#include "source_relations.h"
 #include "generation_admission.h"
 
 #include <chrono>
@@ -287,6 +288,176 @@ void automatic_source_checks(const fs::path& parent) {
     const auto selected = enumerate_source_fact_paths(profile, empty.options.root);
     empty.write("changed.custom", std::string("\0\1\2", 3));
     rejected([&] { build_source_fact_rows(profile, empty.options.root, selected); }, "file-changed-during-verification");
+}
+
+void structure_source_checks(const fs::path& parent) {
+    Fixture fixture(parent);
+    auto& profile = fixture.options.profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    profile.source_fact_extensions.clear();
+    fixture.write(".gitlab-ci.yml", "compile:\n  script: [echo compile]\ndeploy:\n  needs: [compile]\n  script: [echo deploy]\n");
+    fixture.write(".buildkite/pipeline.yml", "steps:\n  - label: buildkiteWitness\n    command: echo ok\n");
+    fixture.write(".env", "hiddenEnvironmentWitness=yes\n");
+    fixture.write("edge/Chart.yaml", "apiVersion: v2\nname: edge\nversion: 0.1.0\n");
+    fixture.write("edge/values.yaml", "rollout:\n  replicas: 3\n");
+    fixture.write("edge/templates/_helpers.tpl", "{{ define \"edge.label\" }}edge{{ end }}\n");
+    fixture.write("edge/templates/deploy.yaml", "name: {{ include \"edge.label\" . }}\nreplicas: {{ .Values.rollout.replicas }}\n"
+        "{{ with .other }}{{ .Values.rollout.replicas }}{{ end }}\n");
+    fixture.write("extra/Chart.yaml", "apiVersion: v2\nname: extra\nversion: 0.1.0\n");
+    fixture.write("extra/values.yaml", "rollout:\n  replicas: 7\n");
+    fixture.write("extra/templates/_helpers.tpl", "{{ define \"edge.label\" }}extra{{ end }}\n");
+    fixture.write("infra/variables.tf", "variable \"region\" { type = string }\n");
+    fixture.write("infra/selection.tf", "locals {\n  chosen = var.region\n  direct = instance.node\n"
+        "  nested = local.hidden\n  loop = [for instance in [] : instance.node]\n}\n");
+    fixture.write("infra/nested.tf", "resource \"instance\" \"node\" {\n  variable \"region\" { type = string }\n"
+        "  locals { hidden = \"nested\" }\n}\n");
+    fixture.write("infra/module/variables.tf", "variable \"region\" { type = string }\n");
+    fixture.write("kube/config.yml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: queue\n  namespace: fixtures\n");
+    fixture.write("kube/other.yml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: queue\n  namespace: elsewhere\n");
+    fixture.write("kube/workload.yml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n  namespace: fixtures\nspec:\n"
+        "  template:\n    spec:\n      containers:\n        - name: worker\n          envFrom:\n            - configMapRef:\n                name: queue\n");
+    fixture.write("scripts/ops.py", "@instrument\nasync def schedule_reconcile():\n    return 2\n");
+    fixture.write("Jenkinsfile", "pipeline {\n agent any\n stages { stage('Verify artifact') { steps { echo 'ok' } } }\n}\n");
+    fixture.write("tools/Worker.cs", "public class Worker { public int CountJobs() => 1; }\n");
+    fixture.write("ui/focus.css", ":focus-visible { outline: var(--review-ring); }\n");
+    fixture.write("infra/edited.yaml", "unfinishedConfigWitness: [\n");
+    fixture.publish();
+
+    const auto graph = load_source_graph(fixture.options);
+    const auto relation = [&](const char* source, const char* symbol, const char* target, int line) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const auto& link) {
+            return link.path == source && link.target == symbol && link.resolved_path == target &&
+                   link.status == "resolved" && link.target_start_line == line &&
+                   link.target_range_origin == "syntax-declaration";
+        });
+    };
+    expect(relation(".gitlab-ci.yml", "compile", ".gitlab-ci.yml", 1) == 1, "GitLab YAML job dependency missing");
+    expect(relation("edge/templates/deploy.yaml", "rollout.replicas", "edge/values.yaml", 2) == 1,
+           "Helm value binding must stay in its chart and skip a rebound dot");
+    expect(relation("edge/templates/deploy.yaml", "edge.label", "edge/templates/_helpers.tpl", 1) == 1,
+           "Helm helper must resolve within the chart");
+    expect(relation("infra/selection.tf", "var.region", "infra/variables.tf", 1) == 1,
+           "Terraform reference must resolve to the module declaration despite nested and child module names");
+    expect(relation("infra/selection.tf", "instance.node", "infra/nested.tf", 1) == 1,
+           "Terraform loop variable must not create a link to a shadowed resource address");
+    expect(relation("infra/selection.tf", "local.hidden", "infra/nested.tf", 3) == 0,
+           "Nested HCL blocks must not define module locals");
+    expect(relation("kube/workload.yml", "fixtures/queue", "kube/config.yml", 4) == 1,
+           "Kubernetes ConfigMap link must honor its namespace");
+
+    const auto facts = read_file(fixture.options.out_root / kGeneratedDir / "facts.jsonl");
+    for (const auto* kind : {"python-function", "groovy-jenkins-stage", "csharp-method", "css-selector"})
+        expect(facts.find(kind) != std::string::npos, "new language did not produce published syntax facts");
+    expect(facts.find("yaml-key") == std::string::npos && facts.find("\"rollout.replicas\"") != std::string::npos,
+           "Qualified YAML keys must be searchable without a fact row for every key");
+    const auto found = discover_source_candidates(fixture.options, {
+        "buildkiteWitness", "unfinishedConfigWitness", "hiddenEnvironmentWitness"
+    });
+    expect(found.at("results")[0].at("candidates")[0].at("path") == ".buildkite/pipeline.yml",
+           "Buildkite pipeline must be selected");
+    expect(found.at("results")[1].at("candidates")[0].at("range_origin") == "bounded-text-fallback",
+           "unfinished config must remain searchable");
+    expect(found.at("results")[2].at("candidates").empty(), "environment file must remain excluded");
+}
+
+void source_language_relation_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("pkg/worker.py", "def reconcile_queue():\n    return 1\n");
+    f.write("other/worker.py", "def reconcile_queue():\n    return 2\n");
+    f.write("pkg/use.py", "from .worker import reconcile_queue as run\n\ndef dispatch():\n    return run()\n");
+    f.write("pkg/shadow.py", "from .worker import reconcile_queue as run\n\ndef nested(run):\n    return run()\n");
+    f.write("collision/worker.py", "def reconcile_queue():\n    return 3\n");
+    f.write("collision/worker/__init__.py", "def reconcile_queue():\n    return 4\n");
+    f.write("collision/use.py", "from .worker import reconcile_queue as run\nrun()\n");
+    f.write("native/worker.c", "int native_worker(\n    const int value\n) {\n    return value + 1;\n}\n");
+    f.write("jvm/src/test/QueueTest.kt", "class QueueTest {\n    @Test\n    fun `checks status`() {\n    }\n}\n");
+    f.write("jvm/settings.gradle.kts", "rootProject.name = \"sample\"\ninclude(\":core\")\n");
+    f.write("jvm/app/build.gradle.kts", "dependencies {\n    implementation(project(\":core\"))\n"
+        "    implementation(libs.http.client)\n}\n");
+    f.write("jvm/gradle/libs.versions.toml", "[libraries]\nhttp-client = \"example:client:1\"\n");
+    f.write("legacy/settings.gradle", "include ':core'\n");
+    f.write("legacy/build.gradle", "dependencies {\n    implementation project(':core')\n"
+        "    implementation(libs.http.client)\n}\n");
+    f.write("legacy/gradle/libs.versions.toml", "[libraries]\nhttp_client = \"example:client:2\"\n");
+    f.write("sql/schema.sql", "CREATE TABLE billing.jobs (id bigint PRIMARY KEY);\n"
+        "CREATE VIEW billing.active AS SELECT id FROM billing.jobs;\n"
+        "CREATE TABLE \"Billing\".\"Mixed\" (id bigint);\n");
+    f.write("sql/archive.sql", "CREATE TABLE archive.jobs (id bigint PRIMARY KEY);\n");
+    f.write("sql/query.sql", "SELECT * FROM billing.active;\n"
+        "WITH jobs AS (SELECT id FROM billing.jobs) SELECT * FROM jobs;\n"
+        "SELECT * FROM jobs;\nUPDATE \"Billing\".\"Mixed\" SET id = 3;\n");
+    f.write("tools/verify.sh", "verify_build() { echo ok; }\n");
+    f.write("app/tools/verify.sh", "verify_app() { echo ok; }\n");
+    f.write(".github/workflows/verify.yml", "name: Verify\non: push\ndefaults:\n  run:\n    working-directory: app\n"
+        "jobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          bash tools/verify.sh\n"
+        "      - run: bash tools/$SCRIPT.sh\n      - shell: pwsh\n        run: bash tools/verify.sh\n");
+    f.write(".gitlab-ci.yml", "verify:\n  script: [sh tools/verify.sh]\n"
+        "dynamic:\n  script: [cd app, sh tools/verify.sh]\n");
+    f.write(".buildkite/pipeline.yml", "steps:\n  - command: ./tools/verify.sh\n");
+    f.write("Dockerfile", "FROM alpine AS build\nRUN echo ok\nFROM scratch\nCOPY --from=build /out /in\n"
+        "COPY --from=vendor/tools:latest /out /ext\nCOPY --from=later /out /future\nFROM alpine AS later\n");
+    f.write("other/Dockerfile", "FROM alpine AS build\n");
+    f.publish();
+
+    const auto graph = load_source_graph(f.options);
+    const auto edge = [&](std::string_view from, std::string_view kind, std::string_view symbol,
+                          std::string_view to, int source_line, int target_line) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& link) {
+            return link.path == from && link.kind == kind && link.target == symbol && link.resolved_path == to &&
+                link.status == "resolved" && link.line == source_line && link.target_start_line == target_line;
+        });
+    };
+    const auto links_from = [&](std::string_view from, std::string_view kind) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& link) {
+            return link.path == from && link.kind == kind;
+        });
+    };
+    expect(edge("pkg/use.py", "source-import", "reconcile_queue", "pkg/worker.py", 1, 1) == 1,
+           "Python import resolves to the named declaration in its own package");
+    expect(edge("pkg/use.py", "source-call", "reconcile_queue", "pkg/worker.py", 4, 1) == 1,
+           "Python alias call has its own source line and kind");
+    expect(edge("pkg/shadow.py", "source-import", "reconcile_queue", "pkg/worker.py", 1, 1) == 1 &&
+           links_from("pkg/shadow.py", "source-call") == 0 && links_from("collision/use.py", "source-call") == 0,
+           "Python shadowing and a module/package collision cannot produce a call edge");
+    expect(edge("jvm/app/build.gradle.kts", "source-reference", ":core", "jvm/settings.gradle.kts", 2, 2) == 1 &&
+           edge("legacy/build.gradle", "source-reference", ":core", "legacy/settings.gradle", 2, 1) == 1,
+           "Kotlin and Groovy Gradle DSLs resolve module declarations in the correct build");
+    expect(edge("jvm/app/build.gradle.kts", "source-reference", "libs.http.client", "jvm/gradle/libs.versions.toml", 3, 2) == 1 &&
+           edge("legacy/build.gradle", "source-reference", "libs.http.client", "legacy/gradle/libs.versions.toml", 3, 2) == 1,
+           "Gradle accessors follow their own build's catalog and normalize alias separators");
+    expect(edge("sql/query.sql", "source-reference", "billing.active", "sql/schema.sql", 1, 2) == 1 &&
+           edge("sql/query.sql", "source-reference", "billing.jobs", "sql/schema.sql", 2, 1) == 1 &&
+           edge("sql/query.sql", "source-reference", "Billing.Mixed", "sql/schema.sql", 4, 3) == 1,
+           "SQL references bind view, table and quoted schema declarations");
+    expect(std::count_if(graph.links.begin(), graph.links.end(), [](const LinkRow& link) {
+        return link.path == "sql/query.sql" && link.target == "jobs" && link.line == 3 && link.status == "ambiguous";
+    }) == 1 && links_from("sql/query.sql", "source-reference") == 4,
+        "SQL CTEs and ambiguous unqualified names do not invent database links");
+    expect(edge(".github/workflows/verify.yml", "source-reference", "tools/verify.sh", "app/tools/verify.sh", 11, 0) == 1 &&
+           links_from(".github/workflows/verify.yml", "source-reference") == 1 &&
+           edge(".gitlab-ci.yml", "source-reference", "tools/verify.sh", "tools/verify.sh", 2, 0) == 1 &&
+           edge(".buildkite/pipeline.yml", "source-reference", "./tools/verify.sh", "tools/verify.sh", 2, 0) == 1,
+           "CI links use the literal script and correct working directory, without dynamic shell evaluation");
+    expect(edge("Dockerfile", "source-reference", "build", "Dockerfile", 4, 1) == 1 &&
+           links_from("Dockerfile", "source-reference") == 1,
+           "Docker COPY resolves only earlier stages of the same file");
+
+    const auto facts = read_file(f.options.out_root / kGeneratedDir / "facts.jsonl");
+    for (const auto* kind : {"kotlin-test-case", "c-function", "shell-function", "dockerfile-stage"})
+        expect(facts.find(kind) != std::string::npos, "structured declarations missing from published facts");
+    SourceDiscoveryIndex index(f.options);
+    for (const auto* query : {"Who calls reconcile_queue?", "Где вызывается reconcile_queue?"}) {
+        const auto context = index.context(f.options, query).at("context");
+        const auto& bodies = context.at("bodies");
+        expect(std::any_of(bodies.begin(), bodies.end(), [](const Json& body) {
+            return body.value("relation_kind", "") == "source-call" && body.at("path") == "pkg/use.py" &&
+                   body.at("start_line") == 4 && body.at("text") == "    return run()\n";
+        }), "usage query returns the exact alias call body with its relation kind");
+    }
 }
 
 void large_automatic_source_checks(const fs::path& parent) {
@@ -1033,6 +1204,8 @@ int main(int argc, char** argv) {
         shin::context::natural_language_checks(argv[1]);
         shin::context::web_source_checks(argv[1]);
         shin::context::automatic_source_checks(argv[1]);
+        shin::context::structure_source_checks(argv[1]);
+        shin::context::source_language_relation_checks(argv[1]);
         shin::context::resident_checks(argv[1]);
         shin::context::snapshot_checks(argv[1]);
         shin::context::context_checks(argv[1]);

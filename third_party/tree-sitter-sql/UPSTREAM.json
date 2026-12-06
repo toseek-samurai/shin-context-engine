@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "name": "tree-sitter-sql",
+  "repository": "https://github.com/DerekStride/tree-sitter-sql",
+  "version": "v0.3.13",
+  "commit": "4cd7224bfcf1fee23227c4d626760341c9b26772",
+  "license": "MIT",
+  "archive": "https://codeload.github.com/DerekStride/tree-sitter-sql/tar.gz/4cd7224bfcf1fee23227c4d626760341c9b26772",
+  "archiveSha256": "025f64163447aba917d45fc774c1f2c640222c71f3d97e8a91da794af663ff26",
+  "releaseArchive": "https://github.com/DerekStride/tree-sitter-sql/releases/download/v0.3.13/tree-sitter-sql-v0.3.13.tar.gz",
+  "releaseArchiveSha256": "4c1c0317d44eaea101f37e15f32f4ce49fe06185642558fba4cec56b7c4c6f7a",
+  "vendoredPaths": [
+    "LICENSE",
+    "src/parser.c",
+    "src/node-types.json",
+    "src/tree_sitter/alloc.h",
+    "src/tree_sitter/array.h",
+    "src/tree_sitter/parser.h",
+    "src/scanner.c"
+  ],
+  "sourceSha256BeforeLocalPatches": {
+    "LICENSE": "3b3e4e4252d5d7d1c18e1257005f23242bf0580ad619204fd093c99b8c56748d",
+    "src/parser.c": "2ffbdfaf1ee174fe3d6567dd82ffcdeb86280c82cb58465786a75ab67a434473",
+    "src/node-types.json": "fda70a8e0a54715e162dc110594ba75cba2b0298a6b096d380dbf479e3a8132c",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "20e6ba85abb9d5b7e2e6dedf675c9424a057a06feee03aa3e2dd48a1cb4bf8a2",
+    "src/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
+    "src/scanner.c": "9730b26a8b3c39d6ecaef4c7c7565d76ea30e4365791d6d764fb2c3c70f20d90"
+  },
+  "localPatches": [
+    {
+      "paths": [
+        "src/scanner.c"
+      ],
+      "change": "Declare the C11 scanner factory with (void) to match generated callbacks."
+    }
+  ]
+}

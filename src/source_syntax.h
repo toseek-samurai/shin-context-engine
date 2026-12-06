@@ -25,6 +25,21 @@ struct SyntaxImport {
     int line = 1;
 };
 
+enum class SyntaxRelationDomain {
+    workflow, kubernetes_config, helm_template, helm_value, terraform,
+    python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage
+};
+
+struct SyntaxRelation {
+    SyntaxRelationDomain domain;
+    std::string name;
+    int line;
+    int end_line;
+    bool definition;
+    std::string qualifier{};
+    std::string kind = "source-reference";
+};
+
 struct SyntaxFacts {
     bool supported = false;
     // Actual syntax route; Objective-C-family headers can differ from their suffix.
@@ -37,10 +52,12 @@ struct SyntaxFacts {
     int package_line = 0;
     std::vector<SyntaxDeclaration> declarations;
     std::vector<SyntaxImport> imports;
+    std::vector<SyntaxRelation> relations;
 };
 
-// C++ syntax excludes .c; headers follow the existing C++ source classification.
-SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view extension);
+// Use the project-relative path when a name or directory selects the grammar.
+std::string_view structure_language(std::string_view path, std::string_view content) noexcept;
+SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path);
 
 struct SyntaxChunk {
     std::size_t begin = 0;
@@ -57,7 +74,7 @@ struct SyntaxChunking {
 };
 
 // Byte-exact, contiguous pieces; fallback and coverage are independent of syntax.
-SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view extension,
+SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view path,
                                   std::size_t max_bytes = 1024, std::size_t max_chunks = 4096);
 
 }  // namespace shin::context

@@ -2,6 +2,7 @@
 
 #include "context_internal.h"
 #include "simdjson/simdjson.h"
+#include "source_relations.h"
 
 namespace shin::context {
 namespace {
@@ -287,7 +288,7 @@ LinkRow decode_generated_link_row(std::string_view line) {
         if (row.target_start_line < 1 || row.target_end_line < row.target_start_line ||
             (row.target_range_origin != "rsx-opening-tag" && row.target_range_origin != "syntax-declaration") ||
             row.status != "resolved" || row.resolved_path.empty() ||
-            (row.kind != "source-reference" && row.kind != "source-import")) {
+            !named_source_relation_kind(row.kind)) {
             throw_index_error("index-corrupt", "Generated source relation has an invalid target range.");
         }
     }

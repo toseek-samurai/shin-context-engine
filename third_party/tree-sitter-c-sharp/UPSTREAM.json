@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "tree-sitter-c-sharp",
+  "repository": "https://github.com/tree-sitter/tree-sitter-c-sharp",
+  "version": "v0.24.0",
+  "commit": "d4bbe18103c3380c6454085e589d2610938da142",
+  "license": "MIT",
+  "archive": "https://codeload.github.com/tree-sitter/tree-sitter-c-sharp/tar.gz/d4bbe18103c3380c6454085e589d2610938da142",
+  "archiveSha256": "3a8d2c71742fcabd982e2890dcecf733e9c48a553be922be5228d0b05d8e3581",
+  "vendoredPaths": [
+    "LICENSE",
+    "src/parser.c",
+    "src/node-types.json",
+    "src/tree_sitter/alloc.h",
+    "src/tree_sitter/array.h",
+    "src/tree_sitter/parser.h",
+    "src/scanner.c"
+  ],
+  "sourceSha256BeforeLocalPatches": {
+    "LICENSE": "778fb7d63b8c1844da315648c02f325c4713a6f4a5d19644fd413421422776d3",
+    "src/parser.c": "96ed4b0b304899bf8f9135d789ba4064451d3adb114fa3e6ff50f9398e689c45",
+    "src/node-types.json": "751122d8f09a8fbff4cf0c69b18c78e7b8055b9b8ef336ea3f09a9fffa97b9fc",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "20e6ba85abb9d5b7e2e6dedf675c9424a057a06feee03aa3e2dd48a1cb4bf8a2",
+    "src/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
+    "src/scanner.c": "73fa56cec9d323a51636f02b6672848f6a301a1523d9e8b91a965792273abf33"
+  },
+  "localPatches": [
+    {
+      "paths": [
+        "src/scanner.c"
+      ],
+      "change": "Declare the C11 scanner factory with (void) to match generated callbacks."
+    }
+  ]
+}

@@ -16,7 +16,7 @@
     "maintenance": "The compatibility baseline identifies contract provenance only. It does not qualify current public source or delivery."
   },
   "developmentLane": {
-    "coreVersion": "2.0.5-dev.40",
+    "coreVersion": "2.0.5-dev.41",
     "observerSourceVersion": "2.0.5-dev.145",
     "artifactRetention": {
       "policy": "Generated build outputs and measurements are disposable unless explicitly retained by a separate reviewed process.",
@@ -32,7 +32,7 @@
       "releaseApproved": false,
       "qualification": "A candidate requires the complete closure defined by shin-release-closure-v1."
     },
-    "coreGenerator": "shin-generator-v26-source-redaction",
+    "coreGenerator": "shin-generator-v27-structured-source",
     "contractBaselineVersion": "2.0.4",
     "contractBaselineGenerator": "shin-generator-v21-cpp-syntax",
     "contractBaselinePolicy": "Historical compatibility baseline identity only; it is not current release evidence.",

@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "tree-sitter-dockerfile",
+  "repository": "https://github.com/camdencheek/tree-sitter-dockerfile",
+  "version": "v0.2.0",
+  "commit": "868e44ce378deb68aac902a9db68ff82d2299dd0",
+  "license": "MIT",
+  "archive": "https://codeload.github.com/camdencheek/tree-sitter-dockerfile/tar.gz/868e44ce378deb68aac902a9db68ff82d2299dd0",
+  "archiveSha256": "57edd2a3973e3f9534a9512f0608b7ac4820fc77839a6105f03ff25507292c7c",
+  "vendoredPaths": [
+    "LICENSE",
+    "src/parser.c",
+    "src/node-types.json",
+    "src/tree_sitter/alloc.h",
+    "src/tree_sitter/array.h",
+    "src/tree_sitter/parser.h",
+    "src/scanner.c"
+  ],
+  "sourceSha256BeforeLocalPatches": {
+    "LICENSE": "806b8fcd19c1cdf23e178eb25942acc844a38669e36b2c896c7baf5f8bcecbb4",
+    "src/parser.c": "5ed4ed9ede55fbf4c3764419fdad6cbe6422547f398c1a01377dfbfacd3fadd2",
+    "src/node-types.json": "a80ce78291429f86a1796f5446f2c1211ec5f9ee77fd4a58778b2bee330dac90",
+    "src/tree_sitter/alloc.h": "253b44a7b4313a7afd0c505c2fc6e7ce4b8e78955ebf4be3ea000532ec060673",
+    "src/tree_sitter/array.h": "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+    "src/tree_sitter/parser.h": "a3eb18ef034b3f4255b965a26caa276f9cfe13a79573b402f1a12dc5018052aa",
+    "src/scanner.c": "1080c2eb2ac41f102974e009cb62f644d9d638dd2468d0a700674d07d346fde7"
+  },
+  "localPatches": [
+    {
+      "paths": [
+        "src/scanner.c"
+      ],
+      "change": "Declare the C11 scanner factory with (void) to match generated callbacks."
+    }
+  ]
+}

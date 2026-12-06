@@ -4,6 +4,8 @@
 
 namespace shin::context {
 
+inline constexpr std::string_view kPythonSymbolScope = "python-symbol:";
+
 struct SourceBinding {
     std::string scope;
     std::string symbol;
@@ -50,5 +52,6 @@ struct SourceGraph {
 
 SourceGraph load_source_graph(const RuntimeOptions& options);
 bool source_relation_kind(std::string_view kind) noexcept;
+bool named_source_relation_kind(std::string_view kind) noexcept;
 
 }  // namespace shin::context

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "name": "tree-sitter-groovy",
+  "repository": "https://github.com/murtaza64/tree-sitter-groovy",
+  "version": "2a6ddd558b6aa39c5b77d8db9fe9baf817486b2c",
+  "commit": "2a6ddd558b6aa39c5b77d8db9fe9baf817486b2c",
+  "license": "MIT",
+  "archive": "https://codeload.github.com/murtaza64/tree-sitter-groovy/tar.gz/2a6ddd558b6aa39c5b77d8db9fe9baf817486b2c",
+  "archiveSha256": "00320c650fdf683337d8a1fffd2f2f36fd4606f26d77f154d3f0fb7b268a5892",
+  "vendoredPaths": [
+    "LICENSE",
+    "src/parser.c",
+    "src/node-types.json",
+    "src/tree_sitter/alloc.h",
+    "src/tree_sitter/array.h",
+    "src/tree_sitter/parser.h"
+  ],
+  "sourceSha256BeforeLocalPatches": {
+    "LICENSE": "5f10fff4ea3c4892af1e2f1af0b9ba7fa79843598808a1dbbbbc8231ca81d1ad",
+    "src/parser.c": "5ec80af680626dbe87cac861678f8bd102bdf6be474eeb8e3d321ef73df9b33e",
+    "src/node-types.json": "df0a4ec791c57e71e92befe53479b45a2fac1362cd67a506c464abee0e3fc893",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+    "src/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2"
+  }
+}

@@ -122,23 +122,23 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         std::size_t total = 0, returned = 0;
         const bool named_target = incoming && std::any_of(edges->second.begin(), edges->second.end(),
             [&](std::size_t index) { return names_target(graph.links.at(index)); });
-        for (const auto index : edges->second) {
+        const auto select_edge = [&](std::size_t index) {
             const auto& link = graph.links.at(index);
-            if (!source_relation_kind(link.kind)) continue;
+            if (!source_relation_kind(link.kind)) return;
             // Incoming references must point to a declaration. A name in the
             // question selects that declaration even if a neighboring source
             // range ranked above it.
-            if (incoming && link.target_start_line <= 0) continue;
+            if (incoming && link.target_start_line <= 0) return;
             const int first = incoming ? link.target_start_line : link.line;
             const int last = incoming ? link.target_end_line : link.line;
             const bool selected_owner = named_target ? names_target(link) : std::any_of(candidates.begin(), candidates.end(), [&](const Json& c) {
                 return c.at("path") == seed && c.at("start_line").get<int>() <= last &&
                        first <= c.at("end_line").get<int>();
             });
-            if (!selected_owner) continue;
+            if (!selected_owner) return;
             ++total;
             context["eligible_relations"] = context.at("eligible_relations").get<std::size_t>() + 1;
-            if (context["relations"].size() == kLinks || (incoming && incoming_count == kIncomingSites)) continue;
+            if (context["relations"].size() == kLinks || (incoming && incoming_count == kIncomingSites)) return;
             if (incoming) ++incoming_count;
             ++returned;
             context["relations"].push_back({{"direction", incoming ? "incoming" : "outgoing"},
@@ -153,6 +153,14 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                 edge["target_symbol"] = link.target;
             }
             retained.push_back({&link, incoming});
+        };
+        // Usage questions reserve their existing incoming budget for actual
+        // call sites before filling it with other declared references.
+        if (incoming) for (const auto index : edges->second) {
+            if (graph.links.at(index).kind == "source-call") select_edge(index);
+        }
+        for (const auto index : edges->second) {
+            if (!incoming || graph.links.at(index).kind != "source-call") select_edge(index);
         }
         context["relation_inventories"].push_back({{"path", seed},
             {"scope", incoming ? "incoming-declared-references" : "selected-source-ranges"},
@@ -192,7 +200,9 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             return body.at("path") == path && body.at("byte_start").get<std::size_t>() <= begin &&
                    body.at("byte_end").get<std::size_t>() >= end;
         });
-        if (covered) continue;
+        // Keep a precise, typed call locator even when a ranked fragment
+        // already contains the line along with unrelated source.
+        if (covered && !(incoming && link->kind == "source-call")) continue;
         if (attempted_related == kRelatedBodies) { omit_related("related-body-budget"); continue; }
         ++attempted_related;
         if (materialized.redaction.intersects(begin, end) && trim(text).empty()) { omit_related("redacted"); continue; }
@@ -202,6 +212,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         append_body({{"path", path}, {"source_content_hash", sources.at(path)}, {"span_hash", fnv1a64(text)},
             {"byte_start", begin}, {"byte_end", end}, {"start_line", ranged ? first : 1}, {"end_line", end_line},
             {"source_path", link->path}, {"source_line", link->line}, {"target_symbol", link->target},
+            {"relation_kind", link->kind},
             {"range_origin", incoming ? "declared-reference-site" : ranged ? link->target_range_origin : "whole-related-file"}},
             text, offsets, "related");
     }

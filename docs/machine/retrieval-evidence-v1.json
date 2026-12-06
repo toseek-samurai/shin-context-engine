@@ -1,7 +1,7 @@
 {
   "compactLexicalCandidate": {
     "version": "2.0.5-dev.1",
-    "generator": "shin-generator-v26-source-redaction",
+    "generator": "shin-generator-v27-structured-source",
     "format": "shin.lexical.v1",
     "contract": "docs/machine/lexical-retrieval-v1.json",
     "evidenceRowsChanged": false,
@@ -62,7 +62,7 @@
   },
   "generatedIndexDecoding": {
     "policy": "hybrid-json-decoder-v1",
-    "generatedJsonlLibrary": "simdjson 5.2.0 DOM",
+    "generatedJsonlLibrary": "simdjson 5.4.1 DOM",
     "controlPlaneLibrary": "nlohmann/json 3.12.0",
     "scope": [
       "sections",

@@ -1428,7 +1428,7 @@ static void scan_typescript_source_facts(const Profile& profile,
 static void scan_cpp_source_facts(const Profile& profile,
                            const std::string& path,
                            const std::vector<std::string>& lines,
-                           std::vector<FactRow>& rows) {
+                           std::vector<FactRow>& rows, const std::string& language) {
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const std::string line = trim(strip_source_line_comment(lines[i]));
         if (line.empty() || starts_with(line, "*") || starts_with(line, "/*") || starts_with(line, "#")) {
@@ -1437,7 +1437,7 @@ static void scan_cpp_source_facts(const Profile& profile,
         for (const char* kind : {"class", "struct", "enum"}) {
             const std::string name = extract_identifier_after_word(line, kind);
             if (!name.empty()) {
-                add_source_fact_row(rows, profile, path, static_cast<int>(i + 1), "cpp", kind, name, line);
+                add_source_fact_row(rows, profile, path, static_cast<int>(i + 1), language, kind, name, line);
             }
         }
         if (!looks_like_declaration_line(line)) {
@@ -1465,7 +1465,7 @@ static void scan_cpp_source_facts(const Profile& profile,
         const bool declaration_hint = ends_with(line, "{") || (is_header && ends_with(line, ";")) ||
                                       line.find(" noexcept") != std::string::npos;
         if (declaration_hint) {
-            add_source_fact_row(rows, profile, path, static_cast<int>(i + 1), "cpp", "function", hit.name, line);
+            add_source_fact_row(rows, profile, path, static_cast<int>(i + 1), language, "function", hit.name, line);
         }
     }
 }
@@ -1673,6 +1673,7 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  const std::vector<std::string>& selected_paths, bool file_routing) {
     const std::vector<std::string> lines = split_lines(content);
     const std::string ext = extension_of(path);
+    const auto structured = structure_language(path, content);
     std::string language;
     if (is_web_text_extension(ext)) scan_lexical_text(profile, path, content, rows, "web", file_routing);
     for (const std::string& extractor : profile.source_fact_extractors) {
@@ -1691,20 +1692,27 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
             } else if (ext == ".m" || ext == ".mm") {
                 language = ext == ".m" ? "objc" : "objcpp";
             } else if (is_cpp_extension(ext)) {
-                language = "cpp";
-                scan_cpp_source_facts(profile, path, lines, rows);
+                language = ext == ".c" ? "c" : "cpp";
+                scan_cpp_source_facts(profile, path, lines, rows, language);
+            } else if (!structured.empty()) {
+                language = structured;
             }
         } else if (extractor == "retool") {
             scan_retool_source_facts(profile, root, path, content, lines, rows, relations, selected_paths);
         }
     }
     if (!language.empty()) {
-        if (language == "java" || language == "ts" || language == "cpp" || language == "objc" || language == "objcpp") {
-            apply_syntax_source_facts(profile, path, content, lines, language, rows, relations);
+        SyntaxFacts syntax;
+        if (language == "java" || language == "ts" || language == "c" || language == "cpp" ||
+            language == "objc" || language == "objcpp" ||
+            !structured.empty()) {
+            syntax = inspect_source_syntax(content, path);
+            apply_syntax_source_facts(profile, path, syntax, lines, language, rows, relations, selected_paths);
         }
-        enrich_language_source_facts(profile, path, language, lines, rows);
+        enrich_language_source_facts(profile, path, language, lines, syntax, rows);
     }
-    if (profile.automatic_project_files && rows.empty() && !ProjectFiles::is_document(path)) {
+    if (profile.automatic_project_files && (rows.empty() || (!structured.empty() && !is_web_text_extension(ext))) &&
+        !ProjectFiles::is_document(path)) {
         scan_lexical_text(profile, path, content, rows, "source", file_routing);
     }
     std::vector<std::size_t> offsets{0};

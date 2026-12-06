@@ -1,4 +1,5 @@
 #include "source_syntax.h"
+#include "structure_syntax_detail.h"
 #include "objc_syntax.h"
 
 #include <tree_sitter/api.h>
@@ -11,6 +12,7 @@
 extern "C" const TSLanguage *tree_sitter_java(void);
 extern "C" const TSLanguage *tree_sitter_typescript(void);
 extern "C" const TSLanguage *tree_sitter_tsx(void);
+extern "C" const TSLanguage *tree_sitter_c(void);
 extern "C" const TSLanguage *tree_sitter_cpp(void);
 extern "C" const TSLanguage *tree_sitter_objcpp(void);
 
@@ -28,9 +30,11 @@ enum class SyntaxLanguage {
     Java,
     TypeScript,
     Tsx,
+    C,
     Cpp,
     ObjC,
     ObjCpp,
+    Structure,
 };
 
 struct ParseInput {
@@ -43,23 +47,12 @@ struct ParseInput {
 using ParserPtr = std::unique_ptr<TSParser, decltype(&ts_parser_delete)>;
 using TreePtr = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
 
-class TreeCursor {
-public:
-    explicit TreeCursor(TSNode node) : cursor_(ts_tree_cursor_new(node)) {}
-    ~TreeCursor() { ts_tree_cursor_delete(&cursor_); }
-
-    TreeCursor(const TreeCursor &) = delete;
-    TreeCursor &operator=(const TreeCursor &) = delete;
-
-    TSTreeCursor *get() noexcept { return &cursor_; }
-
-private:
-    TSTreeCursor cursor_;
-};
+using structure::TreeCursor;
 
 SyntaxLanguage syntax_language(std::string_view extension) noexcept {
     if (extension == ".m") return SyntaxLanguage::ObjC;
     if (extension == ".mm") return SyntaxLanguage::ObjCpp;
+    if (extension == ".c") return SyntaxLanguage::C;
     if (extension == ".java") return SyntaxLanguage::Java;
     if (extension == ".ts" || extension == ".cts" || extension == ".mts" ||
         extension == ".js" || extension == ".cjs" || extension == ".mjs") {
@@ -77,9 +70,11 @@ const TSLanguage *tree_sitter_language(SyntaxLanguage language) noexcept {
         case SyntaxLanguage::Java: return tree_sitter_java();
         case SyntaxLanguage::TypeScript: return tree_sitter_typescript();
         case SyntaxLanguage::Tsx: return tree_sitter_tsx();
+        case SyntaxLanguage::C: return tree_sitter_c();
         case SyntaxLanguage::Cpp: return tree_sitter_cpp();
         case SyntaxLanguage::ObjC:
         case SyntaxLanguage::ObjCpp: return tree_sitter_objcpp();
+        case SyntaxLanguage::Structure:
         case SyntaxLanguage::Unsupported: return nullptr;
     }
     return nullptr;
@@ -109,14 +104,17 @@ bool stop_at_progress_budget(TSParseState *state) noexcept {
     return false;
 }
 
-TreePtr parse_syntax_tree(ParseInput& input, SyntaxLanguage language) {
+TreePtr parse_syntax_tree(ParseInput& input, const TSLanguage* grammar) {
     ParserPtr parser(ts_parser_new(), ts_parser_delete);
-    const TSLanguage* grammar = tree_sitter_language(language);
     if (!parser || grammar == nullptr || !ts_parser_set_language(parser.get(), grammar))
         return TreePtr(nullptr, ts_tree_delete);
     TSInput source{&input, read_parse_input, TSInputEncodingUTF8, nullptr};
     TSParseOptions options{&input, stop_at_progress_budget};
     return TreePtr(ts_parser_parse_with_options(parser.get(), nullptr, source, options), ts_tree_delete);
+}
+
+TreePtr parse_syntax_tree(ParseInput& input, SyntaxLanguage language) {
+    return parse_syntax_tree(input, tree_sitter_language(language));
 }
 
 bool has_objective_c_nodes(ParseInput& input, TSTree* tree, bool fragment) {
@@ -185,9 +183,11 @@ std::string syntax_tag(SyntaxLanguage language) {
         case SyntaxLanguage::Java: return "java";
         case SyntaxLanguage::TypeScript:
         case SyntaxLanguage::Tsx: return "ts";
+        case SyntaxLanguage::C: return "c";
         case SyntaxLanguage::Cpp: return "cpp";
         case SyntaxLanguage::ObjC: return "objc";
         case SyntaxLanguage::ObjCpp: return "objcpp";
+        case SyntaxLanguage::Structure:
         case SyntaxLanguage::Unsupported: return {};
     }
     return {};
@@ -466,7 +466,7 @@ void inspect_cpp_declaration(SyntaxFacts& facts, TSNode node, std::string_view c
 }
 
 void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::string_view content,
-                std::size_t& visited) {
+                std::string_view path, std::size_t& visited) {
     TreeCursor cursor(ts_tree_root_node(tree));
     for (;;) {
         if (++visited > kMaxSyntaxNodes) {
@@ -481,10 +481,13 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
             append_declaration(facts, node, java_declaration_kind(type), content, language);
             if (type == "package_declaration") inspect_java_package(facts, node, content);
             if (type == "import_declaration") inspect_java_import(facts, node, content);
-        } else if (language == SyntaxLanguage::Cpp || language == SyntaxLanguage::ObjC ||
+        } else if (language == SyntaxLanguage::C || language == SyntaxLanguage::Cpp || language == SyntaxLanguage::ObjC ||
                    language == SyntaxLanguage::ObjCpp) {
             inspect_cpp_declaration(facts, node, content);
-            if (language != SyntaxLanguage::Cpp) inspect_objective_c_declaration(facts, node, content);
+            if (language == SyntaxLanguage::ObjC || language == SyntaxLanguage::ObjCpp)
+                inspect_objective_c_declaration(facts, node, content);
+        } else if (language == SyntaxLanguage::Structure) {
+            inspect_structure_node(facts, node, content, path);
         } else {
             append_declaration(facts, node, typescript_declaration_kind(node), content, language);
             if (type == "import_statement" || type == "export_statement") {
@@ -501,38 +504,65 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
 
 }  // namespace
 
-SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view extension) {
+structure::ShellScript structure::parse_shell_script(std::string_view content) {
+    if (content.empty() || content.size() > 4096) return {};
+    ParseInput input{content};
+    const auto tree = parse_syntax_tree(input, structure_grammar("shell"));
+    if (!tree || input.cancelled || ts_node_has_error(ts_tree_root_node(tree.get()))) return {};
+    return observe_shell_script(ts_tree_root_node(tree.get()), content);
+}
+
+static std::string syntax_extension(std::string_view path) {
+    const auto slash = path.rfind('/');
+    const auto name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    const auto dot = name.rfind('.');
+    std::string extension(dot == std::string_view::npos ? std::string_view{} : name.substr(dot));
+    for (char& c : extension) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return extension;
+}
+
+SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path) {
     SyntaxFacts facts;
-    SyntaxLanguage language = syntax_language(extension);
+    const auto extension = syntax_extension(path);
+    const auto structure = structure_language(path, content);
+    SyntaxLanguage language = structure.empty() ? syntax_language(extension) : SyntaxLanguage::Structure;
     if (language == SyntaxLanguage::Unsupported) return facts;
     facts.supported = true;
-    facts.language = syntax_tag(language);
+    facts.language = structure.empty() ? syntax_tag(language) : std::string(structure);
     if (content.size() > kMaxSourceBytes || content.size() > UINT32_MAX) return facts;
 
     ParseInput input{content};
-    TreePtr tree = select_syntax_tree(input, language, extension);
+    TreePtr tree = structure.empty() ? select_syntax_tree(input, language, extension) :
+                                       parse_syntax_tree(input, structure_grammar(structure));
     if (!tree || input.cancelled) return facts;
 
     facts.complete = true;
-    facts.language = syntax_tag(language);
-    visit_tree(facts, tree.get(), language, content, input.syntax_nodes);
+    if (structure.empty()) facts.language = syntax_tag(language);
+    visit_tree(facts, tree.get(), language, content, path, input.syntax_nodes);
     if (facts.error_nodes != 0) facts.complete = false;
+    if (language == SyntaxLanguage::Structure && facts.complete)
+        inspect_structure_links(facts, ts_tree_root_node(tree.get()), content);
     return facts;
 }
 
-SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view extension,
+SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view path,
                                   std::size_t max_bytes, std::size_t max_chunks) {
     if (max_bytes < 4 || max_bytes > 65536 || max_chunks == 0 || max_chunks > 16384)
         throw std::invalid_argument("Invalid syntax chunk budget.");
     SyntaxChunking result;
-    auto language = syntax_language(extension);
+    const auto extension = syntax_extension(path);
+    const auto structure = structure_language(path, content);
+    auto language = structure.empty() ? syntax_language(extension) : SyntaxLanguage::Structure;
     result.supported = language != SyntaxLanguage::Unsupported;
     if (content.size() > kMaxChunkSourceBytes) return result;
     ParseInput input{content};
     // Larger reviewed source files use bounded text windows. Parser node and
     // progress limits, including its 1 MiB input ceiling, remain unchanged.
-    TreePtr tree = result.supported && content.size() <= kMaxSourceBytes ?
-        select_syntax_tree(input, language, extension) : TreePtr(nullptr, ts_tree_delete);
+    TreePtr tree(nullptr, ts_tree_delete);
+    if (result.supported && content.size() <= kMaxSourceBytes) {
+        tree = structure.empty() ? select_syntax_tree(input, language, extension) :
+                                   parse_syntax_tree(input, structure_grammar(structure));
+    }
     result.visited_nodes = input.syntax_nodes;
     result.syntax_complete = tree && !input.cancelled && !ts_node_has_error(ts_tree_root_node(tree.get()));
     const auto emit = [&](std::size_t begin, std::size_t end, bool fallback) {

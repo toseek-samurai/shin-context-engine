@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "tree-sitter-toml",
+  "repository": "https://github.com/tree-sitter-grammars/tree-sitter-toml",
+  "version": "v0.7.0",
+  "commit": "64b56832c2cffe41758f28e05c756a3a98d16f41",
+  "license": "MIT",
+  "archive": "https://codeload.github.com/tree-sitter-grammars/tree-sitter-toml/tar.gz/64b56832c2cffe41758f28e05c756a3a98d16f41",
+  "archiveSha256": "feeb2e1cf531588cdcfb9c57292620151a08597f18a98dad26cc17fd4b544dcb",
+  "vendoredPaths": [
+    "LICENSE",
+    "src/parser.c",
+    "src/node-types.json",
+    "src/tree_sitter/alloc.h",
+    "src/tree_sitter/array.h",
+    "src/tree_sitter/parser.h",
+    "src/scanner.c"
+  ],
+  "sourceSha256BeforeLocalPatches": {
+    "LICENSE": "b727eee929bee836e8102cecf749a795b199f291b58c885bcd81cae727ac5a46",
+    "src/parser.c": "1991a2608e6f0214e563fe5f762e8df72954dc69a3dd9a1e22ea8a870e4052c3",
+    "src/node-types.json": "db9ba87309dd4b5a3fe107ddb20858f869cf40c199cad3ae9d99029240ccf419",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+    "src/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
+    "src/scanner.c": "b25ff3b5034f40046e9a041d1e9110aa46d081706bbd1b748b480701aa6f5bde"
+  },
+  "localPatches": [
+    {
+      "paths": [
+        "src/scanner.c"
+      ],
+      "change": "Declare the C11 scanner factory with (void) to match generated callbacks."
+    }
+  ]
+}

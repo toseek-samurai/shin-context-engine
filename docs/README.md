@@ -2,8 +2,8 @@
 
 ## Current preview
 
-The documented download baseline is [dev.142](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.142).
-It contains Core **2.0.5-dev.39** and Observer/CLI/MCP/Monitor **2.0.5-dev.142**.
+The documented download baseline is [dev.147](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.147).
+It contains Core **2.0.5-dev.41** and Observer/CLI/MCP/Monitor **2.0.5-dev.147**.
 Its macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive have each
 passed their platform's guarded publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -11,6 +11,11 @@ CI run, attempt and SHA-256 values.
 Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
+
+Shin uses syntax to find declarations in languages including C, C#, Python,
+Kotlin and Groovy. Source discovery also follows static references in Gradle,
+PostgreSQL, CI workflows and container configurations.
+[Expanded syntax and configuration coverage](releases/v2.0.5-dev.146.md).
 
 Monitor can [connect Claude Code and install its optional skill](native-client-setup.md#claude-code).
 The same reviewed setup is available from the CLI on all three platforms.

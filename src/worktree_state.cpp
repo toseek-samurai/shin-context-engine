@@ -96,6 +96,15 @@ std::map<std::string, SourceState> current_document_sources(const RuntimeOptions
     return result;
 }
 
+FileFingerprint audit_source_text(const std::string& path, const FileMetadata& metadata,
+                                  const std::string& content, DoctorSourceAudit& audit) {
+    FileFingerprint fingerprint{metadata, fnv1a64(content)};
+    const auto hit = source_range_secret(content, path);
+    if (hit.found) audit.findings.push_back({path, fingerprint.content_hash, hit.kind});
+    ++audit.scanned_files;
+    return fingerprint;
+}
+
 std::map<std::string, SourceState> current_source_fact_sources(
     const RuntimeOptions& options,
     const SourceFactPathResult& paths,
@@ -118,10 +127,7 @@ std::map<std::string, SourceState> current_source_fact_sources(
             if (content.size() != metadata.byte_count ||
                 source_file_metadata(full_path, "verify-source-metadata") != metadata)
                 throw_source_changed_during_verification("verify-source-metadata");
-            fingerprint = {metadata, fnv1a64(content)};
-            const auto hit = source_range_secret(content, path);
-            if (hit.found) audit->findings.push_back({path, fingerprint.content_hash, hit.kind});
-            ++audit->scanned_files;
+            fingerprint = audit_source_text(path, metadata, content, *audit);
         } else {
             fingerprint = source_fingerprint_file(full_path, "read-source-content");
             if (audit) ++audit->excluded_files;
@@ -146,9 +152,10 @@ struct Selection {
     ProjectIgnoreBinding exclusions;
 };
 
-Selection select_worktree(const RuntimeOptions& options, const char* operation) {
+Selection select_worktree(const RuntimeOptions& options, const char* operation,
+                          const ProjectFiles::TextVisitor& visit = {}) {
     if (options.profile.automatic_project_files) {
-        auto project = ProjectFiles::scan(options.profile, options.root);
+        auto project = ProjectFiles::scan(options.profile, options.root, visit);
         return {std::move(project.documents), std::move(project.sources), std::move(project.exclusions)};
     }
     auto documents = observe_source(operation, [&] { return enumerate_source_paths(options.profile, options.root); });
@@ -200,8 +207,27 @@ void verify_source_metadata(const RuntimeOptions& options, const WorktreeInvento
 CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
                                         const std::function<bool()>& unchanged_source_membership = {}) {
     CurrentInventory inventory;
-    const auto selection = select_worktree(options, "enumerate-source-root");
-    inventory.source_facts = current_source_fact_sources(options, selection.facts, audit);
+    ProjectFiles::TextVisitor visit;
+    if (audit && options.profile.automatic_project_files) {
+        visit = [&](const std::string& path, const FileMetadata& metadata, const std::string& content) {
+            auto fingerprint = audit_source_text(path, metadata, content, *audit);
+            inventory.source_facts.emplace(path, SourceState{path, "scanned", std::move(fingerprint.content_hash),
+                metadata.byte_count, metadata, true});
+        };
+    }
+    const auto selection = select_worktree(options, "enumerate-source-root", visit);
+    if (visit && selection.facts.capped_file_count == 0) {
+        std::sort(audit->findings.begin(), audit->findings.end(), [](const auto& left, const auto& right) {
+            return left.path < right.path;
+        });
+    } else {
+        if (visit) {
+            // Capping selects paths in sorted order, independent of traversal order.
+            inventory.source_facts.clear();
+            *audit = {};
+        }
+        inventory.source_facts = current_source_fact_sources(options, selection.facts, audit);
+    }
     if (options.profile.automatic_project_files) {
         inventory.exclusions = selection.exclusions;
         for (const auto& path : selection.documents) {

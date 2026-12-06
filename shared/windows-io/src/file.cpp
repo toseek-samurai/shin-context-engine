@@ -380,29 +380,38 @@ PrivateCache::PrivateCache(const fs::path& directory, const std::string& key, bo
     : impl_(std::make_unique<Impl>(directory, key, recover_pending)) {}
 PrivateCache::~PrivateCache() = default;
 std::optional<std::string> PrivateCache::load(std::size_t maximum_bytes) const {
+    std::optional<std::string> result;
+    read_image(maximum_bytes, [&](std::size_t size, const ReadRange& read) {
+        auto& bytes = result.emplace(size, '\0');
+        read(0, std::span(bytes));
+    });
+    return result;
+}
+bool PrivateCache::read_image(std::size_t maximum_bytes, const ReadImage& visit) const {
     const auto& state = *impl_;
     state.check();
     auto file = state.open(state.key + ".sqlite", GENERIC_READ, OPEN_EXISTING, true);
-    if (file.get() == INVALID_HANDLE_VALUE) return std::nullopt;
+    if (file.get() == INVALID_HANDLE_VALUE) return false;
     const auto before = file_stamp(file.get());
-    if (before.bytes > maximum_bytes) return std::nullopt;
-    std::string result(static_cast<std::size_t>(before.bytes), '\0');
-    std::size_t offset = 0;
-    while (offset < result.size()) {
-        DWORD count = 0;
-        if (!::ReadFile(file.get(), result.data() + offset,
-            static_cast<DWORD>(std::min<std::size_t>(result.size() - offset, 65536)), &count, nullptr))
-            failed("Cannot read private cache");
-        require(count != 0, "Private cache shrank while reading");
-        offset += count;
-    }
-    char extra = 0;
-    DWORD count = 0;
-    if (!::ReadFile(file.get(), &extra, 1, &count, nullptr)) failed("Cannot verify cache boundary");
-    require(count == 0 && before == file_stamp(file.get()), "Private cache changed while reading");
+    if (before.bytes > maximum_bytes) return false;
+    visit(static_cast<std::size_t>(before.bytes), [&](std::size_t offset, std::span<char> buffer) {
+        require(offset <= before.bytes && buffer.size() <= before.bytes - offset, "Invalid private cache range");
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(file.get(), position, nullptr, FILE_BEGIN)) failed("Cannot seek private cache");
+        while (!buffer.empty()) {
+            DWORD count = 0;
+            if (!::ReadFile(file.get(), buffer.data(),
+                static_cast<DWORD>(std::min<std::size_t>(buffer.size(), 65536)), &count, nullptr))
+                failed("Cannot read private cache");
+            require(count != 0, "Private cache shrank while reading");
+            buffer = buffer.subspan(count);
+        }
+    });
+    require(before == file_stamp(file.get()), "Private cache changed while reading");
     state.verify(file.get());
     state.check();
-    return result;
+    return true;
 }
 void PrivateCache::save(std::string_view bytes) const {
     const auto& state = *impl_;

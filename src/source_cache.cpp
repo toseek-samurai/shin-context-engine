@@ -104,27 +104,30 @@ SourceCache::SourceCache(const fs::path& directory, const std::string& key, bool
     : impl_(std::make_unique<Impl>(directory, key, recover_pending)) {}
 SourceCache::~SourceCache() = default;
 
-std::optional<std::string> SourceCache::load() const {
+bool SourceCache::read_image(const ReadImage& visit) const {
     impl_->verify_directory();
     Fd file(::openat(impl_->directory.value, impl_->name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-    if (file.value < 0) { checked(errno == ENOENT); return std::nullopt; }
+    if (file.value < 0) { checked(errno == ENOENT); return false; }
     const auto before = status(file.value);
     private_file(before);
     // An oversized owned artifact is a cache miss, never an unbounded read.
-    if (before.st_size < 0 || static_cast<std::uintmax_t>(before.st_size) > maximum_bytes) return std::nullopt;
-    std::string bytes(static_cast<std::size_t>(before.st_size), '\0');
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const auto count = ::read(file.value, bytes.data() + offset, bytes.size() - offset);
-        if (count < 0 && errno == EINTR) continue;
-        checked(count > 0);
-        offset += static_cast<std::size_t>(count);
-    }
+    if (before.st_size < 0 || static_cast<std::uintmax_t>(before.st_size) > maximum_bytes) return false;
+    const auto length = static_cast<std::size_t>(before.st_size);
+    visit(length, [&](std::size_t offset, std::span<char> buffer) {
+        checked(offset <= length && buffer.size() <= length - offset);
+        while (!buffer.empty()) {
+            const auto count = ::pread(file.value, buffer.data(), buffer.size(), static_cast<off_t>(offset));
+            if (count < 0 && errno == EINTR) continue;
+            checked(count > 0, "source-cache-file-changed");
+            offset += static_cast<std::size_t>(count);
+            buffer = buffer.subspan(static_cast<std::size_t>(count));
+        }
+    });
     struct stat named {};
     checked(::fstatat(impl_->directory.value, impl_->name.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
             same(before, status(file.value)) && same(before, named), "source-cache-file-changed");
     impl_->verify_directory();
-    return bytes;
+    return true;
 }
 
 void SourceCache::save(std::string_view bytes) const {

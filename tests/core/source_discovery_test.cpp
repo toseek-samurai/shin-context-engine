@@ -361,6 +361,53 @@ void structure_source_checks(const fs::path& parent) {
     expect(found.at("results")[2].at("candidates").empty(), "environment file must remain excluded");
 }
 
+void operation_checks(const fs::path& parent) {
+    Fixture fixture(parent);
+    fixture.options.profile.source_fact_extensions = {".rsx", ".java"};
+    std::string widgets;
+    for (int i = 0; i < 32; ++i)
+        widgets += "<Text value={BudgetEditor.budgetChanges} label=\"BudgetEditor change template\" />\n";
+    fixture.write("src/BudgetEditor/main.rsx", "<Frame>\n" + widgets +
+        "<Event src=\"if (isValid) { await updateBudget.trigger(); }\" />\n</Frame>\n");
+    fixture.write("src/BudgetEditor/actions.rsx", "<Frame>\n" + widgets +
+        "<RESTQuery id=\"submitBudget\" method=\"post\" body={{ status: 'SENT_FOR_APPROVAL', changes: BudgetEditor.changes }} />\n</Frame>\n");
+
+    std::string imports;
+    for (int i = 0; i < 38; ++i)
+        imports += "import sample.ShipmentBatchEventHandler" + std::to_string(i) + ";\n";
+    fixture.write("src/ShipmentBatchRouter.java", "package sample;\n" + imports +
+        "public class ShipmentBatchRouter {\n"
+        "  void apply(Event event) {\n"
+        "    if (event.is(ShipmentBatchOpenedEvent.class)) { handler.onShipmentBatchOpened(event.unpack(ShipmentBatchOpenedEvent.class)); }\n"
+        "  }\n}\n");
+    fixture.write("src/ShipmentBatchListener.java", "package sample;\n" + imports +
+        "public class ShipmentBatchListener {\n"
+        "  void onShipmentBatchOpened(ShipmentBatchOpenedEvent event) { service.onShipmentBatchOpened(event); }\n"
+        "  void onShipmentBatchClosed(ExternalNotificationEvent event) { service.onShipmentBatchClosed(event); }\n"
+        "}\n");
+    fixture.publish();
+    auto binding = fixture.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    SourceDiscoveryIndex reader(binding);
+    const auto approval = reader.context_at_snapshot(binding,
+        "Где BudgetEditor решает, как сохранить изменения бюджета, и что отправляется на согласование?");
+    const auto dispatch = reader.context_at_snapshot(binding,
+        "Where does the transport consume shipment batch events, and which handler dispatches them?");
+    const auto selected_text = [](const Json& context, const std::string& path, const std::string& witness) {
+        const auto& bodies = context.at("context").at("bodies");
+        return std::any_of(bodies.begin(), bodies.end(), [&](const Json& row) {
+            return row.at("path") == path && row.at("role") == "selected" &&
+                   row.at("text").get_ref<const std::string&>().find(witness) != std::string::npos;
+        });
+    };
+    expect(selected_text(approval, "src/BudgetEditor/main.rsx", "updateBudget.trigger()") &&
+           selected_text(approval, "src/BudgetEditor/actions.rsx", "SENT_FOR_APPROVAL"),
+           "approval retrieval selects the mutation call and the submitted status");
+    expect(selected_text(dispatch, "src/ShipmentBatchRouter.java", "handler.onShipmentBatchOpened(") &&
+           selected_text(dispatch, "src/ShipmentBatchListener.java", "service.onShipmentBatchOpened("),
+           "event dispatch retrieval selects the route and the listener implementation");
+}
+
 void source_language_relation_checks(const fs::path& parent) {
     Fixture f(parent);
     f.options.profile.automatic_project_files = true;
@@ -1032,6 +1079,21 @@ void disk_checks(const fs::path& parent) {
         SourceDiscoveryIndex repaired(f.options, cache);
         expect(repaired.query(f.options, {"persistentNeedle"}).at("cache").at("status") == "rebuilt", "corruption rebuilds");
     }
+#ifndef _WIN32
+    {
+        SourceCache slot(cache, database.stem().string());
+        rejected([&] {
+            slot.read_image([&](std::size_t size, const SourceCache::ReadRange& read) {
+                expect(size > 0, "opened cache has content");
+                char byte{};
+                read(size - 1, {&byte, 1});
+                std::ofstream edit(database, std::ios::binary | std::ios::app);
+                edit.put('\0'); // Simulate an external writer ignoring the cache lock.
+            });
+        }, "source-cache-file-changed");
+        slot.save(before);
+    }
+#endif
     f.write("src/live.sql", "SELECT freshGenerationNeedle;\n");
     rejected([&] { SourceDiscoveryIndex stale(f.options, cache); });
     f.publish();
@@ -1225,6 +1287,7 @@ int main(int argc, char** argv) {
         shin::context::web_source_checks(argv[1]);
         shin::context::automatic_source_checks(argv[1]);
         shin::context::structure_source_checks(argv[1]);
+        shin::context::operation_checks(argv[1]);
         shin::context::source_language_relation_checks(argv[1]);
         shin::context::resident_checks(argv[1]);
         shin::context::snapshot_checks(argv[1]);

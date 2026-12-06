@@ -29,8 +29,8 @@ SourceCache::SourceCache(const fs::path& directory, const std::string& key, bool
                            "source-cache-invalid-directory");
 }
 SourceCache::~SourceCache() = default;
-std::optional<std::string> SourceCache::load() const {
-    return checked([&] { return impl_->cache->load(maximum_bytes); }, "source-cache-unsafe-file");
+bool SourceCache::read_image(const ReadImage& visit) const {
+    return checked([&] { return impl_->cache->read_image(maximum_bytes, visit); }, "source-cache-unsafe-file");
 }
 void SourceCache::save(std::string_view bytes) const {
     if (bytes.size() > maximum_bytes) cache_error("source-cache-io");

@@ -19,12 +19,16 @@ struct ProjectFileCounts {
 class ProjectExclusions;
 
 struct ProjectFiles {
+    using TextVisitor = std::function<void(const std::string&, const FileMetadata&, const std::string&)>;
+
     std::vector<std::string> documents;
     SourceFactPathResult sources;
     ProjectFileCounts omissions;
     ProjectIgnoreBinding exclusions;
 
-    static ProjectFiles scan(const Profile& profile, const fs::path& root);
+    // A visitor sees current verified text for up to the file limit. If the
+    // inventory is capped, its final sorted selection can differ from those visits.
+    static ProjectFiles scan(const Profile& profile, const fs::path& root, const TextVisitor& visit = {});
     static bool is_document(const std::string& path);
     bool contains(const std::string& path) const;
     std::string link_status(const std::string& path) const;

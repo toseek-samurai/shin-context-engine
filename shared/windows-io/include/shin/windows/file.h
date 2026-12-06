@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <stdexcept>
@@ -69,11 +70,15 @@ private:
 // Not an authoritative identity/grant store or a power-loss durability promise.
 class PrivateCache {
 public:
+    using ReadRange = std::function<void(std::size_t, std::span<char>)>;
+    using ReadImage = std::function<void(std::size_t, const ReadRange&)>;
+
     PrivateCache(const std::filesystem::path& directory, const std::string& key, bool recover_pending = true);
     ~PrivateCache();
     PrivateCache(const PrivateCache&) = delete;
     PrivateCache& operator=(const PrivateCache&) = delete;
     std::optional<std::string> load(std::size_t maximum_bytes) const;
+    bool read_image(std::size_t maximum_bytes, const ReadImage& visit) const;
     void save(std::string_view bytes) const;
 private:
     struct Impl;

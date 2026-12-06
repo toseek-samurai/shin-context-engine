@@ -60,20 +60,23 @@ bool never_index_file(const std::string& lower) {
     return opaque_types.contains(extension_of(lower));
 }
 
-bool regular_text(const fs::path& root, const std::string& path, const FileMetadata& metadata, std::size_t limit) {
+bool regular_text(const fs::path& root, const std::string& path, const FileMetadata& metadata,
+                  std::size_t limit, const ProjectFiles::TextVisitor* visit) {
     // Repeated freshness checks still enumerate the tree. Reuse only the format
     // classification of an unchanged file, never its contents or membership.
     struct Entry { FileMetadata file; bool text; };
     thread_local std::unordered_map<std::string, Entry> formats;
     const auto key = (root / path).generic_string();
     const auto found = formats.find(key);
-    if (found != formats.end() && found->second.file == metadata) return found->second.text;
+    if (found != formats.end() && found->second.file == metadata && (!visit || !found->second.text))
+        return found->second.text;
     const auto bytes = read_bounded_source_file(root, path, limit);
     if (source_file_metadata(root / path, "classify-project-file") != metadata)
         throw_source_changed_during_verification("classify-project-file");
     const bool text = text_bytes(bytes);
     if (formats.size() >= 65536) formats.clear();
     formats.insert_or_assign(key, Entry{metadata, text});
+    if (text && visit) (*visit)(path, metadata, bytes);
     return text;
 }
 } // namespace
@@ -187,7 +190,7 @@ bool automatic_project_event_relevant(const fs::path& root, const std::string& r
     return true;
 }
 
-ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root) {
+ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, const TextVisitor& visit) {
     if (profile.source_fact_roots != std::vector<std::string>{"."} ||
         !profile.document_include_prefixes.empty() || !profile.document_exclude_prefixes.empty() ||
         !profile.secret_scan_exclude_prefixes.empty())
@@ -202,6 +205,7 @@ ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root) {
     inventory.exclusions_ = rules;
     std::vector<ProjectExclusions::Decision> parents(1);
     const auto limit = static_cast<std::size_t>(profile.source_fact_max_file_bytes);
+    const auto file_limit = static_cast<std::size_t>(profile.source_fact_max_files);
     std::error_code ec;
     fs::recursive_directory_iterator it(root, ec), end;
     if (ec) throw_source_observation_error("enumerate-source-root", ec);
@@ -226,9 +230,10 @@ ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root) {
                 parents.push_back(decision);
             } else if (fs::is_regular_file(status)) {
                 const auto metadata = source_file_metadata(it->path(), "classify-project-file");
+                const auto* observer = visit && inventory.sources.paths.size() < file_limit ? &visit : nullptr;
                 if (metadata.byte_count > limit) {
                     ++inventory.omissions.oversized_files;
-                } else if (!regular_text(root, relative, metadata, limit)) {
+                } else if (!regular_text(root, relative, metadata, limit, observer)) {
                     ++inventory.omissions.binary_files;
                 } else {
                     inventory.sources.paths.push_back(relative);

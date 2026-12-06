@@ -1,5 +1,6 @@
 #include "source_query_terms.h"
 #include "context_internal.h"
+#include <re2/re2.h>
 
 namespace shin::context {
 namespace {
@@ -75,6 +76,19 @@ bool inflection(std::string_view suffix) {
     });
     return std::find(endings.begin(), endings.end(), suffix) != endings.end();
 }
+
+bool identifier_contains_word(std::string_view name, std::string_view word) {
+    for (std::size_t begin = 0; begin < name.size();) {
+        if (!is_ascii_alnum(name[begin])) { ++begin; continue; }
+        auto end = begin + 1;
+        while (end < name.size() && is_ascii_alnum(name[end]) && !identifier_word_boundary(name, end)) ++end;
+        const auto part = name.substr(begin, end - begin);
+        if (part.size() == word.size() && std::equal(part.begin(), part.end(), word.begin(),
+            [](unsigned char ch, unsigned char expected) { return ascii_lower(ch) == expected; })) return true;
+        begin = end;
+    }
+    return false;
+}
 }
 
 std::vector<std::string> source_query_terms(const std::vector<std::string>& tokens) {
@@ -142,6 +156,60 @@ bool source_query_workspace_configuration(const std::vector<std::string>& tokens
         "vitest", "jest", "playwright", "pytest", "ctest", "test", "tests", "testing", "тест", "тестов", "тесты"
     });
     return contains_any(workspace) && contains_any(configuration) && !contains_any(tests);
+}
+
+std::optional<SourceOperationQuery> source_operation_query(const std::vector<std::string>& tokens) {
+    const auto has = [&](std::string_view word) {
+        return std::find(tokens.begin(), tokens.end(), word) != tokens.end();
+    };
+    const auto has_any = [&](const auto& words) { return std::any_of(words.begin(), words.end(), has); };
+    constexpr auto edit = std::to_array<std::string_view>({"save", "update", "persist", "сохранить", "сохраняет"});
+    constexpr auto approval = std::to_array<std::string_view>({"approve", "approval", "согласование", "согласования"});
+    if (has_any(edit) && has_any(approval)) return SourceOperationQuery{SourceOperationQuery::Kind::approval, {}};
+    constexpr auto dispatch = std::to_array<std::string_view>({"consume", "consumes", "dispatch", "dispatches", "handle", "handles"});
+    if ((!has("event") && !has("events")) || !has_any(dispatch)) return std::nullopt;
+    constexpr auto generic = std::to_array<std::string_view>({
+        "dispatch", "dispatches", "consume", "consumes", "handle", "handles", "handler", "handlers", "flow", "service"
+    });
+    std::vector<std::string> topics;
+    for (const auto& token : tokens) {
+        if (stop_word(token) || std::find(generic.begin(), generic.end(), token) != generic.end()) continue;
+        append_unique_string(topics, token == "events" ? "event" : token);
+    }
+    if (topics.size() < 3) return std::nullopt;
+    return SourceOperationQuery{SourceOperationQuery::Kind::event_dispatch, std::move(topics)};
+}
+
+bool source_fragment_matches_operation(const SourceOperationQuery& query, std::string_view text) {
+    static const re2::RE2 member_call(R"(\b([A-Za-z_$][A-Za-z0-9_$.]*\.[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*\()");
+    re2::StringPiece calls(text.data(), text.size()), callee;
+    if (query.kind == SourceOperationQuery::Kind::approval) {
+        constexpr auto edits = std::to_array<std::string_view>({"save", "update", "persist", "modify"});
+        while (re2::RE2::FindAndConsume(&calls, member_call, &callee)) {
+            if (std::any_of(edits.begin(), edits.end(), [&](auto word) { return identifier_contains_word(callee, word); }))
+                return true;
+        }
+        static const re2::RE2 write_method(R"((?i:\bmethod[ \t]*[:=][ \t]*["']?(?:post|put|patch)\b))");
+        // Data-driven UI actions can carry the approved state in a request
+        // body without making a literal method call in the same fragment.
+        return re2::RE2::PartialMatch(text, write_method) && identifier_contains_word(text, "body") &&
+            identifier_contains_word(text, "status") && identifier_contains_word(text, "approval");
+    }
+    const auto matches = [&](std::string_view name) {
+        return std::count_if(query.topics.begin(), query.topics.end(),
+            [&](const auto& word) { return identifier_contains_word(name, word); });
+    };
+    while (re2::RE2::FindAndConsume(&calls, member_call, &callee)) {
+        if (matches(callee) < 2) continue;
+        static const re2::RE2 identifier(R"(([A-Za-z_$][A-Za-z0-9_$]*))");
+        re2::StringPiece input(text.data(), text.size()), name;
+        // A typed event combines the subject and the event in one identifier.
+        // An import list alone or a callback for a different event lacks this evidence.
+        while (re2::RE2::FindAndConsume(&input, identifier, &name))
+            if (identifier_contains_word(name, "event") && matches(name) >= 3) return true;
+        return false;
+    }
+    return false;
 }
 
 bool source_query_incoming_references(const std::vector<std::string>& tokens) {

@@ -23,6 +23,36 @@ template<class Action> void refuses(Action action) {
     throw std::runtime_error("changed generation accepted");
 }
 
+void automatic_audit(const fs::path& base, const fs::path& registry) {
+    RuntimeOptions options;
+    options.root = base / "automatic";
+    options.profile = make_profile("generic-source", registry);
+    const auto fixture = "sk-" + std::string(64, 'Q');
+    write(options.root / "z-last.js", "export const sample = 7;\n");
+    write(options.root / "a-first.js", "const fixture = '" + fixture + "';\n");
+    write(options.root / "README.md", "# Example\n");
+    write(options.root / "excluded.data", std::string("\0\1", 2));
+
+    const auto expected = observe_worktree(options);
+    DoctorSourceAudit audit;
+    const auto observed = observe_worktree(options, &audit, [] { return true; });
+    expect(observed.source_facts == expected.source_facts && observed.documents == expected.documents &&
+           observed.exclusions.revision == expected.exclusions.revision &&
+           observed.exclusions.directories == expected.exclusions.directories &&
+           audit.scanned_files == 3 && audit.findings.size() == 1 &&
+           audit.findings.front().path == "a-first.js" &&
+           audit.findings.front().content_hash == observed.source_facts.at("a-first.js").content_hash,
+           "shared text observation keeps the exact inventory and audited source binding");
+
+    options.profile.source_fact_max_files = 2;
+    const auto capped = observe_worktree(options);
+    audit = {};
+    const auto capped_audit = observe_worktree(options, &audit);
+    expect(capped_audit.source_fact_capped_files == 1 && capped_audit.source_facts == capped.source_facts &&
+           audit.scanned_files == 2 && audit.findings.size() == 1 && audit.findings.front().path == "a-first.js",
+           "a cap audits the same sorted selection regardless of discovery order");
+}
+
 void test(const fs::path& base, const fs::path& registry) {
     RuntimeOptions options;
     options.root = base / "root";
@@ -283,6 +313,7 @@ int main(int argc, char** argv) {
         ("generation-admission-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
         test(base, argv[1]);
+        automatic_audit(base, argv[1]);
         std::filesystem::remove_all(base);
         std::cout << "generation admission boundaries passed\n";
         return 0;

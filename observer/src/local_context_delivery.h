@@ -2,6 +2,9 @@
 #include "shin/observer/observer.h"
 
 namespace shin::observer {
+struct LocalProjectRequest;
+Json source_read_selection(const LocalProjectRequest& request);
+
 // Presentation only. Callers retain admission, publication locks and final
 // source/authority verification before returning the response.
 class LocalContextDelivery {

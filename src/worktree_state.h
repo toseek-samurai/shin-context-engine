@@ -38,7 +38,8 @@ struct DoctorSourceAudit {
     std::vector<Finding> findings;
 };
 
-WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr);
+WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
+                                   const std::function<bool()>& unchanged_source_membership = {});
 void require_worktree_stable(const RuntimeOptions& options, const WorktreeInventory& inventory);
 void require_worktree_metadata_stable(const RuntimeOptions& options, const WorktreeInventory& inventory);
 std::string worktree_metadata_payload(const WorktreeInventory& inventory);

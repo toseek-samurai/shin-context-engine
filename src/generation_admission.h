@@ -66,7 +66,8 @@ public:
 
 private:
     explicit GenerationAdmission(const RuntimeOptions& options, const VerifiedSnapshot* observed_snapshot = nullptr,
-                                 bool audit_automatic_sources = false, const WorktreeInventory* expected_sources = nullptr);
+                                 bool audit_automatic_sources = false, const WorktreeInventory* expected_sources = nullptr,
+                                 std::function<bool()> unchanged_source_membership = {});
     void verify_unchanged(const RuntimeOptions& options, bool complete_inventory = false) const;
     void verify_binding(const RuntimeOptions& options) const;
     void verify_sources(const RuntimeOptions& options, bool complete_inventory = false) const;
@@ -81,8 +82,8 @@ private:
     Json retool_environment_;
     bool retool_ = false;
     // Process-local native observation can deduplicate intermediate membership
-    // walks only. Metadata remains live; construction and final content fences
-    // always enumerate the complete inventory. Never imported from state/RPC.
+    // walks only. Metadata remains live. Initial source observation and final
+    // content fences enumerate the complete inventory. Never loaded from state/RPC.
     std::function<bool()> unchanged_source_membership_;
     std::uintmax_t reused_output_bytes_ = 0;
     std::size_t reused_output_files_ = 0;

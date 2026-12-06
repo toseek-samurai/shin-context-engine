@@ -473,6 +473,10 @@ void large_automatic_source_checks(const fs::path& parent) {
     const std::string padding = "/*" + std::string(2 * 1024 * 1024 - 5, ' ') + "*/\n";
     for (int i = 0; i < 33; ++i) f.write("fillers/unit" + std::to_string(i) + ".js", padding);
     for (int i = 0; i < 20; ++i) f.write("parts/unit" + std::to_string(i), "Orchardcommon noun\n");
+    for (int i = 0; i < 22; ++i) f.write("packages/p" + std::to_string(i) + "/vitest.config.ts",
+        "const WORKSPACE_ROOT = '../..';\nexport const workspaceTest = 'file';\n");
+    f.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - 'apps/*'\n");
+    f.write("package.json", "{\"private\":true,\"scripts\":{\"build-package\":\"turbo run build-package\"}}\n");
     const std::string last = "first line\n" + std::string(2100, ' ') +
         "\nThe Quillmarimba identifier crosses the final archive boundary. Лимонник cr\xc3\xa8me.\n";
     f.write("zz/final", last);
@@ -516,6 +520,22 @@ void large_automatic_source_checks(const fs::path& parent) {
         const auto broad = reader->context_at_snapshot(binding, "Orchardcommon").at("context");
         expect(broad.at("collection_complete") == false && broad.at("file_coverage").at("more_matching_files") == true &&
                broad.at("file_coverage").at("verified_files") == 16, "bounded broad query reports its file window");
+        for (const auto* query : {"Where are workspace packages declared and built from the root?",
+                                  "Где объявлены пакеты workspace и как запускается сборка монорепозитория?"}) {
+            const auto context = reader->context_at_snapshot(binding, query).at("context");
+            const auto& returned = context.at("bodies");
+            expect(context.at("file_coverage").at("verified_files") == 16 &&
+                   context.at("file_coverage").at("workspace_configuration_files") == 2,
+                   "workspace configuration shares the existing candidate window");
+            expect(returned.size() >= 2 && std::set<std::string>{returned[0].at("path").get<std::string>(),
+                   returned[1].at("path").get<std::string>()} ==
+                   std::set<std::string>{"package.json", "pnpm-workspace.yaml"},
+                   "verified root configurations precede repeated test configuration references");
+        }
+        const auto vitest = reader->context_at_snapshot(binding, "Where does Vitest configure its workspace test root?").at("context");
+        expect(!vitest.at("file_coverage").contains("workspace_configuration_files") &&
+               vitest.at("bodies")[0].at("path").get<std::string>().ends_with("/vitest.config.ts"),
+               "a specific test configuration question keeps its source route");
         const auto projected = reader->context_at_snapshot(binding, "RoutedWitness").at("context");
         expect(projected.at("bodies")[0].at("path") == "private.custom" &&
                projected.at("bodies")[0].at("redacted_line_ranges") == Json::array({

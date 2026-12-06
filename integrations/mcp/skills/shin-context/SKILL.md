@@ -16,6 +16,9 @@ SOURCE follow-ups require the same project and query snapshot. Document paths in
 `document_context` are not SOURCE bindings: use authorized ordinary readers for docs
 and build files without SOURCE locators. Refusal does not prove a file is absent.
 After snapshot mismatch, query the same project once; do not retry the old read.
+For a SOURCE locator whose text was omitted, pass `range` with its `byte_start`
+and `byte_end` to `shin_read` if advertised. Inclusive `start_line` and `end_line`
+select whole physical lines in the same project, path and snapshot.
 
 When `source_scope.selection=automatic-project-text`, Shin searches eligible
 text under the registered folder, including unusual and extensionless files.

@@ -2,6 +2,7 @@
 #include <set>
 #include "shin/observer/local_project.h"
 #include "local_sessions.h"
+#include "source_read.h"
 #include <algorithm>
 
 namespace shin::observer::local_rpc {
@@ -72,7 +73,7 @@ std::string string_field(const Json& value, const char* key, std::size_t limit) 
 void validate_request(const Json& value) {
     const std::set<std::string> allowed{"schema_version", "request_id", "observer_version", "core_version",
                                         "command", "root", "query", "path", "record", "snapshot"};
-    const std::set<std::string> optional{"diagnostic", "session_id", "parent_request_id", "model_id", "wait_for_ready", "readiness_wait_ms", "session", "mcp_runtime", "status_projection"};
+    const std::set<std::string> optional{"diagnostic", "session_id", "parent_request_id", "model_id", "wait_for_ready", "readiness_wait_ms", "session", "mcp_runtime", "status_projection", "range"};
     if (!value.is_object())
         throw Error("service-request-invalid", "Unexpected local request fields.");
     for (const auto& key : allowed)
@@ -96,6 +97,12 @@ void validate_request(const Json& value) {
     if (string_field(value, "request_id", 96).empty())
         throw Error("service-request-invalid", "A request identity is required.");
     const auto command = string_field(value, "command", 32);
+    if (value.contains("range")) {
+        if (command != "read" || !string_field(value, "record", 1024).empty() || string_field(value, "path", 4096).empty())
+            throw Error("service-request-invalid", "A source range belongs to an explicit file read.");
+        try { (void)shin::context::parse_source_read_range(value.at("range")); }
+        catch (const shin::context::CliError& error) { throw Error(error.code(), error.what()); }
+    }
     if (value.contains("status_projection") && (command != "service-status" ||
         value.at("status_projection") != "retained-charts"))
         throw Error("service-request-invalid", "The retained chart projection is available for service status only.");

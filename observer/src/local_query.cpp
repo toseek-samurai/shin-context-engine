@@ -326,9 +326,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
                     return row.value("path", "") == request.path;
                 })) throw Error("source-read-document-only", "This path is indexed as a document, not a scanned source file. Use document evidence or an authorized local file reader.");
             }
-            source = session.read_selected(Json{{"schema_version", file ? "shin.source-read-request.v2" : "shin.source-read-request.v1"},
-                {"snapshot_id", request.snapshot}, {file ? "file_paths" : "record_ids",
-                Json::array({file ? request.path : request.record})}}.dump());
+            source = session.read_selected(source_read_selection(request).dump());
         }
         collect_paths(source, state.sources, paths);
     } else if (request.command != "status") throw Error("service-method-denied", "Resident reader only serves project reads.");

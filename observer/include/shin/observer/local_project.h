@@ -27,6 +27,7 @@ struct LocalProjectRequest {
     std::string path;
     std::string record;
     std::string snapshot;
+    Json source_range;
     std::string profile_revision;
     std::string profile_review_token;
     std::string marker_revision;

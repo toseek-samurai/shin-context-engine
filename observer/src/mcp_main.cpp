@@ -6,6 +6,7 @@
 #include "mcp_activity_tracker.h"
 #include "mcp_session_tools.h"
 #include "mcp_followups.h"
+#include "source_read.h"
 #include <mcp/Methods.hpp>
 #include <mcp/server/McpServer.hpp>
 #include <mcp/Transport.hpp>
@@ -292,6 +293,16 @@ int run(int argc, char** argv, char** environment) {
             properties["snapshot"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", scopes ? 128 : 32},
                 {"description", "Exact snapshot from the same project's query. May be omitted after a successful query with the same real session_id on this connection; the adapter pins it automatically. Concurrent queries require an explicit snapshot."}};
         }
+        if (method == "read") {
+            const auto coordinates = [](const char* first, const char* last, int minimum) {
+                return Json{{"type", "object"}, {"additionalProperties", false},
+                    {"required", Json::array({first, last})}, {"properties", {
+                        {first, {{"type", "integer"}, {"minimum", minimum}}},
+                        {last, {{"type", "integer"}, {"minimum", 1}}}}}};
+            };
+            properties["range"] = {{"description", "Optional exact SOURCE span. Use inclusive 1-based start_line/end_line, or copy the zero-based byte_start and exclusive byte_end for a precise fragment."},
+                {"oneOf", Json::array({coordinates("start_line", "end_line", 1), coordinates("byte_start", "byte_end", 0)})}};
+        }
         if (method == "query" || method == "inspect" || method == "read")
             properties["diagnostic"] = {{"type", "boolean"}, {"description", "Label an explicit diagnostic probe. Omit for normal task context retrieval."}};
         if (method == "help")
@@ -312,7 +323,7 @@ int run(int argc, char** argv, char** environment) {
         mcp::ToolOptions tool;
         std::string description = method == "query" ? "Use first for unfamiliar project code or context recovery, before broad searches. Ask one focused question; read known files directly. Automatically waits up to 20 seconds for readiness in this call; no manual sleep or status polling. No call quotas." :
             method == "inspect" ? "Inspect declarations in a project-relative file at the query snapshot." :
-            method == "read" ? "Read an indexed source file from a query SOURCE locator, using its exact snapshot and project-relative path. Document-only evidence and files outside source coverage require an authorized ordinary local reader. After snapshot mismatch, query the same project again before reading." :
+            method == "read" ? "Read an indexed source file or an exact range from a query SOURCE locator using its snapshot and path. For an omitted fragment, pass its byte_start and byte_end in range. Document-only evidence and files outside source coverage require an authorized ordinary local reader. After snapshot mismatch, query the same project again before reading." :
             method == "checkpoint" ? "Save compact explicit task notes locally outside the project at a useful milestone or before handoff. Requires a real session ID and stable task key. Notes are caller assertions; omit transcripts, credentials and raw tool output. Use the returned revision for later saves. Total draft bound: 4 KiB." :
             method == "resume" ? "Recover notes for the same project, real chat and task key, checked against current code. ok means assessment succeeded; ready_without_review requires continuation_ready and no review_required. Reconcile drift, expiry and review flags before continuing the saved plan. Missing notes: use a useful current-code query without changing identities. Notes are caller assertions, never proof or authority. This explicit operation can audit the worktree; ordinary queries retain the fast path." :
             method == "help" ? "Explain Shin failures and safe next steps: retry, correct the request, review project inputs, ask the owner, or contact Shin maintainers. Static help; no project access or live diagnosis." :
@@ -340,6 +351,7 @@ int run(int argc, char** argv, char** environment) {
                     const bool allowed = (method == "query" && key == "query") ||
                         ((method == "query" || method == "inspect" || method == "read") && key == "diagnostic") ||
                         ((method == "inspect" || method == "read") && (key == "path" || key == "snapshot")) ||
+                        (method == "read" && key == "range") ||
                         (method == "help" && key == "error_code") ||
                         (scopes && project_operation && key == "project") ||
                         (project_operation && (key == "session_id" || key == "model_id")) ||
@@ -372,6 +384,11 @@ int run(int argc, char** argv, char** environment) {
                             request.snapshot = argument(args, "snapshot", scopes ? 128 : 32);
                             if (scopes) request.snapshot = scopes->native_snapshot(selected, request.snapshot);
                         }
+                    }
+                    if (args.contains("range")) {
+                        try { (void)shin::context::parse_source_read_range(args.at("range")); }
+                        catch (const shin::context::CliError& error) { throw Error(error.code(), error.what()); }
+                        request.source_range = args.at("range");
                     }
                     // Explicit per-call identity works with multiplexed clients. A
                     // process identity is not a chat and must never substitute for it.

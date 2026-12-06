@@ -4,6 +4,14 @@
 
 namespace shin::context {
 
+struct SourceReadRange {
+    enum class Unit { line, byte };
+    Unit unit;
+    std::size_t begin, end;
+};
+
+SourceReadRange parse_source_read_range(const Json& value);
+
 struct SourceRedaction {
     struct Range {
         std::size_t begin, end;

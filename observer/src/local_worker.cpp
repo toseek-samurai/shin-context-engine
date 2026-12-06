@@ -72,6 +72,7 @@ Json request_local_worker(const LocalProjectRequest& request, const fs::path& ex
         payload.update({{"command", request.command}, {"root", root.string()}, {"home", home.string()},
             {"root_identity", root_id}, {"workspace_identity", workspace_id}, {"query", request.query},
             {"path", request.path}, {"record", request.record}, {"snapshot", request.snapshot}});
+        if (!request.source_range.is_null()) payload["range"] = request.source_range;
     }
     if (refresh) payload["diagnostics"] = true;
     const auto reaping = service_reaping();
@@ -132,6 +133,7 @@ Json execute_local_worker_read(const Json& payload) {
         require_binding(request);
         request.query = input.at("query"); request.path = input.at("path");
         request.record = input.at("record"); request.snapshot = input.at("snapshot");
+        request.source_range = input.value("range", Json());
         local_session_fields(input, request);
         const auto command = request.command;
         std::shared_ptr<LocalQuerySession> prepared;
@@ -342,6 +344,7 @@ Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point st
         request_.path = payload.at("path");
         request_.record = payload.at("record");
         request_.snapshot = payload.at("snapshot");
+        request_.source_range = payload.value("range", Json());
         local_session_fields(payload,request_);
         response = local_rpc::reply(id);
         response["result"] = session_->execute(request_);
@@ -349,11 +352,14 @@ Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point st
     } catch (const Error& error) {
         response = local_rpc::failure(id, error.code, error.what(), error.diagnostic);
         reusable = error.code == "source-snapshot-mismatch" || error.code == "service-method-denied" ||
-            error.code.starts_with("session-") || error.code == "invalid-session-identity";
+            error.code.starts_with("session-") || error.code == "invalid-session-identity" ||
+            error.code == "source-read-invalid-range" || error.code == "source-read-range-budget" ||
+            error.code == "source-read-file-budget";
     } catch (const shin::context::CliError& error) {
         response = local_rpc::failure(id, error.code(), error.what(), error.diagnostic());
         // A rejected empty/whitespace query changes no reader or publication state.
         reusable = error.code() == "missing-query" ||
+            error.code() == "source-read-invalid-range" ||
             error.code().starts_with("source-read-unknown") || error.code() == "invalid-inspect-path" ||
             error.code().starts_with("session-") || error.code().starts_with("invalid-session");
     } catch (const std::exception&) {

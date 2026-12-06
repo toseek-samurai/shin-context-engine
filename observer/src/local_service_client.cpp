@@ -36,6 +36,7 @@ Json exchange_local_request(const LocalProjectRequest& request, const std::funct
     }
     input.update({{"command", request.command}, {"root", control ? "" : fs::canonical(request.root).string()},
         {"query", request.query}, {"path", request.path}, {"record", request.record}, {"snapshot", request.snapshot}});
+    if (!request.source_range.is_null()) input["range"] = request.source_range;
     if (request.diagnostic) input["diagnostic"] = true;
     if (retained_charts) input["status_projection"] = "retained-charts";
     if (request.command == "status" && !request.wait_for_ready) input["wait_for_ready"] = false;

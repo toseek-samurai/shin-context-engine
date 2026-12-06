@@ -82,7 +82,8 @@ Json parse_policy_source(const std::string& text) {
 
 Json inspect_profile_policy(const fs::path& root, const fs::path& profile_dir,
                             const std::string& profile_id,
-                            const std::optional<std::string>& expected_hash) {
+                            const std::optional<std::string>& expected_hash,
+                            ProfilePolicyScope scope) {
     RuntimeOptions options;
     options.root = fs::absolute(root).lexically_normal();
     options.profile_dir = fs::absolute(profile_dir).lexically_normal();
@@ -161,6 +162,7 @@ Json inspect_profile_policy(const fs::path& root, const fs::path& profile_dir,
     for (auto field = source.begin(); field != source.end(); ++field) {
         if (!supported.contains(field.key())) issue("unsupported-profile-field", field.key());
     }
+    if (scope == ProfilePolicyScope::definition && result.at("ok") == true) return result;
     const auto validation = validate_profile(options, true);
     for (const auto& item : validation.issues) {
         result["issues"].push_back({{"severity", item.severity}, {"code", item.id},

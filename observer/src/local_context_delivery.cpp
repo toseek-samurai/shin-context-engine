@@ -1,8 +1,18 @@
 #include "local_context_delivery.h"
+#include "shin/observer/local_project.h"
 #include "source_view.h"
 #include "context_internal.h"
 
 namespace shin::observer {
+Json source_read_selection(const LocalProjectRequest& request) {
+    const bool file = request.record.empty();
+    Json selection{{"schema_version", file ? "shin.source-read-request.v2" : "shin.source-read-request.v1"},
+        {"snapshot_id", request.snapshot},
+        {file ? "file_paths" : "record_ids", Json::array({file ? request.path : request.record})}};
+    if (!request.source_range.is_null()) selection["range"] = request.source_range;
+    return selection;
+}
+
 Json LocalContextDelivery::wrap(const Json& source, const char* schema, const char* key) const {
     return {{"schema_version", schema}, {"binding_key", config_.binding_key},
         {"project_id", config_.binding.at("project_id")}, {"workspace_id", config_.binding.at("workspace_id")},
@@ -25,7 +35,16 @@ void LocalContextDelivery::followup(const Json& source) {
         response_["source_inventory"] = parse_json(source_view(wrap(source,
             "shin.observer-source-inspection.v1", "source_inspection")));
     } else {
-        response_["source_context"] = source_view(wrap(source, "shin.observer-source-read.v1", "source_read"), 32768);
+        auto projection = project_source_view(wrap(source, "shin.observer-source-read.v1", "source_read"), 32768);
+        if (source.contains("range")) {
+            const auto& omissions = source.at("evidence").at("omissions");
+            if (!omissions.empty() && omissions.front().at("reason") == "source-file-too-large")
+                throw Error("source-read-file-budget", "The verified file exceeds the source read limit.");
+            if (!omissions.empty() || !projection.receipt.at("omitted_for_view_budget").empty())
+                throw Error("source-read-range-budget", "The range exceeds the response budget. Select a smaller range.");
+        }
+        response_["source_context"] = std::move(projection.text);
+        response_["read_complete"] = projection.receipt.at("all_native_bodies_shown");
         response_["native_read_complete"] = source.at("complete");
     }
     response_["snapshot_id"] = source.at("snapshot_id");

@@ -12,4 +12,5 @@ std::vector<std::string> source_query_compound_identifiers(std::string_view quer
 // Descriptive queries prioritize file discovery within the existing span budget.
 bool source_query_distinct_paths_first(const std::vector<std::string>& tokens);
 bool source_query_incoming_references(const std::vector<std::string>& tokens);
+bool source_query_workspace_configuration(const std::vector<std::string>& tokens);
 }

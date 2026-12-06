@@ -384,11 +384,7 @@ void add_followup_context(LocalContextDelivery& delivery, const Config& config, 
         const auto source = inspect_source(config, request.path, request.snapshot, options.generation_admission);
         delivery.followup(source.at("source_inspection"));
     } else {
-        const bool file = request.record.empty();
-        const Json selection = {{"schema_version", file ? "shin.source-read-request.v2" : "shin.source-read-request.v1"},
-            {"snapshot_id", request.snapshot},
-            {file ? "file_paths" : "record_ids", Json::array({file ? request.path : request.record})}};
-        const auto source = read_source(config, selection.dump(), options.generation_admission);
+        const auto source = read_source(config, source_read_selection(request).dump(), options.generation_admission);
         delivery.followup(source.at("source_read"));
     }
 }
@@ -1582,8 +1578,14 @@ static Json local_project_impl(const LocalProjectRequest& input) {
     if ((private_slot || packaged) && !writer && fresh_kit) return preparing();
     const bool kit_policy = fresh_kit && (prepare || refresh) && bundled && *bundled == registry;
     const bool unfinished_import = prepare && loaded && loaded->at("prepared_snapshot") == "";
+    // Resident qualification performs the strict project profile check after
+    // generation admission. Check the bound profile definition here without
+    // walking the same project before that qualification.
+    const auto policy_scope = request.query_session && !writer ? core::ProfilePolicyScope::definition :
+        core::ProfilePolicyScope::live_project;
     auto policy = core::inspect_profile_policy(root, registry, "generic-source",
-        loaded && !unfinished_import && !kit_policy ? std::optional<std::string>(loaded->at("profile_config_hash").get<std::string>()) : std::nullopt);
+        loaded && !unfinished_import && !kit_policy ? std::optional<std::string>(loaded->at("profile_config_hash").get<std::string>()) : std::nullopt,
+        policy_scope);
     if (policy.at("ok") != true) {
         auto result = envelope(request.command, false);
         result.update({{"local_ready", false}, {"state", "invalid-policy"}, {"policy", std::move(policy)}});

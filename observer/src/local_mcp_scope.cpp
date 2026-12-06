@@ -107,10 +107,14 @@ Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::st
             {"message", "The project exceeds its refresh bounds. Inspect the reported counts and limits. "
                 "If a directory is outside the intended managed search scope, its owner may exclude it in the root "
                 ".shinignore. Keep limits and source files intact and continue authorized direct-source work."}};
-    if (code == "invalid-arguments")
+    if (code == "invalid-arguments" || code == "source-read-invalid-range")
         return {{"kind", "request-correction"}, {"responsible_party", "requester"},
             {"next_action", "correct-request-arguments"},
             {"message", "Correct the tool arguments using the documented bounds, then retry the corrected request."}};
+    if (code == "source-read-range-budget")
+        return {{"kind", "request-correction"}, {"responsible_party", "requester"},
+            {"next_action", "read-smaller-source-range"},
+            {"message", "Keep the project, path and snapshot. Request a smaller line or byte range."}};
     if (code == "mcp-snapshot-scope-mismatch" || code == "source-snapshot-mismatch" || code == "source-read-snapshot-mismatch" || code == "mcp-snapshot-invalid" || code == "mcp-query-binding-required")
         return {{"kind", "request-correction"}, {"responsible_party", "requester"},
             {"next_action", "query-same-project-for-fresh-snapshot"}, {"same_project_required", true},

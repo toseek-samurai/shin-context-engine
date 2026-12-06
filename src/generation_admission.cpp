@@ -45,12 +45,14 @@ std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files) {
 } // namespace
 
 GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const VerifiedSnapshot* observed_snapshot,
-                                          bool audit_automatic_sources, const WorktreeInventory* expected_sources)
+                                          bool audit_automatic_sources, const WorktreeInventory* expected_sources,
+                                          std::function<bool()> unchanged_source_membership)
     : root_(options.root), out_root_(options.out_root),
       profile_hash_(profile_config_hash(options.profile)),
       source_audit_(audit_automatic_sources && options.profile.automatic_project_files
           ? std::optional(DoctorSourceAudit{}) : std::nullopt),
-      sources_(observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr)) {
+      sources_(observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr, unchanged_source_membership)),
+      unchanged_source_membership_(std::move(unchanged_source_membership)) {
     if (expected_sources && (sources_.documents != expected_sources->documents ||
         sources_.source_facts != expected_sources->source_facts ||
         sources_.exclusions.revision != expected_sources->exclusions.revision ||
@@ -112,13 +114,13 @@ std::string generation_fingerprint(const RuntimeOptions& options, const Worktree
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::reuse(
     const RuntimeOptions& options, const std::string& qualified_fingerprint, const VerifiedSnapshot* observed_snapshot,
     std::function<bool()> unchanged_source_membership, bool audit_automatic_sources) {
-    auto observed = std::shared_ptr<GenerationAdmission>(new GenerationAdmission(options, observed_snapshot, audit_automatic_sources));
+    auto observed = std::shared_ptr<GenerationAdmission>(new GenerationAdmission(options, observed_snapshot,
+        audit_automatic_sources, nullptr, std::move(unchanged_source_membership)));
     if (observed->fingerprint_ != qualified_fingerprint || !worktree_observation_complete(observed->sources_))
         return {};
     if (const auto& audit = observed->source_audit_; audit &&
         audit->scanned_files + static_cast<std::size_t>(audit->excluded_files) != observed->sources_.source_facts.size())
         return {};
-    observed->unchanged_source_membership_ = std::move(unchanged_source_membership);
     return observed;
 }
 
@@ -233,7 +235,9 @@ void GenerationAdmission::append_content_files(std::map<fs::path, FileFingerprin
 }
 
 void GenerationAdmission::verify_content(const RuntimeOptions& options) const {
-    verify_unchanged(options, true);
+    // A healthy native observation can already certify membership before the
+    // byte pass. The final full inventory still fences every verified byte.
+    verify_unchanged(options);
     std::map<fs::path, FileFingerprint> files;
     append_content_files(files);
     verify_files(files);

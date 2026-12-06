@@ -197,7 +197,8 @@ void verify_source_metadata(const RuntimeOptions& options, const WorktreeInvento
     verify_states(inventory.source_facts);
 }
 
-CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr) {
+CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
+                                        const std::function<bool()>& unchanged_source_membership = {}) {
     CurrentInventory inventory;
     const auto selection = select_worktree(options, "enumerate-source-root");
     inventory.source_facts = current_source_fact_sources(options, selection.facts, audit);
@@ -211,7 +212,9 @@ CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSou
     } else inventory.documents = current_document_sources(options, selection.documents);
     inventory.source_fact_candidate_files = selection.facts.candidate_file_count;
     inventory.source_fact_capped_files = selection.facts.capped_file_count;
-    verify_inventory_stable(options, inventory, selection);
+    if (unchanged_source_membership && unchanged_source_membership())
+        require_worktree_metadata_stable(options, inventory);
+    else verify_inventory_stable(options, inventory, selection);
     return inventory;
 }
 
@@ -384,8 +387,9 @@ int manifest_nonnegative_int(const Json& object,
 
 }  // namespace
 
-WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit) {
-    return load_current_inventory(options, audit);
+WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit,
+                                  const std::function<bool()>& unchanged_source_membership) {
+    return load_current_inventory(options, audit, unchanged_source_membership);
 }
 
 void require_worktree_metadata_stable(const RuntimeOptions& options, const WorktreeInventory& inventory) {

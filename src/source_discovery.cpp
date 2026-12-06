@@ -92,9 +92,9 @@ std::string column_text(sqlite3_stmt* statement, int column) {
 }
 
 Json rank_source_fragments(sqlite3* db, const std::string& table, const std::string& expression,
-                           bool distinct_paths_first, const auto& locate) {
+                           bool distinct_paths_first, const auto& locate, bool workspace_configuration = false) {
     const auto sql = "SELECT rowid,bm25(" + table + ") AS score FROM " + table +
-        " WHERE " + table + " MATCH ? ORDER BY score,rowid";
+        " WHERE " + table + " MATCH ? ORDER BY " + (workspace_configuration ? "configuration_rank," : "") + "score,rowid";
     auto search = prepare(db, sql.c_str());
     bind_text(search, 1, expression);
     Json ranked = Json::array();
@@ -129,6 +129,7 @@ struct SourceQuery {
     std::vector<std::string> terms;
     bool distinct_paths_first;
     std::optional<std::vector<std::string>> incoming_terms;
+    bool workspace_configuration;
 };
 
 struct FileRefinementWork {
@@ -188,8 +189,9 @@ SourceQuery prepare_source_query(sqlite3* db, const std::string& query) {
                        "Query exceeds " + std::to_string(kExpandedTerms) + " terms after expansion.",
                        1, false, "Split the question or keep the most relevant names and identifiers.");
     const bool distinct_paths_first = source_query_distinct_paths_first(tokens);
+    const bool workspace_configuration = source_query_workspace_configuration(tokens);
     auto incoming = source_query_incoming_references(tokens) ? std::make_optional(std::move(tokens)) : std::nullopt;
-    return {std::move(terms), distinct_paths_first, std::move(incoming)};
+    return {std::move(terms), distinct_paths_first, std::move(incoming), workspace_configuration};
 }
 }  // namespace
 
@@ -218,7 +220,7 @@ struct SourceDiscoveryIndex::Impl {
     void build_file_routes(sqlite3* raw);
     void build_source_chunks(sqlite3* raw);
     Json refine_file_routes(sqlite3* raw, const std::string& expression, const std::string& fragment_expression,
-                            bool distinct_paths_first, FileRefinementWork& work, Json& coverage);
+                            bool distinct_paths_first, bool workspace_configuration, FileRefinementWork& work, Json& coverage);
     bool restore(const std::string& bytes, const Json& binding, const Json& schema,
                  const std::map<std::string, std::string>& sources);
     void persist(SourceCache& cache, const Json& binding);
@@ -476,12 +478,27 @@ void SourceDiscoveryIndex::Impl::build_file_routes(sqlite3* raw) {
 }
 
 Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::string& expression,
-        const std::string& fragment_expression, bool distinct_paths_first, FileRefinementWork& work, Json& coverage) {
+        const std::string& fragment_expression, bool distinct_paths_first, bool workspace_configuration,
+        FileRefinementWork& work, Json& coverage) {
     auto search = prepare(raw, "SELECT rowid FROM chunks WHERE chunks MATCH ? ORDER BY bm25(chunks),rowid");
     bind_text(search, 1, expression);
     auto record = prepare(raw, "SELECT payload FROM cache_meta WHERE id=?");
     std::set<std::string> seen;
     std::vector<std::string> selected;
+    if (workspace_configuration) {
+        // Build/workspace questions need the defining root configuration even
+        // when references to workspace roots occupy the lexical file window.
+        // Only already admitted files can use these slots in the same window.
+        constexpr auto manifests = std::to_array<const char*>({"pnpm-workspace.yaml", "package.json", "turbo.json", "nx.json",
+            "lerna.json", "rush.json", "go.work", "Cargo.toml", "settings.gradle.kts", "settings.gradle", "pom.xml", "CMakeLists.txt"});
+        for (const auto* path : manifests) {
+            if (!routed_sizes.contains(path)) continue;
+            selected.emplace_back(path);
+            seen.insert(path);
+            if (selected.size() == 3) break;
+        }
+    }
+    const auto configuration_files = selected.size();
     bool more_files = false;
     int rc;
     while ((rc = sqlite3_step(search.get())) == SQLITE_ROW) {
@@ -495,10 +512,10 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         selected.push_back(std::move(path));
     }
     require(rc == SQLITE_DONE || rc == SQLITE_ROW, "source-discovery-sql");
-    execute(raw, "CREATE VIRTUAL TABLE IF NOT EXISTS temp.route_fragments USING fts5(body, tokenize='porter unicode61');"
+    execute(raw, "CREATE VIRTUAL TABLE IF NOT EXISTS temp.route_fragments USING fts5(body, configuration_rank UNINDEXED, tokenize='porter unicode61');"
                  "DELETE FROM temp.route_fragments;");
     FragmentTransaction transaction(raw);
-    auto fragment = prepare(raw, "INSERT INTO temp.route_fragments(rowid,body) VALUES (?,?)");
+    auto fragment = prepare(raw, "INSERT INTO temp.route_fragments(rowid,body,configuration_rank) VALUES (?,?,?)");
     std::vector<IndexedFragment> ranges;
     std::size_t verified_files = 0;
     bool work_limited = false;
@@ -525,6 +542,8 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
             ranges.push_back(index_fragment(path, part, offsets, text));
             require(sqlite3_bind_int64(fragment.get(), 1, static_cast<sqlite3_int64>(ranges.size())) == SQLITE_OK,
                     "source-discovery-sql");
+            require(sqlite3_bind_int(fragment.get(), 3, verified_files < configuration_files ? 0 : 1) == SQLITE_OK,
+                    "source-discovery-sql");
             const auto projected = source_search_projection(path + "\n" + text);
             require(projected.size() <= SourceCache::maximum_bytes - work.projected, "source-discovery-byte-limit");
             work.projected += projected.size();
@@ -538,11 +557,13 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
     coverage = {{"policy", "file-vocabulary-then-verified-fragments-v1"}, {"file_window", kFileWindow},
                 {"verified_files", verified_files}, {"more_matching_files", more_files},
                 {"query_work_limited", work_limited}, {"matching_files_complete", !more_files && !work_limited}};
-    return rank_source_fragments(raw, "route_fragments", fragment_expression, distinct_paths_first, [&](auto id) {
+    const auto match = configuration_files ? fragment_expression + " OR \"workspace\" OR \"package\" OR \"build\"" : fragment_expression;
+    if (configuration_files) coverage["workspace_configuration_files"] = std::min(verified_files, configuration_files);
+    return rank_source_fragments(raw, "route_fragments", match, distinct_paths_first, [&](auto id) {
         require(id > 0 && static_cast<std::size_t>(id) <= ranges.size(), "source-discovery-row-binding");
         const auto& range = ranges[static_cast<std::size_t>(id - 1)];
         return range.locator(sources.at(*range.path));
-    });
+    }, configuration_files != 0);
 }
 
 void SourceDiscoveryIndex::Impl::persist(SourceCache& cache, const Json& binding) {
@@ -769,7 +790,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
     for (const auto& query : queries) {
         check_time();
         const auto query_started = SteadyClock::now();
-        auto [terms, distinct_paths_first, incoming] = prepare_source_query(raw, query);
+        auto [terms, distinct_paths_first, incoming, workspace_configuration] = prepare_source_query(raw, query);
         incoming_terms = std::move(incoming);
         int rc;
         // Several spellings may stem to one word (cancelled / cancelling).
@@ -827,7 +848,8 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         Json file_coverage;
         Json ranked = Json::array();
         if (file_routing && !expression.empty()) {
-            ranked = refine_file_routes(raw, expression, fragment_expression, distinct_paths_first, work, file_coverage);
+            ranked = refine_file_routes(raw, expression, fragment_expression, distinct_paths_first,
+                workspace_configuration, work, file_coverage);
         } else if (!expression.empty()) {
             ranked = rank_source_fragments(raw, "chunks", fragment_expression, distinct_paths_first, [&](auto id) {
                 require(id > 0 && static_cast<std::size_t>(id) <= chunks, "source-discovery-row-binding");

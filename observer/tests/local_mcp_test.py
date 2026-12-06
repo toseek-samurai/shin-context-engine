@@ -621,6 +621,45 @@ class McpTests(unittest.TestCase):
         self.assertEqual(document['error']['code'], 'source-read-document-only')
         self.assertEqual(document['recovery']['next_action'], 'read-authorized-document-directly')
 
+    def test_file_reads_accept_exact_lines_or_bytes_without_silent_omissions(self):
+        from source_query_test import decode_source_view
+
+        padding = b'.pad { margin: 0; }\r\n' * 1400
+        comment = '/* рамка */ '.encode()
+        rule = b'.rangeProbe:focus-visible { outline: 2px solid blue; }'
+        line = comment + rule + b'\r\n'
+        (self.root / 'theme.css').write_bytes(padding + line)
+        self.init()
+        self.start()
+        child = self.adapter()
+        query = self.tool(child, 'shin_query', {'query': 'rangeProbe focus outline'})
+        args = {'path': 'theme.css', 'snapshot': query['snapshot_id']}
+        by_line = {'start_line': 1401, 'end_line': 1401}
+        start = len(padding) + len(comment)
+        by_byte = {'byte_start': start, 'byte_end': start + len(rule)}
+        for selection, expected, byte_start in ((by_line, line, len(padding)), (by_byte, rule, start)):
+            with self.subTest(selection=selection):
+                result = self.tool(child, 'shin_read', {**args, 'range': selection})
+                self.assertTrue(result['ok'], result)
+                self.assertTrue(result['read_complete'])
+                _, locators, bodies, _ = decode_source_view(result['source_context'].encode())
+                self.assertEqual(bodies, {1: expected})
+                self.assertEqual((locators[1]['start_line'], locators[1]['end_line']), (1401, 1401))
+                self.assertEqual((locators[1]['byte_start'], locators[1]['byte_end']),
+                                 (byte_start, byte_start + len(expected)))
+
+        # The first Cyrillic character occupies two bytes after '/* '.
+        for wrong in ({'start_line': 0, 'end_line': 1}, {'start_line': 1402, 'end_line': 1402},
+                      {'byte_start': len(padding) + 4, 'byte_end': start},
+                      {'start_line': 1, 'byte_end': start}):
+            result = self.tool(child, 'shin_read', {**args, 'range': wrong})
+            self.assertEqual(result['error']['code'], 'source-read-invalid-range')
+        overflow = self.tool(child, 'shin_read', {**args, 'range': {'start_line': 1, 'end_line': 1401}})
+        self.assertEqual(overflow['error']['code'], 'source-read-range-budget')
+        stale = self.tool(child, 'shin_read', {**args, 'range': by_line, 'snapshot': 'fnv1a64:0000000000000000'})
+        self.assertEqual(stale['error']['code'], 'source-snapshot-mismatch')
+        self.assertTrue(self.tool(child, 'shin_read', {**args, 'range': by_byte})['read_complete'])
+
     def test_file_with_hidden_lines_keeps_mcp_search_and_read_available(self):
         secret = 'sk-' + 'Q7x9' * 16
         (self.root / 'unsafe.js').write_text('export function cedarWitness() { return 31; }\n'
@@ -649,6 +688,18 @@ class McpTests(unittest.TestCase):
         self.assertIn('return 31;', redacted['source_context'])
         self.assertIn('return 27;', redacted['source_context'])
         self.assertNotIn(secret, json.dumps(redacted))
+        bounded = self.tool(child, 'shin_read', {'path': 'unsafe.js', 'snapshot': query['snapshot_id'],
+            'range': {'start_line': 1, 'end_line': 2}})
+        self.assertTrue(bounded['ok'])
+        self.assertFalse(bounded['read_complete'])
+        self.assertIn('REDACTED L2 ', bounded['source_context'])
+        self.assertIn('return 31;', bounded['source_context'])
+        self.assertNotIn('return 27;', bounded['source_context'])
+        self.assertNotIn(secret, json.dumps(bounded))
+        visible = self.tool(child, 'shin_read', {'path': 'unsafe.js', 'snapshot': query['snapshot_id'],
+            'range': {'start_line': 3, 'end_line': 3}})
+        self.assertTrue(visible['read_complete'])
+        self.assertIn('return 27;', visible['source_context'])
         status = self.tool(child, 'shin_status', {})
         self.assertEqual(status['source_coverage']['redacted_files'], 1)
         service_status = self.raw('service-status')['result']

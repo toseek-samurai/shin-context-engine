@@ -125,6 +125,25 @@ bool source_query_distinct_paths_first(const std::vector<std::string>& tokens) {
     return std::count_if(tokens.begin(), tokens.end(), [](const auto& token) { return !stop_word(token); }) >= 4;
 }
 
+bool source_query_workspace_configuration(const std::vector<std::string>& tokens) {
+    const auto contains_any = [&](const auto& values) {
+        return std::any_of(values.begin(), values.end(), [&](std::string_view term) {
+            return std::find(tokens.begin(), tokens.end(), term) != tokens.end();
+        });
+    };
+    constexpr auto workspace = std::to_array<std::string_view>({
+        "workspace", "workspaces", "monorepo", "монорепо", "монорепозиторий", "монорепозитория", "монорепозитории"
+    });
+    constexpr auto configuration = std::to_array<std::string_view>({
+        "build", "package", "packages", "manifest", "configuration", "config", "root",
+        "пакет", "пакеты", "пакетов", "пакетах", "сборка", "сборки", "сборку", "корень", "корня", "корне"
+    });
+    constexpr auto tests = std::to_array<std::string_view>({
+        "vitest", "jest", "playwright", "pytest", "ctest", "test", "tests", "testing", "тест", "тестов", "тесты"
+    });
+    return contains_any(workspace) && contains_any(configuration) && !contains_any(tests);
+}
+
 bool source_query_incoming_references(const std::vector<std::string>& tokens) {
     const auto has = [&](std::string_view token) {
         return std::find(tokens.begin(), tokens.end(), token) != tokens.end();

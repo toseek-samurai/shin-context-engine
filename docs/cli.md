@@ -255,6 +255,15 @@ Pass `--root /absolute/path/to/project` when working from another directory. A
 portable extraction also needs the same explicit `--home` used at initialization.
 See [installation](local-kit.md) and [MCP setup](native-client-setup.md).
 
+In MCP, pass `range` to `shin_read` to retrieve a fragment omitted from the
+query response. Keep the same `project` and `path`, and pass the query's
+`mcp_snapshot` as `snapshot`. Copy the locator's `byte_start` and `byte_end`
+into `range` for exact bytes. The start is
+zero-based and the end is exclusive. Alternatively, use inclusive, one-based
+`start_line` and `end_line` for complete physical lines. A larger range can be
+split into smaller reads. `read_complete` describes the delivered source span,
+including the effect of the response budget and hidden lines.
+
 Shin's usage collector observes supported local client usage records. It is not
 required for indexing or retrieval. On macOS and Linux, adding a project enables
 automatic collection for that project. Windows collects supported client

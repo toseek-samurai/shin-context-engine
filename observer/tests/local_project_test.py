@@ -153,9 +153,12 @@ class LocalProjectTests(unittest.TestCase):
                 hits = [i for i, row in locators.items() if row['path'] == path and i in bodies]
                 self.assertTrue(hits, result['source_context'])
                 self.assertTrue(any(clause.encode() in bodies[i] for i in hits))
+                expected_origin = (
+                    'syntax-partition' if path in {'web/theme.css', 'web/minified.css'} else 'bounded-text-fallback'
+                )
                 for i in hits:
                     row = locators[i]
-                    self.assertEqual(row['range_origin'], 'bounded-text-fallback')
+                    self.assertEqual(row['range_origin'], expected_origin)
                     self.assertEqual(bodies[i], (self.root / path).read_bytes()[row['byte_start']:row['byte_end']])
                 self.assertFalse(result['source_scope']['whole_project_coverage'])
                 self.assertFalse(result['source_scope']['compiler_semantics'])

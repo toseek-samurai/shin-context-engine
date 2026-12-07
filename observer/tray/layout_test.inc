@@ -3,6 +3,13 @@
 #include <iostream>
 #include "updates_window_test.inc"
 
+@interface RemovalActionProbe : NSObject<NSApplicationDelegate>
+@property(nonatomic) BOOL received;
+@end
+@implementation RemovalActionProbe
+- (void)showRemovalOptions:(id)sender { (void)sender; self.received = YES; }
+@end
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         try {
@@ -60,8 +67,35 @@ int main(int argc, char** argv) {
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
             [NSApp finishLaunching];
+            RemovalActionProbe* removal_probe = [[RemovalActionProbe alloc] init];
+            id<NSApplicationDelegate> initial_delegate = NSApp.delegate;
+            NSApp.delegate = removal_probe;
+            activate(remove_shin);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            NSApp.delegate = initial_delegate;
+            if (!removal_probe.received) throw std::runtime_error("the settings removal action did not reach its native dialog");
             if (![storage_bytes(0) isEqualToString:ui_text("0 B")]) throw std::runtime_error("storage zero size is not numeric");
             ShinApp* storageApp = [[ShinApp alloc] init];
+            Json removal{{"full", true}, {"prefix", "/fixture/kit"}, {"data_path", "/fixture/data"},
+                {"command_links", Json::array({"/fixture/commands/shin-ce"})},
+                {"client_settings", Json::array({{{"label", "Codex"}, {"path", "/fixture/codex/config.toml"}}})},
+                {"manual_client_settings", Json::array({{{"path", "/fixture/manual/config.yaml"}}})}};
+            for (const auto language : {shin::ui::Language::en, shin::ui::Language::ru}) {
+                shin::ui::set_language(language);
+                removal["full"] = true;
+                NSScrollView* full = [storageApp removalDetails:removal];
+                NSString* full_text = ((NSTextView*)full.documentView).string;
+                if (!full.hasVerticalScroller || ![full_text containsString:ui_text("Shin MCP entries to remove")] ||
+                    ![full_text containsString:@"/fixture/codex/config.toml"] || ![full_text containsString:@"/fixture/manual/config.yaml"])
+                    throw std::runtime_error("full removal review obscures MCP changes");
+                removal["full"] = false;
+                NSString* kit_text = ((NSTextView*)[storageApp removalDetails:removal].documentView).string;
+                if (![kit_text containsString:ui_text("Local data and MCP settings to keep")] ||
+                    ![kit_text containsString:@"/fixture/commands/shin-ce"] || [kit_text containsString:@"/fixture/codex/config.toml"])
+                    throw std::runtime_error("kit-only removal review misstates its scope");
+            }
+            shin::ui::set_language(initial_language);
+            storageApp.installedApplication = YES;
             [storageApp ensureStorageWindow];
             for (const auto scrollerStyle : {NSScrollerStyleOverlay, NSScrollerStyleLegacy})
             for (const auto& scenario : {std::string("empty"),std::string("many")}) {
@@ -573,7 +607,10 @@ int main(int argc, char** argv) {
                         auto frame_view = view;
                         if (kind == "overview-warning-short" && frame < 3)
                             frame_view.data["telemetry"]["project_states"] = Json::array();
+                        id<NSApplicationDelegate> previous_delegate = NSApp.delegate;
+                        if (kind == "settings") NSApp.delegate = storageApp;
                         try { preferred = render(frame_view, fit_test ? limit.y : 0); } catch (const std::exception& e) { throw std::runtime_error(kind + " " + std::to_string(static_cast<int>(size.x)) + ": " + e.what()); }
+                        if (kind == "settings") NSApp.delegate = previous_delegate;
                         if (test_journal_input && (frame == 1 || frame == 5) && !ImGui::IsAnyItemActive())
                             throw std::runtime_error("synthetic mouse down did not reach the journal control");
                         if (kind == "overview-warning-short" && frame == 2 && preferred >= 400)
@@ -754,7 +791,7 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("last project page hides its total or rows: " + context);
                     }
                     if (kind == "settings" && size.y >= 440) {
-                        for (const int id : std::array<int, 6>{83, 112, choose_language, compact_view, update_settings, history_settings})
+                        for (const int id : std::array<int, 7>{83, 112, choose_language, compact_view, update_settings, history_settings, remove_shin})
                             if (!reachable_settings.contains(id))
                                 throw std::runtime_error("settings action unreachable: " + context + " " + std::to_string(id));
                     }

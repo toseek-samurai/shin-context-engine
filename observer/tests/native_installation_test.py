@@ -402,8 +402,69 @@ with tempfile.TemporaryDirectory(prefix='shin-ins-', dir='/tmp') as temporary:
     assert simple['prefix'] == str(fresh / '.local/opt/shin-local')
     assert simple['home'] == str(fresh / '.shin-ce')
     assert call('installation')['integrity_verified']
-    call('uninstall')
+    # Review both scopes using only known client settings in this disposable home.
+    for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME', 'OPENCODE_CONFIG', 'HERMES_HOME'):
+        env.pop(key, None)
+    fresh_prefix, fresh_data = Path(simple['prefix']), Path(simple['home'])
+    installed = fresh_prefix / 'bin/shin-ce'
+    server = {'command': str(fresh_prefix / 'bin/shin-mcp'), 'args': ['--home', str(fresh_data)]}
+    codex = fresh / '.codex/config.toml'
+    codex.parent.mkdir()
+    codex_other = '# user comment\n[mcp_servers.peer]\ncommand = "peer"\n'
+    codex.write_text(codex_other + '[mcp_servers.shin]\ncommand = ' + json.dumps(server['command']) +
+                     '\nargs = ' + json.dumps(server['args']) + '\n')
+    command_code = fresh / '.commandcode/mcp.json'
+    command_code.parent.mkdir()
+    command_code.write_text(json.dumps({'mcpServers': {'shin': server, 'peer': {'command': 'peer'}}}))
+    claude = fresh / '.claude.json'
+    foreign = json.dumps({'mcpServers': {'shin': {'command': '/another/shin-mcp', 'args': []}}})
+    claude.write_text(foreign)
+    state_probe = fresh_data / 'retained-history'
+    state_probe.write_text('private history')
+    (fresh_data / 'source-link').symlink_to(root, target_is_directory=True)
+    before = codex.read_bytes()
+    kit_review = call('uninstall', '--preview', executable=installed)
+    assert not kit_review['full'] and not kit_review['client_settings']
+    assert kit_review['home'] == str(fresh_data) and (fresh_prefix / 'bin/shin-ce').exists()
+    assert call('uninstall', '--revision', kit_review['revision'], executable=installed)['data_preserved']
+    assert codex.read_bytes() == before and claude.read_text() == foreign
+    assert state_probe.read_text() == 'private history'
+    call('install')
+
+    # A stale or absent review must leave the service, binaries and settings intact.
+    call('uninstall', '--full', executable=installed, error='uninstall-review-required')
+    review = call('uninstall', '--preview', '--full', executable=installed)
+    assert review['full'] and review['home'] == str(fresh_data)
+    assert {row['path'] for row in review['client_settings']} == {str(codex), str(command_code)}
+    assert 'private history' not in json.dumps(review) and 'user comment' not in json.dumps(review)
+    codex.write_text(codex.read_text() + '# concurrent edit\n')
+    call('uninstall', '--full', '--revision', review['revision'], executable=installed, error='uninstall-review-changed')
+    assert state_probe.exists() and installed.exists() and codex.read_text().endswith('# concurrent edit\n')
+    review = call('uninstall', '--preview', '--full', executable=installed)
+    assert not call('uninstall', '--full', '--revision', review['revision'], executable=installed)['data_preserved']
+    assert not fresh_data.exists() and not fresh_prefix.exists()
+    assert codex.read_text() == codex_other + '# concurrent edit\n'
+    assert json.loads(command_code.read_text()) == {'mcpServers': {'peer': {'command': 'peer'}}}
+    assert claude.read_text() == foreign
+    assert (root / 'quota.cpp').read_text() == 'int portableQuota() { return 17; }\n'
+
+    # A resumed removal uses the old data directory's identity after its rename.
+    call('install')
+    receipt = json.loads((fresh_prefix / '.shin-installation.json').read_text())
+    journal = Path(receipt['control']) / 'state.json'
+    saved = json.loads(journal.read_text())
+    saved.update(phase='removing', full_uninstall=True, retiring_data=True, data_staged=True)
+    journal.write_text(json.dumps(saved))
+    staged = fresh_data.parent / ('.shin-uninstall-' + hashlib.sha256(receipt['home_identity'].encode()).hexdigest()[:24])
+    fresh_data.rename(staged)
+    fresh_data.mkdir(mode=0o700)
+    (fresh_data / 'replacement').write_text('preserve replacement data')
+    resumed = call('uninstall', '--preview', '--full', executable=installed)
+    assert resumed['resuming'] and resumed['data_path'] == str(staged)
+    assert not call('uninstall', '--full', '--revision', resumed['revision'], executable=installed)['data_preserved']
+    assert not staged.exists() and (fresh_data / 'replacement').read_text() == 'preserve replacement data'
     print(json.dumps({'ok': True, 'native_installation': True, 'data_preserved': True,
                       'copy_interruption_resumed': True, 'home_routing': True,
+                      'reviewed_full_removal': True,
                       'archive_verified': bool(args.archive),
                       'client_settings_changed': False, 'live_installation_changed': False}))

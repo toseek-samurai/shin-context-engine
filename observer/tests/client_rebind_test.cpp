@@ -25,6 +25,35 @@ int main() try {
         const auto rebound = client_config::rebind_command(fixture.source, fixture.client, fs::path(new_command));
         if (rebound != expected)
             throw std::runtime_error(std::string(fixture.client) + " changed bytes outside the Shin executable path");
+        const auto removed = client_config::remove_server(rebound, fixture.client);
+        if (!client_config::read_server(removed, fixture.client).is_null() ||
+            removed.find(new_command) != std::string::npos)
+            throw std::runtime_error(std::string(fixture.client) + " retained the Shin entry");
+    }
+    struct Removal {
+        const char* client;
+        const char* source, *unchanged;
+    };
+    constexpr std::array removal_fixtures{
+        Removal{"codex", "model = \"модель\"\n[mcp_servers.shin]\ncommand = \"/native/shin-mcp\"\n"
+                         "[mcp_servers.shin.env]\nSHIN_MODE = \"local\"\n# outside\n[mcp_servers.peer]\ncommand = \"peer\"\n",
+                "model = \"модель\"\n# outside\n[mcp_servers.peer]\ncommand = \"peer\"\n"},
+        Removal{"codex", "mcp_servers = { shin = { command = \"/native/shin-mcp\" }, peer = {command = \"peer\"} }\n",
+                "peer = {command = \"peer\"} }\n"},
+        Removal{"opencode", R"({"mcp":{"peer":{"command":["peer"]}, /* outside */ "shin":{"command":["/native/shin-mcp"]},}})",
+                R"("peer":{"command":["peer"]}, /* outside */ )"},
+        Removal{"claude", R"({"mcpServers":{"peer":{"command":"peer"},"shin":{"command":"/native/shin-mcp"}}})",
+                R"({"mcpServers":{"peer":{"command":"peer"}}})"},
+        Removal{"hermes", "mcp_servers:\n  shin:\n    command: /native/shin-mcp\n  # outside\n  peer:\n    command: peer\n",
+                "mcp_servers:\n  # outside\n  peer:\n    command: peer\n"},
+        Removal{"hermes", "mcp_servers: {peer: {command: peer}, shin: {command: /native/shin-mcp}}\n",
+                "mcp_servers: {peer: {command: peer} }\n"},
+    };
+    for (const auto& fixture : removal_fixtures) {
+        const auto removed = client_config::remove_server(fixture.source, fixture.client);
+        if (!client_config::read_server(removed, fixture.client).is_null() ||
+            removed.find(fixture.unchanged) == std::string::npos)
+            throw std::runtime_error(std::string(fixture.client) + " changed unrelated settings: " + removed);
     }
     return 0;
 } catch (const std::exception& error) {

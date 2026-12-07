@@ -293,4 +293,7 @@ void render_settings(const ViewState& view, const Json& telemetry, const Json& h
     option_row(tr("Updates"), update_settings, installation_label());
     option_row(tr("Storage"), 83);
     option_row(tr("Recording history"), history_settings);
+#ifdef __APPLE__
+    if (platform_offers_native_removal()) option_row(tr("Remove Shin…"), remove_shin);
+#endif
 }

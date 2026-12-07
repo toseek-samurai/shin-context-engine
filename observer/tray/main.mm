@@ -184,6 +184,9 @@ void platform_action(int code) {
     case 111: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(showLastUpdateResult:) to:NSApp.delegate from:nil]; }); break;
     case 112: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(openLoginSettings:) to:NSApp.delegate from:nil]; }); break;
     case 116: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(showAgentSetup:) to:NSApp.delegate from:nil]; }); break;
+    case remove_shin:
+        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(showRemovalOptions:) to:NSApp.delegate from:nil]; });
+        break;
     case compact_view:
         dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(toggleCompact:) to:NSApp.delegate from:nil]; });
         break;
@@ -535,6 +538,7 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 @property(nonatomic, strong) NSDate* lastUpdateCheck;
 @property(nonatomic, strong) NSDate* nextUpdateCheck;
 @property(nonatomic) BOOL installedApplication;
+@property(nonatomic) BOOL removingInstallation;
 @property(nonatomic) BOOL initialPresentationPending;
 - (SMAppServiceStatus)loginStartupStatus;
 - (BOOL)setLoginStartupEnabled:(BOOL)enabled error:(NSError**)error;
@@ -597,6 +601,8 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 - (void)beginProjectDisconnect:(id)sender;
 - (void)beginProjectDisconnectAndClean:(id)sender;
 - (void)openStorageWindow:(id)sender;
+- (void)reviewRemoval:(BOOL)full;
+- (NSScrollView*)removalDetails:(const Json&)review;
 - (void)ensureStorageWindow;
 - (void)layoutStorageColumns;
 - (void)applyStorageStatus:(const Json&)status;
@@ -612,9 +618,18 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 - (void)activatedApplication:(NSNotification*)notification;
 @end
 
+namespace {
+bool platform_offers_native_removal() {
+    id delegate = NSApp.delegate;
+    return [delegate isKindOfClass:ShinApp.class] && ((ShinApp*)delegate).installedApplication &&
+        !shin::observer::homebrew_managed();
+}
+}
+
 @implementation ShinApp
 #include "setup_window.h"
 #include "updates_window.h"
+#include "uninstall_window.h"
 - (void)showProjectManagementMenu:(id)sender {
     (void)sender;
     if (diagnostic_root.empty()) return;
@@ -652,19 +667,18 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 }
 
 - (NSString*)nativeCLIPath {
-    if (shin::observer::homebrew_managed()) {
-        try {
+    try {
+        if (shin::observer::homebrew_managed()) {
             const auto cli = shin::observer::package_binary(current_executable_path(), "shin-ce");
             return [NSString stringWithUTF8String:cli.c_str()];
-        } catch (const std::exception&) { return nil; }
-    }
-    const auto executable = current_executable_path();
-    const auto canonical = fs::canonical(executable);
-    const auto prefix = canonical.parent_path().filename() == "MacOS"
-        ? canonical.parent_path().parent_path().parent_path().parent_path()
-        : canonical.parent_path().parent_path();
-    const auto cli_path = prefix / "bin" / "shin-ce";
-    return [NSString stringWithUTF8String:cli_path.c_str()];
+        }
+        const auto canonical = fs::canonical(current_executable_path());
+        const auto prefix = canonical.parent_path().filename() == "MacOS"
+            ? canonical.parent_path().parent_path().parent_path().parent_path()
+            : canonical.parent_path().parent_path();
+        const auto cli_path = prefix / "bin" / "shin-ce";
+        return [NSString stringWithUTF8String:cli_path.c_str()];
+    } catch (const std::exception&) { return nil; }
 }
 
 - (void)runCLI:(NSString*)command arguments:(NSArray<NSString*>*)arguments completion:(void (^)(Json, NSString*))completion {
@@ -683,10 +697,12 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
             ui_text("shin-ce is missing from the installed kit."));
         return;
     }
-    NSArray<NSString*>* argv = [@[command, @"--home", self.shinHome] arrayByAddingObjectsFromArray:arguments];
+    const bool removal = [command isEqualToString:@"uninstall"];
+    NSArray<NSString*>* argv = [(removal ? @[command] : @[command, @"--home", self.shinHome]) arrayByAddingObjectsFromArray:arguments];
     const bool updateHandoff = [command isEqualToString:@"update-install"] || [command isEqualToString:@"update-resume"] ||
         [command isEqualToString:@"homebrew-migrate"];
-    const auto timeout = updateHandoff ? std::chrono::seconds(360) :
+    const auto timeout = removal ? std::chrono::seconds([arguments containsObject:@"--preview"] ? 30 : 600) :
+        updateHandoff ? std::chrono::seconds(360) :
         [command isEqualToString:@"update-check"] ? std::chrono::seconds(20) : [command isEqualToString:@"project-add"] ? std::chrono::seconds(120) :
         [command isEqualToString:@"client-connect-batch"] ? std::chrono::seconds(120) :
         [command isEqualToString:@"storage-clean"] ? std::chrono::seconds(90) :
@@ -1264,6 +1280,14 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
             self.installedApplication = YES;
         }
     } catch (const std::exception& error) {
+        try {
+            if (const auto removal = pending_local_uninstall(current_executable_path())) {
+                self.shinHome = NSHomeDirectory();
+                project_management_busy.store(true);
+                [self reviewRemoval:*removal];
+                return;
+            }
+        } catch (const std::exception&) { /* Present the original installation diagnostic. */ }
         NSAlert* alert = [[NSAlert alloc] init];
         alert.messageText = ui_text("Shin installation is incomplete");
         alert.informativeText = [NSString stringWithUTF8String:error.what()];
@@ -1634,6 +1658,10 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
     if (self.escapeMonitor) { [NSEvent removeMonitor:self.escapeMonitor]; self.escapeMonitor = nil; }
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)app { (void)app; return NO; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)application {
+    (void)application;
+    return self.removingInstallation ? NSTerminateCancel : NSTerminateNow;
+}
 - (void)quitMonitor:(id)sender {
     (void)sender;
     os_log(OS_LOG_DEFAULT, "ShinMonitor lifecycle: explicit Quit action");

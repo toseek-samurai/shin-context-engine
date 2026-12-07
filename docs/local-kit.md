@@ -331,6 +331,27 @@ owned kit and its command links while preserving project data and history.
 Use `shin-ce --help` for current options. Use the update procedure below to replace an installed kit while retaining its
 recorded data home and service preference.
 
+### Remove Shin from Monitor
+
+The development Monitor for the native macOS kit offers **Settings → Remove Shin…**.
+Choose a scope and review the installation folder, command links and data paths
+before confirming.
+
+- **Remove kit** stops the background service, removes startup registration and
+  removes the application and command links. The data folder and MCP settings
+  remain available for a future install.
+- **Remove and erase data** also removes the verified data folder with project
+  registrations, indexes, caches, history and settings. It clears Monitor
+  preferences and removes the reviewed Shin entries from known MCP settings files.
+  The review lists settings files that require manual attention. Project source
+  folders and unrelated agent settings stay in place.
+
+If a reviewed MCP file changes before removal, review the updated scope. To
+resume an interrupted removal, reopen Monitor. From a verified extracted kit,
+use `shin-ce uninstall --prefix DIR --preview` followed by
+`shin-ce uninstall --prefix DIR --revision HASH`. Include `--full` in both
+commands for full removal. The installer keeps its removal record for recovery.
+
 ## Update an existing kit
 
 Monitor always displays its installed version, including while offline.

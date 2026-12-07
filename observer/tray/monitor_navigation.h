@@ -12,7 +12,8 @@ enum MonitorAction : int {
     back_to_project = 170, back_to_project_settings = 171, open_exclusion_guide = 172,
     open_homebrew_guide = 173, journal_back = 174, compact_view = 175,
     update_settings = 176, history_settings = 177, back_to_settings = 178, back_from_journal_entry = 179,
-    open_project_list = 180, choose_language = 181, journal_session_details = 182, open_journal_record = 183
+    open_project_list = 180, choose_language = 181, journal_session_details = 182, open_journal_record = 183,
+    remove_shin = 184
 };
 enum class ProjectPage { overview, settings, exclusions, disconnect };
 ProjectPage project_view = ProjectPage::overview;
@@ -144,7 +145,8 @@ void activate(int code, const std::string& target = {}) {
         bool expected = false;
         if (project_management_busy.compare_exchange_strong(expected, true)) platform_action(code);
     } else if ((code == 39 && selected == diagnostic_project && !diagnostic_report_text.empty()) ||
-        code == 40 || code == 43 || code == 44 || code == 62 || code == 66 || code == 83 || code == 84 || code == 85 || code == 86 || (code >= 110 && code <= 112) || code == 116) platform_action(code);
+        code == 40 || code == 43 || code == 44 || code == 62 || code == 66 || code == 83 || code == 84 || code == 85 || code == 86 ||
+        (code >= 110 && code <= 112) || code == 116 || code == remove_shin) platform_action(code);
 }
 
 void complete_panel_disconnect(std::uint64_t ticket, const Json& result, std::string failure = {}) {

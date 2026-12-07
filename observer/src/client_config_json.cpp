@@ -6,7 +6,11 @@
 namespace shin::observer::client_config {
 namespace {
 struct Token { std::size_t begin, end; char kind; };
-struct Span { std::size_t begin, end; bool empty = false; };
+struct Span {
+    std::size_t begin, end;
+    bool empty = false;
+    std::size_t key = std::string::npos, separator = std::string::npos;
+};
 struct Document {
     std::string clean;
     std::vector<Token> tokens;
@@ -62,13 +66,19 @@ struct Document {
         if (first.kind == '{') {
             empty = tokens.at(cursor).kind == '}';
             std::set<std::string> keys;
+            auto previous_separator = std::string::npos;
             while (tokens.at(cursor).kind != '}') {
                 const auto key = tokens.at(cursor++);
                 const auto name = Json::parse(clean.substr(key.begin, key.end - key.begin)).get<std::string>();
                 if (!keys.insert(name).second) throw Error("client-config-invalid", "Duplicate JSON keys require review. Settings were preserved.");
                 ++cursor; // colon; the library has already validated the syntax
                 auto child = path; child.push_back(name); scan(cursor, child, depth + 1);
-                if (tokens.at(cursor).kind == ',') ++cursor;
+                auto& member = spans.at(child);
+                member.key = key.begin;
+                if (tokens.at(cursor).kind == ',') {
+                    member.separator = tokens.at(cursor++).begin;
+                    previous_separator = member.separator;
+                } else member.separator = previous_separator;
             }
             ++cursor;
         } else if (first.kind == '[') {
@@ -95,6 +105,20 @@ Json read_json_server(const std::string& source, const std::string& client) {
     if (!document.value.contains(container)) return nullptr;
     if (!document.value.at(container).is_object()) throw Error("client-config-invalid", "The MCP settings must be an object.");
     return document.value.at(container).value("shin", Json());
+}
+std::string remove_json_server(const std::string& source, const std::string& client) {
+    const bool strict = client == "claude";
+    const std::string container = client == "opencode" ? "mcp" : "mcpServers";
+    Document document(source, strict);
+    if (!document.value.at(container).erase("shin")) return source;
+    const auto member = document.spans.at({container, "shin"});
+    auto result = source;
+    if (member.separator != std::string::npos && member.separator >= member.end) result.erase(member.separator, 1);
+    result.erase(member.key, member.end - member.key);
+    if (member.separator < member.key) result.erase(member.separator, 1);
+    if (Document(result, strict).value != document.value)
+        throw Error("client-config-invalid", "JSON validation failed; the original file was preserved.");
+    return result;
 }
 void check_claude_project_override(const std::string& source, const std::string& root) {
     Document document(source.empty() ? "{}\n" : source);

@@ -23,6 +23,16 @@ std::string rebind_command(const std::string& source, const std::string& client,
     } catch (const Error&) { throw; }
     catch (...) { throw Error("client-config-invalid", "Cannot relocate the selected agent's Shin command safely."); }
 }
+std::string remove_server(const std::string& source, const std::string& client) {
+    try {
+        if (client == "codex") return remove_toml_server(source);
+        if (client == "hermes") return remove_yaml_server(source);
+        if (client == "opencode" || client == "command-code" || client == "claude")
+            return remove_json_server(source, client);
+        throw Error("invalid-arguments", "Unsupported client settings format.");
+    } catch (const Error&) { throw; }
+    catch (...) { throw Error("client-config-invalid", "Cannot safely remove the selected agent's Shin entry."); }
+}
 Json merge_server(const Json& before, const Json& desired, bool opencode) {
     if (before.is_null()) {
         if (!opencode) return desired;

@@ -19,4 +19,9 @@ std::string rebind_command(const std::string& source, const std::string& client,
 std::string rebind_json_command(const std::string& source, const std::string& client, const std::string& command);
 std::string rebind_toml_command(const std::string& source, const std::string& command);
 std::string rebind_yaml_command(const std::string& source, const std::string& command);
+// Erase the selected Shin entry after its ownership has been verified.
+std::string remove_server(const std::string& source, const std::string& client);
+std::string remove_json_server(const std::string& source, const std::string& client);
+std::string remove_toml_server(const std::string& source);
+std::string remove_yaml_server(const std::string& source);
 }

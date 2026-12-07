@@ -10,6 +10,7 @@
 #include "generated_io.h"
 #include "snapshot_verification.h"
 #include "local_index_rebuild.h"
+#include "local_uninstall.h"
 #include <regex>
 #include <csignal>
 #include <spawn.h>
@@ -148,7 +149,7 @@ void verify_files(const fs::path& prefix, const Json& kit, bool installed, bool 
             "installation-file-changed", "Kit content differs from its manifest; no installed files were replaced.");
     }
 }
-void verify_record_locations(const fs::path& prefix, const Json& value) {
+void verify_record_locations(const fs::path& prefix, const Json& value, bool retiring_data = false) {
     require(value.is_object() && value.size() == 10 && value.value("schema_version", "") == "shin.local-installation.v1" &&
         value.value("prefix", "") == prefix.string() && value.value("control", "") == control_path(prefix).string() &&
         value.value("control_identity", "") == directory_identity(control_path(prefix), true),
@@ -156,15 +157,15 @@ void verify_record_locations(const fs::path& prefix, const Json& value) {
     const fs::path home = value.at("home").get<std::string>();
     const fs::path bin = value.at("bin_dir").get<std::string>();
     require(home == normalized(home) && bin == normalized(bin) &&
-        value.at("home_identity") == directory_identity(home, true) &&
+        (retiring_data || value.at("home_identity") == directory_identity(home, true)) &&
         value.at("bin_dir_identity") == directory_identity(bin) &&
         !within(home, prefix) && !within(prefix, home) && !within(bin, prefix) && !within(prefix, bin),
         "installation-ownership-changed", "Installation data or command directory changed.");
 }
-Json record(const fs::path& prefix, std::string* receipt_sha256 = nullptr) {
+Json record(const fs::path& prefix, std::string* receipt_sha256 = nullptr, bool retiring_data = false) {
     const auto bytes = read_text(prefix / marker_name, kMaximumStateBytes, true);
     auto value = parse_json(bytes);
-    verify_record_locations(prefix, value);
+    verify_record_locations(prefix, value, retiring_data);
     require(value.at("prefix_identity") == directory_identity(prefix, true),
         "installation-ownership-changed", "Installed payload directory changed.");
     if (receipt_sha256) *receipt_sha256 = digest(bytes);
@@ -206,13 +207,6 @@ void write_payload(const fs::path& path, const std::string& bytes, bool executab
         offset += static_cast<std::size_t>(size);
     }
     require(::fsync(fd) == 0, "installation-copy-failed", "Cannot synchronize a kit file.");
-}
-void sync_directory(const fs::path& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    require(fd >= 0, "installation-sync-failed", "Cannot open the installation directory.");
-    const int result = ::fsync(fd);
-    ::close(fd);
-    require(result == 0, "installation-sync-failed", "Cannot synchronize the installation directory.");
 }
 void remove_payload(const fs::path& prefix, const Json& kit, const std::string& identity) {
     require(directory_identity(prefix, true) == identity, "installation-ownership-changed", "Payload directory changed.");
@@ -863,6 +857,14 @@ Json update_kit(const fs::path& source, const fs::path& prefix, const fs::path& 
 
 } // namespace
 
+void sync_directory(const fs::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    require(fd >= 0, "installation-sync-failed", "Cannot open the installation directory.");
+    const int result = ::fsync(fd);
+    ::close(fd);
+    require(result == 0, "installation-sync-failed", "Cannot synchronize the installation directory.");
+}
+
 std::optional<fs::path> installed_local_home(const fs::path& executable, bool startup) {
     const auto prefix = executable_prefix(executable);
     if (!present(prefix / marker_name)) return std::nullopt;
@@ -913,6 +915,17 @@ Json verify_local_kit(const fs::path& path) {
     return kit;
 }
 #ifdef __APPLE__
+std::optional<bool> pending_local_uninstall(const fs::path& executable) {
+    const auto prefix = executable_prefix(executable);
+    StateStore store(control_path(prefix), false);
+    const auto state = store.load();
+    if (!state || state->value("phase", "") != "removing" || !state->contains("full_uninstall")) return {};
+    const auto receipt = record(prefix, nullptr, state->value("retiring_data", false));
+    if (state->value("schema_version", "") != "shin.local-install-operation.v1" || state->at("receipt") != receipt)
+        throw Error("installation-ownership-changed", "The pending removal belongs to a different installation.");
+    return state->at("full_uninstall").get<bool>();
+}
+
 void claim_homebrew_installation(const fs::path& prefix, const fs::path& bin,
                                 const fs::path& home, const fs::path& user, const std::string& home_identity) {
     require(homebrew_managed() && ::geteuid() != 0 && within(prefix, user) && prefix != user &&
@@ -1006,13 +1019,15 @@ void release_homebrew_installation(const fs::path& prefix, const fs::path& home)
 }
 #endif
 static Json local_installation_command(const std::string& command, int argc, char** argv, const fs::path& user_home,
-                                       const fs::path& inspection_prefix, std::string* receipt_sha256) {
+                                       const fs::path& inspection_prefix, std::string* receipt_sha256, char** environment) {
 #ifndef __APPLE__
     throw Error("installation-platform-unsupported", "The native local kit installer is currently qualified only for macOS.");
 #endif
     require(::geteuid() != 0, "installation-root-forbidden", "Install the local kit as your normal user, without sudo.");
     const bool updating = command == "update";
     bool adopt = false, force_progress = false, json_progress = false;
+    bool preview_removal = false, full_removal = false;
+    std::string removal_revision;
     const auto source = executable_prefix(current_executable_path());
     fs::path prefix = receipt_sha256 ? inspection_prefix :
         present(source / marker_name) ? source : user_home / ".local/opt/shin-local";
@@ -1021,18 +1036,26 @@ static Json local_installation_command(const std::string& command, int argc, cha
     std::set<std::string> seen;
     for (int i = 2; i < argc; ++i) {
         const std::string name = argv[i];
+        if (command == "uninstall" && name == "--preview" && seen.insert(name).second) { preview_removal = true; continue; }
+        if (command == "uninstall" && name == "--full" && seen.insert(name).second) { full_removal = true; continue; }
+        if (command == "uninstall" && name == "--revision" && seen.insert(name).second && i + 1 < argc) {
+            removal_revision = argv[++i]; continue;
+        }
         if (updating && name == "--adopt-existing" && seen.insert(name).second) { adopt = true; continue; }
         if (updating && (name == "--progress" || name == "--progress-json") && seen.insert(name).second) {
             require(!force_progress && !json_progress, "invalid-arguments", "Choose one progress output format.");
             force_progress = name == "--progress"; json_progress = !force_progress; continue;
         }
         require((name == "--prefix" || ((command == "install" || updating) && (name == "--bin-dir" || name == "--home"))) &&
-            seen.insert(name).second && i + 1 < argc, "invalid-arguments", "Use install/update [--prefix DIR] [--bin-dir DIR] [--home DIR], update --adopt-existing with all three paths, or installation/uninstall [--prefix DIR].");
+            seen.insert(name).second && i + 1 < argc, "invalid-arguments",
+            "Use install/update [--prefix DIR] [--bin-dir DIR] [--home DIR], installation [--prefix DIR], or uninstall [--prefix DIR] [--preview | --revision ID] [--full].");
         const auto value = normalized(argv[++i]);
         if (name == "--prefix") prefix = value;
         else if (name == "--bin-dir") bin = value;
         else home = value;
     }
+    require(!preview_removal || removal_revision.empty(), "invalid-arguments", "Preview removal before supplying a revision.");
+    require(!full_removal || preview_removal || !removal_revision.empty(), "uninstall-review-required", "Preview full removal before applying it.");
     TerminalUpdateProgress terminal(force_progress, json_progress, updating, false);
     const auto progress = terminal.sink();
     if (updating) report_update(progress, {ReleaseUpdateStep::preparing});
@@ -1044,14 +1067,15 @@ static Json local_installation_command(const std::string& command, int argc, cha
     const auto control = control_path(prefix);
     if (command == "install" || updating) ensure_private_directory(control);
     require(present(control), "installation-not-owned", "No owned installation exists at this prefix.");
+    const bool read_only = command == "installation" || preview_removal;
     std::unique_ptr<StateStore> operation;
-    if (command != "installation") {
+    if (!read_only) {
         ensure_private_directory(control / "operation");
         operation = std::make_unique<StateStore>(control / "operation", true);
     }
-    auto owner = std::make_unique<StateStore>(control, command != "installation");
+    auto owner = std::make_unique<StateStore>(control, !read_only);
     auto& store = *owner;
-    if (command != "installation") store.recover_pending();
+    if (!read_only) store.recover_pending();
     auto saved = store.load();
     if (saved) require(saved->value("schema_version", "") == "shin.local-install-operation.v1" &&
         saved->at("receipt").at("prefix") == prefix.string(), "installation-state-invalid", "Installation state does not match the requested prefix.");
@@ -1102,13 +1126,16 @@ static Json local_installation_command(const std::string& command, int argc, cha
         if (!saved) throw Error("installation-not-owned", "No owned installation exists at this prefix.");
         auto state = *saved;
         const auto receipt = state.at("receipt");
-        if (state.at("phase") == "removed") return {{"ok", true}, {"command", command}, {"phase", "removed"}, {"data_preserved", true}, {"prefix", prefix.string()}};
-        verify_record_locations(prefix, receipt);
+        if (state.at("phase") == "removed") return {{"ok", true}, {"command", command}, {"phase", "removed"},
+            {"data_preserved", !state.value("data_removed", false)}, {"prefix", prefix.string()}};
+        const bool retiring_data = command == "uninstall" && state.at("phase") == "removing" &&
+            state.value("retiring_data", false);
+        verify_record_locations(prefix, receipt, retiring_data);
         require(state.at("phase") == "installed" || (command == "uninstall" && state.at("phase") == "removing"),
             "installation-incomplete", "Complete the interrupted install before uninstalling.");
         if (present(prefix)) {
             if (state.at("phase") == "installed" || present(prefix / marker_name))
-                require(record(prefix, receipt_sha256) == receipt, "installation-ownership-changed", "Installation receipt changed.");
+                require(record(prefix, receipt_sha256, retiring_data) == receipt, "installation-ownership-changed", "Installation receipt changed.");
             else require(receipt.at("prefix_identity") == directory_identity(prefix, true), "installation-ownership-changed", "Removing installation directory changed.");
             if (state.at("phase") == "installed" || present(prefix / manifest_name)) {
                 const auto bytes = read_text(prefix / manifest_name, kMaximumStateBytes / 2, false);
@@ -1142,19 +1169,65 @@ static Json local_installation_command(const std::string& command, int argc, cha
             }
             return result;
         }
-        // Fence new CLI operations before stopping the known service; data and grants remain untouched.
+        if (state.at("phase") == "removing")
+            require(state.value("full_uninstall", false) == full_removal, "uninstall-mode-conflict",
+                "Resume removal using the previously selected scope.");
         links(receipt, false, false, true);
-        state["phase"] = "removing"; store.save(state);
-        const auto service_guard = stop_owned_service(receipt);
-        const auto monitor = prefix / "Shin Monitor.app/Contents/MacOS/Shin Monitor";
-        const auto info = prefix / "Shin Monitor.app/Contents/Info.plist";
-        if (present(monitor) && present(info) && read_text(info, 32768, false).find("<key>ShinLoginStartupProtocol</key>") != std::string::npos)
-            (void)previous_cli(monitor, receipt.at("home").get<std::string>(), "--unregister-login-startup");
+        ClientRemovalReview client_review;
+        if (retiring_data) client_review.manual = state.value("manual_client_settings", Json::array());
+        if (full_removal && !retiring_data) {
+            verify_removable_data(receipt);
+            client_review = review_client_removal(user_home, receipt, environment);
+        }
+        if (preview_removal || !removal_revision.empty()) {
+            Json command_links = Json::array();
+            for (const auto* name : commands) {
+                const auto path = bin / name;
+                if (present(path)) command_links.push_back(path.string());
+            }
+            Json scope{{"ok", true}, {"command", command}, {"phase", "review"},
+                {"prefix", prefix.string()}, {"home", home.string()}, {"full", full_removal},
+                {"data_path", reviewed_removal_data_path(receipt, state).string()},
+                {"resuming", state.at("phase") == "removing"},
+                {"command_links", command_links}, {"manual_client_settings", client_review.manual}};
+            const auto revision = digest(receipt.dump() + scope.dump() + client_review.edits.dump());
+            if (preview_removal) {
+                require(!store.writer_present() && store.load() == saved, "writer-busy", "The installation changed during review.");
+                scope["revision"] = revision;
+                scope["client_settings"] = Json::array();
+                for (const auto& row : client_review.edits)
+                    scope["client_settings"].push_back({{"path", row.at("path")}, {"label", row.at("label")}});
+                return scope;
+            }
+            require(revision == removal_revision, "uninstall-review-changed", "The removal scope changed. Review it again.");
+        }
+        // Fence new CLI operations before stopping the verified service.
+        state["phase"] = "removing";
+        state["full_uninstall"] = full_removal;
+        store.save(state);
+        std::unique_ptr<StateStore> service_guard;
+        if (!retiring_data) {
+            service_guard = stop_owned_service(receipt);
+            const auto monitor = prefix / "Shin Monitor.app/Contents/MacOS/Shin Monitor";
+            const auto info = prefix / "Shin Monitor.app/Contents/Info.plist";
+            if (present(monitor) && present(info) && read_text(info, 32768, false).find("<key>ShinLoginStartupProtocol</key>") != std::string::npos)
+                (void)previous_cli(monitor, home, "--unregister-login-startup");
+            if (full_removal) {
+                verify_removable_data(receipt, true);
+                remove_reviewed_clients(client_review.edits);
+                state["manual_client_settings"] = client_review.manual;
+                state["retiring_data"] = true;
+                store.save(state);
+            }
+        }
+        if (full_removal) remove_owned_installation_data(receipt, store, state);
         links(receipt, false, true);
         if (present(prefix)) remove_payload(prefix, state.at("kit"), receipt.at("prefix_identity"));
         clear_previous(state, store, control / "update-payload");
+        state.erase("manual_client_settings");
         state["phase"] = "removed"; store.save(state);
-        return {{"ok", true}, {"command", command}, {"phase", "removed"}, {"prefix", prefix.string()}, {"data_preserved", true}};
+        return {{"ok", true}, {"command", command}, {"phase", "removed"}, {"prefix", prefix.string()},
+            {"data_preserved", !full_removal}, {"manual_client_settings", client_review.manual}};
     }
 
     const auto kit = manifest(source);
@@ -1255,14 +1328,14 @@ static Json local_installation_command(const std::string& command, int argc, cha
         {"home", home.string()}, {"bin_dir", bin.string()}, {"version", kit.at("version")},
         {"client_settings_changed", false}, {"autostart_installed", false}, {"next_command", "shin-ce init"}};
 }
-Json local_installation(int argc, char** argv, const fs::path& user_home) {
-    return local_installation_command(argv[1], argc, argv, user_home, {}, nullptr);
+Json local_installation(int argc, char** argv, const fs::path& user_home, char** environment) {
+    return local_installation_command(argv[1], argc, argv, user_home, {}, nullptr, environment);
 }
 
 LocalInstallationInspection inspect_local_installation(const fs::path& prefix, const fs::path& user_home) {
     LocalInstallationInspection inspection;
     inspection.status = local_installation_command("installation", 0, nullptr, user_home, prefix,
-                                                   &inspection.receipt_sha256);
+                                                   &inspection.receipt_sha256, nullptr);
     return inspection;
 }
 } // namespace shin::observer

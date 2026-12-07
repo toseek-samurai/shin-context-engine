@@ -120,6 +120,8 @@ int run(int argc, char** argv, char** environment) {
                      "shin-ce install [--prefix DIR] [--bin-dir DIR] [--home DIR] installs an extracted native kit.\n"
                      "shin-ce update [--prefix DIR] [--adopt-existing --home DIR --bin-dir DIR] updates from an extracted kit.\n"
                      "shin-ce installation|uninstall [--prefix DIR] verifies or removes owned kit files; project data stays.\n"
+                     "shin-ce uninstall --preview [--full] [--prefix DIR] shows the removal scope.\n"
+                     "shin-ce uninstall --revision HASH [--full] [--prefix DIR] applies the reviewed scope.\n"
                      "shin-ce init [--root DIR]\nshin-ce project-add --root DIR [--home DIR] [--progress-json] connects a folder without changing its files.\nshin-ce storage-status [--home DIR] [--root DIR] previews external storage.\nshin-ce storage-clean --revision HASH [--home DIR] [--root DIR] clears verified detached caches.\nshin-ce storage-policy --auto-clean on|off [--home DIR] controls detached-cache cleanup.\n"
                      "shin-ce status [--root DIR] [--home DIR] [--text]\n"
                      "shin-ce client-targets [--root DIR] lists agents, settings paths and configured project access.\n"
@@ -173,7 +175,7 @@ int run(int argc, char** argv, char** environment) {
     if (request.command == "install" || request.command == "update" || request.command == "installation" || request.command == "uninstall") {
         const char* home = user_home(environment);
         if (!home || !*home) throw Error("home-unavailable", "HOME is required for a per-user installation.");
-        auto result = local_installation(argc, argv, fs::canonical(home));
+        auto result = local_installation(argc, argv, fs::canonical(home), environment);
         result["schema_version"] = "shin.local-install-response.v1";
         result["tool"] = "shin-ce";
         result["tool_version"] = SHIN_OBSERVER_VERSION;
@@ -337,7 +339,7 @@ int run(int argc, char** argv, char** environment) {
         } else throw Error("invalid-arguments", "Unsupported command argument; see shin-ce --help.");
     }
     std::unique_ptr<LocalInstallationGuard> installation_guard;
-    if (!skill_command && !std::set<std::string>{"client-targets", "client-connect", "client-connect-batch", "mcp-config", "stats", "query", "read", "inspect", "status", "profile-review", "identity", "storage-status", "service-status", "service-installation", "service-definition"}.contains(request.command))
+    if (!skill_command && !std::set<std::string>{"client-targets", "mcp-config", "stats", "query", "read", "inspect", "status", "profile-review", "identity", "storage-status", "service-status", "service-installation", "service-definition"}.contains(request.command))
         installation_guard = lock_local_installation(executable_path(), background_child || supervised_child);
     if (const auto installed_home = installed_local_home(executable_path(), background_child || supervised_child)) {
         if (!request.home.empty() && fs::absolute(request.home).lexically_normal() != *installed_home)

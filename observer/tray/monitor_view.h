@@ -314,6 +314,9 @@ void platform_save_view(int view);
 void platform_save_language(int preference);
 std::string platform_system_language();
 bool platform_compact_view();
+#ifdef __APPLE__
+bool platform_offers_native_removal();
+#endif
 int language_preference = 0;
 std::array<const char*, 3> language_choices() { return {shin::ui::tr("System"), "English", "Русский"}; }
 std::string release_update_version;

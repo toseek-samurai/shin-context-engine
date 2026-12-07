@@ -20,7 +20,7 @@ LocalInstallationGuard::~LocalInstallationGuard() = default;
 std::unique_ptr<LocalInstallationGuard> lock_local_installation(const fs::path& executable, bool) {
     require_uninstalled(executable); return {};
 }
-Json local_installation(int, char**, const fs::path&) {
+Json local_installation(int, char**, const fs::path&, char**) {
     throw Error("installation-platform-unsupported", "Managed desktop installation is not available in this build.");
 }
 }

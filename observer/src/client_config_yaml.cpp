@@ -6,7 +6,16 @@
 
 namespace shin::observer::client_config {
 namespace {
-struct Span { std::size_t begin, end, end_column; bool flow, empty; };
+struct Span {
+    std::size_t begin, end, end_column;
+    bool flow, empty;
+    std::size_t key = std::string::npos;
+};
+std::size_t yaml_separator(const std::string& source, std::size_t position) {
+    while ((position = source.find_first_not_of(" \t\r\n", position)) != std::string::npos && source[position] == '#')
+        position = source.find('\n', position);
+    return position != std::string::npos && source[position] == ',' ? position : std::string::npos;
+}
 class Document {
     yaml_parser_t parser{};
     yaml_event_t event{};
@@ -51,7 +60,9 @@ class Document {
                 if (event.type != YAML_SCALAR_EVENT) throw Error("client-config-unsupported", "YAML settings need scalar keys.");
                 const std::string key(reinterpret_cast<char*>(event.data.scalar.value), event.data.scalar.length);
                 if (key == "<<" || value.contains(key)) throw Error("client-config-unsupported", "Duplicate or merged YAML keys require manual review.");
+                const auto key_begin = offsets.at(event.start_mark.index);
                 next(); auto child = path; child.push_back(key); value[key] = node(child, depth + 1);
+                spans.at(child).key = key_begin;
             }
         } else if (type == YAML_SEQUENCE_START_EVENT) {
             if (event.data.sequence_start.anchor) throw Error("client-config-unsupported", "YAML anchors require manual review. Settings were preserved.");
@@ -106,6 +117,47 @@ Json read_yaml_server(const std::string& source) {
     if (!document.root.contains("mcp_servers")) return nullptr;
     if (!document.root.at("mcp_servers").is_object()) throw Error("client-config-invalid", "mcp_servers must be a YAML mapping.");
     return document.root.at("mcp_servers").value("shin", Json());
+}
+std::string remove_yaml_server(const std::string& source) {
+    Document document(source);
+    auto& container = document.root.at("mcp_servers");
+    if (!container.erase("shin")) return source;
+    const auto member = document.spans.at({"mcp_servers", "shin"});
+    auto result = source;
+    if (document.spans.at({"mcp_servers"}).flow) {
+        auto separator = yaml_separator(source, member.end);
+        if (separator == std::string::npos) {
+            std::size_t previous_end = 0;
+            for (const auto& [key, value] : container.items()) {
+                (void)value;
+                const auto sibling = document.spans.at({"mcp_servers", key});
+                if (sibling.key < member.key) previous_end = std::max(previous_end, sibling.end);
+            }
+            if (previous_end) separator = yaml_separator(source, previous_end);
+        }
+        if (separator != std::string::npos && separator >= member.end) result.erase(separator, 1);
+        result.erase(member.key, member.end - member.key);
+        if (separator < member.key) result.erase(separator, 1);
+    } else {
+        auto last = member.key;
+        for (const auto& [path, span] : document.spans) {
+            if (path.size() >= 2 && path[0] == "mcp_servers" && path[1] == "shin" && span.flow)
+                last = std::max(last, span.end);
+        }
+        while (last > member.key && std::string_view(" \t\r\n").find(source[last - 1]) != std::string_view::npos) --last;
+        const auto previous = member.key == 0 ? std::string::npos : source.rfind('\n', member.key - 1);
+        const auto begin = previous == std::string::npos ? 0 : previous + 1;
+        const auto newline = source.find('\n', last);
+        const auto end = newline == std::string::npos ? source.size() : newline + 1;
+        std::string replacement;
+        if (container.empty()) {
+            replacement = source.substr(begin, member.key - begin) + "{}";
+            if (newline != std::string::npos) replacement += newline > 0 && source[newline - 1] == '\r' ? "\r\n" : "\n";
+        }
+        result.replace(begin, end - begin, replacement);
+    }
+    if (Document(result).root != document.root) throw Error("client-config-invalid", "YAML validation failed; the original file was preserved.");
+    return result;
 }
 std::string rebind_yaml_command(const std::string& source, const std::string& command) {
     Document document(source);

@@ -2,8 +2,8 @@
 
 ## Current preview
 
-The documented download baseline is [dev.149](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.149).
-It contains Core **2.0.5-dev.43** and Observer/CLI/MCP/Monitor **2.0.5-dev.149**.
+The documented download baseline is [dev.151](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151).
+It contains Core **2.0.5-dev.43** and Observer/CLI/MCP/Monitor **2.0.5-dev.151**.
 Its macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive have each
 passed their platform's guarded publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -26,6 +26,10 @@ The Homebrew tap has an independent qualified version, which can lag these
 binary downloads. After installing, check the version selected by the tap with
 `brew info toseek-samurai/tap/shin-context-engine`.
 [Homebrew installation](homebrew.md).
+
+The native macOS Monitor can preview kit removal with data retained, or remove
+the kit, local data and verified Shin MCP entries together.
+[Remove Shin from Monitor](local-kit.md#remove-shin-from-monitor).
 
 Source identities are maintained in [VERSION](../VERSION),
 [observer/VERSION](../observer/VERSION) and the
@@ -65,6 +69,7 @@ dashboard does not imply that every platform has the same setup and update tools
 | Storage management | Monitor and CLI | Monitor and CLI | CLI; TUI inspection | Monitor and CLI |
 | Release checks | Automatic or manual | Homebrew commands | No automatic release download | Automatic or manual in Monitor |
 | Update installation | Independent Updater, Monitor or CLI/TUI | `brew upgrade` | Replace the terminal archive or rebuild source tools | Reviewed MSI installation with UAC |
+| Remove installation | [Reviewed removal in Monitor](local-kit.md#remove-shin-from-monitor) | [`brew uninstall`](homebrew.md#remove) | Remove the extracted terminal archive | Windows Installer for MSI, remove the extracted kit for ZIP |
 | Background startup at login | Opt-in native service registration | `brew services` | No built-in OS service registration | MSI machine host supervises unelevated user runtimes |
 
 Token totals from agent history are separate from MCP request statistics.

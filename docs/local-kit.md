@@ -15,7 +15,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to the [versioned preview release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.149).
+Use the assets attached to the [versioned preview release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -23,7 +23,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.149/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.151/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -333,7 +333,7 @@ recorded data home and service preference.
 
 ### Remove Shin from Monitor
 
-The development Monitor for the native macOS kit offers **Settings → Remove Shin…**.
+Starting with dev.151, the native macOS Monitor offers **Settings → Remove Shin…**.
 Choose a scope and review the installation folder, command links and data paths
 before confirming.
 

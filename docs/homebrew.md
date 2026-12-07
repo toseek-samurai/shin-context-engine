@@ -79,8 +79,9 @@ brew upgrade
 ```
 
 To upgrade just Shin, use `brew upgrade toseek-samurai/tap/shin-context-engine`.
-The running Shin service verifies the newly selected package and switches to
-it automatically. This applies to session startup and `brew services` startup.
+Starting with dev.150, the running Shin service verifies the newly selected
+package and switches to it automatically. This applies to session startup and
+`brew services` startup.
 The service resumes with its existing projects, agent grants, settings and
 history. A new kit rebuilds project indexes using the current sources,
 `.gitignore` files and optional root `.shinignore` overrides.
@@ -104,11 +105,12 @@ publication authority before serving new evidence.
 
 ## Switch to updates from Monitor
 
-On Apple Silicon, choose **Settings → Check for updates → Switch to Monitor
-updates**. Confirm the switch to a published native kit of the same or a newer
-version. Monitor shows progress, transfers the existing data directory and
-reopens once the native installation is ready. Your projects, access settings
-and history stay in that directory.
+With the dev.150 formula or later on Apple Silicon, right-click the Shin menu
+bar icon and choose **Check for updates… → Switch to Monitor updates…**.
+Confirm the switch to a published native kit of the same or a newer version.
+Monitor shows progress, transfers the existing data directory and reopens once
+the native installation is ready. Your projects, access settings and history
+stay in that directory.
 
 Shin changes the executable in detected agent settings and settings files
 previously recorded by Shin. The MCP arguments and project access remain as
@@ -120,7 +122,10 @@ Select **Remove the Homebrew package after a successful transfer** to include
 removal. You can also remove the formula after the switch using the command in
 Monitor's result. The native CLI is installed in `~/.local/bin`. If the transfer
 is interrupted, open the Homebrew Monitor again and choose **Switch to Monitor
-updates** to finish or recover it.
+updates…** to finish or recover it.
+
+After switching, use the [native kit's removal options](local-kit.md#remove-shin-from-monitor)
+to choose whether to keep local data and Shin MCP settings.
 
 ## Remove
 

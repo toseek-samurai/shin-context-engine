@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Qualified dev.149 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.149)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.149)
+[![Qualified dev.151 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.151)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151)
 
 **Local code and documentation context for coding agents.**
 
@@ -13,9 +13,9 @@ Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
 [Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
-[Download preview dev.149](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.149)
+[Download preview dev.151](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151)
 
-**Development preview.** The documented download baseline is dev.149, with
+**Development preview.** The documented download baseline is dev.151, with
 qualified macOS, Windows and Linux packages. There is no stable release yet.
 [Source, package identities and platform support](docs/README.md#current-preview).
 
@@ -24,7 +24,7 @@ qualified macOS, Windows and Linux packages. There is no stable release yet.
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.149/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.151/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -58,7 +58,8 @@ during installation. [Homebrew tap trust](docs/homebrew.md#tap-trust).
 The first source build can take several minutes. The tap has its own qualified
 version, which can lag native downloads. After installing, check the version
 selected by the tap with `brew info toseek-samurai/tap/shin-context-engine`.
-[Homebrew setup and lifecycle](docs/homebrew.md).
+[Homebrew setup and lifecycle](docs/homebrew.md) ·
+[Switch to Monitor updates on Apple Silicon](docs/homebrew.md#switch-to-updates-from-monitor).
 
 ## Connect your project and agent
 
@@ -109,7 +110,9 @@ The macOS screenshots use the dev.142 renderer.
   search time. Select a period to inspect the last hour, day or week.
 - **Projects** shows availability, search analytics and agent access for each folder. Project settings groups exclusions, storage and disconnection.
 - **Journal** lists recorded calls across projects or for the selected project. Agent tokens have their own view.
-- **Settings** groups language, startup, updates, storage and history recording. **About Shin** shows the kit and component versions.
+- **Settings** groups language, startup, updates, storage and history recording. On
+  native macOS it also lets you [review and remove the kit or its data](docs/local-kit.md#remove-shin-from-monitor).
+  **About Shin** shows the kit and component versions.
 
 Preparation, partial coverage and search quality have separate explanations.
 A search warning can coexist with available verified context; a safety or

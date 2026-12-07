@@ -384,7 +384,7 @@ class ManagedInitTests(unittest.TestCase):
         self.assertTrue(self.run_ce('query', 'readLimit', '--service')['ok'])
         self.stop()
 
-    def stale_enrollment_response(self, code="project-detached", change_lifecycle=False):
+    def stale_enrollment_response(self, code="project-detached", change_lifecycle=False, *, via_status=False):
         self.run_ce('init')
         ready = self.run_ce('service-status')
         self.stop()
@@ -414,30 +414,36 @@ class ManagedInitTests(unittest.TestCase):
                                 self.assertTrue(part)
                                 data += part
                             frame = json.loads(data)
-                            self.assertEqual(frame['command'], 'service-status')
-                            if change_lifecycle and replies == 0:
+                            status_probe = via_status and replies == 1
+                            self.assertEqual(frame['command'], 'status' if status_probe else 'service-status')
+                            if change_lifecycle and replies == (1 if via_status else 0):
                                 # Another lifecycle transition invalidates this init,
                                 # even if its final phase happens to be active again.
                                 path = workspace / 'lifecycle/state.json'
                                 lifecycle = json.loads(path.read_text())
                                 lifecycle['revision'] += 1
                                 path.write_text(json.dumps(lifecycle))
-                            status = dict(ready)
-                            if replies < 2:
-                                status.update(projects=[], qualified_projects=[], resident_projects=[],
-                                              enrollment_errors={str(self.root): code})
                             response = {key: frame[key] for key in
                                 ['schema_version', 'request_id', 'observer_version', 'core_version']}
-                            response.update(ok=True, result=status)
+                            if status_probe:
+                                response.update(ok=False, error={'code': code, 'message': 'Previous lifecycle status.'})
+                            else:
+                                status = dict(ready)
+                                if replies < 2:
+                                    status['resident_projects'] = []
+                                    if not via_status:
+                                        status.update(projects=[], qualified_projects=[],
+                                                      enrollment_errors={str(self.root): code})
+                                response.update(ok=True, result=status)
                             connection.sendall((json.dumps(response) + '\n').encode())
                             replies += 1
                     result = pending.result(timeout=5)
             finally:
                 self.endpoint.unlink(missing_ok=True)
         if expected:
-            self.assertEqual(replies, 1, 'unrelated or changed-lifecycle refusal was retried')
+            self.assertEqual(replies, 2 if via_status else 1, 'unrelated or changed-lifecycle refusal was retried')
             self.assertFalse(result['service_enrolled'])
-            self.assertEqual(result['service']['error']['code'], 'service-enrollment-failed')
+            self.assertEqual(result['service']['error']['code'], code if via_status else 'service-enrollment-failed')
         else:
             self.assertGreaterEqual(replies, 3, 'stale refusal was not followed by fresh admission')
             self.assertTrue(result['service_enrolled'])
@@ -451,6 +457,12 @@ class ManagedInitTests(unittest.TestCase):
 
     def test_reconnect_does_not_retry_after_another_lifecycle_transition(self):
         self.stale_enrollment_response(change_lifecycle=True)
+
+    def test_reconnect_waits_for_stale_detached_status(self):
+        self.stale_enrollment_response(via_status=True)
+
+    def test_reconnect_preserves_detached_status_after_another_lifecycle_transition(self):
+        self.stale_enrollment_response(via_status=True, change_lifecycle=True)
 
     def test_unsafe_socket_is_preserved_and_init_reports_partial_failure(self):
         self.run_ce('init', '--no-service')

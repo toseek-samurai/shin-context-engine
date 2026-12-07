@@ -1290,7 +1290,11 @@ Json initialize_local_service(const LocalProjectRequest& input, const fs::path& 
                     // A repeated initializer may have held the writer while the
                     // watcher checked it. Let normal backoff requalify it within
                     // this admission deadline; local readiness is not admission.
-                    if (error.code != "project-updating" && error.code != "project-busy" &&
+                    // A status probe can also see an earlier detach while the
+                    // watcher is reconciling this same activation.
+                    const bool stale_detach = error.code == "project-detached" &&
+                        local_project_lifecycle(workspace) == lifecycle;
+                    if (!stale_detach && error.code != "project-updating" && error.code != "project-busy" &&
                         error.code != "service-busy" && error.code != "writer-busy") throw;
                 }
             }

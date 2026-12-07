@@ -279,6 +279,79 @@
     }];
 }
 - (void)checkForUpdates:(id)sender { (void)sender; [self beginUpdateCheck:YES]; }
+static Json homebrew_transition_result(NSString* home) {
+    try {
+        if (!home.length) return Json::object();
+        const auto directory = fs::path(home.fileSystemRepresentation) / "homebrew-transition";
+        if (fs::is_directory(directory)) {
+            const auto state = StateStore(directory, false).load();
+            if (state && state->is_object() && state->value("schema_version", "") == "shin.homebrew-transition.v1")
+                return *state;
+        }
+    } catch (const std::exception&) { /* The receipt is presentation only. */ }
+    return Json::object();
+}
+- (void)beginHomebrewTransition {
+    if (self.updateActionBusy) return;
+    NSAlert* confirm = [NSAlert new];
+    confirm.icon = NSApp.applicationIconImage;
+    confirm.messageText = ui_text("Switch to updates from Monitor?");
+    confirm.informativeText = ui_text("Shin will download a native kit and transfer your projects, history and recognized MCP connections. Monitor will reopen when the transfer finishes.");
+    [confirm addButtonWithTitle:ui_text("Switch and install")];
+    [confirm addButtonWithTitle:ui_text("Cancel")];
+    confirm.showsSuppressionButton = YES;
+    confirm.suppressionButton.title = ui_text("Remove the Homebrew package after a successful transfer");
+    if ([confirm runModal] != NSAlertFirstButtonReturn) return;
+    bool expected = false;
+    if (!project_management_busy.compare_exchange_strong(expected, true)) return;
+    self.updateActionBusy = YES;
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"ShinHomebrewTransitionPending"];
+    NSMutableArray<NSString*>* args = [@[@"--wait-pid", [NSString stringWithFormat:@"%d", getpid()],
+        @"--ui-language", shin::ui::language() == shin::ui::Language::ru ? @"ru" : @"en"] mutableCopy];
+    if (confirm.suppressionButton.state == NSControlStateValueOn)
+        [args addObject:@"--remove-homebrew-package"];
+    [self runCLI:@"homebrew-migrate" arguments:args completion:^(Json result, NSString* failure) {
+        release_project_operation();
+        self.updateActionBusy = NO;
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"ShinHomebrewTransitionPending"];
+        if (result.is_object() && result.value("ok", false)) { [self showHomebrewTransitionResult]; return; }
+        NSAlert* problem = [NSAlert new];
+        problem.messageText = ui_text("Transfer to Monitor updates could not start");
+        problem.informativeText = update_failure_text(result, failure);
+        [problem addButtonWithTitle:ui_text("Close")];
+        [problem runModal];
+    }];
+}
+- (void)showHomebrewTransitionResult {
+    const auto state = homebrew_transition_result(self.shinHome);
+    if (state.empty()) return;
+    const auto phase = state.value("phase", "");
+    const bool completed = phase == "complete" && state.value("ok", false);
+    const bool can_remove = completed && !state.value("brew_removed", false);
+    NSAlert* result = [NSAlert new];
+    result.icon = NSApp.applicationIconImage;
+    result.messageText = ui_text(completed ? "Updates from Monitor are ready" :
+        phase == "restored" ? "Homebrew service restored" : "Transfer to Monitor updates needs review");
+    if (completed) {
+        NSString* detail = ui_text("Your projects, history and recognized MCP connections were transferred.");
+        if (state.value("mcp_connections", 0) > 0)
+            detail = [detail stringByAppendingFormat:@"\n\n%@", ui_text("Reconnect agents that still have the previous MCP process open.")];
+        result.informativeText = [detail stringByAppendingFormat:@"\n\n%@",
+            ui_text(can_remove ? "You can now remove the Homebrew package." : "The Homebrew package was removed.")];
+    } else {
+        result.informativeText = [NSString stringWithFormat:@"%@\n\n%@", update_failure_text(state, nil),
+            ui_text("Open Check for updates to retry or finish the transfer.")];
+    }
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"ShinHomebrewTransitionPending"];
+    [result addButtonWithTitle:ui_text("Close")];
+    if (can_remove) [result addButtonWithTitle:ui_text("Copy removal command")];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([result runModal] == NSAlertSecondButtonReturn && can_remove) {
+        [NSPasteboard.generalPasteboard clearContents];
+        [NSPasteboard.generalPasteboard setString:@"brew uninstall --formula toseek-samurai/tap/shin-context-engine"
+            forType:NSPasteboardTypeString];
+    }
+}
 - (void)beginUpdateCheck:(BOOL)manual {
     if (shin::observer::homebrew_managed()) {
         if (manual) {
@@ -286,14 +359,19 @@
             alert.icon = NSApp.applicationIconImage;
             alert.messageText = ui_text("Update with Homebrew");
             alert.informativeText = [NSString stringWithFormat:@"%@\n\nbrew upgrade toseek-samurai/tap/shin-context-engine",
-                ui_text("Homebrew manages this installation. Quit Monitor and TUI before upgrading, then restart the background service. Compatible MCP connections resume automatically; older integrations may need one reconnection.")];
+                ui_text("Homebrew updates the package and the running service switches automatically. Reopen this interface to load the new version.")];
             [alert addButtonWithTitle:ui_text("Close")];
             [alert addButtonWithTitle:ui_text("Copy command")];
+            int arm64 = 0;
+            std::size_t length = sizeof(arm64);
+            const bool transfer = ::sysctlbyname("hw.optional.arm64", &arm64, &length, nullptr, 0) == 0 && arm64 == 1;
+            if (transfer) [alert addButtonWithTitle:ui_text("Switch to Monitor updates…")];
             [NSApp activateIgnoringOtherApps:YES];
-            if ([alert runModal] == NSAlertSecondButtonReturn) {
+            const auto action = [alert runModal];
+            if (action == NSAlertSecondButtonReturn) {
                 [NSPasteboard.generalPasteboard clearContents];
                 [NSPasteboard.generalPasteboard setString:@"brew upgrade toseek-samurai/tap/shin-context-engine" forType:NSPasteboardTypeString];
-            }
+            } else if (transfer && action == NSAlertThirdButtonReturn) [self beginHomebrewTransition];
         }
         return;
     }

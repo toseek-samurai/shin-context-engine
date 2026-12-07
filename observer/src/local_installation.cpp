@@ -1,4 +1,5 @@
 #include "shin/observer/local_installation.h"
+#include "shin/observer/local_package.h"
 #include "shin/observer/local_service.h"
 #include "shin/observer/local_supervision.h"
 #include "shin/observer/local_registry.h"
@@ -911,6 +912,99 @@ Json verify_local_kit(const fs::path& path) {
     verify_files(path, kit, false);
     return kit;
 }
+#ifdef __APPLE__
+void claim_homebrew_installation(const fs::path& prefix, const fs::path& bin,
+                                const fs::path& home, const fs::path& user, const std::string& home_identity) {
+    require(homebrew_managed() && ::geteuid() != 0 && within(prefix, user) && prefix != user &&
+        within(bin, user) && bin != user && within(home, user) && home != user &&
+        !within(prefix, home) && !within(home, prefix) && !within(bin, home) && !within(home, bin) &&
+        !within(bin, prefix) && !within(prefix, bin), "installation-path-conflict",
+        "Use separate installation, command and data directories inside your home.");
+    require(directory_identity(home, true) == home_identity && fs::canonical(home) == home,
+        "installation-home-conflict", "The Homebrew data directory changed during transfer.");
+    user_directory(prefix.parent_path(), true);
+    user_directory(bin, true);
+    const auto control = control_path(prefix);
+    ensure_private_directory(control);
+    const auto expected = Json{{"schema_version", "shin.local-install-home.v1"}, {"prefix", prefix.string()},
+        {"control_identity", directory_identity(control, true)}};
+    const auto directory = home / "installation";
+    if (present(directory)) {
+        StateStore existing(directory, true);
+        existing.recover_pending();
+        const auto recorded = existing.load();
+        if (recorded) {
+            require(*recorded == expected, "installation-home-conflict", "This data home belongs to another installation.");
+            return; // The same handoff can resume an interrupted native install.
+        }
+        require(!present(prefix), "installation-home-conflict", "The native data ownership record is incomplete.");
+        for (const auto& entry : fs::directory_iterator(directory))
+            require(entry.path().filename() == "observer.lock", "installation-home-conflict",
+                "Unexpected data in the native ownership record was preserved.");
+    }
+    const auto previous = StateStore(control, false, {}, false).load();
+    require(!present(prefix) && (!previous || (previous->at("phase") == "removed" &&
+        previous->at("receipt").at("prefix") == prefix.string() && previous->at("receipt").at("home") == home.string())),
+        "installation-not-owned",
+        "An existing native installation already uses the destination.");
+    for (const auto* name : commands)
+        require(!present(bin / name), "installation-command-conflict", "The native command directory already has a Shin command.");
+    if (present(home / "service"))
+        require(!StateStore(home / "service", false).writer_present(), "installation-service-busy",
+            "The previous service still owns the data directory.");
+    if (present(home / "service"))
+        require(!StateStore(home / "service", false).writer_present(), "installation-service-busy",
+            "The previous service still owns the data directory.");
+    ensure_private_directory(directory);
+    StateStore claim(directory, true);
+    claim.save(expected);
+}
+
+void release_homebrew_installation(const fs::path& prefix, const fs::path& home) {
+    const auto directory = home / "installation";
+    if (!present(directory)) return;
+    const auto control = control_path(prefix);
+    const auto expected = Json{{"schema_version", "shin.local-install-home.v1"}, {"prefix", prefix.string()},
+        {"control_identity", directory_identity(control, true)}};
+    const auto identity = directory_identity(directory, true);
+    StateStore claim(directory, true, identity);
+    claim.recover_pending();
+    require(claim.load() == expected, "installation-home-conflict", "The data owner changed during transfer.");
+    StateStore state(control, true);
+    const auto saved = state.load();
+    const auto stage = control / "payload";
+    if (saved && saved->at("phase") == "installing") {
+        auto receipt = saved->at("receipt");
+        require(receipt.at("prefix") == prefix.string() && receipt.at("home") == home.string(),
+            "installation-ownership-changed", "The interrupted install belongs to a different data home.");
+        verify_record_locations(prefix, receipt);
+        links(receipt, false, true, true);
+        if (present(prefix)) {
+            require(record(prefix) == receipt, "installation-ownership-changed", "The published native files changed.");
+            remove_payload(prefix, saved->at("kit"), receipt.at("prefix_identity"));
+        } else if (present(stage)) {
+            if (receipt.at("prefix_identity") == "") {
+                (void)directory_identity(stage, true);
+                require(fs::remove(stage), "installation-not-owned", "The staging directory was preserved for review.");
+            } else remove_payload(stage, saved->at("kit"), receipt.at("prefix_identity"));
+        }
+        auto removed = *saved; removed["phase"] = "removed"; state.save(removed);
+    }
+    require(!present(prefix), "installation-service-conflict", "Uninstall the verified native payload before restoring Homebrew.");
+    const auto retired = home / "homebrew-transition" / ("released-claim-" + digest(identity).substr(0, 24));
+    for (const auto& entry : fs::directory_iterator(directory))
+        require(entry.path().filename() == "state.json" || entry.path().filename() == "observer.lock",
+            "installation-home-conflict", "Unexpected data in the native ownership record was preserved.");
+    require(directory_identity(directory, true) == identity && ::renamex_np(directory.c_str(), retired.c_str(), RENAME_EXCL) == 0,
+        "installation-home-conflict", "Could not release the native ownership record.");
+    sync_directory(home);
+    sync_directory(retired.parent_path());
+    std::error_code unused;
+    fs::remove(retired / "state.json", unused);
+    fs::remove(retired / "observer.lock", unused);
+    fs::remove(retired, unused);
+}
+#endif
 static Json local_installation_command(const std::string& command, int argc, char** argv, const fs::path& user_home,
                                        const fs::path& inspection_prefix, std::string* receipt_sha256) {
 #ifndef __APPLE__

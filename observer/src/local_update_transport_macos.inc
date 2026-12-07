@@ -76,15 +76,17 @@ std::string fetch(const std::string& url,std::size_t limit,const fs::path& outpu
 }
 #endif
 Json run(const fs::path& exe,const std::vector<std::string>& args,int timeout,std::string* text=nullptr,
-         const ReleaseUpdateProgressSink& progress={}) {
+         const ReleaseUpdateProgressSink& progress={}, NSDictionary* environment=nil, bool stdout_only=false) {
     NSTask* task=[NSTask new];task.executableURL=[NSURL fileURLWithPath:ns(exe.string())];
     NSMutableArray* argv=[NSMutableArray array];for(const auto& a:args)[argv addObject:ns(a)];task.arguments=argv;
-    task.environment=@{@"PATH":@"/usr/bin:/bin",@"LC_ALL":@"C",@"HOME":NSHomeDirectory()};task.standardInput=[NSFileHandle fileHandleWithNullDevice];
+    task.environment=environment ? environment : @{@"PATH":@"/usr/bin:/bin",@"LC_ALL":@"C",@"HOME":NSHomeDirectory()};
+    task.standardInput=[NSFileHandle fileHandleWithNullDevice];
     // A file avoids pipe deadlock and inherited-pipe acknowledgement ambiguity.
     char pattern[]="/tmp/shin-update-output.XXXXXXXX";const int fd=mkstemp(pattern);
     require(fd>=0,"update-process-failed","Cannot prepare the updater output.");
     const auto transcript=fs::canonical(pattern);
-    NSFileHandle* output=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];task.standardOutput=output;task.standardError=output;
+    NSFileHandle* output=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    task.standardOutput=output;task.standardError=stdout_only ? [NSFileHandle fileHandleWithNullDevice] : output;
     // The child's stdout remains an independent native receipt. Read-only
     // stderr frames are drained while it works, never interpreted as success.
     NSPipe* channel=progress ? [NSPipe pipe] : nil;

@@ -106,6 +106,23 @@ void check_claude_project_override(const std::string& source, const std::string&
     if (servers != project->end() && servers->contains("shin"))
         throw Error("client-config-conflict", "Claude Code already has a project-local shin entry. Its higher-priority settings were preserved.");
 }
+std::string rebind_json_command(const std::string& source, const std::string& client, const std::string& command) {
+    const bool strict = client == "claude", opencode = client == "opencode";
+    Document document(source, strict);
+    const std::string container = opencode ? "mcp" : "mcpServers";
+    std::vector<std::string> path{container, "shin", "command"};
+    auto& value = document.value.at(container).at("shin").at("command");
+    if (opencode) path.push_back("0");
+    auto& selected = opencode ? value.at(0) : value;
+    if (!selected.is_string()) throw Error("client-config-invalid", "The Shin command is missing from the JSON settings.");
+    const auto span = document.spans.at(path);
+    auto result = source;
+    result.replace(span.begin, span.end - span.begin, Json(command).dump());
+    selected = command;
+    if (Document(result, strict).value != document.value)
+        throw Error("client-config-invalid", "JSON validation failed; the original file was preserved.");
+    return result;
+}
 std::string merge_json(const std::string& source, const Json& desired, const std::string& client) {
     const auto input = source.empty() ? std::string("{}\n") : source;
     const bool strict = client == "claude", opencode = client == "opencode";

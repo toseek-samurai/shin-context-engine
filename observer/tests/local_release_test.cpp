@@ -59,6 +59,12 @@ int main()try {
     check(selected.at("version")=="2.0.5-dev.100","lexical version sorting");
     check(selected.at("revision")==select_local_release(Json::array({b,a}),"2.0.5-dev.16").at("revision"),"offer is order-dependent");
     check(!select_local_release(Json::array({a}),"2.0.5-dev.17").at("available"),"same version offered");
+    check(select_homebrew_transition_release(Json::array({a}),"2.0.5-dev.17").at("version")=="2.0.5-dev.17",
+        "Homebrew transfer needs a native kit for the installed version");
+    check(!select_homebrew_transition_release(Json::array({a}),"2.0.5-dev.18").at("available"),
+        "Homebrew transfer offered a downgrade");
+    check(!select_homebrew_transition_release(Json::array({a}),"2.0.4").at("available"),
+        "Homebrew transfer changed the stable release channel");
     check(!select_local_release(Json::array({a}),"2.0.4").at("available"),"stable receives preview");
     check(select_local_release(Json::array({release("2.0.5",false)}),"2.0.5-rc.1").at("available"),"preview cannot graduate to stable");
     auto r=a;r["draft"]=true;refused(r);

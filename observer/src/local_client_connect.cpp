@@ -1,4 +1,5 @@
 #include "shin/observer/local_client_setup.h"
+#include "shin/observer/local_package.h"
 #include "shin/observer/observer.h"
 #include "client_config.h"
 #include <set>
@@ -54,6 +55,20 @@ std::string merged(const std::string& source, const Json& server, const std::str
         return client_config::merge_json(source, server, client);
     } catch (const Error&) { throw; }
     catch (...) { throw Error("client-config-invalid", "Client settings could not be parsed or safely updated. The original file was preserved."); }
+}
+void remember_homebrew_client(const fs::path& home, const std::string& client, const fs::path& config) {
+    if (!homebrew_managed() || !present(home / "registry")) return;
+    const auto directory = home / "mcp-configurations";
+    ensure_private_directory(directory);
+    StateStore store(directory, true);
+    store.recover_pending();
+    auto saved = store.load().value_or(Json::object());
+    if (!saved.is_object() || (!saved.contains(config.string()) && saved.size() >= 69))
+        throw Error("client-config-limit", "The list of known MCP settings cannot accept another file.");
+    if (saved.value(config.string(), "") != client) {
+        saved[config.string()] = client;
+        store.save(saved);
+    }
 }
 }
 std::vector<fs::path> local_client_live_roots(const fs::path& executable, const fs::path& home,
@@ -171,6 +186,22 @@ Json local_client_targets(const fs::path& user_home, char** environment) {
     }
     return {{"ok", true}, {"schema_version", "shin.client-targets.v1"}, {"targets", targets}, {"client_modified", false}};
 }
+Json local_client_transfer_targets(const fs::path& user_home, const fs::path& home, char** environment) {
+    auto result = local_client_targets(user_home, environment).at("targets");
+    const auto directory = home / "mcp-configurations";
+    if (!present(directory)) return result;
+    const auto saved = StateStore(directory, false).load();
+    if (!saved || !saved->is_object() || saved->size() > 69)
+        throw Error("client-config-invalid", "Could not read the list of known MCP settings files.");
+    for (const auto& [config, client] : saved->items()) {
+        const fs::path path(config);
+        if (!path.is_absolute() || path.lexically_normal() != path || !client.is_string())
+            throw Error("client-config-invalid", "A recorded MCP settings file is invalid.");
+        if (std::none_of(result.begin(), result.end(), [&](const auto& row) { return row.at("config") == config; }))
+            result.push_back({{"client", client}, {"config", config}, {"config_exists", present(path)}});
+    }
+    return result;
+}
 Json local_client_connect(const fs::path& executable, const fs::path& root,
                           const fs::path& home, const std::string& client,
                           const fs::path& config, const std::string& revision) {
@@ -208,6 +239,7 @@ Json local_client_connect(const fs::path& executable, const fs::path& root,
         {"status", content == original ? "already-configured" : "ready-to-connect"}};
     if (revision.empty()) return result;
     if (revision != hash) throw Error("client-config-changed", "Settings changed after review. Refresh the agent list and try again; no settings were overwritten.");
+    remember_homebrew_client(home, client, config);
     if (content == original) return result;
     create_parents(config.parent_path());
     const auto identity = directory_identity(config.parent_path());

@@ -6,6 +6,7 @@ namespace shin::observer {
 Json local_client_setup(const fs::path& executable, const fs::path& root,
                         const fs::path& home, const std::string& client);
 Json local_client_targets(const fs::path& user_home, char** environment);
+Json local_client_transfer_targets(const fs::path& user_home, const fs::path& home, char** environment);
 // Review/update the bundled agent guidance. A reviewed revision is required for
 // writes; customized files are preserved and interrupted writes are recoverable.
 Json local_agent_skill(const fs::path& executable, const std::string& client, const fs::path& location,

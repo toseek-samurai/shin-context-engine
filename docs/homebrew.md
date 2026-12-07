@@ -74,31 +74,53 @@ it would bind a versioned application path. No login item is added by installati
 
 ## Upgrade
 
-Quit Monitor and TUI before upgrading. If you run a session service, stop it
-first with `shin-ce service-stop`.
-
 ```sh
-brew update
-brew upgrade toseek-samurai/tap/shin-context-engine
+brew upgrade
 ```
 
-Restart the background service. For a Homebrew-managed login service:
+To upgrade just Shin, use `brew upgrade toseek-samurai/tap/shin-context-engine`.
+The running Shin service verifies the newly selected package and switches to
+it automatically. This applies to session startup and `brew services` startup.
+The service resumes with its existing projects, agent grants, settings and
+history. A new kit rebuilds project indexes using the current sources,
+`.gitignore` files and optional root `.shinignore` overrides.
 
-```sh
-brew services restart toseek-samurai/tap/shin-context-engine
-shin-monitor
-```
+For the first upgrade from an older service without automatic handoff, follow
+the instructions for its startup mode.
 
-For a session service, run `shin-ce service-start` afterward. Reconnect an older
-MCP integration if the client reports a version mismatch. Its saved executable
-path stays under the stable Homebrew opt prefix.
+- For a session service, run `shin-ce service-stop` before upgrading and
+  `shin-ce service-start` afterward.
+- For a login service, run
+  `brew services restart toseek-samurai/tap/shin-context-engine` after upgrading.
+
+Reopen any already running Monitor or TUI to load its new interface. Compatible
+MCP clients follow the stable opt path. Reconnect the integration if Shin reports
+a changed MCP contract.
 
 Homebrew owns package files. Monitor explains the Homebrew command instead of
 invoking the native Updater, and `shin-ce update-*`, native installation and
-native login-service registration are refused. The development source rebuilds
-managed indexes from enrolled folders using project `.gitignore` files and optional root `.shinignore` overrides.
-Each agent keeps its existing grants. Source freshness and publication authority
-are checked before serving new evidence.
+native login-service registration are refused. Shin checks source freshness and
+publication authority before serving new evidence.
+
+## Switch to updates from Monitor
+
+On Apple Silicon, choose **Settings → Check for updates → Switch to Monitor
+updates**. Confirm the switch to a published native kit of the same or a newer
+version. Monitor shows progress, transfers the existing data directory and
+reopens once the native installation is ready. Your projects, access settings
+and history stay in that directory.
+
+Shin changes the executable in detected agent settings and settings files
+previously recorded by Shin. The MCP arguments and project access remain as
+configured. Reconnect an agent that still has the previous process open. For
+settings stored at an undiscovered custom path, use the Homebrew Monitor's
+agent connection screen to select that file before starting the switch.
+
+Select **Remove the Homebrew package after a successful transfer** to include
+removal. You can also remove the formula after the switch using the command in
+Monitor's result. The native CLI is installed in `~/.local/bin`. If the transfer
+is interrupted, open the Homebrew Monitor again and choose **Switch to Monitor
+updates** to finish or recover it.
 
 ## Remove
 

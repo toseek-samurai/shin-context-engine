@@ -1132,7 +1132,7 @@ Json serve_local_projects(const LocalProjectRequest& request, const std::vector<
         enrollment.read = [&] { service.retire_detached_errors(); return registered_local_projects(request.home); };
         enrollment.report = [&](const auto& project, const auto& error) { service.enrollment_result(project, error); };
     }
-    auto result = watch_local_projects(request, roots, 0, [&] { return stopped() || service.stopping; },
+    auto result = watch_local_projects(request, roots, 0, [&] { return service.stopping || stopped(); },
                                       [&] { service.poll(); }, enrollment,
                                       [&](const auto& root, const auto& state) { service.project_state(root, state); },
                                       [&](const auto& project) { return service.refresh(project, stopped); },
@@ -1141,6 +1141,7 @@ Json serve_local_projects(const LocalProjectRequest& request, const std::vector<
     service.drain_stop_replies();
     result["command"] = "serve";
     result["service_stopped"] = true;
+    result["stop_requested"] = service.stopping;
     result["undelivered_stop_replies"] = service.undelivered_stop_replies;
     result["service_protocol"] = "shin.local-rpc.v1";
     if (result.contains("scheduler")) result["scheduler"]["query_transport"] = service_transport();

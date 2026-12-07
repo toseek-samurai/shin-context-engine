@@ -20,6 +20,7 @@
 #include "../ui/update_window_macos.h"
 #include "../ui/client_connections.h"
 #include "shin/observer/local_package.h"
+#include <sys/sysctl.h>
 
 namespace {
 // Clang recognizes this adapter as returning text from the shared EN/RU catalog.
@@ -547,6 +548,7 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 - (void)beginUpdateCheck:(BOOL)manual;
 - (void)toggleAutomaticUpdates:(id)sender;
 - (void)showUpdateResult;
+- (void)showHomebrewTransitionResult;
 - (void)showLastUpdateResult:(id)sender;
 - (void)ensureUpdateWindow;
 - (void)showUpdateWindow;
@@ -682,7 +684,9 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
         return;
     }
     NSArray<NSString*>* argv = [@[command, @"--home", self.shinHome] arrayByAddingObjectsFromArray:arguments];
-    const auto timeout = ([command isEqualToString:@"update-install"] || [command isEqualToString:@"update-resume"]) ? std::chrono::seconds(360) :
+    const bool updateHandoff = [command isEqualToString:@"update-install"] || [command isEqualToString:@"update-resume"] ||
+        [command isEqualToString:@"homebrew-migrate"];
+    const auto timeout = updateHandoff ? std::chrono::seconds(360) :
         [command isEqualToString:@"update-check"] ? std::chrono::seconds(20) : [command isEqualToString:@"project-add"] ? std::chrono::seconds(120) :
         [command isEqualToString:@"client-connect-batch"] ? std::chrono::seconds(120) :
         [command isEqualToString:@"storage-clean"] ? std::chrono::seconds(90) :
@@ -773,7 +777,7 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
                                             dispatch_async(dispatch_get_main_queue(), ^{ progress(stage); });
                                         });
                                 }
-                                if (i == 0 && ([command isEqualToString:@"update-install"] || [command isEqualToString:@"update-resume"]) && !oversized && !handoffRequested) {
+                                if (i == 0 && updateHandoff && !oversized && !handoffRequested) {
                                     const std::string_view output((const char*)bytes.bytes, bytes.length);
                                     const auto end = output.find('\n');
                                     const auto ack = end == std::string_view::npos ? Json() : Json::parse(output.substr(0, end), nullptr, false);
@@ -1318,6 +1322,8 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
         name:NSWorkspaceDidActivateApplicationNotification object:nil];
     self.nextUpdateCheck=[NSDate dateWithTimeIntervalSinceNow:15];
     if(!shin::observer::homebrew_managed() && [[NSUserDefaults standardUserDefaults] boolForKey:@"ShinUpdatePending"]) [self showUpdateResult];
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"ShinHomebrewTransitionPending"])
+        dispatch_async(dispatch_get_main_queue(), ^{ [self showHomebrewTransitionResult]; });
     self.timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
         (void)timer;
         if (!monitor) return;
@@ -1372,6 +1378,13 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 - (void)configureInitialLoginStartup {
     NSUserDefaults* preferences = [self loginStartupPreferences];
     if (!self.installedApplication || [preferences boolForKey:@"ShinMonitorLoginConfigured"]) return;
+    const auto transition = homebrew_transition_result(self.shinHome);
+    if (transition.value("phase", "") == "complete" && transition.value("ok", false)) {
+        // Homebrew has no per-app Monitor login item. Retain the user's
+        // background service choice without enabling a new desktop login item.
+        [preferences setBool:YES forKey:@"ShinMonitorLoginConfigured"];
+        return;
+    }
     NSError* error = nil;
     const auto status = [self loginStartupStatus];
     if (status == SMAppServiceStatusEnabled || status == SMAppServiceStatusRequiresApproval ||

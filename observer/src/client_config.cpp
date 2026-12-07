@@ -12,6 +12,17 @@ Json read_server(const std::string& source, const std::string& client) {
     } catch (const Error&) { throw; }
     catch (...) { throw Error("client-config-invalid", "Cannot safely read the selected agent's MCP settings."); }
 }
+std::string rebind_command(const std::string& source, const std::string& client, const fs::path& executable) {
+    try {
+        const auto command = executable.string();
+        if (client == "codex") return rebind_toml_command(source, command);
+        if (client == "hermes") return rebind_yaml_command(source, command);
+        if (client == "opencode" || client == "command-code" || client == "claude")
+            return rebind_json_command(source, client, command);
+        throw Error("invalid-arguments", "Unsupported client settings format.");
+    } catch (const Error&) { throw; }
+    catch (...) { throw Error("client-config-invalid", "Cannot relocate the selected agent's Shin command safely."); }
+}
 Json merge_server(const Json& before, const Json& desired, bool opencode) {
     if (before.is_null()) {
         if (!opencode) return desired;

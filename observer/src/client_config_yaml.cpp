@@ -107,6 +107,18 @@ Json read_yaml_server(const std::string& source) {
     if (!document.root.at("mcp_servers").is_object()) throw Error("client-config-invalid", "mcp_servers must be a YAML mapping.");
     return document.root.at("mcp_servers").value("shin", Json());
 }
+std::string rebind_yaml_command(const std::string& source, const std::string& command) {
+    Document document(source);
+    auto& selected = document.root.at("mcp_servers").at("shin").at("command");
+    if (!selected.is_string()) throw Error("client-config-invalid", "The Shin command is missing from the YAML settings.");
+    const auto span = document.spans.at({"mcp_servers", "shin", "command"});
+    auto result = source;
+    result.replace(span.begin, span.end - span.begin, Json(command).dump());
+    selected = command;
+    if (Document(result).root != document.root)
+        throw Error("client-config-invalid", "YAML validation failed; the original file was preserved.");
+    return result;
+}
 std::string merge_yaml(const std::string& source, const Json& desired) {
     const auto input = source.empty() ? std::string("{}\n") : source;
     Document document(input);

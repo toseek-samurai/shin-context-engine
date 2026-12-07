@@ -18,6 +18,9 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 #include <thread>
 
 extern char** environ;
@@ -335,6 +338,18 @@ std::unique_ptr<ServiceChannel> connect_service(const fs::path& home, ServiceDea
         throw Error("service-endpoint-changed", "Private endpoint changed during connection.");
     return socket;
 }
+#ifdef __APPLE__
+LocalServicePeer verified_local_service_peer(const fs::path& home) {
+    const auto channel = connect_service(home, std::chrono::steady_clock::now() + std::chrono::seconds(3), {});
+    pid_t pid = 0;
+    socklen_t size = sizeof(pid);
+    std::array<char, PROC_PIDPATHINFO_MAXSIZE> path{};
+    if (::getsockopt(static_cast<const PosixChannel&>(*channel).fd(), SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0 ||
+        size != sizeof(pid) || pid <= 1 || ::proc_pidpath(pid, path.data(), static_cast<std::uint32_t>(path.size())) <= 0)
+        throw Error("service-peer-denied", "Cannot identify the service that owns this data directory.");
+    return {static_cast<std::uint64_t>(pid), fs::path(path.data())};
+}
+#endif
 int local_refresh_worker() {
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGALRM, SIG_DFL);

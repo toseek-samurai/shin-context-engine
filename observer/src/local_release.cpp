@@ -23,7 +23,8 @@ bool release_is_newer(const std::string& candidate, const std::string& current) 
     return next && before && *next>*before;
 }
 namespace {
-Json select_release(const Json& releases, const std::string& current, bool updater, bool windows = false) {
+Json select_release(const Json& releases, const std::string& current, bool updater, bool windows = false,
+                    bool transfer = false) {
     const auto installed=version(current);
     require(installed.has_value() && releases.is_array() && releases.size() <= 30);
     Json result{{"ok",true},{"current_version",current},{"available",false},{"channel",(*installed)[3] == 2 ? "stable" : "preview"}};
@@ -34,7 +35,8 @@ Json select_release(const Json& releases, const std::string& current, bool updat
             const auto tag=release.at("tag_name").get<std::string>();
             if (tag.empty() || tag.front()!='v') continue;
             const auto next=version(tag.substr(1));
-            if (!next || *next<newest || (!updater && *next==newest) || (release.at("prerelease").get<bool>() != ((*next)[3]!=2)) ||
+            if (!next || *next<newest || (!updater && *next==newest && (!transfer || result.at("available")==true)) ||
+                (release.at("prerelease").get<bool>() != ((*next)[3]!=2)) ||
                 ((*installed)[3]==2 && (*next)[3]!=2)) continue;
             const auto page="https://github.com/toseek-samurai/shin-context-engine/releases/tag/"+tag;
             if (release.at("html_url")!=page || !release.at("assets").is_array() || release.at("assets").size()>20) continue;
@@ -86,6 +88,9 @@ Json select_release(const Json& releases, const std::string& current, bool updat
 } // namespace
 Json parse_release_feed(const std::string& text) { return parse_json(text, kMaximumReleaseFeedBytes); }
 Json select_local_release(const Json& releases, const std::string& current) { return select_release(releases, current, false); }
+Json select_homebrew_transition_release(const Json& releases, const std::string& current) {
+    return select_release(releases, current, false, false, true);
+}
 Json select_windows_release(const Json& releases, const std::string& current) { return select_release(releases, current, false, true); }
 Json select_updater_release(const Json& releases, const std::string& current) { return select_release(releases, current, true); }
 void verify_release_listing(const std::string& listing,const std::string& release) {

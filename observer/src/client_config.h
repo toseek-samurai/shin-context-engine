@@ -13,4 +13,10 @@ Json read_yaml_server(const std::string& source);
 std::string merge_json(const std::string& source, const Json& desired, const std::string& client);
 std::string merge_toml(const std::string& source, const Json& desired);
 std::string merge_yaml(const std::string& source, const Json& desired);
+// Relocate only the existing executable. Preserve the reviewed argument list,
+// enablement and every other setting, including comments in OpenCode arrays.
+std::string rebind_command(const std::string& source, const std::string& client, const fs::path& executable);
+std::string rebind_json_command(const std::string& source, const std::string& client, const std::string& command);
+std::string rebind_toml_command(const std::string& source, const std::string& command);
+std::string rebind_yaml_command(const std::string& source, const std::string& command);
 }

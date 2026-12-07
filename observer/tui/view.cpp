@@ -155,7 +155,7 @@ std::vector<Line> lines(const Snapshot& snapshot, State& state) {
         out.push_back({shin::ui::tr("Updates"), Tone::heading});
         if (homebrew_managed()) {
             out.push_back({shin::ui::tr("Update with Homebrew"), Tone::heading});
-            out.push_back({shin::ui::tr("Homebrew manages this installation. Quit Monitor and TUI before upgrading, then restart the background service. Compatible MCP connections resume automatically; older integrations may need one reconnection.")});
+            out.push_back({shin::ui::tr("Homebrew updates the package and the running service switches automatically. Reopen this interface to load the new version.")});
             out.push_back({"brew upgrade toseek-samurai/tap/shin-context-engine"});
             return out;
         }

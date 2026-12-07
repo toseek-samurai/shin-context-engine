@@ -16,6 +16,7 @@ inline bool update_result_allows_offer(const Json& result) {
     return outcome=="idle" || outcome=="reviewed" || outcome=="installed" || outcome=="superseded";
 }
 Json select_local_release(const Json& releases, const std::string& current);
+Json select_homebrew_transition_release(const Json& releases, const std::string& current);
 // Windows offers a reviewed MSI download; this never installs or launches it.
 Json select_windows_release(const Json& releases, const std::string& current);
 void verify_release_listing(const std::string& listing, const std::string& version);
@@ -25,5 +26,6 @@ Json local_updates(int argc, char** argv, const fs::path& user_home,
 Json install_local_release(int argc, char** argv, const fs::path& user_home);
 Json run_updater_request(int argc, char** argv, const fs::path& user_home,
                          const ReleaseUpdateProgressSink& observer = {});
+Json run_homebrew_transition(int argc, char** argv, const fs::path& user_home, char** environment);
 #endif
 } // namespace shin::observer

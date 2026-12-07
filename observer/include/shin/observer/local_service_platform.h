@@ -36,6 +36,13 @@ public:
 class ServiceReaping { public: virtual ~ServiceReaping() = default; };
 fs::path local_service_directory(const fs::path& home);
 std::string service_executable_identity(const fs::path& executable);
+#ifdef __APPLE__
+struct LocalServicePeer {
+    std::uint64_t pid;
+    fs::path executable;
+};
+LocalServicePeer verified_local_service_peer(const fs::path& home);
+#endif
 std::uint64_t service_process_id();
 const char* service_transport();
 std::unique_ptr<ServiceEndpoint> make_service_endpoint(const fs::path& home);

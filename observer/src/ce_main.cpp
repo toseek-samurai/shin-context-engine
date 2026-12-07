@@ -28,11 +28,16 @@
 #endif
 #ifndef _WIN32
 #include "../tui/view.h"
+#include "homebrew_service_handoff.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#endif
+#ifdef SHIN_HOMEBREW_TRANSITION
+#include "../ui/language.h"
+#include "../ui/update_window_macos.h"
 #endif
 
 namespace {
@@ -81,6 +86,23 @@ int run(int argc, char** argv, char** environment) {
     if (argc == 2 && std::string_view(argv[1]) == "_service-worker") return local_service_worker();
     if (argc == 2 && std::string_view(argv[1]) == "_refresh-worker") return local_refresh_worker();
     if (argc == 2 && std::string_view(argv[1]) == "_resident-worker") return local_resident_worker();
+#ifdef SHIN_HOMEBREW_TRANSITION
+    if (argc == 4 && std::string_view(argv[1]) == "--update-progress")
+        return release_update_progress_viewer(argv[2], shin::ui::language_for(argv[3]));
+    if (argc >= 2 && std::string_view(argv[1]) == "homebrew-migrate") {
+        const auto result = run_homebrew_transition(argc, argv, fs::canonical(user_home(environment)), environment);
+        std::cout << result.dump() << '\n';
+        return result.value("ok", false) ? 0 : 1;
+    }
+#endif
+    if (homebrew_managed() && argc == 2 && std::string_view(argv[1]) == "_verify-homebrew-runtime") {
+        const auto executable = executable_path();
+        const auto registry = bundled_profile_registry(executable);
+        if (!registry || !fs::is_regular_file(fs::symlink_status(*registry / "generic-source.json")) ||
+            local_mcp_runtime_binding(executable).is_null())
+            throw Error("package-generation-incomplete", "The selected Homebrew package is incomplete.");
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::cout << Json{{"tool", "shin-ce"}, {"version", SHIN_OBSERVER_VERSION},
                          {"core_version", SHIN_VERSION}, {"mcp_adapter_contract", local_mcp_adapter_contract()}, {"offline", true}}.dump() << '\n';
@@ -137,7 +159,7 @@ int run(int argc, char** argv, char** environment) {
         if (request.command == "service-install" || request.command == "service-update" || request.command == "service-uninstall")
             throw Error("package-managed-service", "Use brew services start, restart or stop toseek-samurai/tap/shin-context-engine for login startup.");
     }
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(SHIN_HOMEBREW_TRANSITION)
     if (request.command == "update-check" || request.command == "update-download" ||
         request.command == "update-install" || request.command == "update-status" || request.command == "update-resume" || request.command == "update-acknowledge") {
         const char* home = user_home(environment);
@@ -388,7 +410,8 @@ int run(int argc, char** argv, char** environment) {
     if (background_child) {
         request.home = fs::absolute(request.home).lexically_normal();
 #ifndef _WIN32
-        if (::setsid() < 0 || ::chdir("/") != 0) throw Error("service-start-failed", "Cannot detach the native service session.");
+        if ((::getsid(0) != ::getpid() && ::setsid() < 0) || ::chdir("/") != 0)
+            throw Error("service-start-failed", "Cannot detach the native service session.");
 #endif
     }
     std::unique_ptr<LocalCoordinator> coordinator;
@@ -398,9 +421,21 @@ int run(int argc, char** argv, char** environment) {
         coordinator = std::make_unique<LocalCoordinator>();
         coordinator->stop_on_signals();
     }
-    const auto stopped = [&] {
+    const auto stopping_on_signal = [&] {
         if (coordinator) coordinator->poll_signals();
         return stop_requested != 0 || (coordinator && coordinator->stopped());
+    };
+#ifndef _WIN32
+    std::optional<HomebrewServiceHandoff> handoff;
+    if (homebrew_managed() && request.command == "serve" && registered)
+        handoff.emplace(executable_path());
+#endif
+    const auto stopped = [&] {
+        if (stopping_on_signal()) return true;
+#ifndef _WIN32
+        if (handoff) return handoff->ready();
+#endif
+        return false;
     };
     Json result;
     if (request.command == "identity") result = {{"schema_version","shin.ce-response.v1"}, {"tool","shin-ce"},
@@ -412,16 +447,24 @@ int run(int argc, char** argv, char** environment) {
         result = configure_local_autostart(request, executable_path());
     else if (request.command == "service-installation") result = local_autostart_status(request, executable_path());
     else if (request.command == "service-update") result = update_local_autostart(request, executable_path());
-    else if (request.command == "serve")
-        result = serve_local_projects(request, watch_roots, executable_path(), stopped, registered, supervised_child,
-                                      [&] { installation_guard.reset(); }
-                                      , [&]() -> Json {
-                                          if (!registered) return nullptr;
-                                          try { return default_model_usage_sources(environment); }
-                                          catch (...) { return Json::object(); }
-                                      }(), coordinator.get()
-                                      );
-    else if (request.command == "service-start") result = start_local_service(request, executable_path());
+    else if (request.command == "serve") {
+        const auto service_image = executable_path();
+        for (;;) {
+            result = serve_local_projects(request, watch_roots, service_image, stopped, registered, supervised_child,
+                                          [&] { installation_guard.reset(); }, [&]() -> Json {
+                                              if (!registered) return nullptr;
+                                              try { return default_model_usage_sources(environment); }
+                                              catch (...) { return Json::object(); }
+                                          }(), coordinator.get());
+#ifndef _WIN32
+            if (handoff && handoff->replacement_verified() && !result.value("stop_requested", false) && !stopping_on_signal()) {
+                handoff->apply(argv);
+                continue;
+            }
+#endif
+            break;
+        }
+    } else if (request.command == "service-start") result = start_local_service(request, executable_path());
     else if (request.command.starts_with("storage-")) {
         if (request.command == "storage-clean" && storage_revision.empty()) throw Error("invalid-arguments", "Review storage-status and supply --revision.");
         if (request.command == "storage-policy" && !storage_automatic) throw Error("invalid-arguments", "Choose --auto-clean on or off.");

@@ -26,6 +26,20 @@ Json read_toml_server(const std::string& source) {
     const auto* server = container ? container->get("shin") : nullptr;
     return server ? node_json(*server) : Json();
 }
+std::string rebind_toml_command(const std::string& source, const std::string& command) {
+    auto expected = toml::parse(source);
+    auto* server = expected["mcp_servers"]["shin"].as_table();
+    if (!server || !server->get_as<std::string>("command"))
+        throw Error("client-config-invalid", "The Shin command is missing from the TOML settings.");
+    const auto span = server->get("command")->source();
+    const auto begin = offset(source, span.begin), end = offset(source, span.end);
+    auto result = source;
+    result.replace(begin, end - begin, Json(command).dump());
+    server->insert_or_assign("command", command);
+    if (toml::parse(result) != expected)
+        throw Error("client-config-invalid", "TOML validation failed; the original file was preserved.");
+    return result;
+}
 std::string merge_toml(const std::string& source, const Json& desired) {
     auto parsed = toml::parse(source);
     auto expected = parsed;

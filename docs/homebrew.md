@@ -169,6 +169,12 @@ formula edits or additional personal token. Automation changes receive lightweig
 guard checks; the existing macOS lifecycle matrix runs for an actual candidate,
 without rebuilding the unchanged old formula for documentation or tooling edits.
 
+On macOS, run `python3 -B tools/check_homebrew_upgrade.py` from the repository
+root to check automatic cleanup of old kegs. The check uses a disposable
+Homebrew prefix and copies the local API cache when available. It waits for its
+command processes to exit before removing temporary files, including after a
+timeout or cancellation. If exit cannot be confirmed, it keeps the directory.
+
 Publish a recipe only for a completed qualified release, pin the source archive
 and dependency resources with SHA-256, and check install, query, MCP, EN/RU
 terminal startup, upgrade/reinstall and uninstall. Changed toolchain requirements

@@ -120,6 +120,7 @@ int run(int argc, char** argv, char** environment) {
                      "shin-ce install [--prefix DIR] [--bin-dir DIR] [--home DIR] installs an extracted native kit.\n"
                      "shin-ce update [--prefix DIR] [--adopt-existing --home DIR --bin-dir DIR] updates from an extracted kit.\n"
                      "shin-ce installation|uninstall [--prefix DIR] verifies or removes owned kit files; project data stays.\n"
+                     "shin-ce installation --cleanup-previous [--prefix DIR] clears a verified previous kit after activation.\n"
                      "shin-ce uninstall --preview [--full] [--prefix DIR] shows the removal scope.\n"
                      "shin-ce uninstall --revision HASH [--full] [--prefix DIR] applies the reviewed scope.\n"
                      "shin-ce init [--root DIR]\nshin-ce project-add --root DIR [--home DIR] [--progress-json] connects a folder without changing its files.\nshin-ce storage-status [--home DIR] [--root DIR] previews external storage.\nshin-ce storage-clean --revision HASH [--home DIR] [--root DIR] clears verified detached caches.\nshin-ce storage-policy --auto-clean on|off [--home DIR] controls detached-cache cleanup.\n"

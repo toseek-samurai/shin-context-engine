@@ -158,6 +158,7 @@ with tempfile.TemporaryDirectory(prefix='.shin-update-recovery-',dir=Path.home()
         assert result['ok'] and result['phase']=='installed',result
         installed=call(prefix/'bin/shin-ce','installation','--prefix',prefix)
         assert installed['integrity_verified'] and not installed['recovery_pending'] and installed['version']==version
+        assert 'previous' not in json.loads(control.read_text()) and not (control.parent/'update-payload').exists()
         assert len(result['timeline'])<=64
         report['scenarios'].append(scenario)
         print(scenario,'passed',flush=True)

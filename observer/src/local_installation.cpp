@@ -577,26 +577,54 @@ Json resume_previous_runtime(const fs::path& home, const fs::path& executable, c
     restored["diagnostic"] = update_service_diagnostic({{"enrollment_errors", errors}}, "rollback");
     return restored;
 }
-void verify_update_payload(const fs::path& path, const Json& kit, const Json& receipt, bool receipt_checked = false) {
-    const auto manifest_bytes = read_text(path / manifest_name, kMaximumStateBytes / 2, false);
-    require(directory_identity(path, true) == receipt.at("prefix_identity").get<std::string>() &&
-        digest(manifest_bytes) == receipt.at("manifest_sha256").get<std::string>() &&
-        validate_manifest(parse_json(manifest_bytes)) == kit &&
-        (receipt_checked || parse_json(read_text(path / marker_name, kMaximumStateBytes, true)) == receipt),
-        "installation-ownership-changed", "An update payload, manifest or receipt changed.");
-    verify_files(path, kit, true);
+enum class UpdatePayloadCheck { complete, receipt_checked, removing };
+void verify_update_payload(const fs::path& path, const Json& kit, const Json& receipt,
+                           UpdatePayloadCheck check = UpdatePayloadCheck::complete) {
+    constexpr auto changed = "installation-ownership-changed";
+    constexpr auto message = "An update payload, manifest or receipt changed.";
+    require(directory_identity(path, true) == receipt.at("prefix_identity").get<std::string>(), changed, message);
+    const bool removing = check == UpdatePayloadCheck::removing;
+    if (!removing || present(path / manifest_name)) {
+        const auto bytes = read_text(path / manifest_name, kMaximumStateBytes / 2, false);
+        require(digest(bytes) == receipt.at("manifest_sha256").get<std::string>() &&
+            validate_manifest(parse_json(bytes)) == kit, changed, message);
+    }
+    if (check != UpdatePayloadCheck::receipt_checked && (!removing || present(path / marker_name)))
+        require(parse_json(read_text(path / marker_name, kMaximumStateBytes, true)) == receipt, changed, message);
+    verify_files(path, kit, true, removing);
 }
-void clear_previous(Json& state, StateStore& store, const fs::path& stage) {
+bool clear_previous(Json& state, StateStore& store, const fs::path& stage) {
     if (!state.contains("previous")) {
         require(!present(stage), "installation-not-owned", "An unowned update payload was preserved.");
-        return;
+        return false;
     }
-    const auto previous = state.at("previous");
     if (present(stage)) {
-        verify_update_payload(stage, validate_manifest(previous.at("kit")), previous.at("receipt"));
-        remove_payload(stage, previous.at("kit"), previous.at("receipt").at("prefix_identity").get<std::string>());
+        auto& previous = state.at("previous");
+        const auto kit = validate_manifest(previous.at("kit"));
+        const auto& receipt = previous.at("receipt");
+        const bool removing = previous.value("removing", false);
+        verify_update_payload(stage, kit, receipt, removing ? UpdatePayloadCheck::removing : UpdatePayloadCheck::complete);
+        if (!removing) {
+            // Prove the complete kit before allowing a subsequent cleanup to resume with files missing.
+            previous["removing"] = true;
+            store.save(state);
+        }
+        remove_payload(stage, kit, previous.at("receipt").at("prefix_identity").get<std::string>());
     }
     state.erase("previous"); store.save(state);
+    return true;
+}
+Json finish_update_cleanup(Json result, Json& state, StateStore& store, const fs::path& stage) {
+    result["previous_kit_retained"] = state.contains("previous");
+    try {
+        clear_previous(state, store, stage);
+        result["previous_kit_retained"] = false;
+    } catch (const Error& error) {
+        result["previous_kit_cleanup_error"] = error.code;
+    } catch (const std::exception&) {
+        result["previous_kit_cleanup_error"] = "installation-cleanup-failed";
+    }
+    return result;
 }
 void copy_update_payload(const fs::path& source, const fs::path& stage, Json& state, StateStore& store,
                          const ReleaseUpdateProgressSink& progress) {
@@ -738,7 +766,8 @@ Json update_kit(const fs::path& source, const fs::path& prefix, const fs::path& 
         require(record(prefix) == state.at("receipt"), "installation-ownership-changed", "Installed receipt changed.");
         verify_update_payload(prefix, state.at("kit"), state.at("receipt")); links(state.at("receipt"), false, false);
         if (state.at("receipt").at("manifest_sha256").get<std::string>() == hash)
-            return {{"ok", true}, {"command", "update"}, {"changed", false}, {"phase", "installed"}, {"version", kit.at("version")}, {"data_preserved", true}};
+            return finish_update_cleanup({{"ok", true}, {"command", "update"}, {"changed", false},
+                {"phase", "installed"}, {"version", kit.at("version")}, {"data_preserved", true}}, state, *owner, stage);
         require(release_order(kit.at("version")) > release_order(state.at("kit").at("version")),
             "installation-version-not-newer", "Update requires a newer kit version; altered same-version kits and downgrades are refused.");
         const auto registry = registry_digest(home);
@@ -798,6 +827,7 @@ Json update_kit(const fs::path& source, const fs::path& prefix, const fs::path& 
         throw Error("installation-update-rolled-back", "Interrupted rollback completed; inspect installation and service-status for project readiness.",
             state.value("last_update_diagnostic", Json()));
     }
+    Json result;
     try {
         if (state.at("phase") == "updating") {
             report_update(progress, {ReleaseUpdateStep::stopping_service});
@@ -830,12 +860,12 @@ Json update_kit(const fs::path& source, const fs::path& prefix, const fs::path& 
         state.erase("last_update_diagnostic"); state.erase("last_rollback");
         state["project_preparation"] = projects;
         state["previous"] = {{"receipt", update.at("old_receipt")}, {"kit", update.at("old_kit")}};
-        owner->save(state);
-        return {{"ok", true}, {"command", "update"}, {"phase", "installed"}, {"changed", true}, {"version", kit.at("version")},
+        result = {{"ok", true}, {"command", "update"}, {"phase", "installed"}, {"changed", true}, {"version", kit.at("version")},
             {"previous_version", update.at("old_kit").at("version")}, {"prefix", prefix.string()}, {"home", home.string()},
             {"project_preparation", projects}, {"all_projects_ready", projects.at("all_projects_ready")},
             {"projects_pending", projects.at("pending_projects")},
-            {"data_preserved", true}, {"service_restored", true}, {"readiness_assessed", true}, {"previous_kit_retained", true}, {"restart_monitor", true}};
+            {"data_preserved", true}, {"service_restored", true}, {"readiness_assessed", true}, {"restart_monitor", true}};
+        owner->save(state);
     } catch (const std::exception& error) {
         const auto* typed = dynamic_cast<const Error*>(&error);
         const auto* core_error = dynamic_cast<const shin::context::CliError*>(&error);
@@ -853,6 +883,8 @@ Json update_kit(const fs::path& source, const fs::path& prefix, const fs::path& 
         throw Error("installation-update-rolled-back", "New kit activation failed (" + failure + "); the previous kit and service were restored. Inspect installation and service-status for project readiness. Project data was preserved.",
             state.value("last_update_diagnostic", Json()));
     }
+    // Activation is committed. A cleanup failure must not roll back the running kit.
+    return finish_update_cleanup(std::move(result), state, *owner, stage);
 }
 
 } // namespace
@@ -1026,7 +1058,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
     require(::geteuid() != 0, "installation-root-forbidden", "Install the local kit as your normal user, without sudo.");
     const bool updating = command == "update";
     bool adopt = false, force_progress = false, json_progress = false;
-    bool preview_removal = false, full_removal = false;
+    bool preview_removal = false, full_removal = false, cleanup_previous = false;
     std::string removal_revision;
     const auto source = executable_prefix(current_executable_path());
     fs::path prefix = receipt_sha256 ? inspection_prefix :
@@ -1036,6 +1068,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
     std::set<std::string> seen;
     for (int i = 2; i < argc; ++i) {
         const std::string name = argv[i];
+        if (command == "installation" && name == "--cleanup-previous" && seen.insert(name).second) { cleanup_previous = true; continue; }
         if (command == "uninstall" && name == "--preview" && seen.insert(name).second) { preview_removal = true; continue; }
         if (command == "uninstall" && name == "--full" && seen.insert(name).second) { full_removal = true; continue; }
         if (command == "uninstall" && name == "--revision" && seen.insert(name).second && i + 1 < argc) {
@@ -1048,7 +1081,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
         }
         require((name == "--prefix" || ((command == "install" || updating) && (name == "--bin-dir" || name == "--home"))) &&
             seen.insert(name).second && i + 1 < argc, "invalid-arguments",
-            "Use install/update [--prefix DIR] [--bin-dir DIR] [--home DIR], installation [--prefix DIR], or uninstall [--prefix DIR] [--preview | --revision ID] [--full].");
+            "Use install/update [--prefix DIR] [--bin-dir DIR] [--home DIR], installation [--prefix DIR] [--cleanup-previous], or uninstall [--prefix DIR] [--preview | --revision ID] [--full].");
         const auto value = normalized(argv[++i]);
         if (name == "--prefix") prefix = value;
         else if (name == "--bin-dir") bin = value;
@@ -1067,7 +1100,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
     const auto control = control_path(prefix);
     if (command == "install" || updating) ensure_private_directory(control);
     require(present(control), "installation-not-owned", "No owned installation exists at this prefix.");
-    const bool read_only = command == "installation" || preview_removal;
+    const bool read_only = (command == "installation" && !cleanup_previous) || preview_removal;
     std::unique_ptr<StateStore> operation;
     if (!read_only) {
         ensure_private_directory(control / "operation");
@@ -1100,7 +1133,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
             return result;
         } catch (...) { report_update(progress, {ReleaseUpdateStep::failed}); throw; }
     }
-    if (command == "installation" && saved && saved->contains("update")) {
+    if (command == "installation" && !cleanup_previous && saved && saved->contains("update")) {
         StateStore operation_status(control / "operation", false);
         require(!store.writer_present() && !operation_status.writer_present(), "writer-busy", "The native installation transaction is running.");
         const auto& pending = saved->at("update");
@@ -1109,7 +1142,8 @@ static Json local_installation_command(const std::string& command, int argc, cha
         require(old || current == pending.at("receipt"), "installation-ownership-changed",
             "The installed payload does not belong to the interrupted transaction.");
         const auto& current_kit = pending.at(old ? "old_kit" : "kit");
-        verify_update_payload(prefix, current_kit, current, receipt_sha256 != nullptr);
+        verify_update_payload(prefix, current_kit, current,
+            receipt_sha256 ? UpdatePayloadCheck::receipt_checked : UpdatePayloadCheck::complete);
         links(current, false, false);
         require(store.load() == saved && !store.writer_present() && !operation_status.writer_present(), "writer-busy", "Installation changed during inspection.");
         Json result{{"ok", true}, {"command", command}, {"phase", saved->at("phase")},
@@ -1152,6 +1186,11 @@ static Json local_installation_command(const std::string& command, int argc, cha
                 {"home", receipt.at("home")}, {"bin_dir", receipt.at("bin_dir")}, {"integrity_verified", true},
                 {"recovery_pending", state.contains("resume_runtime") || state.contains("update")},
                 {"version", state.at("kit").at("version")}, {"core_version", state.at("kit").at("core_version")}};
+            if (cleanup_previous) {
+                require(result.at("recovery_pending") == false, "installation-incomplete",
+                    "Complete installation recovery before cleaning the previous kit.");
+                result["previous_kit_cleaned"] = clear_previous(state, store, control / "update-payload");
+            }
             if (receipt_sha256) {
                 require(store.load() == saved && directory_identity(prefix, true) == receipt.at("prefix_identity").get_ref<const std::string&>(),
                     "writer-busy", "Installation changed during inspection.");

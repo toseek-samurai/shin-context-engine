@@ -79,6 +79,10 @@ brew upgrade
 ```
 
 To upgrade just Shin, use `brew upgrade toseek-samurai/tap/shin-context-engine`.
+Homebrew removes older formula versions after a successful upgrade by default.
+If you disabled automatic cleanup, run
+`brew cleanup toseek-samurai/tap/shin-context-engine` to reclaim them.
+
 Starting with dev.150, the running Shin service verifies the newly selected
 package and switches to it automatically. This applies to session startup and
 `brew services` startup.

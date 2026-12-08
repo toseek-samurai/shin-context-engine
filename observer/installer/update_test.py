@@ -5,6 +5,7 @@ Older release identities are synthetic manifest fixtures; executable compatibili
 with a real previous release is additionally checked during the owner rollout.
 """
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,20 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
         path.write_text(json.dumps(value))
         if private:
             path.chmod(0o600)
+
+    @contextmanager
+    def refuse_payload_removal(payload, moved, relative):
+        directory = payload / relative
+        original = directory.stat()
+        mode = stat.S_IMODE(original.st_mode)
+        directory.chmod(mode & ~stat.S_IWUSR)
+        try:
+            yield
+        finally:
+            for location in (directory, moved / relative):
+                if location.is_dir() and location.stat().st_ino == original.st_ino:
+                    location.chmod(mode)
+                    break
 
     def previous_fixture(owned=False, version=None, core_version=None):
         value = json.loads((prefix / 'shin-kit.json').read_text())
@@ -150,8 +166,26 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
     empty_state.update(kit=empty_manifest, receipt=empty_receipt)
     write_json(empty_state_path, empty_state, True)
     assert not (empty_home / 'registry').exists()
-    empty_update = call('update', '--prefix', empty_prefix)
+    empty_stage = empty_state_path.parent / 'update-payload'
+    # Simulate a failed deletion after activation has successfully committed.
+    with refuse_payload_removal(empty_prefix, empty_stage, 'share/shin-context/profiles'):
+        empty_update = call('update', '--prefix', empty_prefix)
     assert empty_update['changed'] and empty_update['data_preserved'], empty_update
+    assert empty_update['previous_kit_retained'] and empty_update['previous_kit_cleanup_error'], empty_update
+    assert empty_state_path.is_file() and json.loads(empty_state_path.read_text())['previous']['removing']
+    assert not (empty_stage / 'bin/shin-ce').exists(), 'expected partial removal of the retiring kit'
+    assert call('installation', '--prefix', empty_prefix)['version'] == manifest['version']
+    extra = empty_stage / 'unowned-file'
+    extra.write_text('preserve')
+    call('installation', '--cleanup-previous', '--prefix', empty_prefix, error='installation-extra-file')
+    assert extra.read_text() == 'preserve'
+    extra.unlink()
+    # The process can also be interrupted after removing the two metadata files.
+    (empty_stage / 'shin-kit.json').unlink()
+    (empty_stage / '.shin-installation.json').unlink()
+    assert call('installation', '--cleanup-previous', '--prefix', empty_prefix)['previous_kit_cleaned']
+    assert not empty_stage.exists() and 'previous' not in json.loads(empty_state_path.read_text())
+    assert not call('installation', '--cleanup-previous', '--prefix', empty_prefix)['previous_kit_cleaned']
     assert not (empty_home / 'registry').exists(), 'update created a project registry without enrollment'
 
     managed = os.environ.get('SHIN_TEST_LAUNCHD') == '1'
@@ -228,12 +262,24 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
         quality.write_source('# Other\n\nNo relevant evidence here.\n')
         migrated = call(*adoption, progress="json")
         assert migrated['changed'] and migrated['data_preserved'] and migrated['service_restored']
+        assert not migrated['previous_kit_retained'] and 'previous_kit_cleanup_error' not in migrated
         next_binding = json.loads(bootstrap_binding_path.read_text())
         assert previous_binding == next_binding
         assert (quality.out / 'docs/kb/generated/manifest.json').read_bytes() == old_external
         receipt = json.loads((prefix / '.shin-installation.json').read_text())
         state_file = Path(receipt['control']) / 'state.json'
         stage = Path(receipt['control']) / 'update-payload'
+        assert not stage.exists() and 'previous' not in json.loads(state_file.read_text())
+
+        def update_with_retained_fixture(retiring):
+            # Keep an intact previous payload for tests that model earlier transaction phases.
+            prior = json.loads((retiring / 'shin-kit.json').read_text())
+            first_parent = Path(prior['files'][0]['path']).parent
+            with refuse_payload_removal(retiring, stage, first_parent):
+                result = call(*update)
+            assert result['changed'] and result['previous_kit_retained'] and result['previous_kit_cleanup_error'], result
+            return result
+
         assert call('installation', '--prefix', prefix)['integrity_verified']
         assert not (home / 'service/rpc.sock').exists()
         call('service-start', executable=prefix / 'bin/shin-ce')
@@ -250,6 +296,7 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             call(*update, error='writer-busy')
             call('uninstall', '--prefix', prefix, error='writer-busy')
+            call('installation', '--cleanup-previous', '--prefix', prefix, error='writer-busy')
 
         # Newer-version admission precedes replacement; modified same-version kit fails.
         pristine = (source / 'shin-kit.json').read_bytes()
@@ -339,7 +386,8 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
         out, err = recovery_child.communicate(timeout=20)
         assert interrupted_recovery, (out, err)
         assert json.loads(state_file.read_text())['phase'] == 'activating'
-        resumed = call(*update)
+        call('installation', '--cleanup-previous', '--prefix', prefix, error='installation-incomplete')
+        resumed = update_with_retained_fixture(stage)
         assert resumed['changed'] and resumed['data_preserved']
         call('service-start', executable=prefix / 'bin/shin-ce')
         recovered_query = call('query', 'updateQuota', executable=prefix / 'bin/shin-ce')
@@ -360,7 +408,7 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
         pending = {**completed, 'phase': 'updating', 'receipt': old['receipt'], 'kit': old['kit'], 'update': journal}
         pending.pop('previous')
         write_json(state_file, pending, True)
-        assert call(*update)['changed']
+        update_with_retained_fixture(stage)
         assert call('query', 'updateQuota', executable=prefix / 'bin/shin-ce')['local_ready']
 
         # A damaged newly switched payload is rolled back before reporting success.
@@ -383,7 +431,7 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
         # Retained corruption is never silently deleted, even from a rollback kit.
         call(*update, error='installation-file-changed')
         (stage / 'bin/shin-context').chmod(0o755)
-        assert call(*update)['changed']
+        update_with_retained_fixture(prefix)
         assert call('installation', '--prefix', prefix)['version'] == manifest['version']
 
         # A source edit and maintenance lock can arrive after candidate admission.
@@ -401,7 +449,7 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
         with (binding_path.parent / 'observer.lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             (root / 'quota.cpp').write_text('int updateQuota() { return 43; }\n')
-            installed_pending = call(*update)
+            installed_pending = update_with_retained_fixture(stage)
             assert installed_pending['changed'] and installed_pending['projects_pending'] == 1
             diagnostic = installed_pending['project_preparation']['diagnostic']
             assert diagnostic['schema_version'] == 'shin.validation-diagnostic.v1'
@@ -433,7 +481,6 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
 
         # A hard engine/identity refusal is not a transient readiness condition.
         # Preserve the recovery journal until the test restores its own binding.
-        assert not call(*update)['changed']
         completed = json.loads(state_file.read_text())
         pending = {**completed, 'phase': 'activating', 'update': {
             'receipt': completed['receipt'], 'kit': completed['kit'],

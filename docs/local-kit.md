@@ -393,10 +393,11 @@ Windows MSI process replacement retains its separate reconnect instructions.
 
 An interrupted operation is resumed by repeating the same command from the same
 extracted kit. Failed activation restores the previous payload and service; the
-error reports whether rollback completed or further recovery is required. One
-previous kit is retained outside the active payload. A subsequent update or
-uninstall removes it only after verifying its ownership and contents. Unexpected
-files or corruption are preserved for review, never silently deleted.
+error reports whether rollback completed or further recovery is required.
+After confirming activation, the installer verifies and removes the previous
+kit. The same cleanup runs for Monitor and CLI updates. If it is interrupted, the
+new kit remains installed. A later update or `shin-ce installation --cleanup-previous`
+can finish the removal. Changed or unexpected files are kept for review.
 
 The current Core uses the Objective-C++ v24 index format. A new native kit
 rebuilds derived indexes from approved project sources under their existing
@@ -598,7 +599,7 @@ from the current project sources under its own rules, even when those sources
 and the generator format have not changed. Previous derived data is disposable;
 there is no historical index reader, format conversion or version-pair allowlist.
 Downgrades are not normal updates. Transactional rollback uses the verified
-previous payload retained by the installation journal.
+previous payload until the installation journal confirms activation.
 
 The current generator is `shin-generator-v27-structured-source`. A fresh kit
 keeps the enrolled project folders, agent settings, grants and history. It

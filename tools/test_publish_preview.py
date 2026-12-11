@@ -23,15 +23,19 @@ VERSION = '2.0.5-dev.21'
 TAG = 'v' + VERSION
 
 
-def fixtures(platform='macos', attempt=1):
+def fixtures(platform='macos', attempt=1, inline_attestation=False):
     run = dict(id=123, head_sha=SHA, head_branch=TAG, run_attempt=attempt, event='push', path='.github/workflows/ci.yml',
                repository={'full_name': REPO}, head_repository={'full_name': REPO},
                status='queued', conclusion=None)
     jobs = [dict(name=name, status='completed', conclusion='success', steps=[])
             for name in sorted(publisher.MATRIX)]
-    for spec in publisher.PLATFORMS.values():
+    for target, spec in publisher.PLATFORMS.items():
+        steps = (*spec['package_steps'], spec['inline_attestation']) if inline_attestation else spec['package_steps']
         next(j for j in jobs if j['name'] == spec['package_job'])['steps'] = [
-            dict(name=name, conclusion='success') for name in spec['steps']]
+            dict(name=name, conclusion='success') for name in steps]
+        if not inline_attestation:
+            jobs.append(dict(name=f'attest-preview ({target})', status='completed', conclusion='success',
+                             steps=[dict(name=name, conclusion='success') for name in publisher.ATTESTATION_STEPS]))
     jobs += [dict(name=f'publish-preview ({target})',
                   status='in_progress' if target == platform else 'queued', conclusion=None)
              for target in publisher.PLATFORMS]
@@ -289,6 +293,32 @@ class Publication(unittest.TestCase):
 
     def test_matching_matrix_while_publisher_is_running(self):
         self.check_gate(*fixtures())
+
+    def test_immutable_inline_attestation_still_verifies(self):
+        self.check_gate(*fixtures(inline_attestation=True))
+
+    def test_publication_refuses_missing_or_failed_separate_attestation(self):
+        for platform, spec in publisher.PLATFORMS.items():
+            run, jobs, artifacts = fixtures(platform)
+            attestor = next(job for job in jobs if job['name'] == f'attest-preview ({platform})')
+            package = next(job for job in jobs if job['name'] == spec['package_job'])
+            stage = next(step for step in package['steps'] if step['name'] == spec['package_steps'][1])
+            with self.subTest(platform=platform):
+                with self.assertRaisesRegex(ValueError, spec['inline_attestation']):
+                    publisher.qualification(run, [job for job in jobs if job != attestor],
+                                            artifacts, REPO, SHA, 123, 1, platform=platform)
+                attestor['conclusion'] = 'failure'
+                with self.assertRaisesRegex(ValueError, 'attestation job is not qualified'):
+                    publisher.qualification(run, jobs, artifacts, REPO, SHA, 123, 1, platform=platform)
+                attestor['conclusion'] = 'success'
+                for step in [stage, *attestor['steps']]:
+                    step['conclusion'] = 'failure'
+                    with self.assertRaisesRegex(ValueError, 'Missing package proof'):
+                        publisher.qualification(run, jobs, artifacts, REPO, SHA, 123, 1, platform=platform)
+                    step['conclusion'] = 'success'
+                unsigned = {**artifacts[0], 'name': f'staged-preview-{platform}-123-1'}
+                with self.assertRaisesRegex(ValueError, 'Qualified platform artifact'):
+                    publisher.qualification(run, jobs, [unsigned], REPO, SHA, 123, 1, platform=platform)
 
     def test_each_unfinished_failed_or_missing_job_refuses(self):
         for name in publisher.PLATFORMS['macos']['jobs']:
@@ -807,6 +837,38 @@ class Publication(unittest.TestCase):
                 self.assertEqual([c[0] for c in github.calls], ['git'])
                 self.assertEqual((directory / 'build-intermediate').read_text(), 'not a release asset')
 
+    def test_retried_attestation_publishes_the_original_qualified_bytes(self):
+        for platform, create in (('linux', linux_kit), ('macos', kit), ('windows', windows_kit)):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
+                github = GitHubFixture(platform=platform)
+                github.run, github.jobs, github.artifact = fixtures(platform, attempt=2)
+                directory = Path(folder) / 'staged'
+                create(directory)
+                original = {path.name: path.read_bytes() for path in directory.iterdir()}
+                with patch.object(publisher, 'command', github.command):
+                    receipt = publisher.prepare_marker(directory, REPO, SHA, TAG, 123, 1, platform=platform)
+                    before = receipt.read_bytes()
+                    publisher.prepare_attestation(directory, REPO, SHA, TAG, 123, 1, platform=platform)
+                    self.assertEqual(receipt.read_bytes(), before)
+                    different = publisher.marker_bytes({**json.loads(before), 'source_sha': 'c' * 40})
+                    receipt.write_bytes(different)
+                    with self.assertRaisesRegex(ValueError, 'Staged platform receipt differs'):
+                        publisher.prepare_attestation(directory, REPO, SHA, TAG, 123, 2, platform=platform)
+                    self.assertEqual(receipt.read_bytes(), different)
+                    receipt.write_bytes(before)
+                    publisher.prepare_attestation(directory, REPO, SHA, TAG, 123, 2, platform=platform)
+                signed_bytes = receipt.read_bytes()
+                proof = json.loads(signed_bytes)
+                self.assertEqual((proof['package_attempt'], proof['attempt']), (1, 2))
+                self.assertEqual(proof['assets'], json.loads(before)['assets'])
+                artifact = github.artifact[0]['name']
+                github.artifact_payloads[artifact] = {p.name: p.read_bytes() for p in directory.iterdir()}
+                github.attestations.add(hashlib.sha256(signed_bytes).hexdigest())
+                with patch.object(publisher, 'command', github.command), \
+                        patch.object(publisher.subprocess, 'run', github.receipt):
+                    self.assertEqual(publisher.publish(REPO, SHA, TAG, 123, 2, platform=platform), 'fixture-release')
+                self.assertEqual(github.payloads, {**original, receipt.name: signed_bytes})
+
     def test_macos_zip_is_last_payload_before_platform_marker(self):
         github = GitHubFixture()
         self.publish_with(github)
@@ -882,11 +944,10 @@ class Publication(unittest.TestCase):
             match=re.search(r'^  publish-'+target+r':\n(.*?)(?=^  [a-zA-Z]|\Z)',text,re.M|re.S)
             self.assertIsNotNone(match,target)
             block=match[1]
-            self.assertIn('needs: ['+target+']',block)
+            self.assertIn(f'needs: [attest-{target}]', block)
+            self.assertIn(f"needs.attest-{target}.result == 'success'", block)
             self.assertIn('--platform '+target,block)
             self.assertIn('!cancelled()',block)
-            self.assertIn("github.event_name == 'workflow_dispatch'", block)
-            self.assertIn("startsWith(github.ref, 'refs/tags/v')", block)
             self.assertIn('group: preview-assets-${{ github.ref }}',block)
             self.assertIn('queue: max',block)
             self.assertIn('attestations: read', block)
@@ -907,8 +968,48 @@ class Publication(unittest.TestCase):
         # Read only the job, matrix and step metadata used by the publisher.
         jobs = dict(re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)',
                                workflow.split('\njobs:\n', 1)[1], re.M | re.S))
+        signing = jobs['attest-linux']
+        signing_steps = dict(re.findall(r'^      - name: ([^\n]+)\n(.*?)(?=^      - |\Z)', signing, re.M | re.S))
+        attestation, upload = publisher.ATTESTATION_STEPS
+        for step in ('Require staged kit ID', 'Download exact staged kit', 'Validate staged kit and prepare attestation',
+                     attestation, upload):
+            self.assertIn(step, signing_steps)
+            self.assertNotIn('continue-on-error', signing_steps[step])
+        self.assertRegex(signing_steps[attestation], r'(?m)^        uses: actions/attest@[0-9a-f]{40} # v')
+        self.assertIn('shin-preview-${{ env.KIT_PLATFORM }}.json', signing_steps[attestation])
+        download = signing_steps['Download exact staged kit']
+        self.assertIn('artifact-ids: ${{ env.STAGED_KIT_ID }}', download)
+        self.assertIn('run-id: ${{ github.run_id }}', download)
+        self.assertIn('digest-mismatch: error', download)
+        self.assertIn('--prepare-attestation ', signing_steps['Validate staged kit and prepare attestation'])
+        self.assertIn('--attempt "$GITHUB_RUN_ATTEMPT" --platform "$KIT_PLATFORM"',
+                      signing_steps['Validate staged kit and prepare attestation'])
+        self.assertRegex(signing_steps[upload], r'(?m)^        uses: actions/upload-artifact@')
+        self.assertLess(list(signing_steps).index(attestation), list(signing_steps).index(upload))
+        artifact = re.search(r'^          name: (.+)$', signing_steps[upload], re.M)[1]
+        self.assertRegex(signing, r'(?m)^      id-token: write$')
+        self.assertRegex(signing, r'(?m)^      attestations: write$')
         for platform, spec in publisher.PLATFORMS.items():
             block = jobs[platform]
+            attestor = jobs[f'attest-{platform}']
+            self.assertRegex(attestor, rf'(?m)^    name: attest-preview \({platform}\)$')
+            self.assertIn(f'needs: [{platform}]', attestor)
+            self.assertIn(f"needs.{platform}.result == 'success'", attestor)
+            self.assertIn('!cancelled()', attestor)
+            self.assertIn("github.event_name == 'workflow_dispatch'", attestor)
+            self.assertIn("startsWith(github.ref, 'refs/tags/v')", attestor)
+            self.assertIn('runs-on: ubuntu-24.04', attestor)
+            self.assertIn(f'KIT_PLATFORM: {platform}', attestor)
+            self.assertIn(f'STAGED_KIT_ID: ${{{{ needs.{platform}.outputs.kit-artifact-id }}}}', attestor)
+            if platform != 'linux':
+                self.assertIn('steps: *attestation-steps', attestor)
+                self.assertIn('permissions: *attestation-permissions', attestor)
+            self.assertNotIn('contents: write', attestor)
+            stem = re.search(r'^      KIT_ARTIFACT_STEM: (.+)$', attestor, re.M)[1]
+            self.assertEqual({artifact.replace('${{ env.KIT_ARTIFACT_STEM }}', stem)
+                                      .replace('${{ github.run_id }}', '123')
+                                      .replace('${{ github.run_attempt }}', '2')},
+                             publisher.artifact_names(123, 2, platform), platform + ' artifact name')
             name = re.search(r'^    name: (.+)$', block, re.M)[1]
             matrix = re.search(r'^      matrix:\n((?: {8}[^\n]*\n)+)', block, re.M)[1]
             # Matrix rows are currently written as inline axes, or include
@@ -924,43 +1025,37 @@ class Publication(unittest.TestCase):
                            for row in rows]
             self.assertCountEqual(actual_jobs, spec['jobs'], platform + ' job names')
             steps = re.findall(r'^      - name: ([^\n]+)\n(.*?)(?=^      - |\Z)', block, re.M | re.S)
-            for expected in spec['steps']:
+            qualification_name, stage_name = spec['package_steps']
+            for expected in spec['package_steps']:
                 self.assertEqual(sum(name == expected for name, _ in steps), 1,
                                  platform + ' step ' + expected)
-            upload = dict(steps)[spec['steps'][-1]]
-            self.assertRegex(upload, r'(?m)^        uses: actions/upload-artifact@')
-            self.assertIn('/packages/shin-preview-*.json', upload)
-            attestation = dict(steps)[spec['steps'][1]]
-            self.assertRegex(attestation, r'(?m)^        uses: actions/attest@[0-9a-f]{40} # v')
-            self.assertIn("github.ref_type == 'tag'", attestation)
-            self.assertIn('outcome == \'success\'', attestation)
-            self.assertIn('/packages/' + publisher.marker_name(platform), attestation)
-            self.assertNotIn('continue-on-error', attestation)
+            stage = dict(steps)[stage_name]
+            self.assertIn('kit-artifact-id: ${{ steps.stage-kit.outputs.artifact-id }}', block)
+            self.assertRegex(stage, r'(?m)^        id: stage-kit$')
+            self.assertRegex(stage, r'(?m)^        uses: actions/upload-artifact@')
+            self.assertIn('/packages/shin-preview-*.json', stage)
+            self.assertIn(f'name: staged-preview-{platform}-', stage)
+            self.assertIn('outcome == \'success\'', stage)
+            self.assertNotIn('overwrite:', stage)
+            self.assertNotIn('continue-on-error', stage)
             prepare_name = 'Prepare ' + {'linux': 'Linux', 'macos': 'macOS', 'windows': 'Windows'}[platform] + ' platform receipt'
             preparation = dict(steps)[prepare_name]
             self.assertIn('--prepare-marker ', preparation)
             self.assertIn('--platform ' + platform, preparation)
             self.assertIn("github.ref_type == 'tag'", preparation)
             self.assertNotIn('continue-on-error', preparation)
-            self.assertRegex(block, r'(?m)^      id-token: write$')
-            self.assertRegex(block, r'(?m)^      attestations: write$')
+            self.assertNotIn('id-token: write', block)
+            self.assertNotIn('attestations: write', block)
             names = [name for name, _ in steps]
-            self.assertLess(names.index(spec['steps'][0]), names.index(prepare_name))
-            self.assertLess(names.index(prepare_name), names.index(spec['steps'][1]))
-            self.assertLess(names.index(spec['steps'][1]), names.index(spec['steps'][-1]))
-            artifact = re.search(r'^          name: (.+)$', upload, re.M)[1]
-            architectures = {'linux': 'X64', 'macos': 'ARM64', 'windows': 'X64'}
-            rendered = (artifact.replace('${{ runner.arch }}', architectures[platform])
-                        .replace('${{ github.run_id }}', '123')
-                        .replace('${{ github.run_attempt }}', '2'))
-            self.assertEqual({rendered}, publisher.artifact_names(123, 2, platform),
-                             platform + ' artifact name')
+            self.assertLess(names.index(qualification_name), names.index(prepare_name))
+            self.assertLess(names.index(prepare_name), names.index(stage_name))
 
     def test_workflow_package_proof_matches_publisher(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text()
         self.check_workflow_package_proof(workflow)
         for original in ('windows (${{ matrix.component }})', 'Exact Windows kit qualification',
-                         'shin-desktop-windows-X64-', 'Attest qualified Linux kit',
+                         'shin-desktop-windows-X64', 'Upload qualified Linux kit',
+                         'Attest qualified kit', 'Download exact staged kit',
                          'attestations: write', 'id-token: write'):
             with self.subTest(original=original), self.assertRaises(AssertionError):
                 self.check_workflow_package_proof(workflow.replace(original, 'Renamed ' + original, 1))

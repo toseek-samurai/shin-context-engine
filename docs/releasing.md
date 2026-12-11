@@ -15,8 +15,8 @@ notes, and commits only those release files. Core keeps its independently declar
 version. Existing tags and notes are never overwritten. A concurrent `main` update
 refuses the handoff; start a fresh run against the updated main.
 
-Release preparation checks that the platform job names, qualification and upload
-steps, and artifact names in the workflow match the publisher's expectations.
+Release preparation checks that the platform job names, qualification,
+attestation, upload steps and artifact names match the publisher's expectations.
 Run `python3 -B tools/test_publish_preview.py` locally to catch a rename before
 creating a tag.
 
@@ -31,8 +31,11 @@ are explicitly refreshed.
 If preparation created the tag but failed to start CI, start **Release preview**
 again from main with Notes empty. With no new commits it resumes the same tag,
 without an empty release or another version commit. For an already started CI run,
-use its **Re-run failed jobs** control for infrastructure failures. Source fixes
-belong in main and a new preview; keep published tags immutable.
+use **Re-run failed jobs** for infrastructure failures. If only
+**attest-preview (platform)** failed, rerun that job and its dependents. It
+downloads the same checked package by its saved artifact ID for up to 14 days.
+If the attestation passed and only publication failed, use the advanced
+publication workflow below. Source fixes belong in main and a new preview.
 
 ## Which workflow to choose
 
@@ -54,10 +57,14 @@ fresh temporary staging; partial files cannot enter qualification. Exhaustion
 reports a bounded CLI/HTTP error with download URLs removed. Release creation,
 uploads and edits remain single attempts followed by independent readback.
 
-After exact-package qualification, tag CI creates the canonical
-`shin-preview-PLATFORM.json` receipt and signs it with GitHub artifact attestation.
-The publisher verifies the signature against this repository, workflow, tag and
-source commit, as well as the receipt, package bytes and successful platform jobs.
+After exact-package qualification, tag CI saves the package and its
+`shin-preview-PLATFORM.json` receipt as an immutable Actions artifact. A separate
+Ubuntu job for each platform checks the same bytes, signs the receipt using
+GitHub artifact attestation and uploads the signed package for publication.
+The receipt records the attestation attempt and includes `package_attempt` when
+the archive was qualified in an earlier attempt of the same run. The publisher
+verifies the signature against this repository, workflow, tag and source commit.
+It also verifies the receipt, package bytes and successful platform jobs.
 Already published platforms are checked from their release downloads and signed
 receipts; their verification does not depend on temporary Actions artifacts still
 being retained. New uploads and interrupted uploads still require the original

@@ -14,18 +14,22 @@ import zipfile
 PLATFORMS = {
     'linux': dict(jobs={'native (ubuntu-24.04, core)', 'native (ubuntu-24.04, observer)'},
                   package_job='native (ubuntu-24.04, observer)',
-                  steps=('Exact Linux kit qualification', 'Attest qualified Linux kit', 'Upload qualified Linux kit'),
+                  package_steps=('Exact Linux kit qualification', 'Upload qualified Linux kit'),
+                  inline_attestation='Attest qualified Linux kit',
                   artifact='shin-terminal-linux-X64'),
     'macos': dict(jobs={'native (macos-15, core)', 'native (macos-15, observer)'},
                   package_job='native (macos-15, observer)',
-                  steps=('Exact macOS kit qualification', 'Attest qualified macOS kit', 'Upload qualified macOS kit'),
+                  package_steps=('Exact macOS kit qualification', 'Upload qualified macOS kit'),
+                  inline_attestation='Attest qualified macOS kit',
                   artifact='shin-local-macos-ARM64'),
     'windows': dict(jobs={'windows (native)', 'windows (desktop)'},
                     package_job='windows (desktop)',
-                    steps=('Exact Windows kit qualification', 'Attest qualified Windows kit', 'Upload qualified Windows kit'),
+                    package_steps=('Exact Windows kit qualification', 'Upload qualified Windows kit'),
+                    inline_attestation='Attest qualified Windows kit',
                     artifact='shin-desktop-windows-X64'),
 }
 MATRIX = set().union(*(spec['jobs'] for spec in PLATFORMS.values()))
+ATTESTATION_STEPS = ('Attest qualified kit', 'Upload attested kit')
 VERSION = r'(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-dev\.(?:0|[1-9][0-9]{0,8})'
 
 
@@ -36,6 +40,14 @@ def require(condition, message):
 
 class PackageProofPending(ValueError):
     """Completed-job step metadata has not reached the API yet."""
+
+
+def require_steps(job, names):
+    for name in names:
+        matches = [row for row in job['steps'] if row['name'] == name]
+        if not matches or (len(matches) == 1 and matches[0]['conclusion'] is None):
+            raise PackageProofPending(f'Package proof metadata is pending: {name}')
+        require(len(matches) == 1 and matches[0]['conclusion'] == 'success', f'Missing package proof: {name}')
 
 
 def source_qualification(run, jobs, repo, sha, run_id, attempt, recover_publisher=False,
@@ -66,11 +78,15 @@ def source_qualification(run, jobs, repo, sha, run_id, attempt, recover_publishe
         require(len(matches) == 1 and matches[0]['status'] == 'completed'
                 and matches[0]['conclusion'] == 'success', f'Unqualified matrix job: {name}')
     job = next(job for job in jobs if job['name'] == spec['package_job'])
-    for step in spec['steps']:
-        matches = [row for row in job['steps'] if row['name'] == step]
-        if not matches or (len(matches) == 1 and matches[0]['conclusion'] is None):
-            raise PackageProofPending(f'Package proof metadata is pending: {step}')
-        require(len(matches) == 1 and matches[0]['conclusion'] == 'success', f'Missing package proof: {step}')
+    require_steps(job, spec['package_steps'])
+    attestors = [row for row in jobs if row['name'] == f'attest-preview ({platform})']
+    if attestors:
+        require(len(attestors) == 1 and attestors[0]['status'] == 'completed'
+                and attestors[0]['conclusion'] == 'success', 'Platform attestation job is not qualified')
+        require_steps(attestors[0], ATTESTATION_STEPS)
+    else:
+        # Immutable earlier tags performed attestation inside the packaging job.
+        require_steps(job, (spec['inline_attestation'],))
 
 
 def qualification(run, jobs, artifacts, repo, sha, run_id, attempt, recover_publisher=False,
@@ -285,10 +301,13 @@ def marker_name(platform):
     return f'shin-preview-{platform}.json'
 
 
-def marker(repo, sha, version, core, platform, run_id, attempt, assets):
-    return dict(schema_version='shin.preview-platform.v1', repository=repo, source_sha=sha,
-                version=version, core_version=core, platform=platform, run_id=run_id, attempt=attempt,
-                assets=assets)
+def marker(repo, sha, version, core, platform, run_id, attempt, assets, package_attempt=None):
+    proof = dict(schema_version='shin.preview-platform.v1', repository=repo, source_sha=sha,
+                 version=version, core_version=core, platform=platform, run_id=run_id, attempt=attempt,
+                 assets=assets)
+    if package_attempt is not None and package_attempt != attempt:
+        proof['package_attempt'] = package_attempt
+    return proof
 
 
 def marker_bytes(value):
@@ -348,19 +367,43 @@ def verify_attestation(path, repo, sha, tag):
     require(isinstance(verified, list) and 0 < len(verified) <= 64, 'No verified platform attestation')
 
 
-def signed_package(directory, repo, sha, version, core, platform, run_id, attempt):
+def read_platform_marker(directory, platform):
     path = directory / marker_name(platform)
-    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 32768,
-            'Qualified package requires its signed platform receipt')
-    raw = path.read_bytes()
+    require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 32768,
+            'Qualified package requires its platform receipt')
+    return path, path.read_bytes()
+
+
+def checked_package_assets(path, raw, version, core, sha, run_id, package_attempt, platform):
     # Existing package validators intentionally accept only the exact payload
-    # set. Keep their inventory and byte checks unchanged.
+    # set. The platform receipt is checked separately.
     path.unlink()
     try:
-        assets = package_assets(directory, version, core, sha, run_id, attempt, platform)
+        return package_assets(path.parent, version, core, sha, run_id, package_attempt, platform)
     finally:
         path.write_bytes(raw)
-    proof = marker(repo, sha, version, core, platform, run_id, attempt, assets)
+
+
+def prepare_attestation(directory, repo, sha, tag, run_id, attempt, source_root=None, platform='macos'):
+    """Recheck the immutable staged kit and bind it to this signing attempt."""
+    _, version, core = source_identity(repo, sha, tag, run_id, attempt, source_root, platform)
+    path, raw = read_platform_marker(directory, platform)
+    package_attempt = json.loads(raw)['attempt']
+    require(type(package_attempt) is int and 0 < package_attempt <= attempt, 'Invalid package build attempt')
+    assets = checked_package_assets(path, raw, version, core, sha, run_id, package_attempt, platform)
+    staged = marker(repo, sha, version, core, platform, run_id, package_attempt, assets)
+    require(raw == marker_bytes(staged), 'Staged platform receipt differs from qualified source or package')
+    path.write_bytes(marker_bytes(marker(repo, sha, version, core, platform, run_id, attempt, assets,
+                                         package_attempt)))
+    return path
+
+
+def signed_package(directory, repo, sha, version, core, platform, run_id, attempt):
+    path, raw = read_platform_marker(directory, platform)
+    package_attempt = json.loads(raw).get('package_attempt', attempt)
+    require(type(package_attempt) is int and 0 < package_attempt <= attempt, 'Invalid package build attempt')
+    assets = checked_package_assets(path, raw, version, core, sha, run_id, package_attempt, platform)
+    proof = marker(repo, sha, version, core, platform, run_id, attempt, assets, package_attempt)
     require(raw == marker_bytes(proof), 'Platform receipt differs from qualified source or package')
     verify_attestation(path, repo, sha, 'v' + version)
     return {**assets, path.name: 'sha256:' + hashlib.sha256(raw).hexdigest()}, proof
@@ -548,14 +591,21 @@ if __name__ == '__main__':
     for name in ('run-id', 'attempt'):
         parser.add_argument('--' + name, type=int, required=True)
     parser.add_argument('--source-root', type=Path, help='Checkout of the exact qualified source commit')
-    parser.add_argument('--prepare-marker', type=Path, metavar='PACKAGES',
-                        help='Prepare a platform receipt for CI attestation, without publishing')
+    prepare = parser.add_mutually_exclusive_group()
+    prepare.add_argument('--prepare-marker', type=Path, metavar='PACKAGES',
+                         help='Prepare a platform receipt for a newly qualified package')
+    prepare.add_argument('--prepare-attestation', type=Path, metavar='PACKAGES',
+                         help='Validate a staged package and prepare its receipt for attestation')
     parser.add_argument('--recover-publisher', action='store_true', help='Resume this platform publisher after a failed publication')
     args = parser.parse_args()
     if args.prepare_marker is not None:
         require(not args.recover_publisher, 'Marker preparation cannot recover a publisher')
         print(prepare_marker(args.prepare_marker, args.repo, args.sha, args.tag, args.run_id, args.attempt,
                              args.source_root, args.platform))
+    elif args.prepare_attestation is not None:
+        require(not args.recover_publisher, 'Attestation preparation cannot recover a publisher')
+        print(prepare_attestation(args.prepare_attestation, args.repo, args.sha, args.tag, args.run_id, args.attempt,
+                                  args.source_root, args.platform))
     else:
         print(publish(args.repo, args.sha, args.tag, args.run_id, args.attempt,
                       args.source_root, args.recover_publisher, args.platform))

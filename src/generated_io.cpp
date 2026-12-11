@@ -453,9 +453,19 @@ std::optional<std::string> read_freshness_cache(const fs::path& out_root) {
     if (!input) {
         throw std::runtime_error("Cannot read freshness cache: " + path.string());
     }
-    std::string content(static_cast<std::size_t>(byte_count), '\0');
-    input.read(content.data(), static_cast<std::streamsize>(content.size()));
-    if (input.bad() || input.gcount() != static_cast<std::streamsize>(content.size())) {
+    const auto size = static_cast<std::size_t>(byte_count);
+    const auto read = [&input](char* buffer, std::size_t capacity) noexcept {
+        input.read(buffer, static_cast<std::streamsize>(capacity));
+        return static_cast<std::size_t>(input.gcount());
+    };
+    std::string content;
+#ifdef __cpp_lib_string_resize_and_overwrite
+    content.resize_and_overwrite(size, read);
+#else
+    content.resize(size);
+    read(content.data(), size);
+#endif
+    if (input.bad() || input.gcount() != static_cast<std::streamsize>(size)) {
         throw std::runtime_error("Cannot read freshness cache: " + path.string());
     }
     return content;

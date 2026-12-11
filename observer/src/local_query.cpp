@@ -113,9 +113,7 @@ struct LocalQuerySession::Impl {
         epoch = changes->sequence();
         stage("reader-snapshot");
         const core::SnapshotLoadLimits limits{config.max_snapshot_bytes, config.max_file_bytes};
-        snapshot = qualification.snapshot
-            ? core::GeneratedSnapshot::load(options, limits, std::move(*qualification.snapshot))
-            : core::GeneratedSnapshot::load(options, limits);
+        snapshot = qualification.snapshot ? std::move(qualification.snapshot) : core::GeneratedSnapshot::load(options, limits);
         options.generated_snapshot = snapshot;
         if (options.profile.automatic_project_files) {
             exclusions = core::published_project_exclusions(options.profile, snapshot->manifest());

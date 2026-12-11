@@ -47,6 +47,11 @@ public:
         const RuntimeOptions& options, const std::string& qualified_fingerprint,
         const VerifiedSnapshot* observed_snapshot = nullptr,
         std::function<bool()> unchanged_source_membership = {}, bool audit_automatic_sources = false);
+    // Stream the qualified candidate's exact bytes into publication staging.
+    // Caller holds the candidate read lock and the destination writer lock.
+    // The callback fences project/receipt authority before the active swap.
+    void publish_staged_copy(const RuntimeOptions& candidate, const RuntimeOptions& destination,
+                             const std::function<void()>& before_commit) const;
     // Transfer an already qualified generation to an identical published copy.
     // Caller holds both publication locks and independently authorizes the target.
     std::shared_ptr<const GenerationAdmission> published_copy(

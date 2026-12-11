@@ -11,7 +11,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
-#include <array>
 #include <cstdio>
 
 namespace shin::context {
@@ -43,53 +42,6 @@ protected:
     }
 };
 
-#ifndef _WIN32
-class Descriptor {
-public:
-    explicit Descriptor(int descriptor) : value_(descriptor) {}
-    ~Descriptor() { if (value_ >= 0) ::close(value_); }
-    Descriptor(const Descriptor&) = delete;
-    Descriptor& operator=(const Descriptor&) = delete;
-    int get() const noexcept { return value_; }
-private:
-    int value_;
-};
-#endif
-
-std::string bounded_artifact(const fs::path& path, std::uintmax_t expected_bytes,
-                             std::uintmax_t maximum_bytes) {
-    if (expected_bytes > maximum_bytes || expected_bytes > std::numeric_limits<std::size_t>::max())
-        throw CliError("snapshot-memory-budget-exceeded", "resource", "Snapshot artifact exceeds its memory budget.",
-                       1, false, "Use a smaller snapshot or review the explicit load budget.");
-#ifdef _WIN32
-    try {
-        windows::ReadFile input(path);
-        if (input.stamp().bytes != expected_bytes)
-            throw_index_error("snapshot-file-invalid", "Snapshot artifact is unavailable or changed.");
-        return input.read(static_cast<std::size_t>(expected_bytes));
-    } catch (const CliError&) { throw; }
-    catch (const std::exception&) { throw_index_error("snapshot-file-invalid", "Snapshot artifact is unavailable or changed."); }
-#else
-    Descriptor descriptor(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-    struct stat info{};
-    if (descriptor.get() < 0 || ::fstat(descriptor.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
-        info.st_size < 0 || static_cast<std::uintmax_t>(info.st_size) != expected_bytes)
-        throw_index_error("snapshot-file-invalid", "Snapshot artifact is unavailable or changed.");
-    std::string bytes(static_cast<std::size_t>(expected_bytes), '\0');
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const auto count = ::read(descriptor.get(), bytes.data() + offset, bytes.size() - offset);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) throw_index_error("snapshot-integrity-failed", "Snapshot artifact changed while loading.");
-        offset += static_cast<std::size_t>(count);
-    }
-    char extra = 0;
-    if (::read(descriptor.get(), &extra, 1) != 0)
-        throw_index_error("snapshot-integrity-failed", "Snapshot artifact changed while loading.");
-    return bytes;
-#endif
-}
-
 } // namespace
 
 #ifdef _WIN32
@@ -101,17 +53,6 @@ struct GeneratedSnapshot::Backing {
     void append(std::string_view bytes) {
         try { storage.append(bytes); }
         catch (const std::exception&) { throw_index_error("snapshot-backing-unavailable", "Cannot write private temporary snapshot storage."); }
-    }
-    std::string append(const fs::path& path, std::uintmax_t expected_bytes) {
-        try {
-            windows::ReadFile input(path);
-            if (input.stamp().bytes != expected_bytes)
-                throw_index_error("snapshot-file-invalid", "Snapshot artifact is unavailable or changed.");
-            Fnv1a64Hasher hash;
-            input.stream(static_cast<std::size_t>(expected_bytes), [&](std::string_view bytes) { hash.update(bytes); append(bytes); });
-            return hash.digest();
-        } catch (const CliError&) { throw; }
-        catch (const std::exception&) { throw_index_error("snapshot-file-invalid", "Snapshot artifact is unavailable or changed."); }
     }
     void seal() {
         try { storage.seal(); }
@@ -135,29 +76,6 @@ struct GeneratedSnapshot::Backing {
         if (std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size())
             throw_index_error("snapshot-backing-unavailable", "Cannot write private temporary snapshot storage.");
         size += bytes.size();
-    }
-    std::string append(const fs::path& path, std::uintmax_t expected_bytes) {
-        Descriptor input(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-        struct stat info{};
-        if (input.get() < 0 || ::fstat(input.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
-            info.st_size < 0 || static_cast<std::uintmax_t>(info.st_size) != expected_bytes)
-            throw_index_error("snapshot-file-invalid", "Snapshot artifact is unavailable or changed.");
-        std::array<char, 65536> buffer{};
-        Fnv1a64Hasher hash;
-        std::uintmax_t remaining = expected_bytes;
-        while (remaining) {
-            const auto count = ::read(input.get(), buffer.data(), std::min<std::uintmax_t>(remaining, buffer.size()));
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) throw_index_error("snapshot-integrity-failed", "Snapshot artifact changed while loading.");
-            const auto bytes = std::string_view(buffer.data(), static_cast<std::size_t>(count));
-            hash.update(bytes);
-            append(bytes);
-            remaining -= static_cast<std::uintmax_t>(count);
-        }
-        char extra = 0;
-        if (::read(input.get(), &extra, 1) != 0)
-            throw_index_error("snapshot-integrity-failed", "Snapshot artifact changed while loading.");
-        return hash.digest();
     }
     void seal() {
         if (std::fflush(file.get()) != 0)
@@ -183,14 +101,13 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load(RuntimeOptions 
     return load_impl(std::move(options), limits, observation, nullptr);
 }
 
-std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load(RuntimeOptions options, SnapshotLoadLimits limits,
-                                                                 VerifiedSnapshot&& observation) {
-    auto owned = std::move(observation);
-    return load_impl(std::move(options), limits, &owned, &owned);
+std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_for_qualification(
+    RuntimeOptions options, SnapshotLoadLimits limits, VerifiedSnapshot& observation) {
+    return load_impl(std::move(options), limits, nullptr, &observation);
 }
 
 std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOptions options, SnapshotLoadLimits limits,
-    const VerifiedSnapshot* observation, VerifiedSnapshot* owned) {
+    const VerifiedSnapshot* observation, VerifiedSnapshot* admission) {
     if (options.force_source_scan || options.generated_snapshot || limits.maximum_file_bytes == 0 ||
         limits.maximum_payload_bytes == 0 || limits.maximum_file_bytes > limits.maximum_payload_bytes ||
         limits.maximum_payload_bytes > 1024ULL * 1024ULL * 1024ULL)
@@ -199,11 +116,12 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     options.out_root = canonical_snapshot_root(options.out_root.string(), "snapshot output");
     options.force_index = true;
     auto lock = lock_index_for_read(options.out_root);
+    auto backing = std::make_unique<Backing>();
+    const auto append = [&](std::string_view bytes) { backing->append(bytes); };
     std::optional<VerifiedSnapshot> loaded;
     if (!observation) {
-        loaded = load_verified_snapshot(options.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes);
+        loaded = load_verified_snapshot(options.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes, append);
         observation = &*loaded;
-        owned = &*loaded;
     } else {
         if (observation->out_root != options.out_root)
             throw_index_error("snapshot-route-mismatch", "Snapshot observation belongs to another output route.", false);
@@ -238,15 +156,18 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     result->options_ = std::move(options);
     result->options_.lexical_manifest_cache.reset();
     result->options_.document_row_index_cache.reset();
-    if (owned) result->manifest_ = std::move(owned->manifest);
+    if (loaded) result->manifest_ = std::move(loaded->manifest);
     else result->manifest_ = verified.manifest;
     result->id_ = verified.snapshot_id;
-    result->backing_ = std::make_unique<Backing>();
-    result->backing_->append(verified.manifest_content);
-    for (const auto& [key, entry] : verified.files) {
-        if (result->backing_->append(result->options_.out_root / key, entry.bytes) != entry.content_hash)
-            throw_index_error("snapshot-integrity-failed", "Loaded snapshot bytes do not match the manifest.");
+    if (!loaded) {
+        append(verified.manifest_content);
+        for (const auto& [key, entry] : verified.files) {
+            const auto actual = stream_snapshot_file(result->options_.out_root / key, entry.bytes, append);
+            if (actual.content_hash != entry.content_hash)
+                throw_index_error("snapshot-integrity-failed", "Loaded snapshot bytes do not match the manifest.");
+        }
     }
+    result->backing_ = std::move(backing);
     result->backing_->seal();
     std::size_t offset = verified.manifest_content.size();
     result->files_.emplace((kGeneratedDir / "manifest.json").generic_string(), result->backing_->view(0, offset));
@@ -256,9 +177,14 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
         offset += bytes.size();
     }
     const auto manifest_path = result->options_.out_root / kGeneratedDir / "manifest.json";
-    if (bounded_artifact(manifest_path, verified.manifest_content.size(), limits.maximum_file_bytes) != verified.manifest_content)
-        throw_index_error("snapshot-integrity-failed", "Snapshot manifest changed while loading.");
+    std::string_view manifest_bytes = verified.manifest_content;
+    (void)stream_snapshot_file(manifest_path, manifest_bytes.size(), [&](std::string_view bytes) {
+        if (!manifest_bytes.starts_with(bytes))
+            throw_index_error("snapshot-integrity-failed", "Snapshot manifest changed while loading.");
+        manifest_bytes.remove_prefix(bytes.size());
+    });
     result->payload_bytes_ = total;
+    if (admission) *admission = std::move(*loaded);
     return result;
 }
 

@@ -238,6 +238,7 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
     const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     const bool hit = result.value("refresh_work", Json::object()).value("idle_checkpoint_hit", false);
     const auto* miss = entry.session ? entry.session->take_miss_reason() : "not-eligible";
+    const auto observation_failure = entry.session ? entry.session->take_observation_failure() : std::string{};
     const char* dropped = entry.session ? entry.session->dropped() : nullptr;
     if (!result.value("ok", false) || result.value("phase", "") != "current") entry.session.reset();
     if (entry.session) {
@@ -280,12 +281,13 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
     }
     while (sessions_.size() > kLocalServiceProjectLimit) evict_oldest();
     // Optional diagnostics leave room inside the existing bounded refresh view.
-    if (result.value("ok", false) && (!hit || dropped || payload.value("diagnostics", false)) &&
-        result.dump(2).size() + 192 <= 65536) {
+    if ((result.value("ok", false) || !observation_failure.empty()) &&
+        (!hit || dropped || payload.value("diagnostics", false)) && result.dump(2).size() + 288 <= 65536) {
         auto& work = result["refresh_work"];
         if (hit) work["worker_elapsed_ms"] = elapsed;
         work["idle_checkpoint_hit"] = hit;
         if (!hit) work["idle_checkpoint_miss"] = miss;
+        if (!observation_failure.empty()) work["idle_observation_failure"] = observation_failure;
         if (dropped) work["idle_checkpoint_dropped"] = dropped;
     }
     return result;

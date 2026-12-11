@@ -168,21 +168,6 @@ fs::path generated_file_relative_path(const fs::path& generated_relative_root, c
     return relative;
 }
 
-void stage_snapshot(const fs::path& stage,
-                    const fs::path& generated_relative_root,
-                    const std::map<std::string, std::string>& files) {
-    try {
-        for (const auto& [path, content] : files) {
-            const fs::path relative = generated_file_relative_path(generated_relative_root, path);
-            write_private_file(stage / relative, content);
-        }
-    } catch (...) {
-        std::error_code cleanup_ec;
-        fs::remove_all(stage, cleanup_ec);
-        throw;
-    }
-}
-
 void remove_tree_if_exists(const fs::path& path) {
     std::error_code ec;
     const fs::file_status status = fs::symlink_status(path, ec);
@@ -521,10 +506,20 @@ void publish_snapshot(const fs::path& out_root,
     if (files.empty()) {
         throw std::runtime_error("Generated snapshot has no files");
     }
+    publish_staged_snapshot(out_root, generated_relative_root, [&](const fs::path& stage) {
+        for (const auto& [path, content] : files) {
+            const auto relative = generated_file_relative_path(generated_relative_root, path);
+            write_private_file(stage / relative, content);
+        }
+    });
+}
+
+void publish_staged_snapshot(const fs::path& out_root, const fs::path& generated_relative_root,
+                             const std::function<void(const fs::path&)>& prepare) {
     ensure_control_root(out_root);
     const fs::path stage = create_stage_path(out_root);
-    stage_snapshot(stage, generated_relative_root, files);
     try {
+        prepare(stage);
         commit_snapshot(out_root, stage, generated_relative_root);
     } catch (...) {
         std::error_code cleanup_ec;

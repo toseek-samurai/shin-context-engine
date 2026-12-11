@@ -411,6 +411,14 @@ void assert_load_rejections(const fs::path& parent) {
     {
         const auto lock = lock_index_for_read(options.out_root);
         const auto observed = load_verified_snapshot(options.out_root);
+        VerifiedSnapshot observed_while_loading;
+        const auto materialized = GeneratedSnapshot::load_for_qualification(options, {}, observed_while_loading);
+        expect(materialized->id() == observed.snapshot_id && materialized->manifest() == observed.manifest &&
+               materialized->file(sections) == read_file(sections), "single-pass load changed resident evidence");
+        expect(observed_while_loading.fingerprints.size() == observed.fingerprints.size() &&
+               observed_while_loading.fingerprints.at((kGeneratedDir / "sections.jsonl").generic_string()).content_hash ==
+                   observed.fingerprints.at((kGeneratedDir / "sections.jsonl").generic_string()).content_hash,
+               "single-pass load lost qualification fingerprints");
         expect(GeneratedSnapshot::load(options, {}, &observed)->id() == observed.snapshot_id,
                "reuse the qualified snapshot's identity");
         expect_cli_error([&] { (void)GeneratedSnapshot::load(options, too_small, &observed); },
@@ -424,6 +432,8 @@ void assert_load_rejections(const fs::path& parent) {
         fs::last_write_time(sections, stamp);
         expect_cli_error([&] { (void)GeneratedSnapshot::load(options, {}, &observed); },
                          "snapshot-integrity-failed", "borrowed observation cannot admit changed bytes");
+        expect_cli_error([&] { (void)GeneratedSnapshot::load_for_qualification(options, {}, observed_while_loading); },
+                         "snapshot-integrity-failed", "single-pass qualification cannot admit changed bytes");
         std::ofstream(sections, std::ios::binary | std::ios::trunc) << original;
     }
     std::ofstream corrupt(sections, std::ios::binary | std::ios::app);

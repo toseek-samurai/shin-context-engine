@@ -298,6 +298,9 @@ public:
                 throw Error("refresh-timeout", "Refresh stalled for 60 seconds in one stage or exceeded its 3-minute operation deadline.");
             throw;
         }
+        if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
+            throw Error("refresh-worker-failed", "Invalid refresh worker response.");
+        work = result.value("refresh_work", Json::object());
         if (result.contains("error")) {
             const auto& refusal = result.at("error");
             Error error(refusal.at("code"), refusal.at("message"), refusal.value("diagnostic", Json()));
@@ -305,12 +308,9 @@ public:
                 (error.code == "file-changed-during-verification" || error.code == "refresh-superseded");
             throw error;
         }
-        if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
-            throw Error("refresh-worker-failed", "Invalid refresh worker response.");
         // Preparation is never performed in a caller's query path. The child
         // qualifies changed generations; idle replies retain an in-memory proof
         // only behind native-event, metadata and current-authority fences.
-        work = result.value("refresh_work", Json::object());
         if (result.at("ok") == true && (result.value("phase", "") == "current" || result.value("phase", "") == "partial")) {
             const auto snapshot = result.value("snapshot_id", result.value("observation", Json::object()).value("snapshot_id", ""));
             const auto existing = residents.find(request.root.string());

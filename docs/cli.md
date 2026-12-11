@@ -359,10 +359,12 @@ Reader readiness and completed requests wake admission
 immediately. Transitioning from cold preparation to an occupied execution slot
 also caps that phase at 500 ms. Repeated internal checks never extend a deadline.
 
-MCP project status stays nonblocking when a reader is occupied. The adapter also
-keeps status, project discovery and static help available while its two source
-operation slots are occupied, within the unchanged eight-request total bound. A persistent
-`service-busy` response can include `shin.local-service-admission.v1` metadata
+The MCP adapter runs at most two source operations at a time. Two more source
+requests can wait in arrival order for up to 500 ms, within the eight-request
+total bound. Cancelled, expired and disconnected waiters release their slots.
+Status, project discovery and help can use the other slots immediately. The MCP
+journal distinguishes a full adapter, a full source queue and an expired wait.
+A persistent `service-busy` response can include `shin.local-service-admission.v1` metadata
 identifying project contention, global execution pressure or a full waiting queue.
 This is not a project validation failure. Continue useful direct-source work and,
 if still needed after current calls finish, make one useful query for that project.

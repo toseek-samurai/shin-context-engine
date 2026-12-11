@@ -1,6 +1,7 @@
 #include "project_files.h"
 #include "generation_admission.h"
 #include "context_internal.h"
+#include "generated_io.h"
 #include "generated_row_decoder.h"
 #include "snapshot_verification.h"
 
@@ -130,9 +131,39 @@ const DoctorSourceAudit* GenerationAdmission::doctor_source_audit(const RuntimeO
     return &*source_audit_;
 }
 
+void GenerationAdmission::publish_staged_copy(const RuntimeOptions& candidate, const RuntimeOptions& destination,
+                                              const std::function<void()>& before_commit) const {
+    verify_binding(candidate);
+    verify_generation_binding(destination, root_, destination.out_root, profile_hash_);
+    if (destination.out_root == out_root_) changed();
+    verify_outputs(candidate);
+    generated_io::publish_staged_snapshot(destination.out_root, kGeneratedDir, [&](const fs::path& stage) {
+        std::map<fs::path, FileMetadata> staged;
+        for (const auto& [path, expected] : outputs_) {
+            const auto target = stage / fs::path(path).lexically_relative(kGeneratedDir);
+            fs::create_directories(target.parent_path());
+            std::ofstream output(target, std::ios::binary | std::ios::trunc);
+            if (!output) throw_index_error("publication-stage-failed", "Cannot write publication staging.");
+            const auto actual = stream_snapshot_file(out_root_ / path, expected.metadata.byte_count,
+                [&](std::string_view bytes) {
+                    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                    if (!output) throw_index_error("publication-stage-failed", "Cannot write publication staging.");
+                });
+            output.close();
+            if (!output) throw_index_error("publication-stage-failed", "Cannot finish publication staging.");
+            if (actual.metadata != expected.metadata || actual.content_hash != expected.content_hash) changed();
+            staged.emplace(target, file_metadata(target));
+        }
+        before_commit();
+        verify_outputs(candidate);
+        for (const auto& [path, metadata] : staged)
+            if (!fs::is_regular_file(fs::symlink_status(path)) || file_metadata(path) != metadata) changed();
+    });
+}
+
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::published_copy(
     const RuntimeOptions& source, const RuntimeOptions& destination) const {
-    verify_content(source);
+    verify_binding(source);
     auto published = std::shared_ptr<const GenerationAdmission>(new GenerationAdmission(destination));
     if (!worktree_observation_complete(sources_) ||
         !worktree_observation_complete(published->sources_) ||

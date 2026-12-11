@@ -415,6 +415,12 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
             "observation-unavailable", "descriptor-budget", "filesystem-event", "reconciliation-failed", "response-budget"};
         const auto miss = diagnostic_code(supplied_work.value("idle_checkpoint_miss", Json()));
         if (miss_reasons.contains(miss)) work["idle_checkpoint_miss"] = miss;
+        static const std::set<std::string> observation_failures{"native-monitor-failed", "native-setup-failed",
+            "event-token-overflow", "event-notification-failed", "event-callback-failed", "event-batch-overflow",
+            "event-byte-budget", "events-lost", "root-changed", "volume-changed"};
+        const auto observation = diagnostic_code(supplied_work.value("idle_observation_failure", Json()));
+        if (miss == "observation-unavailable" && observation_failures.contains(observation))
+            work["idle_observation_failure"] = observation;
         const auto dropped = diagnostic_code(supplied_work.value("idle_checkpoint_dropped", Json()));
         if (dropped == "descriptor-budget" || dropped == "metadata-budget") work["idle_checkpoint_dropped"] = dropped;
         const auto rss = supplied_work.value("worker_rss_peak_bytes", Json());

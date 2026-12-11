@@ -143,12 +143,20 @@ When it runs out of space, admission favors the checkpoints that save more
 repeated verification work.
 Small policy and authority files are still read; the diagnostic verification
 flags describe the work performed, not raw operating-system I/O counters.
+When native observation fails, refresh diagnostics retain its bounded reason
+with the checkpoint miss. After a macOS event loss or oversized event batch,
+the worker reopens the selected source and workspace scopes without their
+shared ancestor. The next checkpoint still requires a fresh full qualification.
 
 Before candidate validation, the generation fingerprint checks its fresh source
-inventory against the one admitted for the build. A mismatch abandons the
-candidate. Other scopes keep their refresh checkpoints on a normal source-race
-reply. Refresh diagnostics include sampled peak RSS per stage for the refresh
-process and worker elapsed time on idle checkpoint hits.
+inventory against the one admitted for the build. Automatic validation can
+recheck that inventory between gates when it observes a source change.
+A mismatch abandons the candidate, and other scopes keep their checkpoints.
+The refresh worker releases the generated buffers once the private candidate is
+written. It streams and verifies the qualified artifacts into publication
+staging, then rechecks source and authority before swapping the active index.
+Refresh diagnostics include gate durations, sampled peak RSS per stage and
+worker elapsed time on idle checkpoint hits.
 
 A cold on-demand reader starts a separate process. Before serving its first
 request, it rechecks the qualified generation, including a fresh worktree
@@ -167,7 +175,9 @@ still run. Missing, changed or unhealthy observation restores the full walk.
 For a matching automatic-project qualification, the source fingerprint and
 doctor's source secret scan use the same bounded, verified read of each eligible
 file. The full doctor, redaction projection and final byte verification still run.
-The reader takes ownership of the parsed manifest prepared by qualification.
+The qualification pass streams the verified artifacts into the reader's
+private backing and transfers ownership of the parsed manifest. Both use the
+same bounded read of each artifact.
 Admission begins with a complete inventory and always ends with complete
 membership checks around source/output byte verification. This observation is
 not a persisted qualification certificate. Source bindings point into the held

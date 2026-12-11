@@ -9,7 +9,7 @@
 #include <mutex>
 
 namespace shin::observer {
-// SDK filters observe tools/call even when validation prevents its handler running.
+// Observe tools/call even when admission or SDK validation prevents its handler running.
 class McpActivityTracker {
     using Clock = std::chrono::steady_clock;
 public:
@@ -92,10 +92,10 @@ public:
         }
         complete(it->second, written); active.erase(it);
     }
-    void rejected(std::optional<Call> call, bool duplicate, bool written) {
+    void rejected(std::optional<Call> call, const char* error_code, bool written) {
         if (!call) return;
         call->row["outcome"] = "rpc-error";
-        call->row["error_code"] = duplicate ? "mcp-duplicate-id" : "mcp-adapter-busy";
+        call->row["error_code"] = error_code;
         complete(*call, written);
     }
 private:

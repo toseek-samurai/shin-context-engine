@@ -445,7 +445,8 @@ int telemetry_scenario() {
             const Json repeated{{"outcome", "error"}, {"phase", "blocked"}, {"duration_ms", 173.0},
                 {"error_code", "refresh-validation-failed"}, {"last_stage", "candidate-validation"},
                 {"active_ms", -1.0}, {"sleep_ms", std::numeric_limits<double>::infinity()},
-                {"work", {{"idle_checkpoint_miss", "unknown-reason"}, {"idle_checkpoint_dropped", "/private/secret"}}},
+                {"work", {{"idle_checkpoint_miss", "observation-unavailable"}, {"idle_observation_failure", "/private/secret"},
+                    {"idle_checkpoint_dropped", "/private/secret"}}},
                 {"phases", {{"admission", 2.0}, {"candidate-validation", 121.0}, {"untrusted-stage", 99.0},
                     {"candidate-source-cache", 13.0}, {"source-cache-transfer", 17.0}}}};
             diagnostics.refresh_result("/private/project", repeated);
@@ -469,7 +470,8 @@ int telemetry_scenario() {
                     {"validation_check_ms", 2.123456789}, {"validation_doctor_ms", 1.123456789},
                     {"validation_vacuum_ms", 8.123456789}, {"validation_eval_ms", 7.123456789},
                     {"validation_pack-eval_ms", 6.123456789}, {"validation_adoption-check_ms", 5.123456789},
-                    {"idle_checkpoint_hit", false}, {"idle_checkpoint_miss", "no-checkpoint"},
+                    {"idle_checkpoint_hit", false}, {"idle_checkpoint_miss", "observation-unavailable"},
+                    {"idle_observation_failure", "events-lost"},
                     {"idle_checkpoint_dropped", "descriptor-budget"},
                     {"worker_elapsed_ms", 40.0}, {"worker_rss_peak_bytes", {
                         {"candidate-build", std::uint64_t{32768}},
@@ -492,8 +494,10 @@ int telemetry_scenario() {
                 current[0]["phase"] != "blocked" || current[2]["phase"] != "unknown" || current[3]["phase"] != "coalescing" ||
                 !current[0]["active_ms"].is_null() || !current[0]["sleep_ms"].is_null() ||
                 current[3]["active_ms"] != 90.0 || current[3]["sleep_ms"] != 60000.0 ||
-                !current[0]["work"].empty() || current[3]["work"].size() != 34 || current[3]["work"].dump().size() <= 512 ||
-                current[3]["work"]["idle_checkpoint_hit"] != false || current[3]["work"]["idle_checkpoint_miss"] != "no-checkpoint" ||
+                current[0]["work"] != Json{{"idle_checkpoint_miss", "observation-unavailable"}} ||
+                current[3]["work"].size() != 35 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"]["idle_checkpoint_hit"] != false || current[3]["work"]["idle_checkpoint_miss"] != "observation-unavailable" ||
+                current[3]["work"]["idle_observation_failure"] != "events-lost" ||
                 current[3]["work"]["idle_checkpoint_dropped"] != "descriptor-budget" || current[3]["work"].contains("raw_path") ||
                 current[3]["work"]["worker_elapsed_ms"] != 40.0 ||
                 current[3]["work"]["worker_rss_peak_bytes"] != Json{{"candidate-build", std::uint64_t{32768}}} ||

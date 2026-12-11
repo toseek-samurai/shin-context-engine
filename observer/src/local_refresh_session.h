@@ -12,21 +12,32 @@ namespace shin::observer {
 inline constexpr std::size_t kRefreshCheckpointBytes =
     8192 * sizeof(std::pair<const std::string, shin::context::WorktreeSourceState>);
 
-inline std::vector<fs::path> local_refresh_monitor_roots(std::vector<fs::path> roots) {
+inline std::vector<fs::path> local_refresh_monitor_roots(std::vector<fs::path> roots, bool scoped = false) {
 #ifdef __APPLE__
     // FSEvents WatchRoot pins every ancestor of each selected path. One common
     // ancestor covers these recursive event streams with far fewer handles.
     // The predicate still filters to the original source/output/control scope;
     // authority and GenerationAdmission recheck every selected root on reuse.
-    if (!roots.empty()) {
+    if (!scoped && !roots.empty()) {
         auto common = roots.front();
         for (const auto& root : roots)
             while (!local_path_below(root, common) && common != common.root_path()) common = common.parent_path();
         // Do not subscribe to the entire volume for unrelated source/state roots.
         if (!common.empty() && common != common.root_path()) return {common};
     }
-#endif
+    // A stream that lost events under a broad ancestor falls back to exact
+    // scopes. A recursively watched workspace also covers its own output.
+    std::sort(roots.begin(), roots.end());
+    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+    std::vector<fs::path> exact;
+    for (const auto& root : roots)
+        if (std::none_of(exact.begin(), exact.end(), [&](const auto& parent) { return local_path_below(root, parent); }))
+            exact.push_back(root);
+    return exact;
+#else
+    (void)scoped;
     return roots;
+#endif
 }
 
 // Ephemeral process-owned continuation of a full background qualification. It is
@@ -37,13 +48,14 @@ public:
         namespace core = shin::context;
         const auto start = std::chrono::steady_clock::now();
         miss_reason_ = "no-checkpoint";
+        observation_failure_.clear();
         dropped_ = nullptr;
         const auto miss = [&](const char* reason) {
             miss_reason_ = reason;
             return false;
         };
         if (!changes_ || key_ != key || !changes_->healthy()) {
-            if (changes_ && !changes_->healthy()) miss_reason_ = "observation-unavailable";
+            if (changes_ && !changes_->healthy()) observation_unavailable();
             else if (checkpoint_ && key_ != key) miss_reason_ = "binding-changed";
             reset_checkpoint();
             key_ = key;
@@ -54,7 +66,7 @@ public:
             core::RuntimeOptions watched;
             watched.root = options.root; watched.out_root = options.out_root;
             watched.profile = options.profile;
-            changes_ = std::make_unique<LocalChanges>(local_refresh_monitor_roots({options.root, options.out_root, workspace}),
+            changes_ = std::make_unique<LocalChanges>(local_refresh_monitor_roots({options.root, options.out_root, workspace}, scoped_),
                 [watched = std::move(watched), workspace](const fs::path& path, bool directory) {
                     // A coalesced macOS stream also delivers uncertain ancestor
                     // events. They must invalidate the selected source subtree.
@@ -76,6 +88,7 @@ public:
             // WatchRoot can pin every ancestor of several roots. A failed or
             // expensive monitor must release those handles before full Core IO.
             if (!changes_->healthy()) {
+                observation_unavailable();
                 changes_.reset();
                 return miss("observation-unavailable");
             }
@@ -87,7 +100,7 @@ public:
         changes_->flush();
         attempt_epoch_ = changes_->sequence();
         if (!checkpoint_ || !changes_->healthy() || attempt_epoch_ != qualified_epoch_) {
-            if (!changes_->healthy()) miss_reason_ = "observation-unavailable";
+            if (!changes_->healthy()) observation_unavailable();
             else if (checkpoint_) miss_reason_ = "filesystem-event";
             reset_checkpoint();
             return false;
@@ -97,6 +110,7 @@ public:
             checkpoint_->verify(options);
             changes_->flush();
             if (!changes_->healthy() || changes_->sequence() != qualified_epoch_) {
+                if (!changes_->healthy()) observation_unavailable();
                 reset_checkpoint();
                 return miss(changes_->healthy() ? "filesystem-event" : "observation-unavailable");
             }
@@ -132,7 +146,11 @@ public:
             result.value("recovery_pending", false) || result.value("rebuilt", false) ||
             !result.contains("observation") || !result.at("observation").value("snapshot_current", false)) return;
         changes_->flush();
-        if (!changes_->healthy() || changes_->sequence() != attempt_epoch_) return;
+        if (!changes_->healthy()) {
+            observation_unavailable();
+            return;
+        }
+        if (changes_->sequence() != attempt_epoch_) return;
         try {
             checkpoint_ = options.generation_admission->idle_checkpoint(digest);
             if (!checkpoint_) {
@@ -150,8 +168,16 @@ public:
         return checkpoint_ ? sizeof(*this) + checkpoint_->retained_bytes() + result_.capacity() + key_.capacity() + 2 : 0;
     }
     const char* take_miss_reason() { return std::exchange(miss_reason_, "not-eligible"); }
+    std::string take_observation_failure() { return std::exchange(observation_failure_, {}); }
     const char* dropped() const { return dropped_; }
 private:
+    void observation_unavailable() {
+        miss_reason_ = "observation-unavailable";
+        const auto reason = changes_->failure_reason();
+        if (observation_failure_.empty()) observation_failure_ = reason;
+        if (reason == "events-lost" || reason == "event-batch-overflow" || reason == "event-byte-budget")
+            scoped_ = true;
+    }
     void reset_checkpoint() {
         checkpoint_.reset();
         std::string{}.swap(result_);
@@ -160,8 +186,10 @@ private:
     std::unique_ptr<const shin::context::IdleGenerationCheckpoint> checkpoint_;
     std::string result_;
     std::string key_;
+    std::string observation_failure_;
     std::uint64_t attempt_epoch_ = 0, qualified_epoch_ = 0;
     const char* miss_reason_ = "not-eligible";
     const char* dropped_ = nullptr;
+    bool scoped_ = false;
 };
 }

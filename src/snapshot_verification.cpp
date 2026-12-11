@@ -2,12 +2,32 @@
 #include "generated_io.h"
 #include "snapshot_verification.h"
 
+#ifdef _WIN32
+#include "shin/windows/file.h"
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace shin::context {
 namespace {
 
 constexpr std::size_t kMaxSnapshotFiles = 1024;
 constexpr std::size_t kMaxSnapshotFilesystemEntries = 2048;
 constexpr std::uintmax_t kMaxSnapshotManifestBytes = 64ULL * 1024ULL * 1024ULL;
+
+#ifndef _WIN32
+class ReadDescriptor {
+public:
+    explicit ReadDescriptor(const fs::path& path)
+        : value(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)) {}
+    ~ReadDescriptor() { if (value >= 0) ::close(value); }
+    ReadDescriptor(const ReadDescriptor&) = delete;
+    ReadDescriptor& operator=(const ReadDescriptor&) = delete;
+    const int value;
+};
+#endif
 
 void require_regular_snapshot_file(const fs::path& path,
                                    const std::string& label) {
@@ -183,9 +203,54 @@ fs::path canonical_snapshot_root(const std::string& value,
     return canonical;
 }
 
+FileFingerprint stream_snapshot_file(const fs::path& path, std::uintmax_t expected_bytes,
+                                     const std::function<void(std::string_view)>& consume) {
+    const auto metadata = file_metadata(path);
+    const auto changed = [] {
+        throw_index_error("snapshot-integrity-failed", "Snapshot artifact changed while loading.");
+    };
+    if (metadata.byte_count != expected_bytes || expected_bytes > std::numeric_limits<std::size_t>::max())
+        changed();
+    Fnv1a64Hasher hash;
+    const auto observe = [&](std::string_view bytes) {
+        hash.update(bytes);
+        if (consume) consume(bytes);
+    };
+#ifdef _WIN32
+    windows::ReadFile input(path);
+    const auto stamp = input.stamp();
+    if (stamp.bytes != expected_bytes || stamp.volume != metadata.device_id || stamp.file != metadata.file_id)
+        changed();
+    input.stream(static_cast<std::size_t>(expected_bytes), observe);
+#else
+    const ReadDescriptor input(path);
+    struct stat info{};
+    if (input.value < 0 || ::fstat(input.value, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_size < 0 || static_cast<std::uintmax_t>(info.st_size) != expected_bytes ||
+        static_cast<std::uint64_t>(info.st_dev) != metadata.device_id ||
+        static_cast<std::uint64_t>(info.st_ino) != metadata.file_id)
+        changed();
+    std::array<char, 64 * 1024> buffer;
+    auto remaining = expected_bytes;
+    while (remaining != 0) {
+        const auto count = ::read(input.value, buffer.data(), std::min<std::uintmax_t>(remaining, buffer.size()));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) changed();
+        observe(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
+        remaining -= static_cast<std::uintmax_t>(count);
+    }
+    ssize_t extra;
+    do { extra = ::read(input.value, buffer.data(), 1); } while (extra < 0 && errno == EINTR);
+    if (extra != 0) changed();
+#endif
+    if (file_metadata(path) != metadata) changed();
+    return {metadata, hash.digest()};
+}
+
 VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
                                         std::uintmax_t maximum_payload_bytes,
-                                        std::uintmax_t maximum_file_bytes) {
+                                        std::uintmax_t maximum_file_bytes,
+                                        const std::function<void(std::string_view)>& consume) {
     if (shin::generated_io::publication_in_progress(out_root)) {
         throw CliError(
             "publication-incomplete", "index",
@@ -218,11 +283,11 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
         throw CliError("snapshot-memory-budget-exceeded", "resource", "Snapshot exceeds its load budget.",
                        1, false, "Use a smaller snapshot or review the explicit load budget.");
     std::uintmax_t payload_bytes = manifest_bytes;
-    const auto manifest_metadata = file_metadata(manifest_path);
-    const std::string manifest_content = read_file(manifest_path);
-    if (file_metadata(manifest_path) != manifest_metadata)
-        throw_index_error("snapshot-integrity-failed", "Manifest changed during snapshot verification.", true);
-    const Json manifest = parse_json_text(manifest_content, manifest_path.string());
+    std::string manifest_content;
+    manifest_content.reserve(static_cast<std::size_t>(manifest_bytes));
+    auto manifest_observation = stream_snapshot_file(manifest_path, manifest_bytes,
+        [&](std::string_view bytes) { manifest_content.append(bytes); });
+    Json manifest = parse_json_text(manifest_content, manifest_path.string());
     if (!manifest.is_object() ||
         json_string_value(manifest, "schema_version") !=
             "shin.context.kb-enterprise.v1" ||
@@ -251,13 +316,11 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
 
     VerifiedSnapshot snapshot;
     snapshot.out_root = out_root;
-    snapshot.manifest_content = manifest_content;
-    snapshot.manifest = manifest;
-    snapshot.snapshot_id = fnv1a64(manifest_content);
+    snapshot.snapshot_id = manifest_observation.content_hash;
     snapshot.schema_version = json_string_value(manifest, "schema_version");
     snapshot.profile = json_string_value(manifest, "profile");
     snapshot.fingerprints.emplace((kGeneratedDir / "manifest.json").generic_string(),
-        FileFingerprint{manifest_metadata, snapshot.snapshot_id});
+        std::move(manifest_observation));
     snapshot.profile_config_hash =
         json_string_value(manifest, "profile_config_hash");
     snapshot.generator_version = json_string_value(manifest, "generator_version");
@@ -348,21 +411,7 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
                            ", remaining snapshot budget " + std::to_string(maximum_payload_bytes - payload_bytes) + " bytes.",
                            1, false, "Use a smaller snapshot or review the explicit load budget.");
         payload_bytes += expected_bytes;
-        const fs::path full_path = out_root / path;
-        require_regular_snapshot_file(full_path, "Generated snapshot file");
-        const FileFingerprint actual = fingerprint_file(full_path);
-        if (actual.metadata.byte_count != expected_bytes ||
-            actual.content_hash != expected_hash) {
-            throw_index_error(
-                "snapshot-integrity-failed",
-                "Generated snapshot file does not match its manifest: " + path,
-                false);
-        }
-        snapshot.fingerprints.emplace(path, actual);
-        if (!snapshot.files
-                 .emplace(path, SnapshotFile{path, actual.metadata.byte_count,
-                                             actual.content_hash})
-                 .second) {
+        if (!snapshot.files.emplace(path, SnapshotFile{path, expected_bytes, expected_hash}).second) {
             throw_index_error(
                 "snapshot-integrity-invalid",
                 "Generated snapshot integrity path is duplicated: " + path,
@@ -382,7 +431,22 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
     }
     std::set<std::string> expected_files = expected_integrity_paths;
     expected_files.insert((kGeneratedDir / "manifest.json").generic_string());
+    if (consume) {
+        verify_snapshot_filesystem(out_root, expected_files);
+        consume(manifest_content);
+    }
+    for (const auto& [path, file] : snapshot.files) {
+        const fs::path full_path = out_root / path;
+        require_regular_snapshot_file(full_path, "Generated snapshot file");
+        auto actual = stream_snapshot_file(full_path, file.bytes, consume);
+        if (actual.content_hash != file.content_hash)
+            throw_index_error("snapshot-integrity-failed",
+                              "Generated snapshot file does not match its manifest: " + path, false);
+        snapshot.fingerprints.emplace(path, std::move(actual));
+    }
     verify_snapshot_filesystem(out_root, expected_files);
+    snapshot.manifest_content = std::move(manifest_content);
+    snapshot.manifest = std::move(manifest);
     return snapshot;
 }
 

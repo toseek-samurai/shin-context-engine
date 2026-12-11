@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -55,6 +56,12 @@ void recover_snapshot(const std::filesystem::path& out_root,
 void publish_snapshot(const std::filesystem::path& out_root,
                       const std::filesystem::path& generated_relative_root,
                       const std::map<std::string, std::string>& files);
+
+// Prepare and verify a private staging tree before the publication marker or
+// active directory is changed. A failed preparation leaves the head intact.
+void publish_staged_snapshot(const std::filesystem::path& out_root,
+                             const std::filesystem::path& generated_relative_root,
+                             const std::function<void(const std::filesystem::path&)>& prepare);
 
 // Removes only the generated snapshot after proving it is still the snapshot
 // inspected by the caller. Control locks remain available for a later rebuild.

@@ -113,7 +113,27 @@ void test(const fs::path& base, const fs::path& registry) {
     RuntimeOptions destination = options;
     destination.out_root = base / "published";
     destination.generation_admission.reset();
-    shin::generated_io::publish_snapshot(destination.out_root, kGeneratedDir, output.files);
+    const auto manifest_key = (kGeneratedDir / "manifest.json").generic_string();
+    auto previous = output.files;
+    previous[manifest_key] = "previous publication";
+    shin::generated_io::publish_snapshot(destination.out_root, kGeneratedDir, previous);
+    {
+        shin::generated_io::IndexLock writer(destination.out_root, shin::generated_io::LockMode::exclusive,
+            shin::generated_io::LockTarget::writer);
+        refuses([&] { proof->publish_staged_copy(options, destination, [&] {
+            for (const auto& entry : fs::directory_iterator(destination.out_root / "docs/kb"))
+                if (entry.path().filename().string().starts_with(".shin-context-stage."))
+                    write(entry.path() / "manifest.json", "tampered publication");
+        }); });
+        expect(read_file(destination.out_root / manifest_key) == previous[manifest_key] &&
+               !shin::generated_io::publication_in_progress(destination.out_root),
+               "a changed staged copy replaced the preceding head");
+        for (const auto& entry : fs::directory_iterator(destination.out_root / "docs/kb"))
+            expect(!entry.path().filename().string().starts_with(".shin-context-stage."), "refused staging leaked");
+        proof->publish_staged_copy(options, destination, [] {});
+    }
+    for (const auto& [path, bytes] : output.files)
+        expect(read_file(destination.out_root / path) == bytes, "staged publication changed candidate bytes");
     const auto destination_lock = lock_index_for_read(destination.out_root);
     const auto before_copy = generation_execution_count();
     auto copy = proof->published_copy(options, destination);

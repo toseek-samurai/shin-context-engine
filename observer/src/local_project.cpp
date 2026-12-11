@@ -9,6 +9,7 @@
 #include "context_internal.h"
 #include "profile_policy.h"
 #include "generated_io.h"
+#include "generated_snapshot.h"
 #include "generation_admission.h"
 #include "source_discovery.h"
 #include "snapshot_verification.h"
@@ -65,6 +66,8 @@ void copy_bootstrap_notices(Json& result, const Json& readiness) {
     if (readiness.contains("source_coverage")) result["source_coverage"] = readiness.at("source_coverage");
 }
 
+std::function<bool()> source_membership_observation(const core::RuntimeOptions& options);
+
 Json bootstrap_readiness(const core::RuntimeOptions& input_options) {
     auto options = input_options;
     options.generation_admission.reset();
@@ -75,6 +78,8 @@ Json bootstrap_readiness(const core::RuntimeOptions& input_options) {
     try {
         const auto lock = core::lock_index_for_read(options.out_root);
         auto add = [&](const char* name, auto&& invoke) {
+            if (options.validation_checkpoint) options.validation_checkpoint();
+            const auto started = core::SteadyClock::now();
             auto detail = core_result(invoke);
             const bool ok = local_gate_ready(true, name, detail);
             if (std::string_view(name) == "doctor")
@@ -82,17 +87,19 @@ Json bootstrap_readiness(const core::RuntimeOptions& input_options) {
             // Use the same gate envelope as canonical validation so bounded
             // diagnostics retain real bootstrap failures rather than empty gates.
             result["gates"].push_back({{"id", name}, {"status", ok ? "passed" : "failed"},
-                {"result", std::move(detail)}});
+                {"result", std::move(detail)}, {"attempted", true}, {"elapsed_ms", core::elapsed_ms_since(started)}});
             return ok;
         };
         bool ok = add("profile-check", [&] { return core::run_profile_check(options, {"--strict"}); });
         ok = add("check", [&] { return core::run_check(options); }) && ok;
         ok = add("doctor", [&] { return core::run_doctor(options, {"--strict"}); }) && ok;
         ok = add("vacuum", [&] { return core::run_vacuum(options, {"--strict"}); }) && ok;
+        if (options.validation_checkpoint) options.validation_checkpoint();
         const auto freshness = core::assess_index_freshness(options, true);
         result["freshness"] = core::index_freshness_json(freshness);
         result["ok"] = ok && freshness.current;
     } catch (const core::CliError& error) {
+        if (options.validation_checkpoint && error.code() == "file-changed-during-verification") throw;
         result["error"] = {{"code", error.code()}, {"message", error.what()}};
         result["gates"].push_back({{"id", "bootstrap"}, {"status", "failed"}, {"error", result.at("error")}});
     }
@@ -148,17 +155,19 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
     prepared_options.out_root = candidate.path;
     const auto source_fence = [&] { core::require_worktree_stable(options, inventory); };
     refresh_progress(progress, "candidate-build");
-    auto generated = prepare_with_source_fence(verify_authority, source_fence, [&] {
-        return core::generate_outputs(options.profile, options.root);
-    });
-    std::uintmax_t generated_bytes = 0;
-    for (const auto& [path, content] : generated.files) {
-        (void)path;
-        if (content.size() > config.max_file_bytes || content.size() > config.max_snapshot_bytes - generated_bytes)
-            throw Error("refresh-output-budget", "Candidate exceeds the local publication budget.");
-        generated_bytes += content.size();
+    {
+        const auto generated = prepare_with_source_fence(verify_authority, source_fence, [&] {
+            return core::generate_outputs(options.profile, options.root);
+        });
+        std::uintmax_t generated_bytes = 0;
+        for (const auto& [path, content] : generated.files) {
+            (void)path;
+            if (content.size() > config.max_file_bytes || content.size() > config.max_snapshot_bytes - generated_bytes)
+                throw Error("refresh-output-budget", "Candidate exceeds the local publication budget.");
+            generated_bytes += content.size();
+        }
+        shin::generated_io::publish_snapshot(candidate.path, core::kGeneratedDir, generated.files);
     }
-    shin::generated_io::publish_snapshot(candidate.path, core::kGeneratedDir, generated.files);
     refresh_progress(progress, "candidate-inputs");
     std::vector<std::string> validation_args{"--strict", "--summary"};
     if (grant && !marker.empty()) {
@@ -168,11 +177,21 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
     const auto before_validation = prepare_with_source_fence(verify_authority, source_fence, [&] {
         return core::generation_fingerprint(prepared_options, &inventory);
     });
+    if (!grant) {
+        auto observed = source_membership_observation(options);
+        // Native events can request an earlier exact fence. Missing events
+        // cannot waive the complete fences around validation and publication.
+        prepared_options.validation_checkpoint = [&, observed = std::move(observed)] {
+            verify_authority();
+            if (observed && !observed()) source_fence();
+        };
+    }
     refresh_progress(progress, "candidate-validation");
-    const auto checked = prepare_with_source_fence(verify_authority, source_fence, [&] {
+    auto checked = prepare_with_source_fence(verify_authority, source_fence, [&] {
         return grant ? core_result([&] { return validate_refresh_candidate(prepared_options, config.profile_dir, validation_args, verify_authority, source_fence); }) :
                        bootstrap_readiness(prepared_options);
     });
+    prepared_options.validation_checkpoint = {};
     if (!local_retrieval_ready(checked)) {
         // A verdict on moving input is not a stable quality rejection. Authority
         // changes still take precedence over retryable source observation races.
@@ -203,18 +222,19 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                 core::load_verified_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id != base))
             throw Error("refresh-base-changed", "The active generation changed during preparation.");
     }
-    core::require_worktree_stable(options, inventory);
     verify_authority();
+    const auto source_lock = core::lock_index_for_read(candidate.path);
     const auto candidate_snapshot = core::load_verified_snapshot(candidate.path, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id;
-    if (accept_revision) accept_revision();
-    if (grant) grant->preparing(base, candidate_snapshot,
-        accept_revision && grant->approved_profile_hash() != options.profile.config_hash ? options.profile.config_hash : "");
-    shin::generated_io::publish_snapshot(options.out_root, core::kGeneratedDir, generated.files);
+    prepared_options.generation_admission->publish_staged_copy(prepared_options, options, [&] {
+        source_fence();
+        verify_authority();
+        if (accept_revision) accept_revision();
+        if (grant) grant->preparing(base, candidate_snapshot,
+            accept_revision && grant->approved_profile_hash() != options.profile.config_hash ? options.profile.config_hash : "");
+    });
     if (grant) grant->committed(candidate_snapshot);
-    generated.files.clear();
     // Transfer only the exact validated byte/dependency closure. The destination
     // remains protected by its writer fence; neither this proof nor its hash grants rights.
-    const auto source_lock = core::lock_index_for_read(candidate.path);
     const auto destination_lock = core::lock_index_for_read(options.out_root);
     auto admission = prepare_with_source_fence(verify_authority, source_fence, [&] {
         return prepared_options.generation_admission->published_copy(prepared_options, options);
@@ -242,7 +262,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
             work["validation_" + gate.at("id").get<std::string>() + "_ms"] = gate.at("elapsed_ms");
     verify_authority();
     remember_index_generation(workspace, candidate_snapshot);
-    return PublishedQualification{std::move(admission), checked, work};
+    return PublishedQualification{std::move(admission), std::move(checked), std::move(work)};
 }
 
 void prepare_source_cache(const core::RuntimeOptions& options, const fs::path& directory, bool fresh_kit) {
@@ -521,8 +541,9 @@ std::optional<Json> load_qualification(const fs::path& workspace) {
     return saved;
 }
 
-std::function<bool()> reader_membership_observation(const core::RuntimeOptions& options) {
+std::function<bool()> source_membership_observation(const core::RuntimeOptions& options) {
     try {
+        if (!local_refresh_descriptor_headroom(kRefreshActiveDescriptorReserve)) return {};
         auto policy = options;
         policy.generation_admission.reset(); policy.generated_snapshot.reset();
         policy.validation_generation.reset(); policy.validation_checkpoint = {};
@@ -544,7 +565,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                          const Config& config, const fs::path& workspace, const Json& binding,
                          const std::string& key,
                          const std::optional<PublishedQualification>& candidate = {}, RefreshMeasurements* metrics = nullptr,
-                         std::optional<core::VerifiedSnapshot>* reader_snapshot = nullptr, bool fresh_generation = false,
+                         std::shared_ptr<const core::GeneratedSnapshot>* reader_snapshot = nullptr, bool fresh_generation = false,
                          const std::function<void(const std::string&)>& progress = {}) {
     RefreshMeasurements local;
     auto& m = metrics ? *metrics : local;
@@ -552,13 +573,29 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
     refresh_progress(progress, "qualification-cache");
     options.generation_admission.reset();
     if (reader_snapshot) reader_snapshot->reset();
-    const auto membership = reader_snapshot ? reader_membership_observation(options) : std::function<bool()>{};
+    const auto membership = reader_snapshot ? source_membership_observation(options) : std::function<bool()>{};
     std::optional<Json> saved;
     std::optional<core::VerifiedSnapshot> observed;
+    std::shared_ptr<const core::GeneratedSnapshot> materialized;
+    const auto observe_snapshot = [&] {
+        m.measure("qualification_snapshot_ms", [&] {
+            if (reader_snapshot) {
+                core::RuntimeOptions route;
+                route.root = options.root;
+                route.out_root = options.out_root;
+                route.profile_dir = options.profile_dir;
+                route.profile = options.profile;
+                materialized = core::GeneratedSnapshot::load_for_qualification(std::move(route),
+                    {config.max_snapshot_bytes, config.max_file_bytes}, observed.emplace());
+            } else {
+                observed = core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
+            }
+        });
+    };
     bool invalid = false;
     if (candidate) {
         candidate->admission->verify_content(options);
-        observed = m.measure("qualification_snapshot_ms", [&] { return core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes); });
+        observe_snapshot();
         const auto& snapshot = *observed;
         Json resource = {{"resource_check", Json::object()}, {"warnings", Json::array()}, {"warning_budget", Json::object()}};
         for (const auto* field : {"resource_check", "warnings", "warning_budget"})
@@ -577,7 +614,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
     if (saved && saved->at("key") == key) {
         // Only a private qualification for this exact kit, route and byte-level
         // generation can replace regeneration. Safety remains a live check.
-        if (!observed) observed = m.measure("qualification_snapshot_ms", [&] { return core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes); });
+        if (!observed) observe_snapshot();
         const auto& snapshot = *observed;
         if (saved->at("snapshot_id") == snapshot.snapshot_id &&
             saved->at("manifest_sha256") == digest(snapshot.manifest_content)) {
@@ -619,7 +656,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                 {"summary", {{"attempted", checks.size()}, {"passed", checks.size()}, {"failed", 0},
                     {"validation_passed", saved->at("quality_warning").is_null()}, {"worktree_current", true}}}};
                 result.update(notices);
-                if (reader_snapshot) *reader_snapshot = std::move(observed);
+                if (reader_snapshot) *reader_snapshot = std::move(materialized);
                 return result;
             }
           }
@@ -1123,7 +1160,7 @@ Json attached_project(const LocalProjectRequest& request, const fs::path& root, 
     const auto admission_started = core::SteadyClock::now();
     refresh_stage(request, "qualification");
     RefreshMeasurements qualification_metrics;
-    std::optional<core::VerifiedSnapshot> reader_snapshot;
+    std::shared_ptr<const core::GeneratedSnapshot> reader_snapshot;
     if (refresh && grant.active()) options.validation_checkpoint = verify_refresh_source;
     auto readiness = qualified_readiness(options, args, config, workspace, quality_binding, quality_key,
         published_qualification, &qualification_metrics, request.query_session ? &reader_snapshot : nullptr, false,
@@ -1183,7 +1220,7 @@ Json attached_project(const LocalProjectRequest& request, const fs::path& root, 
     if (runtime_ready && !reader_snapshot)
         coverage_snapshot = core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
     const auto coverage = runtime_ready ? source_coverage_summary(
-        reader_snapshot ? reader_snapshot->manifest : coverage_snapshot->manifest) : Json();
+        reader_snapshot ? reader_snapshot->manifest() : coverage_snapshot->manifest) : Json();
     if (!coverage.is_null()) result["source_coverage"] = coverage;
     if (runtime_ready) result["source_scope"] = core::source_discovery_scope(options.profile);
     result.update({{"binding_kind", "existing-route"}, {"local_ready", local_ready}, {"retrieval_ready", local_ready}, {"canonical_ready", canonical_ready},
@@ -1242,7 +1279,7 @@ Json attached_project(const LocalProjectRequest& request, const fs::path& root, 
                 throw Error("binding-changed", "Canonical authority or route changed.");
             guard_ancestor_bindings(root, home);
         };
-        const LocalReaderQualification qualification{reader_snapshot ? &*reader_snapshot : nullptr,
+        const LocalReaderQualification qualification{std::move(reader_snapshot),
             options.generation_admission.get(), !request.prepare_session_only, request.maintenance_progress};
         *request.query_session = std::make_shared<LocalQuerySession>(config, workspace, workspace / "source-cache",
             result, authority, nullptr, qualification);
@@ -1666,7 +1703,7 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                                 binding.at("generator_version") != core::kGeneratorVersion;
     const auto quality_key = qualification_key(binding, options.profile.config_hash, std::nullopt,
                                                refresh && request.refresh_session);
-    std::optional<core::VerifiedSnapshot> reader_snapshot;
+    std::shared_ptr<const core::GeneratedSnapshot> reader_snapshot;
     std::optional<PublishedQualification> published_qualification;
     const auto readiness_for_generation = [&] {
         refresh_stage(request, "qualification");
@@ -1873,7 +1910,7 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                 directory_identity(config.state_dir, true) != config.binding.at("state_identity").get<std::string>())
                 throw Error("binding-changed", "Private authority or route changed.");
         };
-        const LocalReaderQualification qualification{reader_snapshot ? &*reader_snapshot : nullptr,
+        const LocalReaderQualification qualification{std::move(reader_snapshot),
             options.generation_admission.get(), !request.prepare_session_only, request.maintenance_progress};
         *request.query_session = std::make_shared<LocalQuerySession>(config, workspace, config.state_dir / "source-cache",
             result, authority, nullptr, qualification);

@@ -568,16 +568,22 @@ class McpTests(unittest.TestCase):
         arguments={'query':'readLimit'} if method=='query' else {}
         if project is not None:arguments['project']=project
         request_id = self.send(child, 'tools/call', {'name': 'shin_'+method, 'arguments': arguments})
+        connection, request = self.accept_service_request(listener)
+        self.assertEqual(request['command'], method)
+        if method=='status':self.assertFalse(request['wait_for_ready'])
+        child.last_service_request = request
+        return request_id, connection
+
+    def accept_service_request(self, listener):
         connection, _ = listener.accept()
         self.addCleanup(connection.close)
         connection.settimeout(2)
         data = b''
         while not data.endswith(b'\n'):
-            data += connection.recv(8192)
-        self.assertEqual(json.loads(data)['command'], method)
-        if method=='status':self.assertFalse(json.loads(data)['wait_for_ready'])
-        child.last_service_request = json.loads(data)
-        return request_id, connection
+            part = connection.recv(8192)
+            self.assertTrue(part, 'Service request ended before a complete frame')
+            data += part
+        return connection, json.loads(data)
 
     def tool(self, child, name, arguments, timeout=15):
         result = self.rpc(child, 'tools/call', {'name': name, 'arguments': arguments}, timeout=timeout)['result']
@@ -2124,19 +2130,52 @@ class McpTests(unittest.TestCase):
         child = self.adapter()
         first, left = self.pending_query(child, listener)
         second, right = self.pending_query(child, listener)
-        denied = self.rpc(child, 'tools/call', {'name': 'shin_query', 'arguments': {'query': 'readLimit'}})
+        def query(name):
+            return {'name': 'shin_query', 'arguments': {'query': name}}
+        third = self.send(child, 'tools/call', query('third'))
+        fourth = self.send(child, 'tools/call', query('fourth'))
+        denied = self.rpc(child, 'tools/call', query('overflow'))
         self.assertIn('capacity', denied['error']['message'])
-        child.stdin.write((json.dumps({'jsonrpc': '2.0', 'id': str(first), 'method': 'ping'}) + '\n').encode())
+        child.stdin.write((json.dumps({'jsonrpc': '2.0', 'id': str(third), 'method': 'ping'}) + '\n').encode())
         child.stdin.flush()
-        self.assertIn('conflicts', self.response(child, str(first), timeout=2)['error']['message'])
-        self.notify_cancel(child, first)
-        self.assertEqual(left.recv(1), b'')
-        self.response(child, first, timeout=2)
-        third, replacement = self.pending_query(child, listener)
-        for request_id, connection in [(second, right), (third, replacement)]:
+        self.assertIn('conflicts', self.response(child, str(third), timeout=2)['error']['message'])
+        self.notify_cancel(child, str(third))
+        self.assertIn('result', self.rpc(child, 'ping', {}, timeout=2))
+        for request_id, connection, expected in [(first, left, 'third'), (second, right, 'fourth')]:
             self.notify_cancel(child, request_id)
             self.assertEqual(connection.recv(1), b'')
             self.response(child, request_id, timeout=2)
+            replacement, request = self.accept_service_request(listener)
+            self.assertEqual(request['query'], expected)
+            if expected == 'third':
+                third_connection = replacement
+            else:
+                fourth_connection = replacement
+        for request_id, connection in [(third, third_connection), (fourth, fourth_connection)]:
+            self.notify_cancel(child, request_id)
+            self.assertEqual(connection.recv(1), b'')
+            self.response(child, request_id, timeout=2)
+
+    def test_source_admission_cancel_and_timeout_never_reach_service(self):
+        listener = self.delayed_service()
+        child = self.adapter()
+        held = [self.pending_query(child, listener) for _ in range(2)]
+        query = {'name': 'shin_query', 'arguments': {'query': 'readLimit'}}
+        cancelled = self.send(child, 'tools/call', query)
+        waiting = self.send(child, 'tools/call', query)
+        self.notify_cancel(child, cancelled)
+        self.assertEqual(self.response(child, cancelled, timeout=2)['error']['code'], -32800)
+        self.assertIn('capacity', self.response(child, waiting, timeout=2)['error']['message'])
+        for request_id, connection in held:
+            self.notify_cancel(child, request_id)
+            self.assertEqual(connection.recv(1), b'')
+            self.response(child, request_id, timeout=2)
+        self.assertIn('result', self.rpc(child, 'ping', {}))
+        self.assertEqual(select.select([listener], [], [], 0.1)[0], [])
+        self.finish_adapter(child)
+        codes = {row['error_code'] for row in self.activity_rows()}
+        self.assertIn('mcp-adapter-source-wait-timeout', codes)
+        self.assertIn('service-request-cancelled', codes)
 
     def test_eof_and_termination_close_pending_service_calls(self):
         listener = self.delayed_service()

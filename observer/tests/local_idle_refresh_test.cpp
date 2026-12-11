@@ -429,6 +429,28 @@ void idle_and_scope_isolation(LocalRefreshWorker& worker, const LocalProjectRequ
         write(second.root / ("unrelated-" + std::to_string(i) + ".txt"), "unrelated output\n");
     check(hit(current(worker, first)), "unrelated subtree events invalidated a coalesced checkpoint");
 }
+void observation_failure_diagnostics(const fs::path& base, const fs::path& profiles) {
+    namespace core = shin::context;
+    const auto workspace = base / "missing-watch-scope" / "state";
+    core::RuntimeOptions options;
+    options.root = workspace.parent_path() / "project";
+    options.out_root = workspace / "index";
+    options.profile = core::make_profile("generic-source", profiles);
+#ifdef __APPLE__
+    const std::vector<fs::path> roots{options.root, options.out_root, workspace};
+    check(local_refresh_monitor_roots(roots) == std::vector<fs::path>{workspace.parent_path()},
+        "ordinary observer did not share a native ancestor");
+    check(local_refresh_monitor_roots(roots, true) == std::vector<fs::path>{options.root, workspace},
+        "scoped recovery watches an unrelated ancestor or duplicates the workspace");
+#endif
+    LocalRefreshSession session;
+    Json cached;
+    check(!session.reuse(options, workspace, "unavailable-observation", cached),
+        "unavailable native observation reused qualification");
+    check(std::string_view(session.take_miss_reason()) == "observation-unavailable" &&
+        session.take_observation_failure() == "native-setup-failed",
+        "refresh omitted the safe reason for native failure");
+}
 void checkpoint_eviction(LocalRefreshWorker& worker, const LocalProjectRequest& request) {
     (void)warm(worker, request);
     for (unsigned scope = 0; scope < 16; ++scope) {
@@ -605,6 +627,33 @@ void superseded_candidate_stops_before_validation(const fs::path& base, const fs
     check(local_project(request).at("source_context").get<std::string>().find("return 42") != std::string::npos,
         "refreshed context did not use the latest source");
 }
+void superseded_bootstrap_stops_before_regeneration(const fs::path& base, const fs::path& profiles) {
+    namespace core = shin::context;
+    auto request = project(base, profiles, "superseded-bootstrap", 23);
+    LocalRefreshWorker worker;
+    const auto previous = warm(worker, request);
+    const auto manifest = fs::path(previous.at("index").get<std::string>()) / core::kGeneratedDir / "manifest.json";
+    const auto previous_bytes = core::read_file(manifest);
+    const auto source = request.root / "quota.cpp";
+    write(source, "int quotaLimit() { return 46; }\n");
+    const auto pending = worker.execute(payload(request), [] { return false; });
+    check(pending.value("phase", "") == "coalescing", "candidate did not observe an edit");
+    auto work = payload(request, pending.at("observation").at("worktree_id"));
+    work["diagnostics"] = true;
+    std::optional<std::uint64_t> generations;
+    const auto result = worker.execute(work, [] { return false; }, [&](const Json& frame) {
+        if (frame.value("stage", "") != "candidate-validation") return;
+        generations = core::generation_execution_count();
+        write(source, "int quotaLimit() { return 69; }\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    });
+    check(generations && core::generation_execution_count() == *generations,
+        "superseded bootstrap ran an independent generation");
+    check(!result.value("ok", false) && result.at("error").at("code") == "file-changed-during-verification" &&
+        core::read_file(manifest) == previous_bytes, "superseded bootstrap replaced the active index");
+    check(current(worker, request).at("observation").at("snapshot_id") != previous.at("observation").at("snapshot_id"),
+        "latest source did not qualify after validation cancellation");
+}
 void authority_and_output_changes(LocalRefreshWorker& worker, const LocalProjectRequest& request) {
     (void)warm(worker, request);
     const auto workspace = request.home / "projects" / digest(request.root.string());
@@ -661,6 +710,8 @@ int main(int argc, char** argv) {
         LocalRefreshWorker worker;
         stage = "idle scopes";
         idle_and_scope_isolation(worker, first, second);
+        stage = "native observation diagnostics";
+        observation_failure_diagnostics(fixture.path, profiles);
         stage = "fresh kit";
         fresh_kit_rebuild(first, first.home / "projects" / digest(first.root.string()) / "observer/source-cache");
         stage = "checkpoint eviction";
@@ -671,6 +722,8 @@ int main(int argc, char** argv) {
         source_and_membership_changes(worker, first);
         stage = "superseded candidate";
         superseded_candidate_stops_before_validation(fixture.path, profiles, second);
+        stage = "superseded automatic validation";
+        superseded_bootstrap_stops_before_regeneration(fixture.path, profiles);
         stage = "authority and output";
         authority_and_output_changes(worker, first);
         stage = "canonical authority";

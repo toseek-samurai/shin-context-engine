@@ -1693,8 +1693,10 @@ static Json local_project_impl(const LocalProjectRequest& input) {
     core::RuntimeOptions options;
     options.root = root;
     options.out_root = data / "index";
-    options.profile_dir = registry;
-    options.profile = core::make_profile("generic-source", registry);
+    // Share the resolved registry with the reader. The Homebrew opt locator
+    // belongs in the persisted configuration and enrollment.
+    options.profile_dir = config.profile_dir;
+    options.profile = core::make_profile(config.profile, config.profile_dir);
     if (!options.profile.bootstrap_only || !options.profile.eval_cases.empty() || !options.profile.pack_eval_cases.empty())
         throw Error("unsupported-local-profile", "This local entry supports bootstrap only; use the canonical route for project quality gates.");
     if (options.profile.config_hash != binding.at("profile_config_hash").get<std::string>())

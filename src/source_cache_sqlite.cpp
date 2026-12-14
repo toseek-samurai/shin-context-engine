@@ -110,10 +110,11 @@ private:
 };
 }
 
-SourceCacheCopy copy_source_cache(const SourceCache& cache, sqlite3* destination, SteadyClock::time_point deadline) {
+SourceCacheCopy copy_source_cache(const SourceCache& cache, sqlite3* destination, SteadyClock::time_point deadline,
+                                  const std::function<bool(std::size_t, const SourceCache::ReadRange&)>& verify) {
     bool copied = false;
     const bool present = cache.read_image([&](std::size_t length, const SourceCache::ReadRange& read) {
-        if (length == 0) return;
+        if (length == 0 || (verify && !verify(length, read))) return;
         CacheImage image{length, read, {}};
         CacheVfs vfs(image);
         sqlite3* input = nullptr;

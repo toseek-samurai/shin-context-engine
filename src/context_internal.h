@@ -56,8 +56,9 @@ void run_parallel_workers(unsigned int workers, Work&& work) {
 }
 
 template <typename Work>
-void parallel_for_indices(std::size_t item_count, Work&& work) {
-    const unsigned int workers = worker_count_for_items(item_count);
+void parallel_for_indices(std::size_t item_count, Work&& work,
+                          unsigned int max_workers = std::numeric_limits<unsigned int>::max()) {
+    const auto workers = std::min(max_workers, worker_count_for_items(item_count));
     if (workers <= 1) {
         for (std::size_t index = 0; index < item_count; ++index) {
             work(index);
@@ -218,7 +219,7 @@ bool verification_level_valid(std::string_view value) noexcept;
 SourceFactPathResult enumerate_source_fact_paths(const Profile& profile, const fs::path& root);
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root);
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
-                                            const SourceFactPathResult& paths);
+                                            const SourceFactPathResult& paths, IncrementalSources* reuse = nullptr);
 SourceScanCorpus build_source_scan_corpus(const Profile& profile, const fs::path& root);
 void add_source_fact_row(std::vector<FactRow>& rows,
                          const Profile& profile,
@@ -241,15 +242,16 @@ void enrich_language_source_facts(const Profile& profile,
 bool source_fact_extractor_known(std::string_view extractor) noexcept;
 bool should_skip_source_fact_dir(const std::string& name);
 struct SourceRelationInputs;
+class SourceMembership;
 void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  const std::string& path, const std::string& content,
                                  std::vector<FactRow>& rows, SourceRelationInputs& relations,
-                                 const std::vector<std::string>& selected_paths, bool file_routing = false);
+                                 const SourceMembership& selected_paths, bool file_routing = false);
 void apply_syntax_source_facts(const Profile& profile, const std::string& path,
                                const SyntaxFacts& syntax, const std::vector<std::string>& lines,
                                std::string& language, std::vector<FactRow>& rows,
                                SourceRelationInputs& relations,
-                               const std::vector<std::string>& selected_paths);
+                               const SourceMembership& selected_paths);
 void scan_retool_source_facts(const Profile& profile,
                               const fs::path& root,
                               const std::string& path,
@@ -257,13 +259,13 @@ void scan_retool_source_facts(const Profile& profile,
                               const std::vector<std::string>& lines,
                               std::vector<FactRow>& rows,
                               SourceRelationInputs& relations,
-                              const std::vector<std::string>& selected_paths);
+                              const SourceMembership& selected_paths);
 void finalize_retool_source_facts(const Profile& profile, std::vector<FactRow>& rows);
 DiscoveryResult discover_project(const fs::path& root, const ProjectFiles* project = nullptr);
 
 GeneratedOutput generate_outputs(const Profile& profile,
                                  const fs::path& root,
-                                 BuildPhaseTimings* timings = nullptr);
+                                 BuildPhaseTimings* timings = nullptr, IncrementalSources* reuse = nullptr);
 int run_build(const RuntimeOptions& options);
 int run_check(const RuntimeOptions& options);
 int run_vacuum(const RuntimeOptions& options, const std::vector<std::string>& args);
@@ -418,6 +420,7 @@ bool compact_lexical_index(const RuntimeOptions& options);
 std::vector<std::string> expected_generated_relative_files();
 std::vector<std::string> expected_generated_relative_files(const RuntimeOptions& options);
 bool generated_index_available(const RuntimeOptions& options);
+bool generated_file_matches(const fs::path& path, std::string_view expected);
 IndexFreshness assess_index_freshness(const RuntimeOptions& options, bool require_current);
 std::uint64_t generation_execution_count();
 IndexFreshness assess_source_discovery_freshness(const RuntimeOptions& options);
@@ -506,7 +509,8 @@ int run_bench(const RuntimeOptions& options, const std::vector<std::string>& arg
 int run_eval(const RuntimeOptions& options, const std::vector<std::string>& args);
 int run_validate(const RuntimeOptions& options,
                  const fs::path& profile_dir,
-                 const std::vector<std::string>& args);
+                 const std::vector<std::string>& args,
+                 const std::function<void(const std::string&)>& gate_started = {});
 int run_ready(const RuntimeOptions& options,
               const fs::path& profile_dir,
               const std::vector<std::string>& args);

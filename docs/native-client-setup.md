@@ -381,6 +381,20 @@ display elapsed-time notifications; cancellation releases the pending request.
 A pending status has no snapshot or source evidence. After the query deadline or
 a real policy/permission blocker, direct-source work remains available.
 
+In the development build, a pending status can also report
+`verified_source_selection=true`. A warm automatic project can answer
+`shin_query` with unchanged source excerpts while it indexes other files.
+Look for `state=refreshing`, `retrieval_ready=true` and
+`source_coverage.reason=project-updating`. Only the returned source text is
+verified. New or changed files, document conclusions and relationships may be
+missing. An absent match cannot rule out a definition or caller.
+
+Use `shin_read` with an explicit path and the returned snapshot for a file or
+range. In a multi-project connection, keep the same project and use its
+`mcp_snapshot`. The old token expires when the replacement is published.
+If a selected file has changed, the same call can wait for the new reader
+within its original deadline. No results from different generations are merged.
+
 The dev.45 native source search removes common EN/RU question words,
 normalizes English word forms, and adds English hints for a bounded vocabulary
 of Russian software terms. It runs offline and retains the original search

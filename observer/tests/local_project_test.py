@@ -92,6 +92,29 @@ class LocalProjectTests(unittest.TestCase):
         self.assertEqual(((self.workspace() / "state.json").stat().st_mode & 0o777), 0o600)
         self.assertTrue((self.workspace() / "observer/source-cache").is_dir())
 
+    def test_query_shows_named_definition_from_oversized_import_among_callers(self):
+        from source_query_test import decode_source_view
+
+        definition = ("export async function connectRelay(client: Client) {\n" +
+                      "  // configuration detail\n" * 85 +
+                      "  return client.attach();\n}\n")
+        (self.root / "relay.ts").write_text("/*" + "x" * 4200 + "*/\n" + definition)
+        (self.root / "setup.ts").write_text("//" + "y" * 3000 + "\n")
+        for i in range(10):
+            (self.root / f"consumer{i}.ts").write_text(
+                "import './setup';\nimport { connectRelay } from './relay';\n"
+                "export function runSubscription(client: Client) { return connectRelay(client); }\n")
+        self.init()
+        result = self.run_ce("query", "Where does connectRelay attach a client for runSubscription?")
+        header, locators, bodies, receipt = decode_source_view(result["source_context"].encode())
+        self.assertEqual(header["max_bytes"], 8192)
+        matches = [i for i in receipt["shown"] if locators[i]["path"] == "relay.ts" and
+                   locators[i]["role"] == "related"]
+        self.assertEqual(len(matches), 1, locators)
+        index = matches[0]
+        self.assertEqual(locators[index]["range_origin"], "query-matched-declaration")
+        self.assertEqual(bodies[index], definition.encode())
+
     def test_wiki_without_readme_serves_root_pages(self):
         (self.root / "README.md").unlink()
         (self.root / "limits.js").unlink()
@@ -776,7 +799,14 @@ class StorageTests(unittest.TestCase):
         cache = next((self.workspace / 'observer/source-cache').glob('*.sqlite'))
         with sqlite3.connect(cache) as db:
             header = json.loads(db.execute('SELECT payload FROM cache_meta WHERE id=0').fetchone()[0])
-            self.assertEqual(header['binding']['format'], 'shin.source-cache.v3')
+            self.assertEqual(header['binding']['format'], 'shin.source-cache.v4')
+            header['binding']['format'] = 'shin.source-cache.v3'
+            db.execute('UPDATE cache_meta SET payload=? WHERE id=0', (json.dumps(header),))
+        self.assertEqual(self.preview()['reclaimable_bytes'], 0, 'v3 cannot own a segmented cache')
+        with sqlite3.connect(cache) as db:
+            db.execute('DROP TABLE source_segments')
+        self.assertGreater(self.preview()['reclaimable_bytes'], 0, 'previous v3 cache remains reclaimable')
+        with sqlite3.connect(cache) as db:
             header['binding']['format'] = 'shin.source-cache.v2'
             db.execute('UPDATE cache_meta SET payload=? WHERE id=0', (json.dumps(header),))
         self.assertEqual(self.preview()['reclaimable_bytes'], 0, 'format alone cannot authorize deletion')
@@ -789,6 +819,48 @@ class StorageTests(unittest.TestCase):
             header['binding']['identity']['root'] = str(self.base / 'foreign-project')
             db.execute('UPDATE cache_meta SET payload=? WHERE id=0', (json.dumps(header),))
         self.assertEqual(self.preview()['reclaimable_bytes'], 0, 'matching format grants no foreign ownership')
+        self.assertTrue(cache.exists())
+
+    def test_large_detached_cache_needs_an_exact_image_to_finish_verification(self):
+        other = self.base / 'large-project'
+        other.mkdir()
+        # Many small FTS entries make SQLite's live quick_check exceed the
+        # unverified-image instruction budget without requiring a huge project.
+        for n in range(8):
+            (other / f'notes-{n}.txt').write_text(('project entry ' * 64 + '\n') * 1400)
+        self.call('init', '--no-service', '--profile-dir', REGISTRY, root=other)
+        self.call('detach', root=other)
+        workspace = self.home / 'projects' / hashlib.sha256(str(other).encode()).hexdigest()
+        cache = next((workspace / 'observer/source-cache').glob('*.sqlite'))
+        receipt = workspace / 'qualification/state.json'
+        before = receipt.read_bytes()
+        size = cache.stat().st_size
+        preview = lambda: self.call('storage-status', root=other)['reclaimable_bytes']
+        self.assertEqual(preview(), size)
+        saved = json.loads(before)
+        saved['source_image_seal'] = '0' * 64
+        receipt.write_text(json.dumps(saved))
+        self.assertEqual(preview(), 0, 'missing image proof must retain the unverified limit')
+        receipt.write_bytes(before)
+        self.assertEqual(preview(), size)
+        with sqlite3.connect(cache) as db:
+            db.execute('PRAGMA user_version=7')
+            self.assertEqual(db.execute('PRAGMA quick_check(1)').fetchone()[0], 'ok')
+        self.assertEqual(preview(), 0, 'a valid but changed image was reclaimed')
+        self.assertTrue(cache.exists())
+
+    def test_foreign_segment_schema_is_preserved(self):
+        self.call('detach')
+        cache = next((self.workspace / 'observer/source-cache').glob('*.sqlite'))
+        with sqlite3.connect(cache) as db:
+            db.execute('DROP TABLE source_segments')
+        self.assertEqual(self.preview()['reclaimable_bytes'], 0)
+        with sqlite3.connect(cache) as db:
+            db.execute('CREATE TABLE source_segments(note TEXT)')
+            db.execute("INSERT INTO source_segments VALUES('keep')")
+        preview = self.preview()
+        self.assertEqual(preview['reclaimable_bytes'], 0)
+        self.call('storage-clean', '--revision', preview['revision'])
         self.assertTrue(cache.exists())
 
     def test_busy_cache_is_not_removed(self):

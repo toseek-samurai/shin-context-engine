@@ -195,6 +195,15 @@ From dev.142, quiet projects with a private Shin index and healthy native
 observation can go up to a minute between scheduled reconciliations. File events
 advance the scheduled check. Periodic checks cover missed notifications.
 
+In the development build, `service-status` can show
+`verified_source_selection=true` while `query_ready=false`. An existing
+automatic reader may return verified unchanged excerpts and explicit file
+reads during an update. These replies carry `state=refreshing`,
+`local_ready=false`, `retrieval_ready=true` and
+`freshness_contract.mode=refresh-selected-sources`. They do not establish
+full search coverage. Inspect, record reads and session operations still
+require ordinary admission. The partial result expires with its snapshot.
+
 A pending read wakes an idle project's background qualification and receives
 priority between refreshes. Only one refresh runs at a time; due background work
 still receives round-robin turns. Existing source checks, failure backoff and
@@ -341,9 +350,12 @@ When `query_available=true`, submit the useful `shin_query` once, even if
 `local_ready=false`: it waits up to 20 seconds for preparation inside the existing
 service and transport deadlines. Cancellation ends that wait. A client-supplied MCP progress
 token permits elapsed-time notifications; the client decides how to display them.
-The status response itself does not spend that wait; a `reader-preparing` reason
-in its diagnostic is not a timed-out query. After a query exhausts its wait,
-follow its recovery guidance and continue useful work with direct sources.
+The status response itself does not spend that wait. In development builds,
+an expired wait reports `waiting-for-qualification` while the index is being
+checked or `reader-preparing` once it has qualified. In both cases
+`execution_started=false`. A separate `refresh-timeout` means the background
+worker exceeded its own deadline. Follow the recovery guidance and continue
+useful work with direct sources.
 No polling or manual index rebuild is needed. CLI project status keeps its
 existing waiting behavior. Query/inspect/read tools accept `diagnostic: true`
 for explicit probes.

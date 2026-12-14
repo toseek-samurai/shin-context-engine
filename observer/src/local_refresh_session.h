@@ -1,12 +1,33 @@
 #pragma once
 #include "shin/observer/local_changes.h"
+#include "shin/observer/observer.h"
 #include "generation_admission.h"
 #include "generated_io.h"
+#include "snapshot_verification.h"
 #include "local_source_relevance.h"
 #include "local_refresh_resources.h"
 #include <utility>
 
 namespace shin::observer {
+// An automatic refresh may transfer its live observations within one
+// invocation and one uninterrupted publication lock. Never serialized.
+struct CurrentObservation {
+    struct Transfer {
+        std::unique_ptr<shin::generated_io::IndexLock> lock;
+        std::shared_ptr<const shin::context::GenerationAdmission> admission;
+        shin::context::PublicationObservation read;
+    };
+    std::unique_ptr<Transfer> transfer;
+    bool transferred = false;
+    std::unique_ptr<shin::generated_io::IndexLock> lock;
+    std::optional<shin::context::VerifiedSnapshot> snapshot;
+    std::unique_ptr<shin::context::AuditedWorktree> sources;
+    std::function<bool()> membership;
+};
+Json sample_for_qualification(const Config& config, const std::string& root_identity,
+                              CurrentObservation& current);
+Json record_for_qualification(const Config& config, CurrentObservation& current);
+
 // Stay within the payload storage for 8192 old map rows, before allocator or
 // node overhead. The new accounting includes checkpoint dependencies and reply.
 inline constexpr std::size_t kRefreshCheckpointBytes =

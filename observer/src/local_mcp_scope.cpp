@@ -173,6 +173,20 @@ Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::st
                 "make one shin_query for the same project; it waits automatically up to 20 seconds for readiness. Use its "
                 "fresh snapshot for follow-up reads. If that query is also refused, continue useful work with "
                 "direct sources and follow its recovery guidance. Do not poll status or retry in a loop."}}, diagnostic);
+    if (code == "project-updating" && !bounded_admission_diagnostic(diagnostic).is_null() &&
+        diagnostic.contains("context_qualified")) {
+        const auto qualified = diagnostic.at("context_qualified").get<bool>();
+        return with_diagnostic({{"kind", "transient"}, {"responsible_party", "requester"},
+            {"project_state", qualified ? "qualified" : "refreshing"},
+            {"reader_state", qualified ? "warming" : "waiting-for-qualification"},
+            {"retry_after_ms", 5000}, {"max_attempts_per_checkpoint", 1}, {"next_tool", "shin_query"},
+            {"same_project_required", true}, {"fresh_snapshot_required", true},
+            {"next_action", "continue-work-then-query-once-at-checkpoint"},
+            {"message", std::string(qualified ? "The index is qualified. Its reader is warming." :
+                "Background qualification has not finished.") +
+                " Execution did not start. Continue with authorized direct sources and try one fresh query at a later checkpoint. Do not poll or re-enroll."}},
+            diagnostic);
+    }
     if (code == "project-updating" || code == "refresh-timeout" ||
         code == "refresh-suspended" ||
         code == "file-changed-during-verification" || code == "query-source-changed" ||

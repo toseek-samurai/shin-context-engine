@@ -47,11 +47,11 @@ void set_syntax_range(FactRow& row, const SyntaxDeclaration& declaration) {
     row.range_origin = "syntax";
 }
 
-std::optional<std::string> configuration_root(const std::string& path, const std::vector<std::string>& selected_paths,
+std::optional<std::string> configuration_root(const std::string& path, const SourceMembership& selected_paths,
                                               std::initializer_list<std::string_view> names) {
     for (auto directory = fs::path(path).parent_path();;) {
         for (const auto name : names) {
-            if (std::binary_search(selected_paths.begin(), selected_paths.end(), (directory / name).generic_string()))
+            if (selected_paths.contains((directory / name).generic_string()))
                 return directory.generic_string();
         }
         if (directory.empty()) return std::nullopt;
@@ -60,7 +60,7 @@ std::optional<std::string> configuration_root(const std::string& path, const std
 }
 
 std::string relative_python_module(const fs::path& file, std::string_view module,
-                                  const std::vector<std::string>& selected_paths) {
+                                  const SourceMembership& selected_paths) {
     auto directory = file.parent_path();
     const auto separator = module.find_first_not_of('.');
     const auto levels = separator == std::string_view::npos ? module.size() : separator;
@@ -76,14 +76,14 @@ std::string relative_python_module(const fs::path& file, std::string_view module
     const auto base = directory / components;
     const auto plain = base.generic_string() + ".py";
     const auto package = (base / "__init__.py").generic_string();
-    const bool has_plain = std::binary_search(selected_paths.begin(), selected_paths.end(), plain);
-    const bool has_package = std::binary_search(selected_paths.begin(), selected_paths.end(), package);
+    const bool has_plain = selected_paths.contains(plain);
+    const bool has_package = selected_paths.contains(package);
     if (has_plain == has_package) return {};
     return has_plain ? plain : package;
 }
 
 void apply_structure_relations(const SyntaxFacts& syntax, const std::string& path,
-                               const std::vector<std::string>& selected_paths, SourceRelationInputs& relations) {
+                               const SourceMembership& selected_paths, SourceRelationInputs& relations) {
     const auto file = fs::path(path);
     const auto directory = file.parent_path().generic_string();
     const bool chart_values = syntax.language == "yaml" && file.filename() == "values.yaml";
@@ -160,7 +160,7 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
                                const SyntaxFacts& syntax, const std::vector<std::string>& lines,
                                std::string& language, std::vector<FactRow>& rows,
                                SourceRelationInputs& relations,
-                               const std::vector<std::string>& selected_paths) {
+                               const SourceMembership& selected_paths) {
     if (!syntax.supported) return;
     const bool cpp_family = language == "c" || language == "cpp" || language == "objc" || language == "objcpp";
     const bool lexical_only = !syntax.complete && syntax.error_nodes == 0 && syntax.declarations.empty();

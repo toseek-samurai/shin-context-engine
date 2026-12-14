@@ -4,10 +4,12 @@
 
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include "validation_diagnostic.h"
 
 namespace shin::observer {
@@ -30,6 +32,9 @@ inline Json error_json(const Error& error) {
 }
 
 std::string read_text(const fs::path& path, std::size_t maximum_bytes, bool private_only);
+// The sink must not publish a result until all size and identity fences pass.
+void stream_regular_file(const fs::path& path, std::size_t maximum_bytes,
+                         const std::function<void(std::string_view)>& consume);
 // Trusted per-user settings: owned, singly linked, no foreign writes; permits
 // readable POSIX config files. Pinned directory/file checks bracket the read.
 std::string read_user_config(const fs::path& path, std::size_t maximum_bytes);

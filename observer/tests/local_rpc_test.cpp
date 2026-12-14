@@ -19,6 +19,9 @@ int main() try {
     local_session_actions(session);
     auto request = local_rpc::reply("query-wait");
     request.update({{"command","query"},{"root","/fixture"},{"query","needle"},{"path",""},{"record",""},{"snapshot",""}});
+    auto forged = request;
+    forged["live_qualification"] = std::string(64, 'a');
+    refused("service-request-invalid", [&] { local_rpc::validate_request(forged); });
     for (const auto budget : {5000, 20000}) {
         request["readiness_wait_ms"] = budget;
         local_rpc::validate_request(request);

@@ -1,6 +1,7 @@
 #include "compact_terms.h"
 #include "context_internal.h"
 #include <span>
+#include <climits>
 #include <type_traits>
 
 namespace shin::context {
@@ -146,6 +147,35 @@ static std::span<const GeneratedPostingRow> posting_group(const std::vector<Gene
 static int posting_index(int row) { return row; }
 static int posting_index(const GeneratedPostingRow& row) { return row.index; }
 
+template<class Posting>
+static void encode_record(std::string& out, const std::string& key, const Posting& posting, const TermRowCounts& counts) {
+    const auto start = out.size();
+    if (key.empty() || key.size() > 128) corrupt();
+    varint(out, static_cast<std::uint32_t>(key.size()));
+    out += key;
+    auto logical_bytes = json_string(key).size() + logical_record_overhead;
+    std::size_t next_row = 0;
+    for (std::size_t kind = 0; kind < members.size(); ++kind) {
+        const auto rows = posting_group(posting, kind, next_row);
+        if (rows.size() > counts[kind]) corrupt();
+        varint(out, static_cast<std::uint32_t>(rows.size()));
+        if (!rows.empty()) logical_bytes += rows.size() - 1;
+        int previous = -1;
+        for (const auto& item : rows) {
+            const int row = posting_index(item);
+            if (row <= previous || row < 0 || static_cast<std::uint32_t>(row) >= counts[kind]) corrupt();
+            varint(out, static_cast<std::uint32_t>(static_cast<std::int64_t>(row) - previous));
+            previous = row;
+            logical_bytes += decimal_bytes(static_cast<std::uint32_t>(row));
+            if (logical_bytes > maximum_record_bytes) corrupt();
+        }
+    }
+    if (out.size() - start > maximum_record_bytes) corrupt();
+    if constexpr (std::is_same_v<Posting, std::vector<GeneratedPostingRow>>) {
+        if (next_row != posting.size()) corrupt();
+    }
+}
+
 template<class Postings>
 static std::string encode_postings(Postings& postings, const TermRowCounts& counts) {
     if (postings.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) corrupt();
@@ -169,30 +199,8 @@ static std::string encode_postings(Postings& postings, const TermRowCounts& coun
     std::size_t id = 0;
     for (const auto entry : ordered) {
         set_offset(id++);
-        const auto start = out.size();
-        if (entry->first.empty() || entry->first.size() > 128) corrupt();
-        varint(out, static_cast<std::uint32_t>(entry->first.size()));
-        out += entry->first;
-        auto logical_bytes = json_string(entry->first).size() + logical_record_overhead;
-        std::size_t next_row = 0;
-        for (std::size_t kind = 0; kind < members.size(); ++kind) {
-            const auto rows = posting_group(entry->second, kind, next_row);
-            if (rows.size() > counts[kind]) corrupt();
-            varint(out, static_cast<std::uint32_t>(rows.size()));
-            if (!rows.empty()) logical_bytes += rows.size() - 1;
-            int previous = -1;
-            for (const auto& item : rows) {
-                const int row = posting_index(item);
-                if (row <= previous || row < 0 || static_cast<std::uint32_t>(row) >= counts[kind]) corrupt();
-                varint(out, static_cast<std::uint32_t>(static_cast<std::int64_t>(row) - previous));
-                previous = row;
-                logical_bytes += decimal_bytes(static_cast<std::uint32_t>(row));
-                if (logical_bytes > maximum_record_bytes) corrupt();
-            }
-        }
-        if (out.size() - start > maximum_record_bytes) corrupt();
+        encode_record(out, entry->first, entry->second, counts);
         if constexpr (std::is_same_v<Postings, GeneratedPostingMap>) {
-            if (next_row != entry->second.size()) corrupt();
             postings.erase(entry); // Erasing this term preserves the other iterators.
         }
     }
@@ -206,6 +214,116 @@ std::string encode_compact_terms(const TermPostingMap& postings, const TermRowCo
 
 std::string encode_generated_terms(GeneratedPostingMap&& postings, const TermRowCounts& counts) {
     return encode_postings(postings, counts);
+}
+
+MergedTerms merge_generated_terms(std::string_view previous, const std::vector<int>& old_to_new,
+                                  const GeneratedPostingMap& delta, const TermRowCounts& counts) {
+    // The previous artifact was pinned and SHA-256 checked against the sealed
+    // directory. Still validate its framing and every consumed row ID.
+    if (previous.size() < header_bytes + 8 || !previous.starts_with(magic)) corrupt();
+    const auto old_count = fixed_value(previous.substr(8, 4));
+    if (old_count > (previous.size() - header_bytes) / 8 - 1) corrupt();
+    TermRowCounts old_counts{};
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        old_counts[i] = static_cast<std::uint32_t>(fixed_value(previous.substr(12 + i * 4, 4)));
+        if (old_counts[i] > INT_MAX || counts[i] > INT_MAX) corrupt();
+    }
+    if (old_counts[1] != old_to_new.size()) corrupt();
+    int last = -1;
+    for (int row : old_to_new) {
+        if (row < -1 || (row >= 0 && (row <= last || static_cast<std::uint32_t>(row) >= counts[1]))) corrupt();
+        if (row >= 0) last = row;
+    }
+    std::vector<GeneratedPostingMap::const_iterator> keys;
+    keys.reserve(delta.size());
+    for (auto it = delta.begin(); it != delta.end(); ++it) keys.push_back(it);
+    std::sort(keys.begin(), keys.end(), [](auto a, auto b) { return a->first < b->first; });
+    auto next = keys.begin();
+    MergedTerms result;
+    auto& out = result.bytes;
+    out.reserve(previous.size() + 1024 * 1024);
+    out.append(magic);
+    fixed(out, 0, 4);
+    for (auto count : counts) fixed(out, count, 4);
+    // Reserve space for the union. Once the final number of keys is known,
+    // contract the offset table in place, without a second lexical image.
+    const auto capacity = old_count + keys.size();
+    out.resize(header_bytes + 8 * (capacity + 1));
+    const auto set = [&](std::size_t offset, std::uint64_t value, unsigned n) {
+        for (unsigned i = 0; i < n; ++i) out[offset + i] = static_cast<char>((value >> (8 * i)) & 255U);
+    };
+    const auto mark = [&] {
+        if (result.count >= INT_MAX || result.count >= capacity) corrupt();
+        set(header_bytes + 8 * result.count++, out.size(), 8);
+    };
+    const auto emit_next = [&] {
+        mark();
+        const auto& [key, rows] = **next++;
+        encode_record(out, key, rows, counts);
+    };
+    const auto offset = [&](std::size_t id) {
+        return fixed_value(previous.substr(header_bytes + id * 8, 8));
+    };
+    auto begin = offset(0);
+    if (begin != header_bytes + (old_count + 1) * 8) corrupt();
+    TermPosting old;
+    std::vector<GeneratedPostingRow> merged;
+    std::string last_key;
+    for (std::size_t id = 0; id < old_count; ++id) {
+        const auto end = offset(id + 1);
+        if (end <= begin || end > previous.size() || end - begin > maximum_record_bytes) corrupt();
+        const auto record = previous.substr(begin, end - begin);
+        begin = end;
+        for (const auto member : members) (old.*member).clear();
+        auto key = decode_posting(record, old_counts, &old);
+        if (key <= last_key) corrupt();
+        while (next != keys.end() && (*next)->first < key) emit_next();
+        const auto* additions = next != keys.end() && (*next)->first == key ? &(*next++)->second : nullptr;
+        bool identical = !additions && old.sections.empty() && old.decisions.empty() &&
+                         old.contracts.empty() && old.runbooks.empty();
+        std::size_t used = 0;
+        for (int index : old.facts) {
+            const auto row = old_to_new[index];
+            if (row != index) identical = false;
+            if (row < 0) continue;
+            if (row != index) ++result.remapped;
+            old.facts[used++] = row;
+        }
+        old.facts.resize(used);
+        if (identical && used) {
+            mark();
+            out.append(record);
+            ++result.copied;
+        } else if (used || additions) {
+            merged.clear();
+            auto fact = old.facts.begin();
+            if (additions) {
+                for (const auto row : *additions) {
+                    while (fact != old.facts.end() && (row.kind > PostingKind::fact ||
+                           (row.kind == PostingKind::fact && *fact < row.index)))
+                        merged.push_back({*fact++, PostingKind::fact});
+                    merged.push_back(row);
+                }
+            }
+            while (fact != old.facts.end()) merged.push_back({*fact++, PostingKind::fact});
+            mark();
+            encode_record(out, key, merged, counts);
+        }
+        last_key = std::move(key);
+    }
+    if (begin != previous.size()) corrupt();
+    while (next != keys.end()) emit_next();
+    set(8, result.count, 4);
+    set(header_bytes + result.count * 8, out.size(), 8);
+    const auto unused = 8 * (capacity - result.count);
+    if (unused) {
+        out.erase(header_bytes + 8 * (result.count + 1), unused);
+        for (std::size_t i = 0; i <= result.count; ++i) {
+            const auto at = header_bytes + i * 8;
+            set(at, fixed_value(std::string_view(out).substr(at, 8)) - unused, 8);
+        }
+    }
+    return result;
 }
 
 std::string CompactTerms::read(std::uint64_t offset, std::size_t bytes) {

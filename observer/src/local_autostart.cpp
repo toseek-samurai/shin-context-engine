@@ -88,7 +88,7 @@ void checked(const std::vector<std::string>& args) {
     if (code) throw Error("service-manager-failed", "OS manager rejected the operation (exit " + std::to_string(code) + "); installation state is preserved.");
 }
 std::string executable_hash(const fs::path& executable) {
-    return digest(read_text(fs::canonical(executable), 128U * 1024U * 1024U, false));
+    return digest_file(fs::canonical(executable), 128U * 1024U * 1024U).sha256;
 }
 std::optional<Json> receipt(const fs::path& home) {
     if (!entry_exists(home / "supervision")) return std::nullopt;

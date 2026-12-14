@@ -389,8 +389,11 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         const auto number = value.get<double>();
         return std::isfinite(number) && number >= 0.0 && number <= max_refresh_ms ? value : Json(nullptr);
     };
-    static const std::array<const char*, 33> work_fields{{"source_files", "source_bytes", "source_chunks",
-        "source_cache_builds", "source_read_scan_ms", "source_chunking_ms", "source_index_ms", "source_persist_ms",
+    static const std::array<const char*, 47> work_fields{{"retained_source_segments", "reused_fact_segments", "reused_fact_rows",
+        "reused_fact_bytes", "copied_term_records", "remapped_fact_postings", "candidate_reused_files", "candidate_reused_bytes",
+        "publication_cloned_files", "validation_metadata_only_files", "source_files", "source_bytes", "source_chunks",
+        "source_cache_builds", "source_reused_files", "source_reused_chunks", "source_reused_extractions", "source_reused_documents",
+        "source_read_scan_ms", "source_chunking_ms", "source_index_ms", "source_persist_ms",
         "qualification_reused_output_bytes", "qualification_reused_output_files",
         "qualification_snapshot_ms", "qualification_generation_ms", "qualification_profile_ms",
         "qualification_doctor_ms", "qualification_adoption_ms",
@@ -411,6 +414,10 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         }
         const auto hit = supplied_work.value("idle_checkpoint_hit", Json());
         if (hit.is_boolean()) work["idle_checkpoint_hit"] = hit;
+        for (const auto* key : {"live_checks_reused", "transfer_observation_reused"}) {
+            const auto reused = supplied_work.value(key, Json());
+            if (reused.is_boolean()) work[key] = reused;
+        }
         static const std::set<std::string> miss_reasons{"not-eligible", "no-checkpoint", "binding-changed",
             "observation-unavailable", "descriptor-budget", "filesystem-event", "reconciliation-failed", "response-budget"};
         const auto miss = diagnostic_code(supplied_work.value("idle_checkpoint_miss", Json()));

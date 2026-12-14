@@ -1,6 +1,9 @@
 #include "generated_io.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <string_view>
 #include <cerrno>
 #include <fstream>
 #include <stdexcept>
@@ -15,6 +18,12 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/clonefile.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -260,6 +269,7 @@ void commit_snapshot(const fs::path& out_root, const fs::path& stage, const fs::
 } // namespace
 
 struct IndexLock::Impl {
+    struct Busy {};
 #ifdef _WIN32
     std::unique_ptr<shin::windows::Directory> directory;
     std::unique_ptr<shin::windows::WriterLock> lock;
@@ -272,6 +282,16 @@ IndexLock::IndexLock(const fs::path& out_root,
                      LockMode mode,
                      LockTarget target,
                      const std::string& publisher)
+    : IndexLock(out_root, mode, target, publisher, true) {}
+
+std::unique_ptr<IndexLock> IndexLock::try_read(const fs::path& out_root) {
+    try {
+        return std::unique_ptr<IndexLock>(new IndexLock(out_root, LockMode::shared_existing, LockTarget::index, {}, false));
+    } catch (const Impl::Busy&) { return {}; }
+}
+
+IndexLock::IndexLock(const fs::path& out_root, LockMode mode, LockTarget target,
+                     const std::string& publisher, bool wait)
     : impl_(std::make_unique<Impl>()) {
     const fs::path path = lock_path(out_root, target);
     const bool existing_only = mode == LockMode::shared_existing;
@@ -287,7 +307,13 @@ IndexLock::IndexLock(const fs::path& out_root,
 #ifdef _WIN32
     impl_->directory = std::make_unique<shin::windows::Directory>(fs::absolute(control_root(out_root)).lexically_normal(),
         shin::windows::Directory::Access::user_owned);
-    impl_->lock = impl_->directory->lock(path.filename().string(), mode == LockMode::exclusive, !existing_only, true);
+    try {
+        impl_->lock = impl_->directory->lock(path.filename().string(), mode == LockMode::exclusive, !existing_only, wait);
+    } catch (const std::system_error& error) {
+        if (!wait && error.code().category() == std::system_category() &&
+            error.code().value() == ERROR_LOCK_VIOLATION) throw Impl::Busy{};
+        throw;
+    }
 #else
     int open_flags = existing_only ? O_RDONLY : O_CREAT | O_RDWR;
 #ifdef O_CLOEXEC
@@ -307,9 +333,11 @@ IndexLock::IndexLock(const fs::path& out_root,
         throw std::runtime_error("Generated output lock must be a regular file: " + path.string());
     }
     const int operation = mode == LockMode::exclusive ? LOCK_EX : LOCK_SH;
-    if (flock(impl_->descriptor, operation) != 0) {
+    if (flock(impl_->descriptor, operation | (wait ? 0 : LOCK_NB)) != 0) {
+        const auto error = errno;
         close(impl_->descriptor);
         impl_->descriptor = -1;
+        if (!wait && error == EWOULDBLOCK) throw Impl::Busy{};
         throw std::runtime_error("Cannot acquire index lock: " + path.string());
     }
 #endif
@@ -513,15 +541,104 @@ void recover_snapshot(const fs::path& out_root, const fs::path& generated_relati
 void publish_snapshot(const fs::path& out_root,
                       const fs::path& generated_relative_root,
                       const std::map<std::string, std::string>& files) {
-    if (files.empty()) {
-        throw std::runtime_error("Generated snapshot has no files");
+    (void)publish_snapshot_delta(out_root, generated_relative_root, files, {});
+}
+
+namespace {
+#if defined(__APPLE__) || defined(FICLONE)
+struct Descriptor {
+    int fd;
+    ~Descriptor() { if (fd >= 0) ::close(fd); }
+};
+// Darwin rejects combining O_NOFOLLOW_ANY with O_NOFOLLOW.
+#ifdef O_NOFOLLOW_ANY
+constexpr int private_flags = O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK;
+#else
+constexpr int private_flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+#endif
+#endif
+
+// Compare against the independent generation, never a cached checksum. A
+// difference in length or in any block is patched on the private inode only.
+StagingReuse patch_clone(const fs::path& target, std::string_view content) {
+#if defined(__APPLE__) || defined(FICLONE)
+    Descriptor file{::open(target.c_str(), O_RDWR | private_flags)};
+    struct stat info{};
+    if (file.fd < 0 || ::fstat(file.fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1)
+        throw std::runtime_error("Cannot open private snapshot clone");
+    std::array<char, 64 * 1024> buffer;
+    std::uintmax_t matched = 0;
+    for (std::size_t offset = 0; offset < content.size(); offset += buffer.size()) {
+        const auto block = content.substr(offset, buffer.size());
+        const auto position = static_cast<off_t>(offset);
+        const auto count = ::pread(file.fd, buffer.data(), block.size(), position);
+        if (count < 0) throw std::runtime_error("Cannot compare private snapshot clone");
+        if (std::string_view(buffer.data(), static_cast<std::size_t>(count)) == block)
+            matched += block.size();
+        else if (::pwrite(file.fd, block.data(), block.size(), position) != static_cast<ssize_t>(block.size()))
+            throw std::runtime_error("Cannot write private snapshot clone");
     }
+    if (info.st_size > static_cast<off_t>(content.size()) &&
+        ::ftruncate(file.fd, static_cast<off_t>(content.size())))
+        throw std::runtime_error("Cannot trim private snapshot clone");
+    const auto fd = file.fd;
+    file.fd = -1;
+    if (::close(fd)) throw std::runtime_error("Cannot finish private snapshot clone");
+    return {matched == content.size() && info.st_size == static_cast<off_t>(content.size()) ? 1U : 0U, matched};
+#else
+    (void)target; (void)content;
+    throw std::logic_error("Snapshot clone unsupported");
+#endif
+}
+} // namespace
+
+bool clone_staged_file(const fs::path& source, const fs::path& target) {
+#if defined(__APPLE__) || defined(FICLONE)
+    Descriptor original{::open(source.c_str(), O_RDONLY | private_flags)};
+    struct stat info{};
+    if (original.fd >= 0 && !::fstat(original.fd, &info) && S_ISREG(info.st_mode) &&
+        info.st_nlink == 1 && info.st_uid == ::geteuid()) {
+#ifdef __APPLE__
+        if (!::fclonefileat(original.fd, AT_FDCWD, target.c_str(), CLONE_NOOWNERCOPY)) return true;
+#else
+        Descriptor copy{::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | private_flags, 0600)};
+        if (copy.fd >= 0) {
+            if (!::ioctl(copy.fd, FICLONE, original.fd)) return true;
+            if (::unlink(target.c_str())) throw std::runtime_error("Cannot discard unsupported snapshot clone");
+        }
+#endif
+    }
+    // A clone failure must never redirect the ordinary writing path to a
+    // pre-existing file, dangling symlink or partially created clone.
+    if (fs::symlink_status(target).type() != fs::file_type::not_found)
+        throw std::runtime_error("Snapshot staging target already exists");
+#else
+    (void)source; (void)target;
+#endif
+    return false;
+}
+
+StagingReuse publish_snapshot_delta(const fs::path& out_root, const fs::path& generated_relative_root,
+                                    const std::map<std::string, std::string>& files, const fs::path& previous) {
+    if (files.empty()) throw std::runtime_error("Generated snapshot has no files");
+    StagingReuse reused;
     publish_staged_snapshot(out_root, generated_relative_root, [&](const fs::path& stage) {
         for (const auto& [path, content] : files) {
             const auto relative = generated_file_relative_path(generated_relative_root, path);
-            write_private_file(stage / relative, content);
+            const auto target = stage / relative;
+            if (!previous.empty()) {
+                fs::create_directories(target.parent_path());
+                if (clone_staged_file(previous / generated_relative_root / relative, target)) {
+                    const auto matched = patch_clone(target, content);
+                    reused.bytes += matched.bytes;
+                    reused.files += matched.files;
+                    continue;
+                }
+            }
+            write_private_file(target, content);
         }
     });
+    return reused;
 }
 
 void publish_staged_snapshot(const fs::path& out_root, const fs::path& generated_relative_root,

@@ -99,7 +99,7 @@
       "error"
     ],
     "gateTiming": "elapsed_ms is nonnegative steady-clock elapsed duration including gate execution and captured-result parsing, in both full and summary projections; null for a skipped gate. It is not CPU time or an authorization input.",
-    "preparation": "Additive diagnostic object: generation_runs, reuses, invalidations, inventory_checks, verified_source_files/bytes, verification_ms, retained_bytes, fallback_reason. Verification counters describe completed explicit rehash passes, not all reads or physical disk I/O; time describes successful input-verification calls. No authority or outcome decision uses these numbers.",
+    "preparation": "Additive diagnostic object: generation_runs, reuses, invalidations, inventory_checks, verified_source_files/bytes, metadata_only_files, verification_ms, retained_bytes, fallback_reason. metadata_only_files counts intermediate file checks sharing an automatic refresh observation. Verified file and byte counters describe completed explicit rehash passes, not all reads or physical disk I/O; time describes successful input-verification calls. No authority or outcome decision uses these numbers.",
     "statuses": [
       "passed",
       "failed",

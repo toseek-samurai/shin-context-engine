@@ -67,7 +67,74 @@ void block_validation() {
     large_terms.validate_all();
     expect(same(large_terms.posting(0), map.at("large")), "large posting fallback differs");
 }
+void segmented_codec() {
+    using Kind = PostingKind;
+    // Rebuild the reference map from logical rows, independently of the
+    // streaming merge. Include deletions, holes, shifted varints, mixed kinds
+    // and terms found only in the old or new dictionary.
+    std::mt19937 rng(77);
+    for (unsigned round = 0; round < 80; ++round) {
+        TermPostingMap before, expected;
+        GeneratedPostingMap changed;
+        const int n = round == 0 ? 0 : 350;
+        std::vector<int> mapping;
+        int dest = 0;
+        before["old-section"].sections = {0};
+        changed["alpha"].push_back({0, Kind::section});
+        expected["alpha"].sections = {0};
+        auto add = [&] {
+            const auto term = rng() % 2 ? "alpha" : "new";
+            changed[term].push_back({dest, Kind::fact});
+            expected[term].facts.push_back(dest++);
+        };
+        for (int row = 0; row < n; ++row) {
+            if (rng() % 4 == 0) add();
+            const auto key = row % 7 == 0 ? "alpha" : "source-" + std::to_string(rng() % 38);
+            before[key].facts.push_back(row);
+            if (rng() % 3 == 0) mapping.push_back(-1);
+            else {
+                mapping.push_back(dest);
+                expected[key].facts.push_back(dest++);
+            }
+        }
+        add();
+        changed["alpha"].push_back({1, Kind::decision});
+        changed["alpha"].push_back({0, Kind::contract});
+        changed["alpha"].push_back({2, Kind::runbook});
+        expected["alpha"].decisions = {1};
+        expected["alpha"].contracts = {0};
+        expected["alpha"].runbooks = {2};
+        const auto bytes = encode_compact_terms(before, {1, static_cast<unsigned>(n), 0, 0, 0});
+        const TermRowCounts sizes{1, static_cast<unsigned>(dest), 2, 1, 3};
+        const auto result = merge_generated_terms(bytes, mapping, changed, sizes);
+        expect(result.count == expected.size() && result.bytes == encode_compact_terms(expected, sizes),
+               "merged postings differ from independently populated map");
+    }
+    const TermRowCounts counts{0, 3, 0, 0, 0};
+    TermPostingMap map;
+    map["keep"].facts = {0};
+    map["shift"].facts = {1};
+    map["drop"].facts = {2};
+    const auto bytes = encode_compact_terms(map, counts);
+    const auto compact = merge_generated_terms(bytes, {0, 2, -1}, {}, counts);
+    expect(compact.copied == 1 && compact.remapped == 1 && compact.count == 2, "segment accounting");
+    expect(merge_generated_terms(bytes, {-1, -1, -1}, {}, {}).bytes == encode_compact_terms({}, {}),
+           "removed dictionary survived");
+    auto reject_merge = [&](const std::string& input, const std::vector<int>& ids, const GeneratedPostingMap& delta) {
+        try { (void)merge_generated_terms(input, ids, delta, counts); }
+        catch (const CliError& e) { expect(e.code() == "index-corrupt", "unexpected merge refusal"); return; }
+        throw std::runtime_error("malformed segment merge accepted");
+    };
+    for (std::size_t n = 0; n < bytes.size(); ++n) reject_merge(bytes.substr(0, n), {0, 1, 2}, {});
+    reject_merge(bytes, {0, 1}, {});
+    reject_merge(bytes, {1, 0, -1}, {});
+    reject_merge(bytes, {0, 0, -1}, {});
+    reject_merge(bytes, {0, 1, 3}, {});
+    reject_merge(bytes, {0, 1, 2}, {{"keep", {{0, Kind::fact}}}});
+}
+
 void codec() {
+    segmented_codec();
     block_validation();
     TermPostingMap map{{"alpha", {{0, 1, 128, 4000}, {0, 299}, {}, {3}, {0}}},
                        {"alphabet", {{2}, {}, {0}, {}, {}}}, {"βeta", {{12}, {}, {}, {}, {}}}};

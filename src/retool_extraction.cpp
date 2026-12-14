@@ -511,10 +511,10 @@ struct RetoolFiles {
     const fs::path& root;
     // Automatic layout/owner evidence must come from the same sorted files
     // that this generation selected. Curated profiles retain their layout probes.
-    const std::vector<std::string>* selected = nullptr;
+    const SourceMembership* selected = nullptr;
 
     bool regular_file(const fs::path& relative) const {
-        if (selected) return std::binary_search(selected->begin(), selected->end(), relative.generic_string());
+        if (selected) return selected->contains(relative.generic_string());
         std::error_code ec;
         return fs::is_regular_file(root / relative, ec);
     }
@@ -522,8 +522,7 @@ struct RetoolFiles {
     bool directory(const fs::path& relative) const {
         if (selected) {
             const std::string prefix = relative.generic_string() + "/";
-            const auto first = std::lower_bound(selected->begin(), selected->end(), prefix);
-            return first != selected->end() && first->starts_with(prefix);
+            return selected->probe(prefix);
         }
         std::error_code ec;
         return fs::is_directory(root / relative, ec);
@@ -1186,7 +1185,7 @@ void scan_retool_source_facts(const Profile& profile,
                               const std::vector<std::string>& lines,
                               std::vector<FactRow>& rows,
                               SourceRelationInputs& relations,
-                              const std::vector<std::string>& selected_paths) {
+                              const SourceMembership& selected_paths) {
     if (!starts_with(path, "apps/") && !starts_with(path, "resources/") && !starts_with(path, "workflows/")) {
         return;
     }

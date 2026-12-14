@@ -173,12 +173,12 @@ struct LocalQuerySession::Impl {
         return files;
     }
 
-    void guard() {
+    void guard(std::optional<std::uint64_t> selected_epoch = {}) {
         verify_authority();
         if (!exclusions.revision.empty() && verified_ignore_files() != ignore_file_digests)
             throw Error("project-updating", "Project exclusions changed; preparing a fresh generation.");
         changes->flush();
-        if (!changes->healthy() || (!partial && changes->sequence() != epoch))
+        if (!changes->healthy() || (!partial && changes->sequence() != selected_epoch.value_or(epoch)))
             throw Error("project-updating", "Source observation changed; background preparation is in progress.");
         const auto paths = core::expected_generated_relative_files(options);
         core::verify_snapshot_filesystem(config.out_dir, {paths.begin(), paths.end()});
@@ -209,11 +209,21 @@ bool LocalQuerySession::observed_unchanged() {
     return impl_->changes->healthy() && impl_->changes->sequence() == impl_->epoch;
 }
 
+bool LocalQuerySession::can_retain_sources() const {
+    return !impl_->partial && impl_->discovery && impl_->changes->healthy() &&
+        impl_->options.profile.automatic_project_files && impl_->options.profile.bootstrap_only &&
+        impl_->config.profile == "generic-source" &&
+        impl_->status.value("readiness_scope", "") == "automatic-project-files";
+}
+
 Json LocalQuerySession::description() const {
     Json result = {{"snapshot_id", impl_->snapshot->id()}, {"payload_bytes", impl_->snapshot->payload_bytes()},
         {"preparation_ms", impl_->prepared_ms}, {"prepared_at_ms", impl_->prepared_at_ms}, {"observation_epoch", impl_->epoch}};
     if (impl_->status.contains("source_coverage")) result["source_coverage"] = impl_->status.at("source_coverage");
+    if (impl_->status.contains("readiness"))
+        result["documentation_warnings"] = impl_->status.at("readiness").value("documentation_warnings", 0);
     result["source_scope"] = impl_->status.at("source_scope");
+    if (can_retain_sources()) result["refresh_selection"] = true;
     if (impl_->partial) {
         result["retained_profile"] = true;
         result["profile_revision"] = impl_->status.at("profile_revision");
@@ -221,9 +231,12 @@ Json LocalQuerySession::description() const {
     return result;
 }
 
-Json LocalQuerySession::execute(const LocalProjectRequest& request) {
+Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selected_only) {
     auto& state = *impl_;
     if (request.root != state.config.root) throw Error("service-project-denied", "Resident project binding differs.");
+    if (selected_only && (!can_retain_sources() || (request.command != "query" &&
+        !(request.command == "read" && !request.path.empty() && request.record.empty()))))
+        throw Error("project-updating", "A qualified reader is required for this operation.");
     if (request.command == "checkpoint" || request.command == "resume") {
         state.guard();
         auto result = state.status;
@@ -235,8 +248,17 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
     }
     const auto started = core::SteadyClock::now();
     const auto generations = core::generation_execution_count();
-    const auto publication = core::lock_index_for_read(state.config.out_dir);
-    state.guard();
+    const auto publication = selected_only ? shin::generated_io::IndexLock::try_read(state.config.out_dir) :
+                                             core::lock_index_for_read(state.config.out_dir);
+    if (!publication) return nullptr;
+    // The published epoch is never advanced. Fence a single selection with
+    // a fresh watch token while keeping all authority and artifact checks.
+    std::optional<std::uint64_t> selected_epoch;
+    if (selected_only) {
+        state.changes->flush();
+        selected_epoch = state.changes->sequence();
+    }
+    state.guard(selected_epoch);
     const double admission_ms = core::elapsed_ms_since(started);
     auto result = state.status;
     result["command"] = request.command;
@@ -249,7 +271,19 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
     result["background_readiness"] = result.at("readiness");
     result.erase("readiness");
     result["readiness_assessed"] = false;
-    if (fs::exists(state.workspace / "watch")) {
+    if (selected_only) {
+        result.erase("background_readiness");
+        result.erase("watch");
+        result.erase("project_files");
+        result["state"] = "refreshing";
+        result["local_ready"] = false;
+        result["retrieval_ready"] = true;
+        result["next_action"] = "use-verified-sources-only";
+        result["freshness_contract"]["mode"] = "refresh-selected-sources";
+        result["freshness_contract"]["observation_epoch"] = *selected_epoch;
+        result["source_coverage"] = {{"state", "partial"}, {"reason", "project-updating"},
+            {"notice", "Indexing changes. Only verified unchanged source text is included. New or changed files, document conclusions and relationships may be missing. Do not infer absence."}};
+    } else if (fs::exists(state.workspace / "watch")) {
         result["watch"] = local_watch_status(state.workspace / "watch");
     }
     const auto retrieval_started = core::SteadyClock::now();
@@ -268,13 +302,20 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
     };
     double document_ms = 0, source_ms = 0, collection_ms = 0;
     if (request.command == "query") {
-        const auto query = core::make_command_query_request(state.options.profile, {"--", request.query}, 4, 2);
-        result["document_context"] = session.brief(query, core::BriefProjection::compact);
-        document_ms = core::elapsed_ms_since(retrieval_started);
+        if (selected_only) {
+            result["document_context"] = {{"evidence", Json::array()}, {"answer_complete", false},
+                {"query_coverage", {{"state", "partial"}, {"scope", "source-only-during-refresh"}}}};
+        } else {
+            const auto query = core::make_command_query_request(state.options.profile, {"--", request.query}, 4, 2);
+            result["document_context"] = session.brief(query, core::BriefProjection::compact);
+            document_ms = core::elapsed_ms_since(retrieval_started);
+        }
         const auto source_started = core::SteadyClock::now();
         if (!state.partial) {
             if (!state.discovery) throw Error("service-method-denied", "Session preparation does not admit source queries.");
-            source = state.discovery->context_at_snapshot(state.options, request.query);
+            source = selected_only ? state.discovery->selected_context_at_snapshot(state.options, request.query) :
+                state.discovery->context_at_snapshot(state.options, request.query);
+            if (selected_only && source.at("context").at("bodies").empty()) return nullptr;
             collection_ms = source.at("collection_ms").get<double>();
         } else {
             auto& evidence = result["document_context"]["evidence"];
@@ -306,6 +347,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
     } else if (request.command == "inspect" || request.command == "read") {
         if (request.snapshot != state.snapshot->id())
             throw Error("source-snapshot-mismatch", "Follow-up belongs to a different published generation.");
+        if (selected_only && !state.sources.contains(request.path)) return nullptr;
         if (state.partial && request.path.empty())
             throw Error("partial-file-path-required", "Partial context reads require an explicit project-relative file path.");
         if (state.partial && !verified_file(request.path)) {
@@ -330,6 +372,8 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
     } else if (request.command != "status") throw Error("service-method-denied", "Resident reader only serves project reads.");
     const double retrieval_ms = core::elapsed_ms_since(retrieval_started);
     const auto verification_started = core::SteadyClock::now();
+    if (selected_only && (paths.empty() || (request.command == "read" && !paths.contains(request.path))))
+        return nullptr;
     if (paths.size() > selected_files_limit) throw Error("selected-source-budget", "Selected source verification exceeds its file budget.");
     std::uintmax_t bytes = 0;
     std::map<std::string, core::FileMetadata> observed;
@@ -353,7 +397,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
         result["source_context"] = "Source omitted: current bytes do not match the approved snapshot.";
         result["native_read_complete"] = false;
     } else if (request.command == "inspect" || request.command == "read") delivery.followup(source);
-    state.guard();
+    state.guard(selected_epoch);
     for (const auto& [path, metadata] : observed)
         if (core::profile_path_contains_symlink(state.config.root, path) || core::file_metadata(state.config.root / path) != metadata)
             core::throw_file_changed_during_verification(state.config.root / path);
@@ -398,6 +442,13 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request) {
         {"documents", document_ms}, {"source", source_ms}, {"source_collection", collection_ms},
         {"final_verification", core::elapsed_ms_since(verification_started)}};
     delivery.summarize();
+    if (selected_only && request.command == "query") {
+        auto& summary = result.at("context_result");
+        if (summary.at("source_fragments_shown") == 0) return nullptr;
+        summary["availability"] = "refreshing";
+        summary["notice"] = result.at("source_coverage").at("notice");
+        summary["next_action"] = "read-verified-source-paths";
+    }
     if (result.dump().size() + 1 > 65536) throw Error("output-limit", "Resident response exceeds the bounded local view.");
     return result;
 }

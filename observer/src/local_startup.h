@@ -20,8 +20,8 @@ std::optional<Json> probe_starting_service(const Probe& probe) {
     }
 }
 
-// Registry admission is serial. A healthy multi-project startup may exceed one
-// minute in total; only first admission/settlement of a selected root is progress.
+// Reader checks can overlap, but the publisher still admits one root at a
+// time. Only first admission/settlement of a selected root counts as progress.
 class LocalStartupAdmission {
 public:
     using Clock = std::chrono::steady_clock;

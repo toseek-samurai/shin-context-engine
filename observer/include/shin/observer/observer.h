@@ -40,4 +40,9 @@ void verify_observation(const Json& observation);
 Json response(const Json& result);
 std::int64_t now_ms();
 std::string digest(const std::string& text);
+struct FileDigest {
+    std::string sha256;
+    std::size_t size = 0;
+};
+FileDigest digest_file(const fs::path& path, std::size_t maximum_bytes);
 } // namespace shin::observer

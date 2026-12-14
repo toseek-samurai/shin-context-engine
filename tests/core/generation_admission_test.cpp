@@ -4,6 +4,9 @@
 #include "generated_io.h"
 
 #include <chrono>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 
 namespace {
 using namespace shin::context;
@@ -21,6 +24,35 @@ template<class Action> void refuses(Action action) {
     try { action(); }
     catch (const CliError&) { return; }
     throw std::runtime_error("changed generation accepted");
+}
+
+void staged_blocks(const fs::path& base) {
+    fs::create_directories(base);
+    const auto old = fs::canonical(base) / "staging-base", next = fs::canonical(base) / "staging-copy";
+    const auto key = [](const char* name) { return (kGeneratedDir / name).generic_string(); };
+    const auto block = std::string(65536, 'a');
+    const std::map<std::string, std::string> prior{{key("same"), block}, {key("shrink"), block + "tail"},
+        {key("grow"), "old"}, {key("replace"), block + block + "end"}, {key("empty"), "trim"}, {key("gone"), "gone"}};
+    const std::map<std::string, std::string> wanted{{key("same"), block}, {key("shrink"), block},
+        {key("grow"), "older"}, {key("replace"), block + std::string(65536, 'b') + "end"},
+        {key("empty"), ""}, {key("new"), "created"}};
+    shin::generated_io::publish_snapshot(old, kGeneratedDir, prior);
+    const auto reuse = shin::generated_io::publish_snapshot_delta(next, kGeneratedDir, wanted, old);
+    expect(!fs::exists(next / key("gone")), "removed artifact survived");
+    for (const auto& [path, bytes] : wanted)
+        expect(read_file(next / path) == bytes, "patched blocks differ from independent generation");
+    expect(!fs::equivalent(next / key("same"), old / key("same")), "snapshot inode shared with active head");
+    write(next / key("same"), "damage");
+    for (const auto& [path, bytes] : prior)
+        expect(read_file(old / path) == bytes, "writing the candidate mutated its base");
+    expect(reuse.bytes <= 3 * block.size() + 3, "staging overcounted reused blocks");
+#ifdef __APPLE__
+    if (::clonefile((old / key("same")).c_str(), (old / "probe").c_str(), 0) == 0)
+        expect(reuse.bytes == 3 * block.size() + 3 && reuse.files == 1, "available clones silently fell back");
+#endif
+    const auto fallback = shin::generated_io::publish_snapshot_delta(next, kGeneratedDir, wanted, base / "absent");
+    expect(!fallback.bytes && !fallback.files && read_file(next / key("same")) == block,
+           "missing clone source did not fall back to writing expected bytes");
 }
 
 void automatic_audit(const fs::path& base, const fs::path& registry) {
@@ -51,9 +83,28 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
     expect(capped_audit.source_fact_capped_files == 1 && capped_audit.source_facts == capped.source_facts &&
            audit.scanned_files == 2 && audit.findings.size() == 1 && audit.findings.front().path == "a-first.js",
            "a cap audits the same sorted selection regardless of discovery order");
+
+    // Cross both batch bounds, with a binary file and a large individual
+    // read between small files. Cached classification must not skip the audit.
+    options.profile.source_fact_max_files = 512;
+    for (int i = 0; i < 280; ++i)
+        write(options.root / "batch" / ("module-" + std::to_string(i)), "value = 1\n");
+    write(options.root / "batch/empty", "");
+    write(options.root / "batch/large", std::string(530 * 1024, ' '));
+    write(options.root / "batch/another.data", std::string("x\0", 2));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        audit = {};
+        const auto batched = observe_worktree(options, &audit);
+        const auto ordinary = observe_worktree(options);
+        expect(batched.source_facts == ordinary.source_facts && batched.documents == ordinary.documents &&
+               batched.source_facts.size() == 285 && audit.scanned_files == 285 &&
+               audit.findings.size() == 1 && audit.findings.front().path == "a-first.js",
+               "batched observation lost a file, included binary data or bypassed the audit");
+    }
 }
 
 void test(const fs::path& base, const fs::path& registry) {
+    staged_blocks(base);
     RuntimeOptions options;
     options.root = base / "root";
     options.out_root = base / "index";
@@ -124,13 +175,15 @@ void test(const fs::path& base, const fs::path& registry) {
             for (const auto& entry : fs::directory_iterator(destination.out_root / "docs/kb"))
                 if (entry.path().filename().string().starts_with(".shin-context-stage."))
                     write(entry.path() / "manifest.json", "tampered publication");
-        }); });
+        }, true); });
         expect(read_file(destination.out_root / manifest_key) == previous[manifest_key] &&
                !shin::generated_io::publication_in_progress(destination.out_root),
                "a changed staged copy replaced the preceding head");
         for (const auto& entry : fs::directory_iterator(destination.out_root / "docs/kb"))
             expect(!entry.path().filename().string().starts_with(".shin-context-stage."), "refused staging leaked");
-        proof->publish_staged_copy(options, destination, [] {});
+        proof->publish_staged_copy(options, destination, [] {}, true);
+        expect(!fs::equivalent(destination.out_root / manifest_key, options.out_root / manifest_key),
+               "publication aliased candidate");
     }
     for (const auto& [path, bytes] : output.files)
         expect(read_file(destination.out_root / path) == bytes, "staged publication changed candidate bytes");
@@ -143,6 +196,23 @@ void test(const fs::path& base, const fs::path& registry) {
     expect(generation_execution_count() == before_copy, "copy transfer regenerated output");
     std::set<fs::path> expected_files;
     const auto inventory = observe_worktree(options);
+    proof->verify_observed_content(options, verified, inventory);
+    constexpr auto budget = 4U * 1024 * 1024;
+    const auto saved = proof->verify_and_load_snapshot(options, budget, budget);
+    expect(saved.snapshot_id == verified.snapshot_id && saved.manifest_content == verified.manifest_content,
+           "qualification did not verify the exact manifest");
+    refuses([&] { proof->verify_and_load_snapshot(options, 16, budget); });
+    refuses([&] { proof->verify_and_load_snapshot(options, budget, 16); });
+    refuses([&] { proof->verify_observed_content(options, incomplete, inventory); });
+    auto wrong = inventory;
+    wrong.source_facts.begin()->second.content_hash = "wrong";
+    refuses([&] { proof->verify_observed_content(options, verified, wrong); });
+    wrong = inventory;
+    wrong.exclusions.revision += "stale";
+    refuses([&] { proof->verify_observed_content(options, verified, wrong); });
+    auto wrong_bytes = verified;
+    wrong_bytes.fingerprints.begin()->second.content_hash = "wrong";
+    refuses([&] { proof->verify_observed_content(options, wrong_bytes, inventory); });
     for (const auto* members : {&inventory.documents, &inventory.source_facts})
         for (const auto& [path, state] : *members) {
             (void)state;
@@ -157,6 +227,15 @@ void test(const fs::path& base, const fs::path& registry) {
            "joint verification must read shared sources once and both output trees");
     expect(proof->verify_content_together(options, *proof, options) ==
            source_files + expected_generated_relative_files(options).size(), "same closure was read twice");
+    std::unique_ptr<AuditedWorktree> captured;
+    expect(observed_membership->verify_content_together(options, *copy, destination, &captured) ==
+               expected_files.size() && captured && captured->inventory.source_facts == inventory.source_facts &&
+               captured->inventory.documents == inventory.documents &&
+               captured->audit.scanned_files == inventory.source_facts.size(),
+           "closing audit omitted live sources or changed the joint byte count");
+    copy->verify_observed_content(destination, load_verified_snapshot(destination.out_root), captured->inventory);
+    expect(unavailable_observation->verify_content_together(options, *copy, destination, &captured) ==
+               expected_files.size() && !captured, "lost observation returned a reusable source audit");
     RuntimeOptions misbound = destination;
     misbound.out_root = base / "foreign-index";
     refuses([&] { proof->verify_content_together(options, *copy, misbound); });
@@ -177,6 +256,9 @@ void test(const fs::path& base, const fs::path& registry) {
         const auto right = left->published_copy(options, destination);
         mutate();
         refuses([&] { left->verify_content_together(options, *right, destination); });
+        captured = std::make_unique<AuditedWorktree>();
+        refuses([&] { left->verify_content_together(options, *right, destination, &captured); });
+        expect(!captured, "failed joint verification left an observation behind");
         refuses([&] { left->published_copy(options, destination); });
         restore();
     };

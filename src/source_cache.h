@@ -26,6 +26,11 @@ public:
         return result;
     }
     void save(std::string_view bytes) const;
+    // The writer and the detached-storage verifier must agree on the
+    // private schema. Prior images may be reclaimed, never used as readers.
+    static constexpr auto format = "shin.source-cache.v4";
+    static constexpr auto segment_schema =
+        "CREATE TABLE source_segments(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)";
     static constexpr std::size_t maximum_bytes = 256U * 1024U * 1024U;
 private:
     struct Impl;

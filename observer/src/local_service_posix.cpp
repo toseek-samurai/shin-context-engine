@@ -422,10 +422,11 @@ int local_resident_worker() {
         if (available < 0 && errno == EINTR) continue;
         if (available < 0 || (input.revents & (POLLHUP | POLLERR | POLLNVAL))) return 0;
         if (available == 0) {
-            if (resident->observed_unchanged()) continue;
-            write_frame(STDOUT_FILENO, "{\"kind\":\"invalidated\",\"code\":\"project-updating\"}\n",
-                Clock::now() + std::chrono::seconds(2));
-            return 0;
+            const auto notice = resident->idle_notification();
+            if (!notice) continue;
+            write_frame(STDOUT_FILENO, notice->dump() + '\n', Clock::now() + std::chrono::seconds(2));
+            if (notice->at("kind") == "invalidated") return 0;
+            continue;
         }
         ::alarm(30);
         const auto started = Clock::now();

@@ -228,6 +228,7 @@ class McpTests(unittest.TestCase):
             self.assertTrue(status['query_available'])
             self.assertEqual(status['project_state'], 'refreshing')
             self.assertEqual(status['reader_state'], 'waiting-for-qualification')
+            self.assertEqual(status['recovery']['diagnostic']['reason'], 'waiting-for-qualification')
             self.assertEqual(status['next_action'], 'shin_query')
             for field in ['error', 'snapshot_id', 'mcp_snapshot', 'source_context']:
                 self.assertNotIn(field, status)
@@ -292,6 +293,7 @@ class McpTests(unittest.TestCase):
             self.assertEqual(status['state'], 'preparing')
             self.assertEqual(status['project_state'], 'qualified')
             self.assertEqual(status['reader_state'], 'warming')
+            self.assertEqual(status['recovery']['diagnostic']['reason'], 'reader-preparing')
             self.assertTrue(status['query_available'])
             self.assertFalse(status['retrieval_ready'])
             self.assertEqual(status['next_action'], 'shin_query')
@@ -1662,6 +1664,57 @@ class McpTests(unittest.TestCase):
             self.fail('automatic membership revision did not publish: ' + str(ready))
         self.assertIsNone(client.poll())
         self.assertNotEqual(ready['snapshot_id'], partial['snapshot_id'])
+
+    def test_managed_refresh_keeps_scoped_reads_and_redaction(self):
+        secret = 'sk-' + 'F3s7' * 16
+        (self.root / 'unchanged.js').write_text('export const irisAnchor = 4731;\n'
+                                               'const token = "' + secret + '";\n')
+        self.init()
+        other = self.base / 'other'
+        other.mkdir()
+        (other / 'limits.js').write_text('export const irisAnchor = 8899;\n')
+        self.init(root=other)
+        self.roots.append(other)
+        self.start()
+        client = self.adapter(roots=self.roots)
+        catalog = self.tool(client, 'shin_projects', {})['projects']
+        project = next(row['project'] for row in catalog if row['root'] == str(self.root))
+        sibling = next(row['project'] for row in catalog if row['root'] == str(other))
+        workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
+        with (workspace / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (self.root / 'limits.js').write_text('export function readLimit() { return 97; }\n')
+            self.wait_service_state(lambda state: not any(row['root'] == str(self.root)
+                for row in state['qualified_projects']))
+            result = self.tool(client, 'shin_query', {'project': project, 'query': 'irisAnchor'}, timeout=12)
+            self.assertTrue(result['ok'], result)
+            self.assertTrue(result['retrieval_ready'])
+            self.assertFalse(result['local_ready'])
+            self.assertEqual(result['context_result']['availability'], 'refreshing')
+            self.assertIn('4731', result['source_context'])
+            self.assertNotIn(secret, json.dumps(result))
+            status = self.tool(client, 'shin_status', {'project': project}, timeout=2)
+            self.assertTrue(status['verified_source_selection'])
+            self.assertEqual(status['state'], 'preparing')
+            self.assertNotIn('mcp_snapshot', status)
+            follow = {'project': project, 'path': 'unchanged.js', 'snapshot': result['mcp_snapshot'],
+                      'range': {'start_line': 1, 'end_line': 2}}
+            read = self.tool(client, 'shin_read', follow)
+            self.assertTrue(read['ok'], read)
+            self.assertIn('4731', read['source_context'])
+            self.assertIn('REDACTED L2 ', read['source_context'])
+            self.assertNotIn(secret, json.dumps(read))
+            self.assertFalse(read['read_complete'])
+            self.assertFalse(read['answer_complete'])
+            # The proof is still path- and project-bound, even during a build.
+            for wrong in ({**follow, 'snapshot': result['snapshot_id']}, {**follow, 'project': sibling}):
+                denied = self.tool(client, 'shin_read', wrong)
+                self.assertEqual(denied['error']['code'], 'mcp-snapshot-scope-mismatch')
+                self.assertNotIn('source_context', denied)
+        self.wait_service_state(lambda state: any(p['root'] == str(self.root) and p['snapshot_id'] != result['snapshot_id']
+            for p in state['qualified_projects']), timeout=12)
+        self.assertEqual(self.tool(client, 'shin_read', follow)['error']['code'], 'source-snapshot-mismatch')
+        self.assertIn('return 97;', self.tool(client, 'shin_query', {'project': project, 'query': 'readLimit'})['source_context'])
 
     def test_active_edits_retry_and_recover_in_same_mcp_session(self):
         fixture = self.permanent_route(managed=True)

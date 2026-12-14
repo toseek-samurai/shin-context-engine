@@ -104,8 +104,10 @@ Runtime inspect(const fs::path& prefix) {
 }
 void verify(const fs::path& prefix, const Runtime& runtime) {
     for (const auto& entry : runtime.manifest.at("files")) {
-        const auto text = runtime_file(prefix / entry.at("path").get<std::string>(),max_runtime_file);
-        require_runtime(text.size() == entry.at("size").get<std::size_t>() && digest(text) == entry.at("sha256").get<std::string>());
+        const auto path = prefix / entry.at("path").get<std::string>();
+        (void)stamp(path);
+        const auto file = digest_file(path, max_runtime_file);
+        require_runtime(file.size == entry.at("size").get<std::size_t>() && file.sha256 == entry.at("sha256").get<std::string>());
     }
     auto version = [&](const char* path) {
         auto value = runtime_file(prefix/path,128);

@@ -1,6 +1,6 @@
 #include "context_internal.h"
 #include "project_files.h"
-#include "source_relations.h"
+#include "incremental_sources.h"
 #include "source_read.h"
 #include "source_routing.h"
 #include "source_syntax.h"
@@ -1670,7 +1670,7 @@ static bool load_source_fact_content(const Profile& profile,
 void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  const std::string& path, const std::string& content,
                                  std::vector<FactRow>& rows, SourceRelationInputs& relations,
-                                 const std::vector<std::string>& selected_paths, bool file_routing) {
+                                 const SourceMembership& selected_paths, bool file_routing) {
     const std::vector<std::string> lines = split_lines(content);
     const std::string ext = extension_of(path);
     const auto structured = structure_language(path, content);
@@ -1750,28 +1750,36 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
 }
 
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
-                                            const SourceFactPathResult& paths) {
+                                            const SourceFactPathResult& paths, IncrementalSources* reuse) {
     SourceFactBuildResult result;
     const bool large_corpus = profile.automatic_project_files && exceeds_eager_source_work(paths);
     result.file_routing = profile.automatic_project_files && needs_source_file_routing(paths);
     std::atomic<std::size_t> routing_bytes{0}, source_chunks{0};
     result.candidate_file_count = paths.candidate_file_count;
     result.capped_file_count = paths.capped_file_count;
-    auto scan_path = [&](const std::string& path, std::vector<FactRow>& rows,
+    auto scan_path = [&](std::size_t index, const std::string& path, std::vector<FactRow>& rows,
                          SourceFactSource& source, SourceRelationInputs& relations) -> bool {
         std::string content;
         if (!load_source_fact_content(profile, root, path, source, content)) return false;
+        const auto hash = reuse ? reuse->digest(content) : std::string{};
         source.redaction_reason = redact_source(content, path).reason;
+        std::size_t chunks = 0;
+        if (!reuse || !reuse->reuse(index, paths, hash, source, result.file_routing, large_corpus,
+                                    rows, relations, source.routing_terms, chunks)) {
+            SourceMembership::Observations dependencies;
+            const SourceMembership membership(paths.paths, reuse ? &dependencies : nullptr);
+            if (result.file_routing) source.routing_terms = source_routing_terms(path, content, chunks);
+            inspect_source_fact_content(profile, root, path, content, rows, relations, membership, large_corpus);
+            if (reuse) reuse->remember(index, result.file_routing, large_corpus, dependencies,
+                                       rows, relations, source.routing_terms, chunks);
+        }
         if (result.file_routing) {
-            std::size_t chunks = 0;
-            source.routing_terms = source_routing_terms(path, content, chunks);
             source_chunks.fetch_add(chunks, std::memory_order_relaxed);
             const auto bytes = source.routing_terms.size();
             if (routing_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes > kSourceIndexBytes &&
                 large_corpus)
                 throw_index_error("source-discovery-byte-limit", "The complete file search vocabulary exceeds its byte limit.");
         }
-        inspect_source_fact_content(profile, root, path, content, rows, relations, paths.paths, large_corpus);
         return true;
     };
 
@@ -1780,9 +1788,10 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     std::vector<SourceRelationInputs> relations_by_file(paths.paths.size());
     std::vector<unsigned char> scan_status(paths.paths.size(), 0);
     parallel_for_indices(paths.paths.size(), [&](std::size_t index) {
-        scan_status[index] = scan_path(paths.paths[index], rows_by_file[index], sources_by_file[index],
+        scan_status[index] = scan_path(index, paths.paths[index], rows_by_file[index], sources_by_file[index],
                                       relations_by_file[index]) ? 1 : 2;
     });
+    if (reuse) reuse->finish();
     result.file_routing = large_corpus || source_chunks.load() > kSourceIndexRows;
     if (result.file_routing && !large_corpus) {
         // The actual chunk count selected the file-first route. Its vocabulary

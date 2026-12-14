@@ -6,6 +6,8 @@
 
 namespace shin::context {
 
+struct AuditedWorktree;
+
 // One validate invocation may share the expected output of an independent
 // generation. This is neither a freshness verdict nor a quality/publication
 // certificate: every gate still inspects actual outputs and runs its checks.
@@ -13,10 +15,21 @@ class ValidationGeneration {
 public:
     explicit ValidationGeneration(const RuntimeOptions& options,
         std::uintmax_t maximum_bytes = 256ULL * 1024 * 1024);
+    // For a single automatic refresh only. The owner brackets the gates with
+    // an independent source observation and a mandatory closing byte pass.
+    static std::shared_ptr<ValidationGeneration> for_refresh(
+        const RuntimeOptions& options, std::function<bool()> unchanged_membership);
+    std::string start_refresh(const RuntimeOptions& options, const WorktreeInventory& expected);
+    std::unique_ptr<AuditedWorktree> finish_refresh(const RuntimeOptions& options);
+    const DoctorSourceAudit* refresh_audit(const RuntimeOptions& options);
     std::shared_ptr<const GeneratedOutput> acquire(const RuntimeOptions& options);
     Json metrics() const;
 private:
-    void verify_inputs(const RuntimeOptions& options);
+    void verify_inputs(const RuntimeOptions& options, bool closing = false);
+    std::function<bool()> unchanged_membership_;
+    std::optional<DoctorSourceAudit> audit_;
+    std::uint64_t rechecked_metadata_files_ = 0;
+    bool opened_ = false, needs_close_ = false;
     void verify_binding(const RuntimeOptions& options) const;
     mutable std::mutex mutex_;
     fs::path root_, out_root_, profile_dir_;

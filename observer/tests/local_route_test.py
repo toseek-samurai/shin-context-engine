@@ -2663,14 +2663,25 @@ class LocalRouteTests(unittest.TestCase):
         self.assertEqual(self.attach(expected=2)["error"]["code"], "route-not-permanent")
 
 
+def route_group(name):
+    if name.startswith(('test_config_', 'test_marker_', 'test_legacy_marker_', 'test_profile_')):
+        return 'approvals'
+    if name.startswith(('test_managed_', 'test_service_', 'test_primary_', 'test_membership_',
+                        'test_interrupted_', 'test_truncated_', 'test_source_', 'test_publication_',
+                        'test_refresh_', 'test_watch_', 'test_unowned_', 'test_removed_')):
+        return 'lifecycle-publication'
+    return 'lifecycle-attachment'
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == '--group':
         group = sys.argv[2]
-        if group not in ('lifecycle', 'approvals'):
+        if group not in ('lifecycle', 'lifecycle-attachment', 'lifecycle-publication', 'approvals'):
             sys.exit(f'Unknown local route test group: {group}')
-        approval_prefixes = ('test_config_', 'test_marker_', 'test_legacy_marker_', 'test_profile_')
         names = unittest.defaultTestLoader.getTestCaseNames(LocalRouteTests)
-        selected = [name for name in names if name.startswith(approval_prefixes) == (group == 'approvals')]
+        # Keep --group lifecycle available for a single local run of both sets.
+        selected = [name for name in names if route_group(name) == group or
+                    (group == 'lifecycle' and route_group(name).startswith('lifecycle-'))]
         if not selected:
             sys.exit(f'Empty local route test group: {group}')
         result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(LocalRouteTests(name) for name in selected))

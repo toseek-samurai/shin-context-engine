@@ -169,16 +169,11 @@ static IndexFreshness assess_index_freshness_exact(const RuntimeOptions& options
             ++freshness.missing_files;
             continue;
         }
-        if (path != (kGeneratedDir / "manifest.json").generic_string() &&
-            fs::file_size(full_path) != expected.size()) {
-            ++freshness.stale_files;
-            continue;
-        }
-        const std::string actual = read_file(full_path);
         if (path == (kGeneratedDir / "manifest.json").generic_string()) {
+            const auto actual = read_file(full_path);
             freshness.snapshot_id = fnv1a64(actual);
-        }
-        if (actual != expected) {
+            if (actual != expected) ++freshness.stale_files;
+        } else if (fs::file_size(full_path) != expected.size() || !generated_file_matches(full_path, expected)) {
             ++freshness.stale_files;
         }
     }

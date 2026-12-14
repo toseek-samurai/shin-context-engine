@@ -2,10 +2,23 @@
 
 #include "context_types.h"
 #include "worktree_state.h"
+#include "snapshot_verification.h"
 
 namespace shin::context {
 
-struct VerifiedSnapshot;
+// A single, invocation-local observation. The caller keeps the publication
+// lock and passes ownership from the status comparison to admission.
+struct AuditedWorktree {
+    WorktreeInventory inventory;
+    DoctorSourceAudit audit;
+};
+
+// Fresh reads captured during a checked cache transfer. Only the receiver
+// holding the same publication lock may consume this observation.
+struct PublicationObservation {
+    VerifiedSnapshot snapshot;
+    std::unique_ptr<AuditedWorktree> sources;
+};
 
 // A process-local checkpoint for idle reconciliation under uninterrupted native
 // observation. It carries neither source bytes nor authority to serve a reader.
@@ -46,12 +59,18 @@ public:
     static std::shared_ptr<const GenerationAdmission> reuse(
         const RuntimeOptions& options, const std::string& qualified_fingerprint,
         const VerifiedSnapshot* observed_snapshot = nullptr,
-        std::function<bool()> unchanged_source_membership = {}, bool audit_automatic_sources = false);
-    // Stream the qualified candidate's exact bytes into publication staging.
+        std::function<bool()> unchanged_source_membership = {}, bool audit_automatic_sources = false,
+        std::unique_ptr<AuditedWorktree> observation = {});
+    // Compare exact live observations captured on this lock to the admitted
+    // generation, including file identities. Does not accept a persisted cache.
+    void verify_observed_content(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
+                                 const WorktreeInventory& inventory) const;
+    // Stage the qualified candidate's exact bytes, verifying the private clone
+    // or streaming on filesystems without independent copy-on-write inodes.
     // Caller holds the candidate read lock and the destination writer lock.
     // The callback fences project/receipt authority before the active swap.
-    void publish_staged_copy(const RuntimeOptions& candidate, const RuntimeOptions& destination,
-                             const std::function<void()>& before_commit) const;
+    std::size_t publish_staged_copy(const RuntimeOptions& candidate, const RuntimeOptions& destination,
+                                    const std::function<void()>& before_commit, bool allow_clone = false) const;
     // Transfer an already qualified generation to an identical published copy.
     // Caller holds both publication locks and independently authorizes the target.
     std::shared_ptr<const GenerationAdmission> published_copy(
@@ -59,12 +78,20 @@ public:
     // Verify two independently admitted copies in one byte pass. Both complete
     // closures remain fenced before/after; only identical physical paths with
     // identical expectations share a read. Caller holds both publication locks.
+    // If requested on a healthy automatic project, the byte pass also
+    // collects the live source audit. Only a completed pass can return it.
     std::size_t verify_content_together(const RuntimeOptions& options,
-        const GenerationAdmission& other, const RuntimeOptions& other_options) const;
+        const GenerationAdmission& other, const RuntimeOptions& other_options,
+        std::unique_ptr<AuditedWorktree>* capture = nullptr) const;
+    VerifiedSnapshot verify_and_load_snapshot(const RuntimeOptions& options, std::uintmax_t max_bytes,
+                                              std::uintmax_t max_file_bytes) const;
     IndexFreshness assess(const RuntimeOptions& options) const;
     void verify_content(const RuntimeOptions& options) const;
     std::unique_ptr<const IdleGenerationCheckpoint> idle_checkpoint(IdleGenerationCheckpoint::Digest digest) const;
     const DoctorSourceAudit* doctor_source_audit(const RuntimeOptions& options) const;
+    // Equality of two independently observed automatic generations, including
+    // file identities and the live secret audit. Empty means not comparable.
+    std::string audit_identity(IdleGenerationCheckpoint::Digest digest) const;
     std::uintmax_t reused_output_bytes() const noexcept { return reused_output_bytes_; }
     std::size_t reused_output_files() const noexcept { return reused_output_files_; }
     const std::string& fingerprint() const noexcept { return fingerprint_; }
@@ -72,12 +99,21 @@ public:
 private:
     explicit GenerationAdmission(const RuntimeOptions& options, const VerifiedSnapshot* observed_snapshot = nullptr,
                                  bool audit_automatic_sources = false, const WorktreeInventory* expected_sources = nullptr,
-                                 std::function<bool()> unchanged_source_membership = {});
+                                 std::function<bool()> unchanged_source_membership = {},
+                                 std::unique_ptr<AuditedWorktree> observation = {},
+                                 const WorktreeInventory* transferred = nullptr);
+    // Never expose this provisional binding before joint byte verification.
+    friend class SourceDiscoveryIndex;
+    friend class ValidationGeneration;
+    std::shared_ptr<const GenerationAdmission> bind_published_copy(
+        const RuntimeOptions& source, const RuntimeOptions& destination, const VerifiedSnapshot& snapshot) const;
     void verify_unchanged(const RuntimeOptions& options, bool complete_inventory = false) const;
     void verify_binding(const RuntimeOptions& options) const;
     void verify_sources(const RuntimeOptions& options, bool complete_inventory = false) const;
     void verify_outputs(const RuntimeOptions& options) const;
-    void append_content_files(std::map<fs::path, FileFingerprint>& files) const;
+    void verify_snapshot_bytes(const VerifiedSnapshot& snapshot) const;
+    void append_source_files(std::map<fs::path, FileFingerprint>& files) const;
+    void append_output_files(std::map<fs::path, FileFingerprint>& files) const;
     fs::path root_, out_root_;
     std::string profile_hash_, fingerprint_, portable_fingerprint_, snapshot_;
     std::optional<DoctorSourceAudit> source_audit_;

@@ -42,6 +42,10 @@ std::string read_text(const fs::path& path, std::size_t maximum, bool private_on
         return *value;
     }, "unsafe-file");
 }
+void stream_regular_file(const fs::path& path, std::size_t maximum,
+                         const std::function<void(std::string_view)>& consume) {
+    io([&] { windows::ReadFile(path).stream(maximum, consume); }, "unsafe-file");
+}
 std::string read_user_config(const fs::path& path, std::size_t maximum) {
     return io([&] {
         const auto leaf = name(path);

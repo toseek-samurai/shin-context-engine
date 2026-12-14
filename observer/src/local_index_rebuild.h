@@ -8,6 +8,11 @@
 
 namespace shin::observer {
 
+// Confirms a private cache for a bounded live integrity pass. This is never
+// sufficient to reclaim storage or to admit a reader on its own.
+bool qualified_cache_image(const fs::path& data, const std::string& snapshot,
+                           const std::string& profile, std::string_view bytes);
+
 inline bool source_engine_identity(const std::string& version) {
     static const std::regex format(R"(^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-(dev|rc)\.[0-9]{1,9})?$)");
     return std::regex_match(version, format);

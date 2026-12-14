@@ -101,6 +101,7 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/project_files.cpp
     src/profile_policy.cpp
     src/extraction.cpp
+    src/incremental_sources.cpp
     src/identifier_extraction.cpp
     src/evidence.cpp
     src/evidence_expectations.cpp
@@ -190,6 +191,11 @@ target_include_directories(shin-context-core SYSTEM PUBLIC ${CMAKE_CURRENT_SOURC
 target_link_libraries(shin-context-core PUBLIC Threads::Threads shin-syntax-vendor shin-unicode-vendor)
 include(shared/cmake/SecretScanner.cmake)
 target_link_libraries(shin-context-core PRIVATE re2::re2)
+if(APPLE AND SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
+    # Optional representation of private same-kit records, never a public format.
+    target_link_libraries(shin-context-core PRIVATE "-lcompression")
+    set_property(SOURCE src/incremental_sources.cpp APPEND PROPERTY COMPILE_DEFINITIONS SHIN_APPLE_COMPRESSION=1)
+endif()
 target_compile_options(shin-context-core PRIVATE ${SHIN_CXX_WARNINGS})
 include(shared/cmake/CoreAllocator.cmake)
 if(SHIN_CONTEXT_BUILD_CLI)
@@ -341,7 +347,7 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
     endif()
     add_library(shin-source-discovery-provider STATIC
         src/source_discovery.cpp src/source_query_terms.cpp src/source_context.cpp
-        src/source_cache_sqlite.cpp ${SHIN_SOURCE_CACHE})
+        src/source_cache_sqlite.cpp src/incremental_index.cpp ${SHIN_SOURCE_CACHE})
     target_link_libraries(shin-source-discovery-provider PRIVATE re2::re2)
     FetchContent_GetProperties(shin_re2 SOURCE_DIR shin_re2_headers)
     FetchContent_GetProperties(shin_abseil SOURCE_DIR shin_abseil_headers)

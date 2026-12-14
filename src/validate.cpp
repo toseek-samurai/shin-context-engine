@@ -344,7 +344,8 @@ int gate_safety_findings(const ValidationGate& gate) {
 
 int run_validate(const RuntimeOptions& input_options,
                  const fs::path& profile_dir,
-                 const std::vector<std::string>& args) {
+                 const std::vector<std::string>& args,
+                 const std::function<void(const std::string&)>& gate_started) {
     ValidateOptions validate_options = parse_validate_options(args);
     auto options = input_options;
     options.generation_admission.reset();
@@ -370,6 +371,7 @@ int run_validate(const RuntimeOptions& input_options,
     // must not trigger expensive independent audits on already obsolete input.
     const auto execute = [&](std::string id, std::string domain, auto&& invoke) {
         if (options.validation_checkpoint) options.validation_checkpoint();
+        if (gate_started) gate_started(id);
         return execute_validation_gate(std::move(id), std::move(domain), invoke);
     };
     std::vector<ValidationGate> gates;

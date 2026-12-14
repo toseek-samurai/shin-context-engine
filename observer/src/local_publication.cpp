@@ -584,24 +584,28 @@ void verify_cache_owner(const std::string& bytes, const StorageProject& project,
         "storage-cache-unverified", "Cache cannot be verified.");
     int steps = 0;
     sqlite3_progress_handler(raw,1000,[](void* p)->int { return ++*static_cast<int*>(p)>100 ? 1 : 0; },&steps);
-    sqlite3_stmt* check = nullptr;
-    require(sqlite3_prepare_v2(raw,"PRAGMA quick_check(1)",-1,&check,nullptr)==SQLITE_OK,"storage-cache-unverified","Cache integrity cannot be checked.");
-    std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> checked_cache(check,sqlite3_finalize);
-    require(sqlite3_step(check)==SQLITE_ROW && std::string(reinterpret_cast<const char*>(sqlite3_column_text(check,0)))=="ok" &&
-        sqlite3_step(check)==SQLITE_DONE,"storage-cache-unverified","Cache integrity failed.");
     sqlite3_stmt* schema = nullptr;
-    require(sqlite3_prepare_v2(raw,"SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",-1,&schema,nullptr)==SQLITE_OK,
+    require(sqlite3_prepare_v2(raw,"SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",-1,&schema,nullptr)==SQLITE_OK,
         "storage-cache-unverified","Cache schema cannot be verified.");
     std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> checked_schema(schema,sqlite3_finalize);
     std::set<std::string> tables; int schema_step;
     while ((schema_step=sqlite3_step(schema))==SQLITE_ROW) {
         require(tables.size()<14 && sqlite3_column_type(schema,0)==SQLITE_TEXT,"storage-cache-unverified","Cache schema is invalid.");
-        tables.insert(reinterpret_cast<const char*>(sqlite3_column_text(schema,0)));
+        const std::string name(reinterpret_cast<const char*>(sqlite3_column_text(schema,0)));
+        if (name == "source_segments") {
+            require(sqlite3_column_type(schema,1) == SQLITE_TEXT &&
+                    std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(schema,1)),
+                                     static_cast<std::size_t>(sqlite3_column_bytes(schema,1))) == core::SourceCache::segment_schema,
+                    "storage-cache-unverified", "The segment table is not owned by Shin.");
+        }
+        tables.insert(name);
     }
     const std::set<std::string> legacy_tables{"cache_meta","chunks","chunks_config","chunks_content","chunks_data","chunks_docsize","chunks_idx",
         "query_text","query_text_config","query_text_content","query_text_data","query_text_docsize","query_text_idx","query_vocab"};
-    const std::set<std::string> current_tables{"cache_meta","chunks","chunks_config","chunks_content","chunks_data","chunks_docsize","chunks_idx"};
-    require(schema_step==SQLITE_DONE && (tables==legacy_tables || tables==current_tables),
+    const std::set<std::string> v3_tables{"cache_meta","chunks","chunks_config","chunks_content","chunks_data","chunks_docsize","chunks_idx"};
+    auto current_tables = v3_tables;
+    current_tables.insert("source_segments");
+    require(schema_step==SQLITE_DONE && (tables==legacy_tables || tables==v3_tables || tables==current_tables),
         "storage-cache-unverified","Cache contains unknown tables; it is preserved.");
     sqlite3_stmt* query = nullptr;
     const auto prepared = sqlite3_prepare_v2(raw,"SELECT payload FROM cache_meta WHERE id=0",-1,&query,nullptr);
@@ -616,10 +620,39 @@ void verify_cache_owner(const std::string& bytes, const StorageProject& project,
         "storage-cache-unverified","Cache metadata is outside its format bounds.");
     const auto& binding = payload.at("binding"); const auto& identity = binding.at("identity");
     const bool known_format = (binding.at("format") == "shin.source-cache.v2" && tables == legacy_tables) ||
-                             (binding.at("format") == "shin.source-cache.v3" && tables == current_tables);
+                             (binding.at("format") == "shin.source-cache.v3" && tables == v3_tables) ||
+                             (binding.at("format") == core::SourceCache::format && tables == current_tables);
     require(known_format && identity.at("root") == project.root.generic_string() &&
         identity.at("index") == project.output.generic_string() && core::fnv1a64(identity.dump()).substr(8)==key,
         "storage-cache-unverified", "Cache belongs to a different project or index.");
+    // Keep the original instruction cap for unrecognized or unqualified
+    // images. A large valid database may exhaust it just walking FTS pages.
+    // Only a matching private receipt can authorize another bounded check.
+    const auto integrity = [&] {
+        sqlite3_stmt* check = nullptr;
+        const auto rc = sqlite3_prepare_v2(raw, "PRAGMA quick_check(1)", -1, &check, nullptr);
+        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(check, sqlite3_finalize);
+        if (rc != SQLITE_OK) return rc;
+        const int step = sqlite3_step(check);
+        if (step != SQLITE_ROW) return step == SQLITE_OK ? SQLITE_ERROR : step;
+        if (sqlite3_column_type(check, 0) != SQLITE_TEXT ||
+            std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(check, 0))) != "ok")
+            return SQLITE_CORRUPT;
+        return sqlite3_step(check) == SQLITE_DONE ? SQLITE_OK : SQLITE_ERROR;
+    };
+    int outcome = integrity();
+    if (outcome == SQLITE_INTERRUPT && steps > 100 && binding.at("format") == core::SourceCache::format &&
+        qualified_cache_image(project.data, binding.at("snapshot"), binding.at("profile_hash"), bytes)) {
+        using Clock = std::chrono::steady_clock;
+        auto deadline = Clock::now() + std::chrono::seconds(5);
+        sqlite3_progress_handler(raw, 1000, [](void* p) -> int {
+            return Clock::now() >= *static_cast<Clock::time_point*>(p);
+        }, &deadline);
+        outcome = integrity();
+        sqlite3_progress_handler(raw, 0, nullptr, nullptr);
+        require(Clock::now() < deadline, "storage-cache-unverified", "Cache verification timed out.");
+    }
+    require(outcome == SQLITE_OK, "storage-cache-unverified", "Cache integrity failed.");
 }
 struct StoragePlan { Json response; Json files = Json::array(); std::vector<StorageProject> projects; };
 StoragePlan plan_storage(const fs::path& home, const std::optional<fs::path>& selected) {

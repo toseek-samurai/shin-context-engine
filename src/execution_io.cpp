@@ -53,6 +53,12 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
     Descriptor directory(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (directory.get() < 0) io_failure(errno);
     const fs::path relative(relative_path);
+#if defined(__APPLE__) && defined(O_NOFOLLOW_ANY)
+    // Resolve every relative component under the pinned root in one syscall.
+    // O_NOFOLLOW alone protects only the leaf. Never retry a refusal with it.
+    Descriptor file(::openat(directory.get(), relative_path.c_str(),
+                             O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK));
+#else
     for (const fs::path& component : relative.parent_path()) {
         const int child = ::openat(directory.get(), component.c_str(),
                                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -61,6 +67,7 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
     }
     Descriptor file(::openat(directory.get(), relative.filename().c_str(),
                              O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+#endif
     struct stat status {};
     if (file.get() < 0 || ::fstat(file.get(), &status) != 0) io_failure(errno);
     if (!S_ISREG(status.st_mode) || status.st_size < 0) unavailable();
@@ -87,7 +94,17 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
         }
         content.append(buffer.data(), static_cast<std::size_t>(count));
     }
-    if (profile_path_contains_symlink(root, relative_path) || file_metadata(path) != before ||
+#if defined(__APPLE__) && defined(O_NOFOLLOW_ANY) && defined(AT_SYMLINK_NOFOLLOW_ANY)
+    // Darwin rejects an intermediate symlink and reports the link itself for
+    // the leaf. Recheck the type and identity in either case, then fence the
+    // original named path too (the pinned directory might have moved).
+    struct stat after {};
+    const bool unsafe = ::fstatat(directory.get(), relative_path.c_str(), &after, AT_SYMLINK_NOFOLLOW_ANY) != 0 ||
+        !S_ISREG(after.st_mode) || after.st_dev != status.st_dev || after.st_ino != status.st_ino;
+#else
+    const bool unsafe = profile_path_contains_symlink(root, relative_path);
+#endif
+    if (unsafe || file_metadata(path) != before ||
         content.size() != before.byte_count) {
         throw_file_changed_during_verification(path);
     }

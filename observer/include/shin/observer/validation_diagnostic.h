@@ -125,12 +125,19 @@ inline nlohmann::json bounded_validation_diagnostic(const nlohmann::json& input)
 
 inline nlohmann::json bounded_admission_diagnostic(const nlohmann::json& input) {
     using J = nlohmann::json;
-    if (!input.is_object() || (input.size() != 9 && input.size() != 10) || input.value("schema_version",J()) != "shin.local-service-admission.v1" ||
+    const bool selecting = input.contains("verified_source_selection");
+    if (selecting && (input.size() != 11 || input.at("verified_source_selection") != true ||
+        input.value("reason", J()) != "waiting-for-qualification")) return nullptr;
+    const auto fields = input.size() - selecting;
+    if (!input.is_object() || (fields != 9 && fields != 10) || input.value("schema_version",J()) != "shin.local-service-admission.v1" ||
         input.value("execution_started",J()) != false) return nullptr;
     const auto reason = input.value("reason",J());
-    if (input.size() == 10 && (reason != "reader-preparing" ||
-        !input.contains("context_qualified") || !input.at("context_qualified").is_boolean())) return nullptr;
-    if (reason != "reader-preparing" && reason != "project-executing" &&
+    const bool preparing = reason == "reader-preparing" || reason == "waiting-for-qualification";
+    if (fields == 10 && (!preparing || !input.contains("context_qualified") ||
+        !input.at("context_qualified").is_boolean() ||
+        input.at("context_qualified") != (reason == "reader-preparing"))) return nullptr;
+    if (reason == "waiting-for-qualification" && fields != 10) return nullptr;
+    if (!preparing && reason != "project-executing" &&
         reason != "execution-capacity" && reason != "waiting-capacity" && reason != "connection-capacity") return nullptr;
     const auto count = [&](const char* key, unsigned maximum) {
         const auto n = input.value(key,J());

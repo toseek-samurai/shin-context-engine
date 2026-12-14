@@ -446,14 +446,23 @@ int telemetry_scenario() {
                 {"error_code", "refresh-validation-failed"}, {"last_stage", "candidate-validation"},
                 {"active_ms", -1.0}, {"sleep_ms", std::numeric_limits<double>::infinity()},
                 {"work", {{"idle_checkpoint_miss", "observation-unavailable"}, {"idle_observation_failure", "/private/secret"},
+                    {"transfer_observation_reused", "/private/secret"}, {"live_checks_reused", 1},
                     {"idle_checkpoint_dropped", "/private/secret"}}},
                 {"phases", {{"admission", 2.0}, {"candidate-validation", 121.0}, {"untrusted-stage", 99.0},
                     {"candidate-source-cache", 13.0}, {"source-cache-transfer", 17.0}}}};
             diagnostics.refresh_result("/private/project", repeated);
             diagnostics.refresh_result("/private/project", repeated);
+            Json many_gates{{"qualification-snapshot", 7.0}, {"qualification-doctor", 60080.0}};
+            for (const auto* stage : {"validation-profile-check", "validation-check", "validation-doctor",
+                    "validation-vacuum", "validation-eval", "validation-pack-eval", "validation-adoption-check",
+                    "validation-freshness", "validation-generation", "candidate-build", "candidate-validation",
+                    "candidate-source-cache", "source-cache-transfer", "qualification-fingerprint", "qualification-ready",
+                    "qualification-profile", "qualification-generation", "qualification-adoption", "final-verification"})
+                many_gates[stage] = 0.000123456789;
+            if (many_gates.dump().size() <= 512) return 96;
             diagnostics.refresh_result("/private/project", {{"outcome", "error"}, {"phase", "unknown"}, {"duration_ms", 60087.0},
                 {"error_code", "refresh-timeout"}, {"last_stage", "qualification-doctor"},
-                {"phases", {{"qualification-snapshot", 7.0}, {"qualification-doctor", 60080.0}}}});
+                {"phases", many_gates}});
             diagnostics.refresh_result("/private/project", {{"outcome", "success"}, {"phase", "coalescing"},
                 {"duration_ms", 60090.0}, {"active_ms", 90.0}, {"sleep_ms", 60000.0},
                 {"work", {{"source_files", 12}, {"source_bytes", 4096}, {"source_chunks", 4},
@@ -470,6 +479,7 @@ int telemetry_scenario() {
                     {"validation_check_ms", 2.123456789}, {"validation_doctor_ms", 1.123456789},
                     {"validation_vacuum_ms", 8.123456789}, {"validation_eval_ms", 7.123456789},
                     {"validation_pack-eval_ms", 6.123456789}, {"validation_adoption-check_ms", 5.123456789},
+                    {"transfer_observation_reused", true}, {"live_checks_reused", false},
                     {"idle_checkpoint_hit", false}, {"idle_checkpoint_miss", "observation-unavailable"},
                     {"idle_observation_failure", "events-lost"},
                     {"idle_checkpoint_dropped", "descriptor-budget"},
@@ -495,7 +505,8 @@ int telemetry_scenario() {
                 !current[0]["active_ms"].is_null() || !current[0]["sleep_ms"].is_null() ||
                 current[3]["active_ms"] != 90.0 || current[3]["sleep_ms"] != 60000.0 ||
                 current[0]["work"] != Json{{"idle_checkpoint_miss", "observation-unavailable"}} ||
-                current[3]["work"].size() != 35 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"].size() != 37 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"]["transfer_observation_reused"] != true || current[3]["work"]["live_checks_reused"] != false ||
                 current[3]["work"]["idle_checkpoint_hit"] != false || current[3]["work"]["idle_checkpoint_miss"] != "observation-unavailable" ||
                 current[3]["work"]["idle_observation_failure"] != "events-lost" ||
                 current[3]["work"]["idle_checkpoint_dropped"] != "descriptor-budget" || current[3]["work"].contains("raw_path") ||
@@ -521,6 +532,7 @@ int telemetry_scenario() {
                 persisted["refresh_diagnostics"][0]["work"] != current[3]["work"] ||
                 persisted["refresh_diagnostics"][1]["error_code"] != "refresh-timeout" ||
                 persisted["refresh_diagnostics"][1]["last_stage"] != "qualification-doctor" ||
+                persisted["refresh_diagnostics"][1]["phases"].dump().size() > 512 ||
                 persisted["refresh_diagnostics"][1]["phases"]["qualification-doctor"] != 60080.0 ||
                 persisted["refresh_diagnostics"][2]["error_code"] != persisted["refresh_diagnostics"][3]["error_code"]) return 45;
             diagnostics.close_history();

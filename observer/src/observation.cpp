@@ -1,4 +1,5 @@
 #include "shin/observer/observer.h"
+#include "local_refresh_session.h"
 #include "context_internal.h"
 #include "worktree_state.h"
 #include "snapshot_verification.h"
@@ -14,8 +15,11 @@ std::int64_t now_ms() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-Json sample_worktree(const Config& config, const std::string& root_identity, bool source_only) {
+static Json sample(const Config& config, const std::string& root_identity, bool source_only,
+                   CurrentObservation* current) {
     const auto start = std::chrono::steady_clock::now();
+    auto transfer = current ? std::move(current->transfer) : nullptr;
+    if (current) current->transferred = false;
     Json result{{"status", "error"}, {"reason_code", nullptr}, {"started_at_ms", now_ms()},
         {"snapshot_id", nullptr}, {"worktree_id", nullptr}, {"snapshot_current", nullptr},
         {"profile_config_hash", nullptr}, {"source_counts", nullptr}, {"changes", nullptr}, {"details_omitted", 0},
@@ -59,13 +63,30 @@ Json sample_worktree(const Config& config, const std::string& root_identity, boo
             if (error && error != std::errc::no_such_file_or_directory)
                 throw Error(stage, "Cannot observe the local publication.");
             if (!source_only && (fs::exists(generated) || shin::generated_io::publication_in_progress(config.out_dir))) {
-                lock = core::lock_index_for_read(config.out_dir);
-                snapshot = core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
+                // Consume the closing read once, on the uninterrupted read
+                // lock. Never use it across a lost stream or a different route.
+                if (transfer && transfer->lock && transfer->admission && transfer->read.sources &&
+                    transfer->read.snapshot.out_root == options.out_root && options.profile.automatic_project_files &&
+                    current->membership && current->membership()) {
+                    lock = std::move(transfer->lock);
+                    snapshot = std::move(transfer->read.snapshot);
+                } else {
+                    transfer.reset();
+                    lock = core::lock_index_for_read(config.out_dir);
+                    snapshot = core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
+                }
             }
         }
         stage = "source-observation-failed";
         diagnostic_stage = "source-inventory"; operation = "observe-source";
-        const auto inventory = core::observe_worktree(options);
+        const bool audit = current && snapshot && options.profile.automatic_project_files;
+        core::DoctorSourceAudit findings;
+        core::WorktreeInventory inventory;
+        if (audit && transfer) {
+            findings = std::move(transfer->read.sources->audit);
+            inventory = std::move(transfer->read.sources->inventory);
+        } else inventory = audit ? core::observe_worktree(options, &findings, current->membership) :
+                                   core::observe_worktree(options);
         diagnostic_stage = "source-identity"; operation = "build-identity";
         result["worktree_id"] = core::fnv1a64(core::worktree_identity(options, inventory).dump());
         result["source_counts"] = {{"documents", inventory.documents.size()}, {"source_facts", inventory.source_facts.size()},
@@ -91,7 +112,8 @@ Json sample_worktree(const Config& config, const std::string& root_identity, boo
             }
         }
         diagnostic_stage = "source-stability"; operation = "verify-inventory";
-        core::require_worktree_stable(options, inventory);
+        if (audit && transfer) transfer->admission->verify_observed_content(options, *snapshot, inventory);
+        else core::require_worktree_stable(options, inventory);
         stage = "profile-unavailable";
         diagnostic_stage = "profile-verification"; operation = "verify-profile";
         if (read_text(profile_file, 1024 * 1024, false) != profile_bytes)
@@ -102,6 +124,16 @@ Json sample_worktree(const Config& config, const std::string& root_identity, boo
             throw Error(stage, "Publication directory changed during observation.");
         stage = "root-unavailable";
         verify_root();
+        if (audit && complete) {
+            current->sources = std::make_unique<core::AuditedWorktree>(std::move(inventory), std::move(findings));
+            // A stale observation can supply only the expected source set for
+            // a build. Its head must never be admitted or locked across a swap.
+            if (result.at("snapshot_current") == true) {
+                current->snapshot = std::move(snapshot);
+                current->lock = std::move(lock);
+                current->transferred = transfer != nullptr;
+            }
+        }
     } catch (const Error& error) {
         result["status"] = "error";
         result["reason_code"] = error.code == "root-identity-changed" || error.code == "profile-changed" ||
@@ -137,5 +169,12 @@ Json sample_worktree(const Config& config, const std::string& root_identity, boo
     result["observed_at_ms"] = now_ms();
     result["duration_ms"] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     return result;
+}
+
+Json sample_worktree(const Config& config, const std::string& root_identity, bool source_only) {
+    return sample(config, root_identity, source_only, nullptr);
+}
+Json sample_for_qualification(const Config& config, const std::string& root_identity, CurrentObservation& current) {
+    return sample(config, root_identity, false, &current);
 }
 } // namespace shin::observer

@@ -135,7 +135,8 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     if (context) {
         if (evidence.contains("file_coverage")) header["file_coverage"] = evidence.at("file_coverage");
         header["audit_relations"] = evidence.at("relations").size();
-        header["body_selection"] = "one-dependency-then-ranked-fragments-v1";
+        header["body_selection"] = evidence.value("policy", "") == "verified-selected-spans" ?
+            "verified-selected-spans" : "one-dependency-then-ranked-fragments-v1";
         header["locator_columns"] = locator_columns;
     }
     std::string output = "SHIN " + header.dump() + "\n";

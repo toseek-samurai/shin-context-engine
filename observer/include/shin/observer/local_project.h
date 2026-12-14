@@ -14,6 +14,14 @@ inline bool valid_reported_model(const std::string& value) {
 class LocalQuerySession;
 class LocalRefreshSession;
 class LocalCoordinator;
+// Private worker exchange, lifetime bounded by one running service. Never
+// loaded from telemetry, enrollment, project input or a public RPC request.
+struct LocalLiveQualification {
+    std::string prior;
+    std::string verified;
+    bool reused = false;
+    std::string startup_snapshot;
+};
 struct LocalProjectRequest {
     std::string command;
     fs::path root;
@@ -58,6 +66,7 @@ struct LocalProjectRequest {
     std::shared_ptr<LocalQuerySession>* query_session = nullptr;
     // Process-owned background continuation, never imported from CLI/RPC/state.
     std::shared_ptr<LocalRefreshSession>* refresh_session = nullptr;
+    LocalLiveQualification* live_qualification = nullptr;
 };
 
 // Single-threaded CLI adapter over native Core/Observer commands.
@@ -71,6 +80,10 @@ struct LocalEnrollmentHooks {
     std::function<void(const LocalProjectRequest&, const std::string&)> report;
     std::function<void(const fs::path&)> removed;
     std::function<void(const fs::path&, bool)> preparing;
+    // A private, already published generation may qualify in its first
+    // read-only resident. The normal serial writer owns every fallback.
+    std::function<void(const LocalProjectRequest&, const std::string&, std::uint64_t)> start_reader;
+    std::function<bool(const fs::path&)> reader_starting;
 };
 using LocalRefresh = std::function<Json(const LocalProjectRequest&)>;
 // Validated pending reads may wake the ordinary background publisher. This is

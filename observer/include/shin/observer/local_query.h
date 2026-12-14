@@ -24,7 +24,9 @@ public:
     LocalQuerySession(const LocalQuerySession&) = delete;
     LocalQuerySession& operator=(const LocalQuerySession&) = delete;
     bool observed_unchanged();
-    Json execute(const LocalProjectRequest& request);
+    bool can_retain_sources() const;
+    // A null selection yields to ordinary admission without delivering evidence.
+    Json execute(const LocalProjectRequest& request, bool selected_only = false);
     Json description() const;
 private:
     struct Impl;

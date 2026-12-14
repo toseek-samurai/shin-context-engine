@@ -60,25 +60,69 @@ bool never_index_file(const std::string& lower) {
     return opaque_types.contains(extension_of(lower));
 }
 
-bool regular_text(const fs::path& root, const std::string& path, const FileMetadata& metadata,
-                  std::size_t limit, const ProjectFiles::TextVisitor* visit) {
-    // Repeated freshness checks still enumerate the tree. Reuse only the format
-    // classification of an unchanged file, never its contents or membership.
+// Keep the format cache and the visitor on the enumerating thread. Only
+// independent bounded reads run concurrently, never a callback or policy check.
+class TextSelection {
     struct Entry { FileMetadata file; bool text; };
-    thread_local std::unordered_map<std::string, Entry> formats;
-    const auto key = (root / path).generic_string();
-    const auto found = formats.find(key);
-    if (found != formats.end() && found->second.file == metadata && (!visit || !found->second.text))
-        return found->second.text;
-    const auto bytes = read_bounded_source_file(root, path, limit);
-    if (source_file_metadata(root / path, "classify-project-file") != metadata)
-        throw_source_changed_during_verification("classify-project-file");
-    const bool text = text_bytes(bytes);
-    if (formats.size() >= 65536) formats.clear();
-    formats.insert_or_assign(key, Entry{metadata, text});
-    if (text && visit) (*visit)(path, metadata, bytes);
-    return text;
-}
+    struct Pending { std::string path; FileMetadata metadata; std::string bytes; };
+    static constexpr std::size_t batch_bytes = 512 * 1024;
+    const fs::path& root;
+    ProjectFiles& inventory;
+    const ProjectFiles::TextVisitor& visit;
+    const std::size_t file_limit;
+    static thread_local std::unordered_map<std::string, Entry> formats;
+    std::vector<Pending> pending;
+    std::size_t bytes = 0;
+
+    void accept(const std::string& path, const FileMetadata& metadata, bool text) {
+        if (!text) { ++inventory.omissions.binary_files; return; }
+        inventory.sources.paths.push_back(path);
+        inventory.sources.text_bytes += metadata.byte_count;
+    }
+public:
+    TextSelection(const fs::path& directory, ProjectFiles& selected,
+                  const ProjectFiles::TextVisitor& visitor, std::size_t maximum)
+        : root(directory), inventory(selected), visit(visitor), file_limit(maximum) {}
+
+    void add(const std::string& path, const FileMetadata& metadata) {
+        const auto found = formats.find((root / path).generic_string());
+        if (found != formats.end() && found->second.file == metadata && (!visit || !found->second.text)) {
+            accept(path, metadata, found->second.text);
+            return;
+        }
+        // Oversized batch members are always read alone under the file limit.
+        if (!pending.empty() && metadata.byte_count > batch_bytes - bytes) flush();
+        pending.push_back({path, metadata, {}});
+        bytes += metadata.byte_count;
+        if (!visit || pending.size() == 256 || bytes >= batch_bytes) flush();
+    }
+    void flush() {
+        if (pending.empty()) return;
+        const auto workers = std::min(2u, worker_count_for_items(pending.size(), 24));
+        parallel_for_worker_indices(pending.size(), workers, [&](unsigned, std::size_t index) {
+            auto& item = pending[index];
+            try {
+                item.bytes = read_bounded_source_file(root, item.path, item.metadata.byte_count);
+            } catch (const CliError& error) {
+                if (error.code() != "execution-input-too-large") throw;
+                throw_source_changed_during_verification("classify-project-file");
+            }
+            if (source_file_metadata(root / item.path, "classify-project-file") != item.metadata)
+                throw_source_changed_during_verification("classify-project-file");
+        });
+        for (const auto& item : pending) {
+            const bool text = text_bytes(item.bytes);
+            if (formats.size() >= 65536) formats.clear();
+            formats.insert_or_assign((root / item.path).generic_string(), Entry{item.metadata, text});
+            if (text && visit && inventory.sources.paths.size() < file_limit)
+                visit(item.path, item.metadata, item.bytes);
+            accept(item.path, item.metadata, text);
+        }
+        pending.clear();
+        bytes = 0;
+    }
+};
+thread_local std::unordered_map<std::string, TextSelection::Entry> TextSelection::formats;
 } // namespace
 
 std::string read_project_text(const fs::path& root, const std::string& path, std::size_t maximum_bytes) {
@@ -206,6 +250,7 @@ ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, co
     std::vector<ProjectExclusions::Decision> parents(1);
     const auto limit = static_cast<std::size_t>(profile.source_fact_max_file_bytes);
     const auto file_limit = static_cast<std::size_t>(profile.source_fact_max_files);
+    TextSelection selection(root, inventory, visit, file_limit);
     std::error_code ec;
     fs::recursive_directory_iterator it(root, ec), end;
     if (ec) throw_source_observation_error("enumerate-source-root", ec);
@@ -230,20 +275,17 @@ ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, co
                 parents.push_back(decision);
             } else if (fs::is_regular_file(status)) {
                 const auto metadata = source_file_metadata(it->path(), "classify-project-file");
-                const auto* observer = visit && inventory.sources.paths.size() < file_limit ? &visit : nullptr;
                 if (metadata.byte_count > limit) {
                     ++inventory.omissions.oversized_files;
-                } else if (!regular_text(root, relative, metadata, limit, observer)) {
-                    ++inventory.omissions.binary_files;
                 } else {
-                    inventory.sources.paths.push_back(relative);
-                    inventory.sources.text_bytes += metadata.byte_count;
+                    selection.add(relative, metadata);
                 }
             }
         }
         it.increment(ec);
         if (ec) throw_source_observation_error("enumerate-source-entry", ec);
     }
+    selection.flush();
     inventory.exclusions = rules->binding();
     if (!inventory.exclusions.current(root)) throw_source_changed_during_verification("read-project-exclusions");
     auto& sources = inventory.sources;

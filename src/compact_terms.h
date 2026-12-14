@@ -17,6 +17,14 @@ struct GeneratedPostingRow {
 };
 using GeneratedPostingMap = std::unordered_map<std::string, std::vector<GeneratedPostingRow>>;
 std::string encode_generated_terms(GeneratedPostingMap&& postings, const TermRowCounts& counts);
+struct MergedTerms {
+    std::string bytes;
+    std::size_t count = 0, copied = 0, remapped = 0;
+};
+// The delta contains all non-fact rows and only new or changed fact rows.
+// A negative destination drops the corresponding old row.
+MergedTerms merge_generated_terms(std::string_view previous, const std::vector<int>& old_to_new,
+                                  const GeneratedPostingMap& delta, const TermRowCounts& counts);
 TermRowCounts term_row_counts(const Json& manifest);
 std::uint32_t compact_term_count(const Json& manifest);
 

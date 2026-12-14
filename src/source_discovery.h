@@ -2,6 +2,8 @@
 #include "context_types.h"
 
 namespace shin::context {
+struct SnapshotLoadLimits;
+struct PublicationObservation;
 // Informational profile scope, bounded for agent delivery; never a readiness
 // verdict or an assertion that every project file has been searched.
 Json source_discovery_scope(const Profile& profile);
@@ -17,6 +19,10 @@ public:
     // owns the publication lock and still verifies the complete content.
     explicit SourceDiscoveryIndex(RuntimeOptions options, const fs::path& cache_directory = {},
                                   const GenerationAdmission* preparation_admission = nullptr);
+    // Private automatic writer only. An absent or damaged prior image falls
+    // back to generating all sources under the ordinary admission checks.
+    static void seed_update(const RuntimeOptions& options, const fs::path& cache_directory,
+                            const std::string& snapshot, const std::string& seal);
     ~SourceDiscoveryIndex();
     SourceDiscoveryIndex(const SourceDiscoveryIndex&) = delete;
     SourceDiscoveryIndex& operator=(const SourceDiscoveryIndex&) = delete;
@@ -25,13 +31,24 @@ public:
 
     Json query(const RuntimeOptions& binding, const std::vector<std::string>& queries);
     Json context(const RuntimeOptions& binding, const std::string& query);
+    // Fresh kit, one admitted publication. The caller holds its read lock.
+    // Rebuild the private image even when the previous kit had the same inputs.
+    void persist_prepared_cache(const fs::path& cache_directory, SnapshotLoadLimits limits);
     // Persist this prepared candidate under the identity of an identical
     // published generation. Caller holds both publication locks and authority.
     void persist_published_cache(const RuntimeOptions& destination, const fs::path& cache_directory);
+    // Both publication locks remain held. Return the new admission only
+    // after the full joint byte checks on both sides of cache persistence.
+    std::shared_ptr<const GenerationAdmission> persist_published_copy(
+        RuntimeOptions destination, const std::string& expected_snapshot, SnapshotLoadLimits limits,
+        const fs::path& cache_directory,
+        PublicationObservation& closing_read);
     Json preparation_metrics() const;
     // Require the exact retained immutable snapshot; verify returned sources only.
     Json query_at_snapshot(const RuntimeOptions& binding, const std::vector<std::string>& queries);
     Json context_at_snapshot(const RuntimeOptions& binding, const std::string& query);
+    // No relationship expansion or corpus coverage while a replacement is built.
+    Json selected_context_at_snapshot(const RuntimeOptions& binding, const std::string& query);
 
 private:
     struct Impl;

@@ -31,12 +31,16 @@ class LocalResidentWorker {
 public:
     explicit LocalResidentWorker(const Json& preparation);
     bool observed_unchanged() const;
+    // One private invalidation notice. Only the service can request retention.
+    std::optional<Json> idle_notification();
     Json ready() const;
     Json execute(const std::string& frame, std::chrono::steady_clock::time_point started);
 private:
     LocalProjectRequest request_;
     std::shared_ptr<LocalQuerySession> session_;
     Json preparation_;
+    std::string startup_proof_;
+    bool allow_selection_ = false, notified_ = false;
 };
 // Cold reads and qualification use the same owned process adapter as the service.
 Json request_local_worker(const LocalProjectRequest& request, const fs::path& executable,

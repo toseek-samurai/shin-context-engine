@@ -31,6 +31,28 @@ struct SourceImportCandidates {
     int line = 1;
 };
 
+// Record positive and negative lookups. In particular an added file can turn
+// a previously unique Python import into an ambiguous one.
+class SourceMembership {
+public:
+    using Observations = std::map<std::string, bool>;
+    SourceMembership(const std::vector<std::string>& paths, Observations* observed = nullptr)
+        : paths_(paths), observed_(observed) {}
+    bool contains(const std::string& key) const {
+        if (key.ends_with('/')) return false;
+        return probe(key);
+    }
+    bool probe(const std::string& key) const {
+        const auto it = std::lower_bound(paths_.begin(), paths_.end(), key);
+        const bool present = it != paths_.end() && (key.ends_with('/') ? it->starts_with(key) : *it == key);
+        if (observed_) observed_->insert_or_assign(key, present);
+        return present;
+    }
+private:
+    const std::vector<std::string>& paths_;
+    Observations* observed_;
+};
+
 struct SourceRelationInputs {
     std::vector<LinkRow> direct;
     std::vector<SourceBinding> bindings;

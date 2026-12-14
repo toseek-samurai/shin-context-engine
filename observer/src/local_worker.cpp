@@ -13,6 +13,7 @@
 #include <chrono>
 #include <atomic>
 #include <thread>
+#include <utility>
 #include <set>
 
 namespace shin::observer {
@@ -47,6 +48,15 @@ void require_binding(const LocalProjectRequest& request, bool workspace_required
     if (!request.root.is_absolute() || !request.home.is_absolute() ||
         request.maintenance_root_identity.empty() || (workspace_required && request.maintenance_workspace_identity.empty()))
         throw Error("service-request-invalid", "Worker requires absolute roots and explicit directory identities.");
+}
+LocalLiveQualification live_qualification(const Json& payload) {
+    LocalLiveQualification result;
+    if (payload.contains("live_qualification")) {
+        result.prior = local_rpc::string_field(payload, "live_qualification", 64);
+        if (result.prior.size() != 64 || result.prior.find_first_not_of("0123456789abcdef") != std::string::npos)
+            throw Error("service-request-invalid", "Invalid private qualification identity.");
+    }
+    return result;
 }
 }
 Json request_local_worker(const LocalProjectRequest& request, const fs::path& executable,
@@ -177,12 +187,13 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
                                   std::shared_ptr<LocalRefreshSession>* session) {
     Json result;
     try {
-        if (!payload.is_object() || (payload.size() != 8 && payload.size() != 9) ||
+        if (!payload.is_object() ||
+            payload.size() != 8u + payload.contains("diagnostics") + payload.contains("live_qualification") ||
             payload.value("schema_version", "") != "shin.local-refresh.v1" ||
             payload.value("version", "") != SHIN_OBSERVER_VERSION || payload.value("core_version", "") != SHIN_VERSION)
             throw Error("refresh-worker-failed", "Invalid refresh request identity.");
         const bool diagnostics = payload.value("diagnostics", false);
-        if (payload.size() == 9 && (!payload.contains("diagnostics") || !payload.at("diagnostics").is_boolean()))
+        if (payload.contains("diagnostics") && !payload.at("diagnostics").is_boolean())
             throw Error("refresh-worker-failed", "Invalid refresh diagnostics option.");
         LocalProjectRequest request;
         request.command = "_refresh";
@@ -196,6 +207,8 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
         request.maintenance_worktree = local_rpc::string_field(payload, "worktree", 128);
         request.maintenance_stop = stopped;
         request.refresh_session = session;
+        auto live = live_qualification(payload);
+        if (diagnostics && session) request.live_qualification = &live;
         const auto started = Clock::now();
         std::size_t progress_count = 0;
         if (diagnostics) request.maintenance_progress = [&, started](const std::string& stage) {
@@ -207,6 +220,10 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
             } catch (...) { return; /* Diagnostics cannot affect refresh authority. */ }
         };
         result = local_project(request);
+        if (!live.verified.empty() && result.value("ok", false) && result.value("phase", "") == "current") {
+            result["live_qualification"] = live.verified;
+            result["refresh_work"]["live_checks_reused"] = live.reused;
+        }
     } catch (const Error& error) { result = {{"ok", false}, {"error", error_json(error)}}; }
     catch (const shin::context::CliError& error) {
         result = {{"ok", false}, {"error", error_json(Error(error.code(), error.what(), error.diagnostic()))}};
@@ -301,7 +318,10 @@ Json local_worker_metric(const Json& response, double duration_ms) {
 LocalResidentWorker::LocalResidentWorker(const Json& payload) {
     PreparationMeasurements preparation;
     request_.maintenance_progress = [&](const std::string& stage) { preparation.stage(stage); };
-    if (!payload.is_object() || payload.size() != 7 || payload.at("schema_version") != "shin.local-resident.v1" ||
+    if (!payload.is_object() || payload.size() != 7u + payload.contains("live_qualification") +
+            payload.contains("startup") + payload.contains("retain_on_change") ||
+        (payload.contains("retain_on_change") && payload.at("retain_on_change") != true) ||
+        payload.at("schema_version") != "shin.local-resident.v1" ||
         payload.at("version") != SHIN_OBSERVER_VERSION || payload.at("core_version") != SHIN_VERSION)
         throw Error("resident-frame-invalid", "Invalid resident preparation envelope.");
     request_.command = "status";
@@ -310,6 +330,18 @@ LocalResidentWorker::LocalResidentWorker(const Json& payload) {
     request_.maintenance_root_identity = local_rpc::string_field(payload, "root_identity", 128);
     request_.maintenance_workspace_identity = local_rpc::string_field(payload, "workspace_identity", 128);
     require_binding(request_);
+    auto live = live_qualification(payload);
+    if (payload.contains("startup")) {
+        const auto& startup = payload.at("startup");
+        if (!live.prior.empty() || !startup.is_object() || startup.size() != 2 ||
+            !startup.value("revision", Json()).is_number_unsigned())
+            throw Error("resident-frame-invalid", "Invalid startup admission.");
+        live.startup_snapshot = local_rpc::string_field(startup, "snapshot", 24);
+        if (live.startup_snapshot.size() != 24 || !live.startup_snapshot.starts_with("fnv1a64:"))
+            throw Error("resident-frame-invalid", "Invalid startup snapshot.");
+        request_.maintenance_lifecycle_revision = startup.at("revision").get<std::uint64_t>();
+    }
+    request_.live_qualification = &live;
     request_.query_session = &session_;
     const auto retry_until = Clock::now() + std::chrono::seconds(2);
     for (;;) {
@@ -325,19 +357,47 @@ LocalResidentWorker::LocalResidentWorker(const Json& payload) {
         }
     }
     request_.query_session = nullptr;
+    request_.live_qualification = nullptr;
     if (!observed_unchanged()) throw Error("project-updating", "Sources changed during preparation.");
     preparation_ = session_->description();
+    allow_selection_ = payload.contains("retain_on_change") && session_->can_retain_sources();
+    if (!live.startup_snapshot.empty()) {
+        if (live.verified.empty() || live.reused || preparation_.at("snapshot_id") != live.startup_snapshot)
+            throw Error("project-updating", "Startup requires normal background qualification.");
+        startup_proof_ = std::move(live.verified);
+        preparation_["startup_qualification"] = true;
+    }
+    preparation_["live_checks_reused"] = live.reused;
     preparation_["reader_preparation"] = preparation.finish();
     request_.maintenance_progress = {};
 }
 bool LocalResidentWorker::observed_unchanged() const { return session_->observed_unchanged(); }
-Json LocalResidentWorker::ready() const { return {{"kind", "ready"}, {"preparation", preparation_}}; }
+std::optional<Json> LocalResidentWorker::idle_notification() {
+    if (observed_unchanged()) return {};
+    if (!allow_selection_ || !session_->can_retain_sources())
+        return Json{{"kind", "invalidated"}, {"code", "project-updating"}};
+    if (std::exchange(notified_, true)) return {};
+    return Json{{"kind", "sources-changed"}};
+}
+Json LocalResidentWorker::ready() const {
+    Json frame{{"kind", "ready"}, {"preparation", preparation_}};
+    if (!startup_proof_.empty()) frame["startup_proof"] = startup_proof_;
+    return frame;
+}
 Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point started) {
     std::string id;
     Json response;
-    bool reusable = true;
+    bool reusable = true, selection = false;
+    const auto pending = [&] {
+        return Json{{"kind", "selection-pending"}, {"request_id", id}, {"reusable", true}};
+    };
     try {
-        const auto payload = parse_json(frame);
+        auto payload = parse_json(frame);
+        // Private service-to-reader hint only. Public RPC validation rejects it.
+        if (allow_selection_ && payload.is_object() && payload.value("refresh_selection", Json()) == true) {
+            payload.erase("refresh_selection");
+            selection = true;
+        }
         local_rpc::validate_request(payload);
         id = payload.at("request_id");
         if (payload.at("root") != request_.root.string()) throw Error("service-project-denied", "Resident root differs.");
@@ -348,16 +408,28 @@ Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point st
         request_.snapshot = payload.at("snapshot");
         request_.source_range = payload.value("range", Json());
         local_session_fields(payload,request_);
+        // An edit can race the first dispatch, before the idle notification.
+        // No retrieval has run. Delegate the original wait to the service.
+        if (!selection && allow_selection_ && (request_.command == "query" || request_.command == "read") &&
+            !observed_unchanged() && session_->can_retain_sources()) {
+            notified_ = true;
+            return {{"kind", "sources-changed"}, {"request_id", id}, {"reusable", true}};
+        }
         response = local_rpc::reply(id);
-        response["result"] = session_->execute(request_);
+        response["result"] = session_->execute(request_, selection);
+        if (selection && response.at("result").is_null()) return pending();
         response["ok"] = response.at("result").at("ok");
     } catch (const Error& error) {
+        if (selection && error.code == "project-updating") return pending();
         response = local_rpc::failure(id, error.code, error.what(), error.diagnostic);
         reusable = error.code == "source-snapshot-mismatch" || error.code == "service-method-denied" ||
             error.code.starts_with("session-") || error.code == "invalid-session-identity" ||
             error.code == "source-read-invalid-range" || error.code == "source-read-range-budget" ||
             error.code == "source-read-file-budget";
     } catch (const shin::context::CliError& error) {
+        if (selection && (error.code() == "source-read-hash-mismatch" ||
+            error.code() == "unsafe-execution-file" || error.code() == "file-changed-during-verification"))
+            return pending();
         response = local_rpc::failure(id, error.code(), error.what(), error.diagnostic());
         // A rejected empty/whitespace query changes no reader or publication state.
         reusable = error.code() == "missing-query" ||

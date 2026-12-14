@@ -92,7 +92,20 @@ public:
             row["sleep_ms"] = input.value("sleep_ms", Json(nullptr));
             row["error_code"] = input.at("error_code");
             row["stage"] = input.at("last_stage");
-            row["refresh_phases"] = input.at("phases").dump();
+            // Preserve the refusal and its stalled gate even when the full set
+            // of substage timings would otherwise drop the entire history row.
+            auto phases = input.at("phases");
+            if (phases.dump().size() > 512) {
+                for (auto& value : phases) value = static_cast<std::int64_t>(value.get<double>() + 0.5);
+                while (phases.size() > 1 && phases.dump().size() > 512) {
+                    auto shortest = phases.end();
+                    for (auto it = phases.begin(); it != phases.end(); ++it)
+                        if (it.key() != row.at("stage").get_ref<const std::string&>() && (shortest == phases.end() || *it < *shortest))
+                            shortest = it;
+                    phases.erase(shortest);
+                }
+            }
+            row["refresh_phases"] = phases.dump();
             row["refresh_work"] = input.value("work", Json::object()).dump();
         } else return;
         for (const auto& item : row.items())

@@ -221,24 +221,28 @@ FileStamp descriptor_stamp(int descriptor, const char* code, const char* message
 }
 
 std::string read_open_file(Descriptor file, const FileStamp& before, std::size_t maximum_bytes,
-                           const char* too_large_code, const char* changed_code) {
+                           const char* too_large_code, const char* changed_code,
+                           const std::function<void(std::string_view)>& consume) {
     if (before.size < 0 || static_cast<std::uintmax_t>(before.size) > maximum_bytes) {
         fail(too_large_code, "File exceeds the configured byte limit.");
     }
     std::string result;
-    result.reserve(static_cast<std::size_t>(before.size));
+    if (!consume) result.reserve(static_cast<std::size_t>(before.size));
+    std::size_t total = 0;
     std::array<char, 65536> buffer {};
     for (;;) {
         const ssize_t count = ::read(file.get(), buffer.data(), buffer.size());
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) fail_system("file-unavailable", "File is unavailable for bounded reading.", errno);
         if (count == 0) break;
-        if (static_cast<std::size_t>(count) > maximum_bytes - result.size()) {
+        if (static_cast<std::size_t>(count) > maximum_bytes - total) {
             fail(too_large_code, "File exceeds the configured byte limit.");
         }
-        result.append(buffer.data(), static_cast<std::size_t>(count));
+        total += static_cast<std::size_t>(count);
+        if (consume) consume(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
+        else result.append(buffer.data(), static_cast<std::size_t>(count));
     }
-    if (result.size() != static_cast<std::size_t>(before.size) ||
+    if (total != static_cast<std::size_t>(before.size) ||
         !same_stamp(before, descriptor_stamp(file.get(), changed_code, "File changed during reading."))) {
         fail(changed_code, "File changed during reading.");
     }
@@ -246,7 +250,8 @@ std::string read_open_file(Descriptor file, const FileStamp& before, std::size_t
 }
 
 std::string read_named_file(int directory, const char* name, std::size_t maximum_bytes, bool private_only,
-                            const char* unsafe_code, const char* too_large_code, const char* changed_code) {
+                            const char* unsafe_code, const char* too_large_code, const char* changed_code,
+                            const std::function<void(std::string_view)>& consume = {}) {
     const FileStamp named_before = named_stamp(directory, name, unsafe_code, "File is not a safe regular file.");
     // A named stat can resolve an inode just before an atomic rename unlinks it.
     // Retry only a regular, otherwise safe inode; never accept its stale bytes.
@@ -260,7 +265,7 @@ std::string read_named_file(int directory, const char* name, std::size_t maximum
     // An atomic replacement can unlink the opened inode before fstat observes it.
     if (!same_stamp(named_before, descriptor_before)) fail(changed_code, "File changed during reading.");
     require_regular(descriptor_before, private_only, unsafe_code, "File is not a safe regular file.");
-    std::string result = read_open_file(std::move(file), descriptor_before, maximum_bytes, too_large_code, changed_code);
+    std::string result = read_open_file(std::move(file), descriptor_before, maximum_bytes, too_large_code, changed_code, consume);
     const FileStamp named_after = named_stamp(directory, name, changed_code, "File changed during reading.");
     if (!same_stamp(named_before, named_after)) fail(changed_code, "File changed during reading.");
     return result;
@@ -303,6 +308,12 @@ std::string read_text(const fs::path& path, std::size_t maximum_bytes, bool priv
     ParentDirectory parent = open_parent(path, "unsafe-file", "File path is not an existing non-symlink path.");
     return read_named_file(parent.directory.get(), parent.name.c_str(), maximum_bytes, private_only,
                            "unsafe-file", "file-too-large", "file-changed");
+}
+void stream_regular_file(const fs::path& path, std::size_t maximum_bytes,
+                         const std::function<void(std::string_view)>& consume) {
+    ParentDirectory parent = open_parent(path, "unsafe-file", "File path is not an existing non-symlink path.");
+    (void)read_named_file(parent.directory.get(), parent.name.c_str(), maximum_bytes, false,
+                          "unsafe-file", "file-too-large", "file-changed", consume);
 }
 std::string read_user_config(const fs::path& path, std::size_t maximum_bytes) {
     auto parent = open_parent(path, "unsafe-file", "Settings path is unavailable or unsafe.");

@@ -8,6 +8,7 @@ namespace {
 constexpr std::size_t kContextBytes = 32 * 1024;
 constexpr std::size_t kRelatedFileBytes = 4096;
 constexpr std::size_t kRelatedBodies = 4;
+constexpr std::size_t kDeclarationProbeRows = 64;
 constexpr std::size_t kLinks = 16;
 constexpr std::size_t kIncomingSites = 2;
 constexpr std::size_t kSourceBytes = 4 * 1024 * 1024;
@@ -17,13 +18,48 @@ void require_context(bool condition) {
         "Source context could not preserve its bounded publication binding.", 1, false,
         "Use a current, complete source publication.");
 }
+
+bool mentions_identifier(std::string_view text, std::string_view name) {
+    if (name.empty()) return false;
+    const auto part = [](unsigned char c) { return is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128; };
+    for (auto at = text.find(name); at != std::string_view::npos; at = text.find(name, at + name.size())) {
+        const auto end = at + name.size();
+        if ((at == 0 || !part(text[at - 1])) && (end == text.size() || !part(text[end]))) return true;
+    }
+    return false;
+}
+
+// An import resolves a file. A shared identifier can select evidence inside it
+// without asserting that the graph resolved a call to that declaration.
+std::optional<FactRow> matching_declaration(const RuntimeOptions& options, const LinkRow& link,
+                                            const Json& bodies, std::string_view query) {
+    auto probe = probe_generated_path(options, link.resolved_path, kDeclarationProbeRows);
+    if (!probe.complete) return std::nullopt;
+    std::optional<FactRow> match;
+    for (auto& fact : probe.facts) {
+        if (fact.range_origin != "syntax" || !fact.source.starts_with("source-fact:") ||
+            fact.span_hash.empty() || !mentions_identifier(query, fact.symbol_name)) continue;
+        const bool mentioned = std::any_of(bodies.begin(), bodies.end(), [&](const Json& body) {
+            return body.at("role") == "selected" && body.at("path") == link.path &&
+                   body.at("start_line").get<int>() <= link.line && link.line <= body.at("end_line").get<int>() &&
+                   mentions_identifier(body.at("text").get_ref<const std::string&>(), fact.symbol_name);
+        });
+        if (!mentioned) continue;
+        // Export and declaration records can describe the same physical span.
+        if (match && (match->start_line != fact.start_line || match->end_line != fact.end_line ||
+                      match->symbol_name != fact.symbol_name || match->span_hash != fact.span_hash)) return std::nullopt;
+        match = std::move(fact);
+    }
+    return match;
+}
 }
 
 Json collect_source_context(const RuntimeOptions& options, const std::string& snapshot,
                             const Json& candidates, const std::map<std::string, std::string>& sources,
-                            const std::optional<std::vector<std::string>>& incoming_terms) {
+                            const std::optional<std::vector<std::string>>& incoming_terms, std::string_view query,
+                            SourceContextScope scope) {
     require_context(candidates.is_array() && candidates.size() <= 8);
-    Json context = {{"policy", "selected-source-and-declared-target-ranges-v4"},
+    Json context = {{"policy", "selected-source-and-declared-target-ranges-v5"},
         {"answer_complete", false}, {"compiler_semantics", false}, {"readiness_assessed", false},
         {"relation_scope", incoming_terms ? "selected-ranges-and-incoming-declared-references"
                                           : "resolved-declared-links-only; ambiguous-and-unresolved-not-expanded"},
@@ -96,6 +132,11 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         append_body(candidate, text, offsets, "selected");
         if (std::find(seeds.begin(), seeds.end(), path) == seeds.end()) seeds.push_back(path);
     }
+    const bool selected_only = scope == SourceContextScope::selected;
+    if (selected_only) {
+        context["policy"] = "verified-selected-spans";
+        context["relation_scope"] = "not-assessed";
+    }
     // Reuse the resolved publication graph, but select range-owned edges before
     // applying delivery limits. A file-wide inspect preview can omit these edges.
     auto inspection = [&]() -> RetrievalSession {
@@ -136,6 +177,14 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                        first <= c.at("end_line").get<int>();
             });
             if (!selected_owner) return;
+            // An old import can locate a possible file, but cannot establish
+            // a current edge. Only an independently verified, named declaration
+            // from that file may join the selected excerpts.
+            if (selected_only) {
+                if (!incoming && link.kind == "source-import" && retained.size() < kLinks)
+                    retained.push_back({&link, false});
+                return;
+            }
             ++total;
             context["eligible_relations"] = context.at("eligible_relations").get<std::size_t>() + 1;
             if (context["relations"].size() == kLinks || (incoming && incoming_count == kIncomingSites)) return;
@@ -162,37 +211,55 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         for (const auto index : edges->second) {
             if (!incoming || graph.links.at(index).kind != "source-call") select_edge(index);
         }
+        if (selected_only) return;
         context["relation_inventories"].push_back({{"path", seed},
             {"scope", incoming ? "incoming-declared-references" : "selected-source-ranges"},
             {"returned", returned}, {"total", total}, {"omitted", total - returned}, {"complete", total == returned}});
     };
-    if (incoming_terms) for (const auto& seed : seeds) select_relations(seed, true);
+    if (!selected_only && incoming_terms) for (const auto& seed : seeds) select_relations(seed, true);
     for (const auto& seed : seeds) select_relations(seed, false);
     // Keep existing payload delivery ahead of newly available declaration ranges.
     std::stable_partition(retained.begin() + static_cast<std::ptrdiff_t>(incoming_count), retained.end(),
                           [](const RelatedLink& related) { return related.link->target_start_line == 0; });
     std::set<std::tuple<std::string, int, int>> related;
     std::size_t attempted_related = 0;
+    const auto selected_count = context["bodies"].size();
     for (const auto& [link, incoming] : retained) {
         const auto& path = incoming ? link->path : link->resolved_path;
-        const int first = incoming ? link->line : link->target_start_line;
-        const int last = incoming ? link->line : link->target_end_line;
+        int first = incoming ? link->line : link->target_start_line;
+        int last = incoming ? link->line : link->target_end_line;
         if (!related.emplace(path, first, last).second) continue;
-        const bool ranged = first > 0;
+        std::optional<FactRow> declaration;
         const auto omit_related = [&](const char* reason) {
-            omit(path, reason, "related");
-            if (ranged) {
+            omit(path, reason, selected_only ? "selected" : "related");
+            if (first > 0) {
                 auto& item = context["omissions"].back();
                 item["start_line"] = first;
                 item["end_line"] = last;
-                item["target_symbol"] = link->target;
+                item["target_symbol"] = declaration ? declaration->symbol_name : link->target;
             }
         };
+        if (selected_only) {
+            if (!sources.contains(path) || attempted_related == kRelatedBodies || query.empty()) continue;
+            declaration = matching_declaration(options, *link, context.at("bodies"), query);
+            if (!declaration) continue;
+            first = declaration->start_line;
+            last = declaration->end_line;
+        }
         if (!sources.contains(path)) { omit_related("not-scanned-source"); continue; }
         if (attempted_related == kRelatedBodies && !contents.contains(path)) { omit_related("related-body-budget"); continue; }
         const auto& materialized = read(path);
         const auto& content = materialized.text;
         const auto offsets = source_line_offsets(content);
+        if (!selected_only && !incoming_terms && first == 0 && link->kind == "source-import" &&
+            content.size() > kRelatedFileBytes && !query.empty()) {
+            declaration = matching_declaration(options, *link, context.at("bodies"), query);
+            if (declaration) {
+                first = declaration->start_line;
+                last = declaration->end_line;
+            }
+        }
+        const bool ranged = first > 0;
         const auto text = ranged ? source_physical_range(content, offsets, first, last) : content;
         const auto begin = ranged ? offsets.at(static_cast<std::size_t>(first - 1)) : 0;
         const auto end = begin + text.size();
@@ -209,16 +276,30 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         if (text.size() > kRelatedFileBytes) { omit_related(ranged ? "related-range-too-large" : "related-file-too-large"); continue; }
         const auto end_line = ranged ? static_cast<std::size_t>(last) : content.empty() ? std::size_t{1} :
             static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), content.size() - 1) - offsets.begin());
-        append_body({{"path", path}, {"source_content_hash", sources.at(path)}, {"span_hash", fnv1a64(text)},
+        const auto span_hash = fnv1a64(text);
+        if (declaration && span_hash != declaration->span_hash)
+            throw_index_error("source-read-span-mismatch", "Selected span does not match its source bytes.", false);
+        const auto origin = incoming ? "declared-reference-site" : ranged ? link->target_range_origin : "whole-related-file";
+        Json body{{"path", path}, {"source_content_hash", sources.at(path)}, {"span_hash", span_hash},
             {"byte_start", begin}, {"byte_end", end}, {"start_line", ranged ? first : 1}, {"end_line", end_line},
-            {"source_path", link->path}, {"source_line", link->line}, {"target_symbol", link->target},
-            {"relation_kind", link->kind},
-            {"range_origin", incoming ? "declared-reference-site" : ranged ? link->target_range_origin : "whole-related-file"}},
-            text, offsets, "related");
+            {"target_symbol", declaration ? declaration->symbol_name : link->target},
+            {"range_origin", declaration ? "query-matched-declaration" : origin}};
+        if (!selected_only) {
+            body["source_path"] = link->path;
+            body["source_line"] = link->line;
+            body["relation_kind"] = link->kind;
+        }
+        append_body(std::move(body), text, offsets, selected_only ? "selected" : "related");
     }
+    // The compact view gives one dependency first chance to fit.
+    auto& bodies = context["bodies"];
+    const auto extra = bodies.begin() + static_cast<std::ptrdiff_t>(selected_count);
+    if (selected_only) std::rotate(bodies.begin(), extra, bodies.end());
+    else std::stable_partition(extra, bodies.end(),
+        [](const Json& body) { return body.at("range_origin") == "query-matched-declaration"; });
     context["relations_omitted"] = context.at("eligible_relations").get<std::size_t>() - context["relations"].size();
     context["materialization_source_bytes"] = source_bytes;
-    context["collection_complete"] = !candidates.empty() && context["omissions"].empty() &&
+    context["collection_complete"] = !selected_only && !candidates.empty() && context["omissions"].empty() &&
         std::all_of(context["bodies"].begin(), context["bodies"].end(),
             [](const Json& body) { return body.at("state") == "complete"; }) &&
         context["relations_omitted"] == 0 && std::all_of(context["relation_inventories"].begin(),

@@ -85,7 +85,7 @@ inline Json envelope(const std::string& command, bool ok) {
 inline std::string qualification_image_read(const fs::path& executable,
         const shin::context::FileMetadata& before, const std::string& image,
         const std::string& expected_hash = {}) {
-    const auto hash = digest(read_text(executable, 128U * 1024U * 1024U, false));
+    const auto hash = digest_file(executable, 128U * 1024U * 1024U).sha256;
     if (shin::context::file_metadata(executable) != before || executing_image_identity() != image ||
         (!expected_hash.empty() && hash != expected_hash))
         throw Error("qualification-engine-changed", "The executing image changed during qualification admission.");
@@ -235,12 +235,14 @@ inline Json classified_source_observation_tick(Json tick, const Json& classifica
 
 inline int validate_refresh_candidate(const shin::context::RuntimeOptions& input, const fs::path& profiles,
     const std::vector<std::string>& args, const std::function<void()>& authority,
-    const std::function<void()>& source_fence) {
+    const std::function<void()>& source_fence, const std::function<void(const std::string&)>& progress = {}) {
     // Keep cancellation invocation-local. A source/authority refusal escapes
     // before the next gate; it never becomes a successful quality decision.
     auto options = input;
     options.validation_checkpoint = [&] { authority(); source_fence(); };
-    return shin::context::run_validate(options, profiles, args);
+    return shin::context::run_validate(options, profiles, args, [&](const std::string& id) {
+        refresh_progress(progress, ("validation-" + id).c_str());
+    });
 }
 
 // A source-binding error alone does not prove a race: unchanged input must

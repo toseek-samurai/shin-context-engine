@@ -1,4 +1,5 @@
 #include "shin/observer/observer.h"
+#include "local_refresh_session.h"
 #include "shin/observer/outbox.h"
 #include "shin/observer/metrics.h"
 #include "shin/observer_protocol.h"
@@ -117,7 +118,8 @@ Json response(const Json& result) {
         {"ok", true}, {"result", result}};
 }
 
-Json run_observer(const Config& config, std::uint64_t samples, const std::function<bool()>& stopped) {
+static Json run_samples(const Config& config, std::uint64_t samples, const std::function<bool()>& stopped,
+                        CurrentObservation* current) {
     StateStore store(config.state_dir, true, config.binding.at("state_identity").get<std::string>());
     auto loaded = store.load();
     if (loaded) verify_state(config, *loaded);
@@ -152,7 +154,9 @@ Json run_observer(const Config& config, std::uint64_t samples, const std::functi
             state["lifecycle"] = "assessing";
             store.save(state);
         }
-        state["observation"] = sample_worktree(config, state.at("root_identity").get<std::string>());
+        const auto root_identity = state.at("root_identity").get<std::string>();
+        state["observation"] = current ? sample_for_qualification(config, root_identity, *current) :
+                                         sample_worktree(config, root_identity);
         state["sequence"] = state.at("sequence").get<std::uint64_t>() + 1;
         record_metrics(state.at("metrics"), state.at("observation"));
         capture_outbox(config, state);
@@ -164,6 +168,14 @@ Json run_observer(const Config& config, std::uint64_t samples, const std::functi
     state["lifecycle"] = "stopped";
     store.save(state);
     return state;
+}
+
+Json run_observer(const Config& config, std::uint64_t samples, const std::function<bool()>& stopped) {
+    return run_samples(config, samples, stopped, nullptr);
+}
+
+Json record_for_qualification(const Config& config, CurrentObservation& current) {
+    return run_samples(config, 1, [] { return false; }, &current);
 }
 
 Json observer_status(const Config& config) {

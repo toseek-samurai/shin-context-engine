@@ -7,6 +7,7 @@ import hashlib
 import errno
 import json
 import os
+import select
 from pathlib import Path
 import signal
 import shutil
@@ -525,11 +526,24 @@ class LocalServiceTests(unittest.TestCase):
         self.assertEqual(metrics['rpc_admission_rejections'], 1)
 
     def test_updating_wait_is_bounded_and_disconnect_releases_capacity(self):
+        other = self.base / 'sibling'
+        other.mkdir()
+        (other / 'limits.js').write_text('export function readLimit() { return 52; }\n')
+        self.init(root=other)
+        self.roots.append(other)
         self.start()
+        sibling_id = hashlib.sha256(str(other).encode()).hexdigest()
+        initial = self.raw('service-status')['result']
+        sibling = next(r for r in initial['resident_projects'] if r['root'] == str(other))
+        self.assertTrue(sibling['preparation']['startup_qualification'], sibling)
+        self.assertFalse(sibling['preparation']['live_checks_reused'], sibling)
+        self.assertIn('qualification-doctor', sibling['preparation']['reader_preparation']['phase_ms'])
+        self.assertNotIn('live_qualification', json.dumps(initial))
+        self.assertNotIn('startup_proof', json.dumps(initial))
         workspace = fixtures.LocalProjectTests.workspace(self)
         (self.root / 'limits.js').write_text('export function readLimit() { return 73; }\n')
         deadline = time.monotonic() + 5
-        while self.raw('service-status')['result']['qualified_projects']:
+        while any(r['root'] == str(self.root) for r in self.raw('service-status')['result']['qualified_projects']):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.01)
         with (workspace / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
@@ -553,6 +567,10 @@ class LocalServiceTests(unittest.TestCase):
                 refused = self.receive(client)
                 elapsed = time.monotonic() - start
                 self.assertEqual(refused['error']['code'], 'project-updating')
+                diagnostic = refused['error']['diagnostic']
+                self.assertEqual(diagnostic['reason'], 'waiting-for-qualification')
+                self.assertFalse(diagnostic['context_qualified'])
+                self.assertFalse(diagnostic['execution_started'])
                 self.assertGreaterEqual(elapsed, 4.5)
                 self.assertLess(elapsed, 7)
             metrics = self.raw('service-status')['result']['telemetry']['request_metrics']
@@ -576,15 +594,127 @@ class LocalServiceTests(unittest.TestCase):
             peaks = timed_out[-1]['work']['worker_rss_peak_bytes']
             self.assertGreater(peaks[timed_out[-1]['last_stage']], 0)
             self.assertEqual(persisted['work']['worker_rss_peak_bytes'], peaks)
+            sibling_reply = self.raw('query', query='readLimit', root=other)
+            self.assertTrue(sibling_reply['ok'], sibling_reply)
+            self.assertIn('return 52', sibling_reply['result']['source_context'])
             fcntl.flock(lock, fcntl.LOCK_UN)
         # A confirmed timeout stays visible until a successful requalification.
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             status = self.raw('service-status')['result']
-            if status['qualified_projects'] and not any(p['active_issue'] for p in status['telemetry']['project_states']):
+            if len(status['qualified_projects']) == 2 and not any(p['active_issue'] for p in status['telemetry']['project_states']):
                 break
             time.sleep(.05)
+        self.assertEqual(len(status['qualified_projects']), 2)
+        def after_timeout(row):
+            return (row['project_id'] == sibling_id and row['at_ms'] >= persisted['at_ms']
+                    and row['work'].get('live_checks_reused'))
+        recovered = self.history(lambda h: any(map(after_timeout, h.get('refresh_diagnostics', []))))
+        resumed = next(filter(after_timeout, recovered['refresh_diagnostics']))
+        self.assertFalse(resumed['work']['idle_checkpoint_hit'])
+        self.assertIn('final-verification', resumed['phases'])
+        self.assertNotIn('qualification-doctor', resumed['phases'])
         self.assertTrue(self.run_ce('query', 'readLimit', '--service')['ok'])
+
+    def test_unchanged_sources_during_automatic_refresh(self):
+        stable = self.root / 'stable.js'
+        stable.write_text('export function vintageOak() { return 98761; }\n')
+        self.init()
+        self.start()
+        initial = self.raw('query', query='vintageOak')['result']
+        snapshot = initial['snapshot_id']
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (self.root / 'limits.js').write_text('export function readLimit() { return 73; }\n')
+            status = self.wait_service_state(lambda s: any(p.get('verified_source_selection')
+                for p in s['telemetry']['project_states']), timeout=10)
+            self.assertFalse(status['qualified_projects'])
+            self.assertFalse(status['resident_projects'][0]['ready'])
+            result = self.raw('query', query='vintageOak')
+            self.assertTrue(result['ok'], result)
+            selected = result['result']
+            self.assertEqual(selected['snapshot_id'], snapshot)
+            self.assertEqual(selected['state'], 'refreshing')
+            self.assertFalse(selected['local_ready'])
+            self.assertTrue(selected['retrieval_ready'])
+            self.assertEqual(selected['source_coverage']['reason'], 'project-updating')
+            self.assertEqual(selected['context_result']['evidence'], 'partial')
+            self.assertEqual(selected['document_context']['evidence'], [])
+            self.assertNotIn('background_readiness', selected)
+            self.assertIn('return 98761;', selected['source_context'])
+            self.assertNotIn('return 7;', json.dumps(selected))
+            read = self.raw('read', path='stable.js', snapshot=snapshot, range={'start_line': 1, 'end_line': 1})
+            self.assertTrue(read['ok'], read)
+            self.assertIn('return 98761;', read['result']['source_context'])
+            self.assertEqual(read['result']['freshness_contract']['mode'], 'refresh-selected-sources')
+            self.assertEqual(self.raw('query', query='vintageOak', refresh_selection=True)['error']['code'],
+                             'service-request-invalid')
+            with self.connect() as client:
+                client.sendall((json.dumps(self.frame('query', query='readLimit', request_id='changed-source'))+'\n').encode())
+                self.wait_service_state(lambda s: s['waiting_requests'] == 1 and s['query_workers'] == 0)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                updated = self.receive(client)
+        self.assertTrue(updated['ok'], updated)
+        self.assertNotEqual(updated['result']['snapshot_id'], snapshot)
+        self.assertIn('return 73;', updated['result']['source_context'])
+        self.assertNotIn('return 7;', json.dumps(updated))
+        self.assertEqual(self.raw('read', path='stable.js', snapshot=snapshot)['error']['code'],
+                         'source-snapshot-mismatch')
+
+    def test_refresh_selection_rechecks_policy_and_bytes_before_every_read(self):
+        path = self.root / 'fixed.js'
+        path.write_text('export const frostSignal = 1837;\n')
+        self.init()
+        self.start()
+        snapshot = self.raw('query', query='frostSignal')['result']['snapshot_id']
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (self.root / 'limits.js').write_text('export const anotherValue = 228;\n')
+            # Wait until the validated candidate is blocked on our writer
+            # lock. Earlier policy edits could legitimately supersede it.
+            self.wait_service_state(lambda s: any(p.get('verified_source_selection')
+                and p.get('active_refresh_stage') == 'publication'
+                for p in s['telemetry']['project_states']), timeout=10)
+            self.assertIn('1837', self.raw('read', path='fixed.js', snapshot=snapshot)['result']['source_context'])
+
+            def pending_read():
+                with self.connect() as client:
+                    frame = self.frame('read', path='fixed.js', snapshot=snapshot)
+                    client.sendall((json.dumps(frame)+'\n').encode())
+                    self.wait_service_state(lambda s: s['waiting_requests'] == 1 and s['query_workers'] == 0)
+                    self.assertFalse(select.select([client], [], [], .1)[0])
+                self.wait_service_state(lambda s: s['waiting_requests'] == 0)
+
+            # Never pin the only reader behind an in-progress head swap.
+            with (self.workspace() / 'index/docs/kb/.shin-context.lock').open('rb') as head:
+                fcntl.flock(head, fcntl.LOCK_EX)
+                pending_read()
+            # Cancelling a deferred read must leave this exact reader usable.
+            resumed = self.raw('read', path='fixed.js', snapshot=snapshot)
+            self.assertTrue(resumed['ok'], resumed)
+            self.assertIn('1837', resumed['result']['source_context'])
+            self.assertEqual(resumed['result']['state'], 'refreshing')
+            metadata = path.stat()
+            path.write_text('export const frostSignal = 9482;\n')
+            os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+            pending_read()
+            path.write_text('export const frostSignal = 1837;\n')
+            for name in ('.gitignore', '.shinignore'):
+                policy = self.root / name
+                policy.write_text('fixed.js\n')
+                pending_read()
+                policy.unlink()
+        # Removing an exclusion is itself a source event. The changed
+        # policy may supersede the candidate. Require a verified replacement.
+        ready = self.wait_service_state(lambda s: any(p['snapshot_id'] != snapshot
+            for p in s['qualified_projects']), timeout=15)
+        current = ready['qualified_projects'][0]['snapshot_id']
+        result = self.raw('read', path='fixed.js', snapshot=current)
+        self.assertTrue(result['ok'], result)
+        self.assertIn('1837', result['result']['source_context'])
+        self.assertNotIn('9482', json.dumps(result))
+        self.assertEqual(self.raw('read', path='fixed.js', snapshot=snapshot)['error']['code'],
+                         'source-snapshot-mismatch')
 
     def test_updating_wait_recovers_and_preserves_original_snapshot(self):
         self.start()
@@ -606,10 +736,29 @@ class LocalServiceTests(unittest.TestCase):
                 self.assertIn('return 71', result['result']['source_context'])
             else:
                 self.assertEqual(result['error']['code'], 'source-snapshot-mismatch')
-            metric = self.raw('service-status')['result']['telemetry']['request_metrics']['recent'][-1]
+            status = self.raw('service-status')['result']
+            self.assertNotIn('live_qualification', json.dumps(status))
+            ready = status['resident_projects'][0]['preparation']
+            self.assertEqual(ready['snapshot_id'], status['qualified_projects'][0]['snapshot_id'])
+            self.assertNotEqual(ready['snapshot_id'], snapshot)
+            self.assertTrue(ready['live_checks_reused'], ready)
+            self.assertNotIn('qualification-doctor', ready['reader_preparation']['phase_ms'])
+            metric = status['telemetry']['request_metrics']['recent'][-1]
             self.assertGreater(metric['wait_ms'], 0)
             self.assertGreater(metric['admission_retries'], 0)
             self.assertEqual(metric['stage'], 'execution')
+        # A swap invalidates the idle checkpoint. The first reconciliation
+        # must read the new generation even when it can share the verdict.
+        def reconciled(state):
+            rows = state['telemetry']['refresh_diagnostics']
+            published = max(i for i, row in enumerate(rows) if 'candidate-build' in row['phases'])
+            return next((row for row in rows[published + 1:] if row['phase'] == 'current'
+                         and 'qualification-generation' in row['phases']), None)
+        follow_up = reconciled(self.wait_service_state(reconciled))
+        self.assertTrue(follow_up['work']['live_checks_reused'], follow_up)
+        self.assertFalse(follow_up['work']['idle_checkpoint_hit'])
+        self.assertIn('final-verification', follow_up['phases'])
+        self.assertNotIn('qualification-doctor', follow_up['phases'])
         self.assertEqual(self.raw('service-status')['result']['telemetry']['request_metrics']['rpc_admission_rejections'], 0)
 
     def test_early_admission_refusals_survive_restart_without_claiming_unknown_roots(self):
@@ -873,6 +1022,44 @@ class LocalServiceTests(unittest.TestCase):
         status = self.raw('service-status')['result']
         self.assertEqual(status['resident_errors'], {})
         self.assertTrue(self.raw('query', query='readLimit')['ok'])
+
+    def test_startup_reader_can_qualify_while_another_publication_is_locked(self):
+        other = self.base / 'independent'
+        other.mkdir()
+        (other / 'limits.js').write_text('export function readLimit() { return 91; }\n')
+        self.init(root=other)
+        self.roots.append(other)
+        with (self.workspace() / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.start(ready=False)
+            response = self.raw('query', root=other, query='readLimit')
+            self.assertTrue(response['ok'], response)
+            self.assertIn('return 91;', response['result']['source_context'])
+            state = self.raw('service-status')['result']
+            self.assertEqual([r['root'] for r in state['qualified_projects']], [str(other)])
+            self.assertFalse(next(r for r in state['resident_projects'] if r['root'] == str(self.root))['ready'])
+            rows = {row['root']: row for row in state['telemetry']['project_states']}
+            self.assertFalse(rows[str(self.root)]['query_ready'])
+            self.assertTrue(rows[str(other)]['query_ready'])
+            self.assertEqual(rows[str(other)]['last_completed_phase'], 'current')
+            self.assertNotIn('startup_proof', json.dumps(state))
+            self.assertEqual(self.raw('query', root=other, query='readLimit',
+                                      startup={'revision': 0})['error']['code'], 'service-request-invalid')
+        self.wait_service_state(lambda state: len(state['qualified_projects']) == 2)
+
+    def test_stale_startup_falls_back_before_serving_and_keeps_new_content(self):
+        source = self.root / 'limits.js'
+        original = source.stat()
+        source.write_text('export function readLimit() { return 8; }\n')
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.start(ready=False)
+        result = self.raw('query', query='readLimit', readiness_wait_ms=20000)
+        self.assertTrue(result['ok'], result)
+        self.assertIn('return 8;', result['result']['source_context'])
+        self.assertNotIn('return 7;', result['result']['source_context'])
+        status = self.raw('service-status')['result']
+        self.assertFalse(status['resident_projects'][0]['preparation'].get('startup_qualification', False))
+        self.assertFalse(status['resident_errors'])
 
     def test_short_same_project_collision_waits_and_preserves_execution_capacity(self):
         other=self.base/'independent';other.mkdir()
@@ -1249,6 +1436,20 @@ class LocalServiceTests(unittest.TestCase):
         child.communicate(timeout=10)
         self.assertTrue(self.endpoint.exists())
         self.run_ce('query', 'readLimit', '--service', expected=2)
+        # Killing the coordinator does not synchronously release the child
+        # publisher's lease. Prove the direct route respects the same fence,
+        # then require its very first call after release to succeed.
+        with (self.workspace() / 'observer.lock').open('rb') as lease:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, 'orphaned publisher kept the project lease')
+                    time.sleep(.02)
+            busy = self.run_ce('query', 'readLimit', expected=2)
+            self.assertEqual(busy['error']['code'], 'project-busy')
         self.assertTrue(self.run_ce('query', 'readLimit')['ok'])
         self.start()
         self.assertTrue(self.run_ce('query', 'readLimit', '--service')['ok'])

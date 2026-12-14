@@ -67,14 +67,31 @@ public:
     bool metric_recorded = false, done = false, stop_reply = false, reply_sent = false;
     bool capacity_refusal = false;
     bool resident_pending = false, admission_pending = false, waited_for_resident = false, diagnostic = false;
+    bool selection_attempted = false, request_counted = false;
+    bool selecting() const { return resident_pending && selection_attempted && !executed; }
+    // A selection which supplied no evidence keeps its FIFO position and
+    // original admission deadline. Never replay a delivered request.
+    void await_generation() {
+        resident_pending = false;
+        admission_pending = true;
+        waited_for_resident = true;
+        wait_reason = AdmissionWait::preparation;
+        next_admission = {};
+    }
     std::unique_ptr<LocalWorkerProcess> session_worker;
-    Clock::time_point worker_started{};
+    Clock::time_point worker_started{}, admission_deadline{};
     Clock::time_point deadline = Clock::now() + std::chrono::seconds(2), received{}, next_admission{};
 };
 struct Resident {
     explicit Resident(const fs::path& executable) : process(executable, LocalWorkerRole::resident) {}
     LocalWorkerProcess process;
+    // A native event only withdraws readiness. Partial retrieval requires
+    // a complete stale observation of this same published head.
+    enum class Scope { current, changed, selecting };
+    Scope scope = Scope::current;
     bool ready = false;
+    bool current() const { return ready && scope == Scope::current; }
+    std::optional<std::uint64_t> startup_revision;
     std::string request_id, snapshot;
     Json preparation;
     Clock::time_point deadline = Clock::now() + std::chrono::seconds(60);
@@ -84,6 +101,9 @@ struct Resident {
 struct QualifiedProject {
     std::string root_identity, workspace_identity, snapshot;
     Json source_coverage = nullptr;
+    std::string live_qualification;
+    std::uint64_t refresh_epoch = 0;
+    bool just_published = false;
 };
 
 class Service {
@@ -144,6 +164,7 @@ public:
         }
         for (auto& client : connections) process(*client);
         std::erase_if(connections, [](const auto& client) { return client->done; });
+        if (!stopping) start_readers();
     }
 
     void wait(Clock::time_point deadline) {
@@ -191,10 +212,12 @@ public:
         // An explicit watch's first admission has not returned its workspace
         // identity yet. Use only the service's already verified binding, so an
         // early waiting query cannot start an unbound resident from that result.
-        if (request.maintenance_workspace_identity.empty()) {
-            const auto binding = bindings.find(request.root.string());
-            if (binding != bindings.end() && binding->second.first == request.maintenance_root_identity)
-                request.maintenance_workspace_identity = binding->second.second;
+        if (const auto binding = bindings.find(request.root.string()); binding != bindings.end()) {
+            if (binding->second.first != request.maintenance_root_identity ||
+                (!request.maintenance_workspace_identity.empty() &&
+                 binding->second.second != request.maintenance_workspace_identity))
+                throw Error("registry-binding-changed", "The watch no longer matches the service binding.");
+            request.maintenance_workspace_identity = binding->second.second;
         }
         const auto started = Clock::now();
         const auto wall_started = std::chrono::system_clock::now();
@@ -202,7 +225,7 @@ public:
         Json work = Json::object();
         Json phases = Json::object();
         Json rss_peaks = Json::object();
-        bool superseded_reply = false;
+        bool completed_reply = false;
         std::string last_stage;
         auto last_progress = started;
         auto next_rss_sample = started;
@@ -243,21 +266,35 @@ public:
         try {
         if (service_executable_identity(executable) != executable_id)
             throw Error("service-executable-changed", "Restart after replacing the native executable.");
-        if (!refresh_process) refresh_process = std::make_unique<LocalWorkerProcess>(executable, LocalWorkerRole::refresh);
+        if (!refresh_process) {
+            refresh_process = std::make_unique<LocalWorkerProcess>(executable, LocalWorkerRole::refresh);
+            ++refresh_epoch;
+        }
         auto& worker = *refresh_process;
         refresh_worker = &worker;
+        active_refresh_root = request.root.string();
         struct ResetRefresh {
             Service& service;
             ~ResetRefresh() {
                 service.refresh_worker = nullptr;
+                service.active_refresh_root.clear();
+                service.active_refresh_stage.clear();
                 if (service.retired_refresh_scope) { service.refresh_process.reset(); service.retired_refresh_scope = false; }
             }
         } reset_refresh{*this};
-        const Json payload{{"schema_version", "shin.local-refresh.v1"}, {"version", SHIN_OBSERVER_VERSION},
+        Json payload{{"schema_version", "shin.local-refresh.v1"}, {"version", SHIN_OBSERVER_VERSION},
             {"core_version", SHIN_VERSION}, {"root", request.root.string()}, {"home", request.home.string()},
             {"root_identity", request.maintenance_root_identity},
             {"workspace_identity", request.maintenance_workspace_identity},
             {"worktree", request.maintenance_worktree}, {"diagnostics", true}};
+        // A replaced worker and the first reconciliation after a swap have
+        // no idle checkpoint. Compare the last doctor's result only after
+        // an independent byte inventory, snapshot load and safety scan.
+        const auto root = request.root.string();
+        if (const auto prior = qualified.find(root); prior != qualified.end() &&
+            (prior->second.refresh_epoch != refresh_epoch || prior->second.just_published) &&
+            !prior->second.live_qualification.empty())
+            payload["live_qualification"] = prior->second.live_qualification;
         LocalRefreshDeadline budget;
         bool deadline_expired = false;
         const auto pump = [&] {
@@ -279,6 +316,12 @@ public:
             const auto value = elapsed.get<double>();
             const auto now = Clock::now();
             if (!budget.observe(stage, value, now)) return;
+            active_refresh_stage = stage;
+            if (stage == "source-cache-transfer") {
+                const auto found = residents.find(root);
+                if (found != residents.end() && found->second->scope == Resident::Scope::selecting)
+                    found->second->scope = Resident::Scope::changed;
+            }
             finish_stage(now, std::max(0.0, value - last_elapsed_ms));
             if (last_stage != stage) next_rss_sample = now;
             last_stage = stage;
@@ -301,11 +344,12 @@ public:
         if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
             throw Error("refresh-worker-failed", "Invalid refresh worker response.");
         work = result.value("refresh_work", Json::object());
+        auto verified = result.value("live_qualification", std::string{});
+        result.erase("live_qualification");
         if (result.contains("error")) {
             const auto& refusal = result.at("error");
             Error error(refusal.at("code"), refusal.at("message"), refusal.value("diagnostic", Json()));
-            superseded_reply = result.at("ok") == false &&
-                (error.code == "file-changed-during-verification" || error.code == "refresh-superseded");
+            completed_reply = result.at("ok") == false;
             throw error;
         }
         // Preparation is never performed in a caller's query path. The child
@@ -320,23 +364,38 @@ public:
                  (partial && (existing->second->preparation.value("profile_revision", Json()) != result.value("profile_revision", Json()) ||
                               existing->second->preparation.value("source_coverage", Json()) != result.value("source_coverage", Json())))))
                 discard_resident(request.root.string(), "project-updating");
-            qualified[request.root.string()] = {request.maintenance_root_identity, request.maintenance_workspace_identity, snapshot,
-                result.value("source_coverage", Json())};
+            if (const auto prior = qualified.find(root); prior != qualified.end() &&
+                work.value("idle_checkpoint_hit", false) && prior->second.snapshot == snapshot &&
+                prior->second.refresh_epoch == refresh_epoch)
+                verified = prior->second.live_qualification;
+            qualified[root] = {request.maintenance_root_identity, request.maintenance_workspace_identity, snapshot,
+                result.value("source_coverage", Json()), std::move(verified), refresh_epoch, result.value("rebuilt", false)};
             resident_errors.erase(request.root.string());
             const auto demand = reader_requests.find(request.root.string());
             prepare_resident(request, snapshot, demand != reader_requests.end() && demand->second > Clock::now());
         } else {
-            qualified.erase(request.root.string());
-            discard_resident(request.root.string(), "project-updating");
+            qualified.erase(root);
+            const auto found = residents.find(root);
+            const auto observation = result.value("observation", Json::object());
+            if (found != residents.end() && found->second->ready &&
+                found->second->preparation.value("refresh_selection", false) &&
+                result.at("ok") == true && result.value("phase", "") == "coalescing" &&
+                result.value("refresh_authority", "") == "private-bootstrap" &&
+                !result.value("recovery_pending", false) && !result.contains("error") &&
+                observation.is_object() && observation.value("status", "") == "stale" &&
+                observation.value("snapshot_id", Json()) == found->second->snapshot && !project_blockers.contains(root)) {
+                found->second->scope = Resident::Scope::selecting;
+                wake_admissions();
+            } else discard_resident(root, "project-updating");
         }
         const auto code = result.contains("error") ? result.at("error").value("code", "refresh-failed") :
             (result.value("ok", false) ? std::string{} : std::string("refresh-failed"));
         persist(code.empty() ? "success" : "error", code, result.value("phase", "unknown"));
         return result;
         } catch (const Error& error) {
-            // A complete source-race reply retired its own scope in the worker.
-            // Keep checkpoints for other roots alive through this normal retry.
-            if (!superseded_reply) refresh_process.reset();
+            // Every complete refusal retires its own scope inside the worker.
+            // Only an incomplete exchange requires tearing down the transport.
+            if (!completed_reply) refresh_process.reset();
             persist(error.code == "refresh-suspended" ? "paused" : "error", error.code,
                     error.code == "refresh-suspended" ? "coalescing" : "unknown");
             throw;
@@ -364,6 +423,8 @@ public:
         enrollment_errors.erase(root);
     }
     void retire_project(const fs::path& root) {
+        std::erase_if(startup_queue, [&](const auto& item) { return item.root == root.string(); });
+        initial_qualifications.erase(root.string());
         // Release native watches for detached scopes as well as their readers.
         if (refresh_worker) retired_refresh_scope = true;
         else refresh_process.reset();
@@ -379,6 +440,7 @@ public:
     }
     void project_state(const fs::path& root, const Json& state) {
         const auto phase = state.value("phase", "");
+        if (phase == "current" || phase == "partial") initial_qualifications.erase(root.string());
         const auto last = state.value("last_result", Json());
         const auto retry = last.is_object() ? last.value("retry_reason", "") : std::string{};
         if (phase == "current" || phase == "partial" || (phase == "coalescing" &&
@@ -435,7 +497,11 @@ public:
         telemetry.record(root, visible);
         if (phase != "checking" && phase != "current" && phase != "partial") {
             qualified.erase(root.string());
-            discard_resident(root.string(), "project-updating");
+            const auto found = residents.find(root.string());
+            if (phase != "coalescing" || found == residents.end() ||
+                found->second->scope != Resident::Scope::selecting || !last.is_object() || !last.value("ok", false) ||
+                last.value("phase", "") != "coalescing" || project_blockers.contains(root.string()))
+                discard_resident(root.string(), "project-updating");
         }
     }
     void retire_detached_errors() {
@@ -452,6 +518,18 @@ public:
         for (const auto& root : retired) retire_project(root);
     }
     std::set<fs::path> preparing_projects;
+    void queue_startup(const LocalProjectRequest& request, const std::string& snapshot, std::uint64_t revision) {
+        if (registry_mode) initial_qualifications.insert(request.root.string());
+        else project_state(request.root, {{"phase", "starting"}, {"ticks", 0}, {"publications", 0}, {"failures", 0},
+                                          {"refresh_authority", "unqualified"}});
+        startup_queue.push_back({request.root.string(), snapshot, revision});
+    }
+    bool reader_starting(const fs::path& path) const {
+        const auto root = path.string();
+        const auto reader = residents.find(root);
+        return (reader != residents.end() && reader->second->startup_revision) ||
+            std::any_of(startup_queue.begin(), startup_queue.end(), [&](const auto& item) { return item.root == root; });
+    }
     std::vector<fs::path> reader_demand() {
         const auto expired = [&](const auto& entry) {
             return entry.second <= Clock::now() || qualified.contains(entry.first) || !bindings.contains(entry.first);
@@ -495,6 +573,10 @@ private:
             // reader being replaced does not cancel it. Authority/lifecycle
             // retirement still stops the owned worker, with no automatic replay.
             if (client->session_worker && (code == "project-updating" || code == "resident-disconnected")) continue;
+            if (client->selecting()) {
+                client->wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - client->received).count();
+                if (code == "project-updating") client->await_generation();
+            }
             // An admitted wait has not executed. A peer's cancellation or a
             // transient reader loss must not cancel it or reset its deadline.
             // Every authority/freshness check runs again before its first dispatch.
@@ -513,7 +595,45 @@ private:
         wake_admissions();
     }
 
-    void prepare_resident(const LocalProjectRequest& request, const std::string& snapshot, bool demanded = false) {
+    struct Startup {
+        std::string root, snapshot;
+        std::uint64_t revision;
+    };
+    std::vector<Startup> startup_queue;
+    // Registration may precede the first full check. A failed fallback is
+    // still an enrollment error until this activation first qualifies.
+    std::set<std::string> initial_qualifications;
+
+    void start_readers() {
+        // Use only free resident slots. An ordinary serial tick will qualify
+        // standby roots and any failed attempt. Reads keep their original FIFO
+        // deadline and never execute until a complete ready frame arrives.
+        while (!startup_queue.empty()) {
+            if (resident_memory_limited || residents.size() >= resident_limit) {
+                startup_queue.clear();
+                break;
+            }
+            const auto active = std::count_if(residents.begin(), residents.end(),
+                [](const auto& entry) { return !entry.second->ready; });
+            if (static_cast<std::size_t>(active) >= worker_limit) break;
+            auto next = std::find_if(startup_queue.begin(), startup_queue.end(),
+                [&](const auto& item) { return reader_requests.contains(item.root); });
+            if (next == startup_queue.end()) next = startup_queue.begin();
+            const auto item = std::move(*next);
+            startup_queue.erase(next);
+            const auto binding = bindings.find(item.root);
+            if (binding == bindings.end() || residents.contains(item.root) || enrollment_errors.contains(item.root)) continue;
+            LocalProjectRequest request;
+            request.root = item.root;
+            request.maintenance_root_identity = binding->second.first;
+            request.maintenance_workspace_identity = binding->second.second;
+            try { prepare_resident(request, item.snapshot, false, item.revision); }
+            catch (const Error&) { /* normal admission owns the failure */ }
+        }
+    }
+
+    void prepare_resident(const LocalProjectRequest& request, const std::string& snapshot, bool demanded = false,
+                          std::optional<std::uint64_t> startup_revision = {}) {
         const auto root = request.root.string();
         const auto found = residents.find(root);
         // After pressure, only demand warms new roots. Background checks still
@@ -521,7 +641,9 @@ private:
         if (found == residents.end() && resident_memory_limited && !demanded) return;
         auto last_used = Clock::now();
         if (found != residents.end()) {
-            if (found->second->snapshot == snapshot || !found->second->ready) return;
+            // A reader still warming the previous generation cannot satisfy
+            // demand for the newly published one. Preserve pending deadlines.
+            if (found->second->snapshot == snapshot && found->second->scope == Resident::Scope::current) return;
             last_used = found->second->last_used;
             discard_resident(root, "project-updating");
         }
@@ -544,9 +666,19 @@ private:
         auto reader = std::make_unique<Resident>(executable);
         reader->snapshot = snapshot;
         reader->last_used = demanded ? Clock::now() : last_used;
-        const Json payload{{"schema_version", "shin.local-resident.v1"}, {"version", SHIN_OBSERVER_VERSION},
+        Json payload{{"schema_version", "shin.local-resident.v1"}, {"version", SHIN_OBSERVER_VERSION},
             {"core_version", SHIN_VERSION}, {"root", root}, {"home", home.string()},
             {"root_identity", request.maintenance_root_identity}, {"workspace_identity", request.maintenance_workspace_identity}};
+        if (startup_revision) {
+            reader->startup_revision = startup_revision;
+            payload["startup"] = {{"snapshot", snapshot}, {"revision", *startup_revision}};
+            if (payload.dump().size() + 1 > request_limit) return;
+        } else if (const auto prior = qualified.find(root); prior != qualified.end() &&
+            prior->second.snapshot == snapshot && !prior->second.live_qualification.empty()) {
+            payload["live_qualification"] = prior->second.live_qualification;
+            if (payload.dump().size() + 1 > request_limit) payload.erase("live_qualification");
+        }
+        if (payload.dump().size() + 32 <= request_limit) payload["retain_on_change"] = true;
         reader->process.send(payload, Clock::now() + std::chrono::seconds(1));
         residents.emplace(root, std::move(reader));
     }
@@ -561,10 +693,61 @@ private:
                     const auto frame = parse_json(*output.frame);
                     const auto kind = frame.at("kind").get<std::string>();
                     if (kind == "ready" && !reader.ready && reader.request_id.empty()) {
-                        reader.ready = true;
                         reader.preparation = frame.at("preparation");
-                        reader.snapshot = reader.preparation.at("snapshot_id");
+                        if (reader.preparation.at("snapshot_id") != reader.snapshot) {
+                            remove.try_emplace(root, "project-updating", "The reader opened a different generation.");
+                            continue;
+                        }
+                        if (reader.startup_revision) {
+                            const auto workspace = home / "projects" / digest(root);
+                            const auto& identity = bindings.at(root);
+                            const auto proof = string_field(frame, "startup_proof", 64);
+                            if (proof.size() != 64 || proof.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                                !reader.preparation.value("startup_qualification", false) ||
+                                require_local_project_active(workspace).revision != *reader.startup_revision ||
+                                directory_identity(root) != identity.first || directory_identity(workspace, true) != identity.second)
+                                throw Error("project-updating", "Startup qualification changed.");
+                            qualified[root] = {identity.first, identity.second, reader.snapshot,
+                                reader.preparation.value("source_coverage", Json()), proof, 0};
+                            project_state(root, {{"phase", "current"}, {"ticks", 0}, {"publications", 0},
+                                {"failures", 0}, {"refresh_authority", "private-bootstrap"},
+                                {"last_result", {{"documentation_warnings",
+                                    reader.preparation.value("documentation_warnings", 0)}}}});
+                            reader.startup_revision.reset();
+                        }
+                        reader.ready = true;
                         resident_errors.erase(root);
+                        wake_admissions();
+                    } else if (kind == "sources-changed" && reader.ready &&
+                               reader.preparation.value("refresh_selection", false)) {
+                        qualified.erase(root);
+                        if (reader.scope == Resident::Scope::current) reader.scope = Resident::Scope::changed;
+                        if (frame.contains("request_id")) {
+                            if (reader.request_id.empty() || frame.at("request_id") != reader.request_id)
+                                throw Error("resident-frame-invalid", "Changed source admission identity differs.");
+                            for (auto& client : connections) {
+                                if (!client->resident_pending || client->root.string() != root ||
+                                    client->request_id != reader.request_id) continue;
+                                client->executed = false;
+                                client->resident_pending = false;
+                                if (waiting_requests() >= waiting_limit) {
+                                    client->output = failure(reader.request_id, "service-busy",
+                                        "The bounded request waiting capacity is full.", admission_diagnostic("waiting-capacity")).dump() + '\n';
+                                    record_result(*client, {{"error_code", "service-busy"}});
+                                } else {
+                                    client->deadline = client->admission_deadline;
+                                    client->await_generation();
+                                }
+                            }
+                            reader.request_id.clear();
+                        }
+                        wake_admissions();
+                    } else if (kind == "selection-pending" && reader.ready && !reader.request_id.empty() &&
+                               frame.at("request_id") == reader.request_id) {
+                        for (auto& client : connections)
+                            if (client->selecting() && client->root.string() == root && client->request_id == reader.request_id)
+                                client->await_generation();
+                        reader.request_id.clear();
                         wake_admissions();
                     } else if (kind == "response" && reader.ready && !reader.request_id.empty()) {
                         const auto& response = frame.at("response");
@@ -572,6 +755,14 @@ private:
                             throw Error("resident-frame-invalid", "Resident response identity differs.");
                         for (auto& client : connections) {
                             if (!client->resident_pending || client->root.string() != root || client->request_id != reader.request_id) continue;
+                            if (client->selecting()) {
+                                if (Clock::now() >= client->deadline) {
+                                    client->await_generation();
+                                    continue;
+                                }
+                                client->executed = true;
+                                if (!client->request_counted) ++telemetry.requests;
+                            }
                             auto delivered = response;
                             if (delivered.contains("result") && delivered.at("result").contains("work_performed")) {
                                 delivered["result"]["work_performed"]["resident_cache_hit"] = !client->waited_for_resident;
@@ -603,6 +794,10 @@ private:
         }
         for (const auto& [root, error] : remove) {
             qualified.erase(root);
+            if (residents.at(root)->startup_revision || error.code == "project-updating") {
+                discard_resident(root, "project-updating");
+                continue;
+            }
             resident_errors.insert_or_assign(root, error);
             discard_resident(root, error.code, error.diagnostic);
         }
@@ -615,7 +810,7 @@ private:
 
     std::size_t waiting_requests() const {
         return static_cast<std::size_t>(std::count_if(connections.begin(), connections.end(),
-            [](const auto& client) { return client->admission_pending; }));
+            [](const auto& client) { return client->admission_pending || client->selecting(); }));
     }
 
     Json admission_diagnostic(const char* reason, std::chrono::milliseconds preparation_wait = admission_wait_limit) const {
@@ -624,6 +819,18 @@ private:
             {"waiting_requests",waiting_requests()},{"max_waiting_requests",waiting_limit},
             {"wait_limit_ms",preparation_wait.count()},
             {"execution_wait_limit_ms",execution_wait_limit.count()}};
+    }
+
+    Json preparation_diagnostic(const Connection& client) const {
+        const bool current = qualified.contains(client.root.string());
+        auto details = admission_diagnostic(current ? "reader-preparing" : "waiting-for-qualification",
+                                            client.readiness_wait);
+        details["context_qualified"] = current;
+        const auto reader = residents.find(client.root.string());
+        if (!current && client.method == "status" && reader != residents.end() &&
+            reader->second->scope == Resident::Scope::selecting)
+            details["verified_source_selection"] = true;
+        return details;
     }
 
     void wait_for_admission(Connection& client, AdmissionWait reason, bool wait_for_ready) {
@@ -693,13 +900,22 @@ private:
                 {"registry_error", registry_error}, {"enrollment_errors", enrollment_errors},
                 {"readiness_assessed", false}, {"stop_requested", command == "service-stop"}};
             for (const auto& [root, error] : resident_errors) value["result"]["resident_errors"][root] = error.code;
+            for (const auto& root : initial_qualifications) {
+                const auto failure = project_blockers.find(root);
+                if (failure != project_blockers.end() && !enrollment_errors.contains(root))
+                    value["result"]["enrollment_errors"][root] = failure->second.at("code");
+            }
             // A stop acknowledgement must not depend on dashboard/history size.
             if (command == "service-status") {
                 value["result"]["telemetry"] = telemetry.snapshot();
                 for (auto& project : value["result"]["telemetry"]["project_states"]) {
                     const auto& root = project.at("root").get_ref<const std::string&>();
                     const auto found = residents.find(root);
-                    project["query_ready"] = found != residents.end() && found->second->ready;
+                    project["query_ready"] = found != residents.end() && found->second->current();
+                    if (active_refresh_root == root && !active_refresh_stage.empty())
+                        project["active_refresh_stage"] = active_refresh_stage;
+                    if (found != residents.end() && found->second->scope == Resident::Scope::selecting)
+                        project["verified_source_selection"] = true;
                     if (project["query_ready"] == true && found->second->preparation.contains("reader_preparation"))
                         project["reader_preparation"] = found->second->preparation.at("reader_preparation");
                     const auto selected = qualified.find(root);
@@ -732,7 +948,7 @@ private:
                 const auto rss = reader->process.rss_bytes();
                 auto preparation = reader->preparation;
                 if (command == "service-stop" && preparation.is_object()) preparation.erase("reader_preparation");
-                value["result"]["resident_projects"].push_back({{"root", root}, {"ready", reader->ready},
+                value["result"]["resident_projects"].push_back({{"root", root}, {"ready", reader->current()},
                     {"busy", !reader->request_id.empty()}, {"preparation", std::move(preparation)},
                     {"pid", reader->process.process_id()}, {"rss_bytes", rss ? Json(*rss) : Json(nullptr)}});
             }
@@ -808,10 +1024,10 @@ private:
             ++telemetry.requests;
             return;
         }
-        // Waiting never consumes an execution slot. Retain the original four
-        // waiting / two execution / eight connection resource boundaries.
+        // A single selection attempt reserves a waiting slot until it can
+        // deliver evidence. Like a normal read it also needs a worker slot.
         if (!client.admission_pending && waiting_requests() >= waiting_limit &&
-            (!residents.contains(found->first) || !residents.at(found->first)->ready))
+            (!residents.contains(found->first) || !residents.at(found->first)->current()))
             throw Error("service-busy","The bounded request waiting capacity is full. Continue useful work and try a query later.",
                 admission_diagnostic("waiting-capacity"));
         if (!residents.contains(found->first)) {
@@ -825,7 +1041,12 @@ private:
             }
         }
         const auto resident = residents.find(found->first);
-        if (resident == residents.end() || !resident->second->ready) {
+        const bool selection = resident != residents.end() && resident->second->ready &&
+            resident->second->scope == Resident::Scope::selecting && !client.selection_attempted &&
+            (command == "query" || (command == "read" && !request.at("path").get_ref<const std::string&>().empty() &&
+             request.at("record") == "" && request.at("snapshot") == resident->second->snapshot)) &&
+            request.dump().size() + 32 <= request_limit;
+        if (!selection && (resident == residents.end() || !resident->second->current())) {
             // Retain one bounded scheduling hint after a caller times out or
             // disconnects, so qualification can finish once another refresh ends.
             // The 100ms admission retries must not extend this lifetime.
@@ -833,8 +1054,7 @@ private:
                 reader_requests.try_emplace(found->first, client.received + std::chrono::seconds(30));
             if (!wait_for_ready) {
                 client.waited_for_resident = true;
-                auto diagnostic = admission_diagnostic("reader-preparing");
-                diagnostic["context_qualified"] = qualified.contains(found->first);
+                auto diagnostic = preparation_diagnostic(client);
                 record_result(client, {{"error_code", "project-updating"}, {"readiness_pending", true}});
                 throw Error("project-updating","The project reader is preparing in the background. A useful query can wait briefly for readiness.",
                     diagnostic);
@@ -853,20 +1073,27 @@ private:
             wait_for_admission(client,AdmissionWait::capacity,wait_for_ready);
             return;
         }
-        try { reader.process.send(request, Clock::now() + std::chrono::seconds(1)); }
+        auto frame = request;
+        if (selection) frame["refresh_selection"] = true;
+        try { reader.process.send(frame, Clock::now() + std::chrono::seconds(1)); }
         catch (...) { discard_resident(found->first, "resident-disconnected"); throw; }
-        client.executed = true;
+        client.executed = !selection;
+        client.admission_deadline = client.admission_pending ? client.deadline : client.received + client.readiness_wait;
+        if (selection) {
+            client.selection_attempted = true;
+            client.deadline = client.admission_deadline;
+        }
         if (client.admission_pending)
             client.wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - client.received).count();
         reader.request_id = id;
         reader.last_used = Clock::now();
         client.request_id = id;
         client.resident_pending = true;
-        client.deadline = client.received + std::chrono::seconds(30);
+        if (!selection) client.deadline = client.received + std::chrono::seconds(30);
         client.admission_pending = false;
         client.method = command;
         client.root = found->first;
-        if (command != "status") ++telemetry.requests;
+        if (!selection && command != "status" && !std::exchange(client.request_counted, true)) ++telemetry.requests;
     }
 
     void process(Connection& client) {
@@ -912,18 +1139,39 @@ private:
             if (client.session_worker) return;
             client.deadline = Clock::now() + std::chrono::seconds(1);
         }
+        if (client.selecting() && Clock::now() >= client.deadline) {
+            client.await_generation();
+            discard_resident(client.root.string(), "project-updating");
+        }
         if (client.admission_pending) {
             const bool expired = Clock::now() >= client.deadline;
             if (client.socket->input_or_closed() || expired) {
                 client.wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - client.received).count();
                 const bool preparing = client.wait_reason == AdmissionWait::preparation;
                 const auto code = expired ? (preparing ? "project-updating" : "service-busy") : "client-disconnected";
-                record_result(client, {{"error_code",code}});
                 client.admission_pending = false;
-                if (!expired) { client.done = true; wake_admissions(); return; }
-                client.output = failure(client.request_id,code,
-                    std::string(preparing ? "Project is still preparing after bounded admission waiting." : "Execution remains occupied after bounded admission waiting.") + refresh_retry_advice,
-                    admission_diagnostic(preparing ? "reader-preparing" : client.wait_reason == AdmissionWait::project ? "project-executing" : "execution-capacity", client.readiness_wait)).dump() + '\n';
+                if (!expired) {
+                    record_result(client, {{"error_code",code}});
+                    client.done = true; wake_admissions(); return;
+                }
+                const auto blocker = project_blockers.find(client.root.string());
+                if (preparing && blocker != project_blockers.end()) {
+                    const auto& error = blocker->second;
+                    record_result(client, {{"error_code", error.at("code")}});
+                    client.output = failure(client.request_id, error.at("code"), error.at("message"),
+                                            error.value("diagnostic", Json())).dump() + '\n';
+                } else {
+                    record_result(client, {{"error_code",code}});
+                    const auto diagnostic = preparing ? preparation_diagnostic(client) :
+                        admission_diagnostic(client.wait_reason == AdmissionWait::project ? "project-executing" :
+                                             "execution-capacity", client.readiness_wait);
+                    const char* detail = !preparing ? "Execution remains occupied after bounded admission waiting." :
+                        diagnostic.at("context_qualified") == true ?
+                        "The index is qualified. The reader is still preparing. Execution did not start." :
+                        "Background index qualification is still pending. Execution did not start.";
+                    client.output = failure(client.request_id, code, std::string(detail) + refresh_retry_advice,
+                                            diagnostic).dump() + '\n';
+                }
                 client.deadline = Clock::now() + std::chrono::seconds(1); // Flush explicit refusal.
             } else {
                 if (Clock::now() < client.next_admission) return;
@@ -1050,8 +1298,10 @@ private:
     std::map<std::string, Error> resident_errors;
     std::map<std::string, Json> project_blockers;
     std::unique_ptr<LocalWorkerProcess> refresh_process;
+    std::uint64_t refresh_epoch = 0;
     bool retired_refresh_scope = false;
     LocalWorkerProcess* refresh_worker = nullptr;
+    std::string active_refresh_root, active_refresh_stage;
 };
 } // namespace
 
@@ -1119,6 +1369,10 @@ Json serve_local_projects(const LocalProjectRequest& request, const std::vector<
             catch (...) { return; } // A stopped collector leaves a visibly stale snapshot, never a crashed service.
         });
     LocalEnrollmentHooks enrollment;
+    enrollment.start_reader = [&](const auto& project, const auto& snapshot, auto revision) {
+        service.queue_startup(project, snapshot, revision);
+    };
+    enrollment.reader_starting = [&](const auto& root) { return service.reader_starting(root); };
     enrollment.removed = [&](const auto& root) { service.retire_project(root); };
     enrollment.preparing = [&](const auto& root, bool active) {
         if (active) {

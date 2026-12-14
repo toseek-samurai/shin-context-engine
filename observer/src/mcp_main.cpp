@@ -330,6 +330,8 @@ int run(int argc, char** argv, char** environment) {
         " The catalog follows this agent's reviewed settings. After the user connects another project, call shin_projects again; no adapter restart is needed.";
     const std::string retrieval_guidance =
         "Honor explicit retrieval_ready when present; otherwise a successful local_ready=true response permits retrieval. "
+        "During refresh, verified source text can be partial. Use only returned excerpts and snapshot-bound file reads. "
+        "Missing results or relationships do not establish absence. "
         "A managed project discovers eligible text throughout the selected folder regardless of its extension. "
         "Project .gitignore rules apply first. The optional root .shinignore can exclude or re-include eligible paths. Project setup requires only the folder and selected agents. "
         "Check source_scope and report omissions, redaction or quality warnings. Preserve authority, freshness, integrity, "
@@ -528,8 +530,9 @@ int run(int argc, char** argv, char** environment) {
                     };
                     try { result = method == "projects" ? scopes->catalog() : bridge.request(request, cancelled); }
                     catch (const Error& error) {
-                        if (method != "status" || error.code != "project-updating" ||
-                            !error.diagnostic.is_object() || error.diagnostic.value("reason", "") != "reader-preparing") throw;
+                        if (method != "status" || error.code != "project-updating" || !error.diagnostic.is_object()) throw;
+                        const auto reason = error.diagnostic.value("reason", "");
+                        if (reason != "reader-preparing" && reason != "waiting-for-qualification") throw;
                         result = {{"schema_version", "shin.mcp-readiness.v1"}, {"ok", true}, {"command", "status"},
                             {"state", "preparing"}, {"local_ready", false}, {"retrieval_ready", false}, {"answer_complete", false},
                             {"project_state", error.diagnostic.value("context_qualified", false) ? "qualified" : "refreshing"},
@@ -539,6 +542,11 @@ int run(int argc, char** argv, char** environment) {
                                 "Project context is qualified. Its in-memory reader is warming. Submit the useful shin_query; it waits automatically. No project repair is indicated." :
                                 "Project context is being refreshed. Submit the useful shin_query; it waits automatically for qualification and its reader."},
                             {"root", request.root.string()}, {"recovery", local_mcp_recovery(error.code, error.diagnostic, method)}};
+                        if (error.diagnostic.value("verified_source_selection", Json()) == true) {
+                            result["verified_source_selection"] = true;
+                            result["message"] = "Indexing changes. Ask shin_query once. It can return verified unchanged "
+                                "source excerpts now or wait for the new snapshot.";
+                        }
                     }
                     verify();
                     if (scopes && method != "projects") {

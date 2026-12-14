@@ -58,26 +58,62 @@ bool overlaps(const fs::path& a, const fs::path& b) {
 }
 } // namespace
 
+static std::string digest_hex(const std::array<unsigned char, 32>& bytes) {
+    std::string result;
+    result.reserve(64);
+    for (const auto byte : bytes) {
+        result.push_back("0123456789abcdef"[byte >> 4]);
+        result.push_back("0123456789abcdef"[byte & 15]);
+    }
+    return result;
+}
+
 std::string digest(const std::string& text) {
-#ifdef _WIN32
     std::array<unsigned char, 32> bytes{};
+#ifdef _WIN32
     constexpr unsigned int count = 32;
     if (text.size() > std::numeric_limits<ULONG>::max() ||
         BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
             reinterpret_cast<PUCHAR>(const_cast<char*>(text.data())), static_cast<ULONG>(text.size()), bytes.data(), count) != 0)
         throw Error("identity-failed", "Could not compute local identity.");
 #else
-    std::array<unsigned char, EVP_MAX_MD_SIZE> bytes{};
     unsigned int count = 0;
     if (EVP_Digest(text.data(), text.size(), bytes.data(), &count, EVP_sha256(), nullptr) != 1 || count != 32)
         throw Error("identity-failed", "Could not compute local identity.");
 #endif
-    std::string result;
-    for (unsigned int i = 0; i < count; ++i) {
-        result.push_back("0123456789abcdef"[bytes[i] >> 4]);
-        result.push_back("0123456789abcdef"[bytes[i] & 15]);
-    }
-    return result;
+    return digest_hex(bytes);
+}
+
+FileDigest digest_file(const fs::path& path, std::size_t maximum_bytes) {
+    const auto check = [](bool ok) {
+        if (!ok) throw Error("identity-failed", "Could not compute file identity.");
+    };
+    std::array<unsigned char, 32> bytes{};
+    std::size_t size = 0;
+#ifdef _WIN32
+    struct Hash {
+        BCRYPT_HASH_HANDLE handle = nullptr;
+        ~Hash() { if (handle) BCryptDestroyHash(handle); }
+    } hash;
+    check(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash.handle, nullptr, 0, nullptr, 0, 0) == 0);
+    stream_regular_file(path, maximum_bytes, [&](std::string_view chunk) {
+        check(chunk.size() <= std::numeric_limits<ULONG>::max() &&
+              BCryptHashData(hash.handle, reinterpret_cast<PUCHAR>(const_cast<char*>(chunk.data())),
+                             static_cast<ULONG>(chunk.size()), 0) == 0);
+        size += chunk.size();
+    });
+    check(BCryptFinishHash(hash.handle, bytes.data(), static_cast<ULONG>(bytes.size()), 0) == 0);
+#else
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    check(hash && EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) == 1);
+    stream_regular_file(path, maximum_bytes, [&](std::string_view chunk) {
+        check(EVP_DigestUpdate(hash.get(), chunk.data(), chunk.size()) == 1);
+        size += chunk.size();
+    });
+    unsigned int count = 0;
+    check(EVP_DigestFinal_ex(hash.get(), bytes.data(), &count) == 1 && count == bytes.size());
+#endif
+    return {digest_hex(bytes), size};
 }
 
 Config load_config(const fs::path& file) {

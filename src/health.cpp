@@ -1,5 +1,6 @@
 #include "context_internal.h"
 #include "generation_admission.h"
+#include "validation_generation.h"
 #include "project_files.h"
 #include "compact_terms.h"
 #include "generated_snapshot.h"
@@ -435,11 +436,19 @@ static void validate_profile_source_facts(const RuntimeOptions& options,
         add_profile_issue(issues, counts, "error", "negative-source-fact-limit", profile.config_source,
                           "sourceFactMaxFiles and sourceFactMaxFileBytes must be zero or positive.");
     }
+    const auto observed_nonempty = [&] {
+        if (!profile.automatic_project_files || !options.generation_admission) return false;
+        const auto* audit = options.generation_admission->doctor_source_audit(options);
+        if (!audit || !audit->scanned_files) return false;
+        // The admitted inventory already counted eligible text. Revalidate its
+        // membership and metadata instead of classifying the entire tree again.
+        return options.generation_admission->assess(options).current;
+    };
     if (profile.automatic_project_files && (profile.source_fact_max_files <= 0 || profile.source_fact_max_file_bytes <= 0)) {
         add_profile_issue(issues, counts, "error", "automatic-project-limits-missing", profile.config_source,
                           "Automatic project selection requires positive source file and per-file byte limits.");
     } else if (!profile.source_fact_roots.empty() && (profile.automatic_project_files || !profile.source_fact_extensions.empty()) &&
-        enumerate_source_fact_paths(profile, options.root).candidate_file_count == 0 &&
+        !observed_nonempty() && enumerate_source_fact_paths(profile, options.root).candidate_file_count == 0 &&
         enumerate_source_paths(profile, options.root).empty()) {
         add_profile_issue(issues, counts, "warning", "no-indexable-source-files", profile.config_source,
                           "Profile source roots contain no supported files and no source documents were found.");
@@ -1155,8 +1164,10 @@ static void scan_doctor_source_secrets(const RuntimeOptions& options, DoctorResu
         add_doctor_issue(result.issues, result.counts, "error", "secret-like-source-content", path, 0,
             "The current publication has no verified redaction for this finding. Value redacted.", kind);
     };
-    if (options.profile.automatic_project_files && options.generation_admission) {
-        if (const auto* audit = options.generation_admission->doctor_source_audit(options)) {
+    if (options.profile.automatic_project_files) {
+        const auto* audit = options.generation_admission ? options.generation_admission->doctor_source_audit(options) :
+            options.validation_generation ? options.validation_generation->refresh_audit(options) : nullptr;
+        if (audit) {
             result.counts.secret_scan_excluded_files += audit->excluded_files;
             for (const auto& finding : audit->findings)
                 record_hit(finding.path, finding.rule, finding.content_hash);

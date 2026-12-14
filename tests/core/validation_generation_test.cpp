@@ -1,5 +1,6 @@
 #include "context_internal.h"
 #include "validation_generation.h"
+#include "generation_admission.h"
 #include "worktree_state.h"
 #include "generated_io.h"
 #include <chrono>
@@ -40,6 +41,53 @@ void test(const fs::path& base, const fs::path& registry) {
     expect(cache->acquire(options) == first, "unchanged inputs not shared");
     expect(generation_execution_count() == before + 1 && cache->metrics().at("reuses") == 1,
            "shared preparation regenerated");
+    const auto count = observe_worktree(options).source_facts.size();
+    expect(cache->metrics().at("verified_source_files") == 2 * count,
+           "ordinary gates silently used the refresh shortcut");
+    // An event stream can only defer repeated byte checks until the
+    // closing gate. Even an undelivered addition must prevent publication.
+    bool quiet = true;
+    auto refresh = [&] { return ValidationGeneration::for_refresh(options, [&] { return quiet; }); };
+    auto shared = refresh();
+    const auto opening = shared->start_refresh(options, observe_worktree(options));
+    expect(opening == generation_fingerprint(options), "opening observation changed the fingerprint");
+    const auto generation = shared->acquire(options);
+    expect(generation && shared->acquire(options) == generation && shared->refresh_audit(options) &&
+           shared->metrics().at("metadata_only_files") == 3 * count &&
+           shared->metrics().at("verified_source_files") == 0, "intermediate gates repeated full reads");
+    const auto evidence = shared->finish_refresh(options);
+    expect(evidence && evidence->inventory.source_facts == observe_worktree(options).source_facts &&
+           evidence->audit.scanned_files == count, "closing pass lost the audited inventory");
+    expect(shared->metrics().at("verified_source_files") == count && !shared->acquire(options),
+           "refresh did not finish with one independent byte check");
+    shared = refresh();
+    expect(bool(shared->acquire(options)), "missing refresh baseline");
+    quiet = false;
+    expect(shared->acquire(options) && shared->metrics().at("verified_source_files") == count,
+           "lost observation did not restore full verification");
+    shared->finish_refresh(options);
+    quiet = true;
+    shared = refresh();
+    expect(bool(shared->acquire(options)), "missing quiet baseline");
+    write(options.root / "undelivered.js", "export const missing = 1;");
+    bool rejected = false;
+    try { shared->finish_refresh(options); }
+    catch (const CliError& error) { rejected = error.code() == "file-changed-during-verification"; }
+    fs::remove(options.root / "undelivered.js");
+    expect(rejected, "missing event bypassed final membership verification");
+    shared = refresh();
+    const auto changed_path = options.root / "src/value.js";
+    const auto original = read_file(changed_path);
+    const auto original_time = fs::last_write_time(changed_path);
+    expect(bool(shared->acquire(options)), "missing source baseline");
+    write(changed_path, "export function value() { return 8; }\n");
+    fs::last_write_time(changed_path, original_time);
+    rejected = false;
+    try { shared->finish_refresh(options); }
+    catch (const CliError&) { rejected = true; }
+    write(changed_path, original);
+    expect(rejected, "same-size rewrite with restored mtime bypassed closing bytes");
+
     auto direct_before = generation_execution_count();
     expect(capture([&] { return run_check(options); }).first == 0, "direct check failed");
     expect(capture([&] { return run_vacuum(options, {"--strict"}); }).first == 0, "direct vacuum failed");

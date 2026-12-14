@@ -7,6 +7,7 @@
 #include <iostream>
 #include <cmath>
 #include <limits>
+#include <thread>
 #include <vector>
 #ifdef __linux__
 #include <time.h>
@@ -156,9 +157,17 @@ void scenario() {
 #endif
         LocalWorkerProcess timeout_worker(stalled, LocalWorkerRole::refresh);
         timeout_worker.send({{"diagnostics", true}}, deadline());
+        // Establish the child has started before testing a stalled response.
+        // A newly copied binary may still be undergoing OS checks at launch.
+        const auto startup = deadline();
+        auto first = timeout_worker.poll();
+        while (!first.frame && !first.ended && Clock::now() < startup) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            first = timeout_worker.poll();
+        }
+        check(first.frame && parse_json(*first.frame).value("stage", "") == "admission",
+              "refresh fixture failed to start");
         std::string last_stage;
-        // Include cold copied-executable startup on macOS in this fixture's
-        // budget; the worker still never completes and must hit one deadline.
         bool timed_out = false;
         try {
             (void)timeout_worker.receive(Clock::now() + std::chrono::seconds(2), {}, [&](const Json& frame) {
@@ -351,6 +360,7 @@ void scenario() {
     }
 }
 int progress_timeout_worker() {
+    std::cout << Json{{"kind", "progress"}, {"stage", "admission"}, {"elapsed_ms", 0.0}}.dump() << '\n';
     std::cout << Json{{"kind", "progress"}, {"stage", "candidate-validation"}, {"elapsed_ms", 140.0}}.dump() << '\n' << std::flush;
 #ifdef _WIN32
     ::Sleep(INFINITE);

@@ -237,6 +237,7 @@ struct LexicalManifestCache;
 struct DocumentRowIndexCache;
 class GenerationAdmission;
 class ValidationGeneration;
+class IncrementalSources;
 
 struct RuntimeOptions {
     fs::path root = fs::current_path();
@@ -251,6 +252,8 @@ struct RuntimeOptions {
     std::shared_ptr<DocumentRowIndexCache> document_row_index_cache;
     std::shared_ptr<const GenerationAdmission> generation_admission;
     std::shared_ptr<ValidationGeneration> validation_generation;
+    // Private to one automatic preparation. Public queries never supply reuse data.
+    std::shared_ptr<IncrementalSources> incremental_sources;
     // Native caller cancellation/freshness fence; cannot admit or skip a gate.
     std::function<void()> validation_checkpoint;
 };

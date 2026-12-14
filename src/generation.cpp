@@ -3,6 +3,7 @@
 #include "context_internal.h"
 #include "project_files.h"
 #include "source_routing.h"
+#include "incremental_sources.h"
 #include "document_lifecycle.h"
 #include "compact_terms.h"
 #include "generated_io.h"
@@ -266,10 +267,9 @@ static std::string typed_references_jsonl(const std::vector<TypedReferenceRow>& 
     return out.str();
 }
 
-static std::string facts_jsonl(std::vector<FactRow> rows) {
+static std::string facts_jsonl(std::vector<FactRow> rows, const IncrementalSources::SegmentPlan& plan) {
     std::ostringstream out;
-    for (FactRow& entry : rows) {
-        const auto row = std::move(entry); // Release the source strings after writing this row.
+    const auto render = [&](FactRow row) {
         out << "{"
             << "\"id\":" << json_string(row.id)
             << ",\"record_type\":" << json_string(row.record_type)
@@ -291,8 +291,23 @@ static std::string facts_jsonl(std::vector<FactRow> rows) {
         if (!row.range_origin.empty()) out << ",\"range_origin\":" << json_string(row.range_origin);
         out << ",\"topics\":" << json_string_array(row.topics)
             << "}\n";
+    };
+    if (plan.ranges.empty()) {
+        for (auto& row : rows) render(std::move(row));
+    } else {
+        for (const auto& range : plan.ranges) {
+            if (!range.retained.empty()) {
+                out << range.retained;
+                range.output->bytes = range.retained.size();
+                for (auto i = range.begin; i < range.end; ++i) rows[i] = {};
+            } else {
+                const auto start = out.tellp();
+                for (auto i = range.begin; i < range.end; ++i) render(std::move(rows[i]));
+                range.output->bytes = static_cast<std::size_t>(out.tellp() - start);
+            }
+        }
     }
-    std::vector<FactRow>{}.swap(rows);
+    if (!out) throw_index_error("fact-generation-failed", "Cannot render generated facts.");
     return std::move(out).str();
 }
 
@@ -460,7 +475,8 @@ static void merge_term_posting_map(GeneratedPostingMap& target, GeneratedPosting
     target.merge(source);
 }
 
-static TermPostingBuildResult build_term_postings(const GeneratedRows& rows, BuildPhaseTimings* timings) {
+static TermPostingBuildResult build_term_postings(const GeneratedRows& rows, BuildPhaseTimings* timings,
+                                                  const std::vector<unsigned char>& retained) {
     constexpr std::size_t kTargetRowsPerWorker = 2048;
     const std::size_t sections_end = rows.sections.size();
     const std::size_t facts_end = sections_end + rows.facts.size();
@@ -484,6 +500,7 @@ static TermPostingBuildResult build_term_postings(const GeneratedRows& rows, Bui
                                PostingKind::section, static_cast<int>(index));
         } else if (index < facts_end) {
             const std::size_t row = index - sections_end;
+            if (!retained.empty() && retained[row]) return;
             add_terms_postings(state.postings, fact_index_terms(rows.facts[row], state.cache),
                                PostingKind::fact, static_cast<int>(row));
         } else if (index < decisions_end) {
@@ -717,12 +734,18 @@ static std::string manifest_json(const Profile& profile,
 static void append_generated_doc_rows(const Profile& profile,
                                const fs::path& root,
                                GeneratedRows& rows,
-                               const SourceDoc& doc, const std::set<std::string>& wiki_pages, const ProjectFiles* project) {
-    std::vector<SectionRow> doc_sections = build_sections(profile, doc, &rows.structured_data);
+                               const SourceDoc& doc, const std::set<std::string>& wiki_pages, const ProjectFiles* project,
+                               IncrementalSources* reuse) {
+    std::vector<SectionRow> doc_sections;
+    DocumentFactBuildResult doc_facts;
+    if (reuse) reuse->document(profile, doc, doc_sections, doc_facts, rows.structured_data);
+    else {
+        doc_sections = build_sections(profile, doc, &rows.structured_data);
+        doc_facts = build_fact_rows(profile, doc);
+    }
     rows.sections.insert(rows.sections.end(), doc_sections.begin(), doc_sections.end());
     std::vector<LinkRow> doc_links = build_links(profile, root, doc, wiki_pages, project);
     rows.links.insert(rows.links.end(), doc_links.begin(), doc_links.end());
-    DocumentFactBuildResult doc_facts = build_fact_rows(profile, doc);
     rows.structured_data.jsonl_candidate_rows += doc_facts.candidate_rows;
     rows.structured_data.jsonl_indexed_rows += doc_facts.indexed_rows;
     rows.structured_data.jsonl_capped_rows += doc_facts.capped_rows;
@@ -736,8 +759,8 @@ static void append_generated_doc_rows(const Profile& profile,
 }
 
 static void append_generated_source_fact_rows(const Profile& profile, const fs::path& root,
-                                              GeneratedRows& rows, bool retain_source_rows, const ProjectFiles* project) {
-    rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources) : build_source_fact_rows(profile, root);
+                                              GeneratedRows& rows, bool retain_source_rows, const ProjectFiles* project, IncrementalSources* reuse) {
+    rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources, reuse) : build_source_fact_rows(profile, root);
     const auto append = [retain_source_rows](auto& combined, auto& source) {
         if (retain_source_rows) {
             combined.insert(combined.end(), source.begin(), source.end());
@@ -990,12 +1013,13 @@ static void sort_generated_rows(GeneratedRows& rows) {
 }
 
 static GeneratedRows build_generated_rows(const Profile& profile, const fs::path& root,
-                                          bool retain_source_rows, BuildPhaseTimings* timings = nullptr) {
+                                          bool retain_source_rows, BuildPhaseTimings* timings = nullptr, IncrementalSources* reuse = nullptr) {
     GeneratedRows rows;
     auto phase_start = SteadyClock::now();
     std::optional<ProjectFiles> project;
     if (profile.automatic_project_files) {
         project = ProjectFiles::scan(profile, root);
+        if (reuse) reuse->begin(project->sources);
         rows.project_files = project->summary();
         rows.project_files["git_ignore_directories"] = project->exclusions.directories;
         rows.docs = read_selected_documents(profile, root, project->documents);
@@ -1018,7 +1042,7 @@ static GeneratedRows build_generated_rows(const Profile& profile, const fs::path
                 wiki_pages.insert(doc.path);
     }
     for (const SourceDoc& doc : rows.docs) {
-        append_generated_doc_rows(profile, root, rows, doc, wiki_pages, project ? &*project : nullptr);
+        append_generated_doc_rows(profile, root, rows, doc, wiki_pages, project ? &*project : nullptr, reuse);
     }
     if (timings != nullptr) {
         timings->document_rows_ms += elapsed_ms_since(phase_start);
@@ -1026,7 +1050,7 @@ static GeneratedRows build_generated_rows(const Profile& profile, const fs::path
     }
 
     phase_start = SteadyClock::now();
-    append_generated_source_fact_rows(profile, root, rows, retain_source_rows, project ? &*project : nullptr);
+    append_generated_source_fact_rows(profile, root, rows, retain_source_rows, project ? &*project : nullptr, reuse);
     if (project) {
         // Documents and lexical source spans must be views of the same bytes.
         auto source = rows.source_facts.sources.begin();
@@ -1091,8 +1115,9 @@ SourceScanCorpus build_source_scan_corpus(const Profile& profile, const fs::path
 
 static GeneratedOutput render_generated_output(const Profile& profile,
                                         GeneratedRows& rows,
-                                        BuildPhaseTimings* timings) {
+                                        BuildPhaseTimings* timings, IncrementalSources* reuse) {
     GeneratedOutput generated;
+    const auto plan = reuse ? reuse->plan_facts(rows.facts) : IncrementalSources::SegmentPlan{};
     generated.document_count = static_cast<int>(rows.docs.size());
     generated.section_count = static_cast<int>(rows.sections.size());
     generated.link_count = static_cast<int>(rows.links.size());
@@ -1100,17 +1125,23 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     auto phase_start = SteadyClock::now();
     // Release the posting map before rendering the other full-corpus files.
     auto term_index = [&] {
-        auto term_posting_build = build_term_postings(rows, timings);
+        auto term_posting_build = build_term_postings(rows, timings, plan.retained);
         generated.term_posting_workers = term_posting_build.worker_count;
         if (timings != nullptr) timings->term_postings_ms += elapsed_ms_since(phase_start);
         phase_start = SteadyClock::now();
         RenderedTermIndex rendered;
-        {
+        const TermRowCounts counts{static_cast<std::uint32_t>(rows.sections.size()),
+            static_cast<std::uint32_t>(rows.facts.size()), static_cast<std::uint32_t>(rows.decisions.size()),
+            static_cast<std::uint32_t>(rows.contracts.size()), static_cast<std::uint32_t>(rows.runbooks.size())};
+        if (reuse && !plan.old_to_new.empty()) {
+            auto merged = merge_generated_terms(reuse->previous_terms(), plan.old_to_new, term_posting_build.postings, counts);
+            rendered.term_count = static_cast<int>(merged.count);
+            rendered.postings_jsonl = std::move(merged.bytes);
+            reuse->copied_postings = merged.copied;
+            reuse->remapped_postings = merged.remapped;
+        } else {
             rendered.term_count = static_cast<int>(term_posting_build.postings.size());
-            rendered.postings_jsonl = encode_generated_terms(std::move(term_posting_build.postings),
-                {static_cast<std::uint32_t>(rows.sections.size()), static_cast<std::uint32_t>(rows.facts.size()),
-                 static_cast<std::uint32_t>(rows.decisions.size()), static_cast<std::uint32_t>(rows.contracts.size()),
-                 static_cast<std::uint32_t>(rows.runbooks.size())});
+            rendered.postings_jsonl = encode_generated_terms(std::move(term_posting_build.postings), counts);
         }
         if (timings != nullptr) {
             timings->term_render_ms += elapsed_ms_since(phase_start);
@@ -1140,7 +1171,9 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     generated.files[(kGeneratedDir / "decisions.jsonl").generic_string()] = decisions_jsonl(rows.decisions);
     generated.files[(kGeneratedDir / "contracts.jsonl").generic_string()] = typed_references_jsonl(rows.contracts);
     generated.files[(kGeneratedDir / "runbooks.jsonl").generic_string()] = typed_references_jsonl(rows.runbooks);
-    generated.files[(kGeneratedDir / "facts.jsonl").generic_string()] = facts_jsonl(std::move(rows.facts));
+    auto& fact_bytes = generated.files[(kGeneratedDir / "facts.jsonl").generic_string()];
+    fact_bytes = facts_jsonl(std::move(rows.facts), plan);
+    if (reuse) reuse->seal_segments(fact_bytes, generated.files.at((kGeneratedDir / "terms.lex").generic_string()));
     if (rows.source_facts.file_routing) {
         auto& output = generated.files[std::string(kSourceRoutingFile)];
         for (auto& source : rows.source_facts.sources) {
@@ -1186,12 +1219,12 @@ static thread_local std::uint64_t generation_executions = 0;
 
 std::uint64_t generation_execution_count() { return generation_executions; }
 
-GeneratedOutput generate_outputs(const Profile& profile, const fs::path& root, BuildPhaseTimings* timings) {
+GeneratedOutput generate_outputs(const Profile& profile, const fs::path& root, BuildPhaseTimings* timings, IncrementalSources* reuse) {
     ++generation_executions;
     const auto total_start = SteadyClock::now();
-    auto rows = build_generated_rows(profile, root, /*retain_source_rows=*/false, timings);
+    auto rows = build_generated_rows(profile, root, /*retain_source_rows=*/false, timings, reuse);
     rows.facts_by_doc.clear();
-    GeneratedOutput output = render_generated_output(profile, rows, timings);
+    GeneratedOutput output = render_generated_output(profile, rows, timings, reuse);
     if (timings != nullptr) {
         timings->total_generate_ms = elapsed_ms_since(total_start);
     }
@@ -1258,6 +1291,10 @@ static GeneratedFileComparison compare_generated_file(const fs::path& path, std:
     return result;
 }
 
+bool generated_file_matches(const fs::path& path, std::string_view expected) {
+    return compare_generated_file(path, expected).equal;
+}
+
 static GeneratedDrift inspect_generated_output_drift(const RuntimeOptions& options, const GeneratedOutput& generated) {
     std::set<std::string> expected_files;
     for (const auto& [path, content] : generated.files) {
@@ -1277,7 +1314,7 @@ static GeneratedDrift inspect_generated_output_drift(const RuntimeOptions& optio
             drift.stale_files.push_back(path);
             continue;
         }
-        if (!compare_generated_file(full_path, expected).equal) {
+        if (!generated_file_matches(full_path, expected)) {
             drift.stale_files.push_back(path);
         }
     }

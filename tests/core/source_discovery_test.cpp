@@ -939,6 +939,69 @@ void context_checks(const fs::path& parent) {
            late_context.at("bodies")[2].at("source_path") == "src/owner.ts", "dependency retains consumer coordinates");
     expect(late_context.at("collection_complete") == true, "unselected early links do not consume the task budget");
 
+    Fixture imports(parent);
+    imports.options.profile.source_fact_extensions = {".ts"};
+    const std::string caller = "import './setup';\nimport { openChannel, closeChannel, loadArchive, readChannel } from './channels';\n"
+                               "export const start = () => openChannel();\n";
+    const std::string prefix = "/*" + std::string(5000, 'p') + "*/\r\n";
+    const std::string open = "export async function openChannel() {\r\n  return transport.connect();\r\n}\r\n";
+    const std::string channels = prefix + open + "export function closeChannel() {}\n"
+        "export function openHiddenChannel() {}\n"
+        "export function loadArchive() { /*" + std::string(4096, 'a') + "*/ }\n"
+        "export function readChannel() {\n  const token = \"" + secret + "\";\n  return channel.read();\n}\n";
+    const std::string setup = "export const initialized = true;\n";
+    imports.write("src/start.ts", caller);
+    imports.write("src/setup.ts", setup);
+    imports.write("src/channels.ts", channels);
+    imports.publish();
+    RetrievalSession import_session(imports.options, RetrievalSessionOpenMode::verified_snapshot);
+    const auto collect_import = [&](std::string_view question, SourceContextScope scope = SourceContextScope::with_relations) {
+        return collect_source_context(imports.options, import_session.freshness().snapshot_id,
+            Json::array({candidate("src/start.ts", caller, 0, caller.size())}),
+            {{"src/start.ts", fnv1a64(caller)}, {"src/setup.ts", fnv1a64(setup)}, {"src/channels.ts", fnv1a64(channels)}},
+            std::nullopt, question, scope);
+    };
+    const auto verified = collect_import("How does openChannel connect?", SourceContextScope::selected);
+    const auto& definition = verified.at("bodies").at(0);
+    expect(verified.at("bodies").size() == 2 && definition.at("text") == open && definition.at("role") == "selected" &&
+           definition.at("range_origin") == "query-matched-declaration" && !definition.contains("source_path") &&
+           !definition.contains("relation_kind") && verified.at("relations").empty() &&
+           verified.at("relation_inventories").empty() && verified.at("collection_complete") == false,
+           "a verified declaration must not claim a current dependency edge during refresh");
+    expect(collect_import("openChannel closeChannel", SourceContextScope::selected).at("bodies").size() == 1,
+           "ambiguous declaration escaped direct-only selection");
+    const auto hidden = collect_import("readChannel", SourceContextScope::selected);
+    expect(hidden.dump().find(secret) == std::string::npos && hidden.at("bodies")[0].at("state") == "redacted",
+           "a directly matched declaration must still apply source redaction");
+    const auto match = collect_import("How does openChannel connect?");
+    const auto& picked = match.at("bodies").at(1);
+    expect(picked.at("range_origin") == "query-matched-declaration" && picked.at("target_symbol") == "openChannel" &&
+           picked.at("text") == open && picked.at("start_line") == 2 && picked.at("end_line") == 4 &&
+           picked.at("byte_start") == prefix.size() && picked.at("byte_end") == prefix.size() + open.size() &&
+           picked.at("span_hash") == fnv1a64(open) && picked.at("source_content_hash") == fnv1a64(channels),
+           "a unique named declaration precedes unrelated imports and preserves exact source bytes");
+    expect(picked.at("source_line") == 2 && picked.at("relation_kind") == "source-import" &&
+           !match.at("relations").at(1).contains("target_symbol") && match.at("bodies").size() == 3,
+           "matching a declaration does not invent a resolved symbol edge or duplicate export facts");
+    for (const auto* question : {"openChannelExtra", "reopenChannel", "openHiddenChannel", "openChannel closeChannel"}) {
+        const auto skipped = collect_import(question);
+        expect(skipped.at("bodies").size() == 2 && skipped.at("omissions").at(0).at("reason") == "related-file-too-large",
+               "partial names, unrelated symbols and ambiguous matches cannot select a declaration");
+    }
+    const auto large = collect_import("loadArchive");
+    const auto& missing_range = large.at("omissions").at(0);
+    expect(missing_range.at("reason") == "related-range-too-large" && missing_range.at("target_symbol") == "loadArchive" &&
+           missing_range.at("start_line") == 7 && missing_range.at("end_line") == 7,
+           "an oversized declaration retains a precise follow-up address");
+    const auto masked = collect_import("readChannel");
+    const auto& safe = masked.at("bodies").at(1);
+    expect(masked.dump().find(secret) == std::string::npos && masked.at("collection_complete") == false &&
+           safe.at("state") == "redacted" && safe.at("redacted_line_ranges").at(0).at("start_line") == 9 &&
+           safe.at("text").get_ref<const std::string&>().find("return channel.read()") != std::string::npos,
+           "a recovered definition preserves the scanner's line markers and safe text");
+    imports.write("src/channels.ts", channels + "// changed outside the declaration\n");
+    rejected([&] { collect_import("openChannel"); }, "source-read-hash-mismatch");
+
     Fixture budget(parent);
     budget.options.profile.source_fact_extensions = {".ts"};
     Json crowded = Json::array();
@@ -1064,9 +1127,9 @@ void disk_checks(const fs::path& parent) {
         const auto saved = old_format.load();
         if (!saved) throw std::runtime_error("expected cache artifact");
         auto bytes = *saved;
-        const auto format = bytes.find("shin.source-cache.v3");
+        const auto format = bytes.find(SourceCache::format);
         expect(format != std::string::npos, "cache format is bound");
-        bytes.replace(format, std::string("shin.source-cache.v3").size(), "shin.source-cache.v2");
+        bytes.replace(format, std::string_view(SourceCache::format).size(), "shin.source-cache.v3");
         old_format.save(bytes);
     }
     {
@@ -1150,6 +1213,80 @@ void disk_checks(const fs::path& parent) {
 #endif
     rejected([&] { SourceDiscoveryIndex unsafe(f.options, cache); }, "source-cache-invalid-directory");
 }
+void prepared_cache_checks(const fs::path& parent) {
+    for (const std::string change : {"quiet", "unavailable", "dirty", "bytes", "membership", "link", "profile",
+                                     "ignore", "output", "after-write", "total-limit", "file-limit"}) {
+        Fixture f(parent);
+        auto& options = f.options;
+        options.profile_dir = fs::absolute(f.base / "profiles");
+        fs::create_directories(options.profile_dir);
+        const auto profile = options.profile_dir / "automatic-fixture.json";
+        {
+            std::ofstream stream(profile);
+            stream << Json{{"schemaVersion", "shin.profile.v1"}, {"id", "automatic-fixture"},
+                {"sourceLabel", "Automatic fixture"}, {"automaticProjectFiles", true}, {"bootstrapOnly", true},
+                {"sourceFactRoots", {"."}}, {"sourceFactExtractors", {"language"}},
+                {"sourceFactMaxFiles", 100}, {"sourceFactMaxFileBytes", 65536}}.dump();
+        }
+        options.profile = make_profile("automatic-fixture", options.profile_dir);
+        f.write("README.md", "# Example\n\n[asset](target.bin)\n");
+        f.write("target.bin", "asset");
+        f.write("src/action.js", "export const bootstrapWitness = 33;\n");
+        f.publish();
+        const auto lock = lock_index_for_read(options.out_root);
+        const auto cache = fs::absolute(f.base / "prepared-cache");
+        bool injected = false;
+        std::function<bool()> watch;
+        if (change != "unavailable") watch = [&] {
+            if (change == "after-write" && !injected && fs::exists(cache)) {
+                for (const auto& entry : fs::directory_iterator(cache)) {
+                    if (entry.path().extension() != ".sqlite") continue;
+                    f.write("src/late.js", "export const late = 1;\n");
+                    injected = true;
+                    break;
+                }
+            }
+            // Even a missed event must not authorize stale content.
+            return change != "dirty";
+        };
+        options.generation_admission = GenerationAdmission::reuse(options, generation_fingerprint(options), nullptr, watch);
+        expect(bool(options.generation_admission), "missing bootstrap admission");
+        SourceDiscoveryIndex prepared(options, {}, options.generation_admission.get());
+        SnapshotLoadLimits limits;
+        if (change == "quiet" || change == "unavailable" || change == "dirty") {
+            const auto expected = prepared.query(options, {"bootstrapWitness"}).at("results")[0].at("candidates");
+            prepared.persist_prepared_cache(cache, limits);
+            rejected([&] { prepared.persist_prepared_cache(cache, limits); }, "source-cache-already-persisted");
+            SourceDiscoveryIndex restored(options, cache);
+            const auto actual = restored.query(options, {"bootstrapWitness"});
+            expect(actual.at("cache").at("status") == "restored" && !expected.empty() &&
+                   actual.at("results")[0].at("candidates") == expected,
+                   "fresh image must restore the exact prepared results");
+            continue;
+        }
+        if (change == "membership") f.write("src/added.js", "export const added = 1;\n");
+        if (change == "link") fs::remove(options.root / "target.bin");
+        if (change == "ignore") f.write("src/.gitignore", "action.js\n");
+        if (change == "total-limit") limits.maximum_payload_bytes = 16;
+        if (change == "file-limit") limits.maximum_file_bytes = 16;
+        if (change == "bytes" || change == "profile" || change == "output") {
+            const auto file = change == "bytes" ? options.root / "src/action.js" :
+                change == "profile" ? profile : options.out_root / kGeneratedDir / "documents.jsonl";
+            const auto mtime = fs::last_write_time(file);
+            auto body = read_file(file);
+            body.at(0) = 'X';
+            { std::ofstream out(file, std::ios::binary | std::ios::trunc); out << body; }
+            fs::last_write_time(file, mtime);
+        }
+        rejected([&] { prepared.persist_prepared_cache(cache, limits); },
+                 change.ends_with("-limit") ? "snapshot-memory-budget-exceeded" : "");
+        if (change == "after-write") {
+            expect(injected, "closing verification must inspect the committed cache");
+            rejected([&] { (void)prepared.query(options, {"bootstrapWitness"}); }, "source-discovery-invalidated");
+        } else expect(!fs::exists(cache), "failed verification must not start the write");
+    }
+}
+
 void published_cache_transfer_checks(const fs::path& parent) {
     const auto configure_admission_profile = [](Fixture& fixture) {
         fixture.options.profile_dir = fs::absolute(fixture.base / "profiles");
@@ -1293,6 +1430,7 @@ int main(int argc, char** argv) {
         shin::context::snapshot_checks(argv[1]);
         shin::context::context_checks(argv[1]);
         shin::context::disk_checks(argv[1]);
+        shin::context::prepared_cache_checks(argv[1]);
         shin::context::published_cache_transfer_checks(argv[1]);
         std::cout << "source discovery: source binding, selection, limits and redaction passed\n";
         return 0;

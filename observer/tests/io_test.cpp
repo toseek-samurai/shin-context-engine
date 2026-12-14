@@ -78,6 +78,31 @@ void reader_is_non_mutating() {
           "reader recovered pending state");
 }
 
+void bounded_image_digest() {
+    Fixture fixture;
+    const auto file = fixture.root / "image";
+    const auto alias = fixture.root / "link";
+    const auto replacement = fixture.root / "replacement";
+    write_private(file, "");
+    check(digest_file(file, 0).sha256 == digest(""), "empty digest changed");
+    const auto content = std::string(2 * 65536 + 7, '\0') + "image tail";
+    write_private(file, content);
+    const auto result = digest_file(file, content.size());
+    check(result.size == content.size() && result.sha256 == digest(content), "streamed digest differs");
+    rejects("file-too-large", [&] { (void)digest_file(file, content.size() - 1); });
+    fs::create_symlink(file, alias);
+    rejects("unsafe-file", [&] { (void)digest_file(alias, content.size()); });
+    write_private(replacement, content);
+    std::size_t chunks = 0;
+    rejects("file-changed", [&] {
+        stream_regular_file(file, content.size(), [&](std::string_view bytes) {
+            check(!bytes.empty() && bytes.size() <= 65536, "unbounded digest chunk");
+            if (++chunks == 1) fs::rename(replacement, file);
+        });
+    });
+    check(chunks > 1, "replacement did not exercise a multi-block read");
+}
+
 void private_directory_exclusive_creation() {
     Fixture fixture;
     const auto path = fixture.root / "candidate";
@@ -294,6 +319,7 @@ int main(int argc, char** argv) {
         }
         if (argc != 1) return 2;
         reader_is_non_mutating();
+        bounded_image_digest();
         private_directory_exclusive_creation();
         writer_exclusion_and_atomic_state();
         pending_recovery_and_state_bounds();

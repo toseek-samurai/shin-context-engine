@@ -53,6 +53,15 @@ int main() {
         auto warming = admission; warming["reason"] = "reader-preparing"; warming["context_qualified"] = true;
         check(Error("project-updating", "pending", warming).diagnostic == warming,
             "typed reader warmup evidence was lost at the error boundary");
+        check(local_mcp_recovery("project-updating", warming, "query").at("reader_state") == "warming",
+              "reader warmup was reported as an unqualified project");
+        auto pending = warming;
+        pending["reason"] = "waiting-for-qualification";
+        check(bounded_admission_diagnostic(pending).is_null(), "inconsistent qualification evidence accepted");
+        pending["context_qualified"] = false;
+        const auto recovery = local_mcp_recovery("project-updating", pending, "query");
+        check(recovery.at("reader_state") == "waiting-for-qualification" && recovery.at("diagnostic") == pending &&
+              recovery.at("project_state") == "refreshing", "background qualification was reported as reader startup");
         auto invalid_warming = warming; invalid_warming["context_qualified"] = "/private/untrusted";
         check(bounded_admission_diagnostic(invalid_warming).is_null(), "reader warmup admitted an untyped diagnostic");
         invalid_warming = warming; invalid_warming["raw_path"] = "/private/untrusted";

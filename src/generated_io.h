@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -28,6 +29,9 @@ public:
               LockTarget target = LockTarget::index,
               const std::string& publisher = {});
     ~IndexLock();
+    // Optional reads yield to an active publisher. Only lock contention
+    // returns null. Unsafe paths, missing locks and IO errors remain errors.
+    static std::unique_ptr<IndexLock> try_read(const std::filesystem::path& out_root);
 
     IndexLock(const IndexLock&) = delete;
     IndexLock& operator=(const IndexLock&) = delete;
@@ -35,6 +39,8 @@ public:
     IndexLock& operator=(IndexLock&&) = delete;
 
 private:
+    IndexLock(const std::filesystem::path& out_root, LockMode mode, LockTarget target,
+              const std::string& publisher, bool wait);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -56,6 +62,18 @@ void recover_snapshot(const std::filesystem::path& out_root,
 void publish_snapshot(const std::filesystem::path& out_root,
                       const std::filesystem::path& generated_relative_root,
                       const std::map<std::string, std::string>& files);
+
+// Optional private copy-on-write staging. No link ever aliases a published
+// inode. Unavailable clones fall back to complete writes. Counts are logical
+// bytes matched in the private copy, not physical volume allocation.
+struct StagingReuse {
+    std::uintmax_t files = 0, bytes = 0;
+};
+StagingReuse publish_snapshot_delta(const std::filesystem::path& out_root,
+                                    const std::filesystem::path& generated_relative_root,
+                                    const std::map<std::string, std::string>& files,
+                                    const std::filesystem::path& previous);
+bool clone_staged_file(const std::filesystem::path& source, const std::filesystem::path& target);
 
 // Prepare and verify a private staging tree before the publication marker or
 // active directory is changed. A failed preparation leaves the head intact.

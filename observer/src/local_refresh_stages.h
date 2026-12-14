@@ -14,7 +14,9 @@ inline bool local_refresh_stage(std::string_view stage) {
         "publication", "qualification", "source-cache", "candidate-source-cache", "source-cache-transfer",
         "final-verification", "qualification-cache", "qualification-snapshot", "qualification-generation",
         "qualification-profile", "qualification-doctor", "qualification-adoption", "qualification-fingerprint",
-        "qualification-ready"};
+        "qualification-ready", "validation-profile-check", "validation-check", "validation-doctor",
+        "validation-vacuum", "validation-eval", "validation-pack-eval", "validation-adoption-check",
+        "validation-freshness", "validation-generation"};
     return std::find(std::begin(stages), std::end(stages), stage) != std::end(stages);
 }
 }

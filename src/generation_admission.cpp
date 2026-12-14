@@ -15,6 +15,14 @@ std::vector<std::string> fact_paths(const WorktreeInventory& sources) {
     }
     return paths;
 }
+bool same_inventory(const WorktreeInventory& left, const WorktreeInventory& right) {
+    return left.documents == right.documents && left.source_facts == right.source_facts &&
+        left.source_fact_candidate_files == right.source_fact_candidate_files &&
+        left.source_fact_capped_files == right.source_fact_capped_files &&
+        left.exclusions.revision == right.exclusions.revision &&
+        left.exclusions.directories == right.exclusions.directories;
+}
+
 void changed() {
     throw_index_error("generation-admission-changed", "Qualified generation inputs or output changed during this request.");
 }
@@ -32,34 +40,42 @@ void verify_links(const RuntimeOptions& options, const Links& links) {
         if (observed_link_exists(options.profile.automatic_project_files, options.root, path) != exists) changed();
 }
 
-std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files) {
+std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files,
+                         const std::function<void()>& load_snapshot = {}) {
+    // Many concurrent opens of small files contend for filesystem resources.
+    // The bounded snapshot stream shares the same reader budget and starts
+    // first so its largest artifact does not become a serial tail.
+    constexpr unsigned max_readers = 8;
     std::vector<const std::map<fs::path, FileFingerprint>::value_type*> selected;
     selected.reserve(files.size());
     for (const auto& entry : files) selected.push_back(&entry);
-    parallel_for_indices(selected.size(), [&](std::size_t index) {
+    parallel_for_indices(selected.size() + (load_snapshot ? 1 : 0), [&](std::size_t index) {
+        if (load_snapshot) {
+            if (index == 0) return load_snapshot();
+            --index;
+        }
         const auto& [path, expected] = *selected[index];
         const auto current = fingerprint_file(path);
         if (current.metadata != expected.metadata || current.content_hash != expected.content_hash) changed();
-    });
+    }, max_readers);
     return selected.size();
 }
 } // namespace
 
 GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const VerifiedSnapshot* observed_snapshot,
                                           bool audit_automatic_sources, const WorktreeInventory* expected_sources,
-                                          std::function<bool()> unchanged_source_membership)
+                                          std::function<bool()> unchanged_source_membership,
+                                          std::unique_ptr<AuditedWorktree> observation,
+                                          const WorktreeInventory* transferred)
     : root_(options.root), out_root_(options.out_root),
       profile_hash_(profile_config_hash(options.profile)),
-      source_audit_(audit_automatic_sources && options.profile.automatic_project_files
+      source_audit_(observation ? std::optional(std::move(observation->audit)) :
+          audit_automatic_sources && options.profile.automatic_project_files
           ? std::optional(DoctorSourceAudit{}) : std::nullopt),
-      sources_(observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr, unchanged_source_membership)),
+      sources_(transferred ? *transferred : observation ? std::move(observation->inventory) :
+          observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr, unchanged_source_membership)),
       unchanged_source_membership_(std::move(unchanged_source_membership)) {
-    if (expected_sources && (sources_.documents != expected_sources->documents ||
-        sources_.source_facts != expected_sources->source_facts ||
-        sources_.exclusions.revision != expected_sources->exclusions.revision ||
-        sources_.exclusions.directories != expected_sources->exclusions.directories ||
-        sources_.source_fact_candidate_files != expected_sources->source_fact_candidate_files ||
-        sources_.source_fact_capped_files != expected_sources->source_fact_capped_files))
+    if (expected_sources && !same_inventory(sources_, *expected_sources))
         throw_source_changed_during_verification("verify-source-metadata");
     const auto paths = expected_generated_relative_files(options);
     verify_snapshot_filesystem(out_root_, {paths.begin(), paths.end()});
@@ -114,9 +130,12 @@ std::string generation_fingerprint(const RuntimeOptions& options, const Worktree
 
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::reuse(
     const RuntimeOptions& options, const std::string& qualified_fingerprint, const VerifiedSnapshot* observed_snapshot,
-    std::function<bool()> unchanged_source_membership, bool audit_automatic_sources) {
+    std::function<bool()> unchanged_source_membership, bool audit_automatic_sources,
+    std::unique_ptr<AuditedWorktree> observation) {
+    if (observation && (!audit_automatic_sources || !observed_snapshot || !options.profile.automatic_project_files))
+        changed();
     auto observed = std::shared_ptr<GenerationAdmission>(new GenerationAdmission(options, observed_snapshot,
-        audit_automatic_sources, nullptr, std::move(unchanged_source_membership)));
+        audit_automatic_sources, nullptr, std::move(unchanged_source_membership), std::move(observation)));
     if (observed->fingerprint_ != qualified_fingerprint || !worktree_observation_complete(observed->sources_))
         return {};
     if (const auto& audit = observed->source_audit_; audit &&
@@ -131,8 +150,43 @@ const DoctorSourceAudit* GenerationAdmission::doctor_source_audit(const RuntimeO
     return &*source_audit_;
 }
 
-void GenerationAdmission::publish_staged_copy(const RuntimeOptions& candidate, const RuntimeOptions& destination,
-                                              const std::function<void()>& before_commit) const {
+std::string GenerationAdmission::audit_identity(IdleGenerationCheckpoint::Digest digest) const {
+    if (!source_audit_ || !worktree_observation_complete(sources_)) return {};
+    const auto metadata = worktree_metadata_payload(sources_);
+    if (metadata.empty()) return {};
+    Json output = Json::array();
+    for (const auto& [path, entry] : outputs_) {
+        const auto& m = entry.metadata;
+        output.push_back({path, entry.content_hash, m.device_id, m.file_id, m.byte_count,
+                          m.modified_ticks, m.changed_ticks});
+    }
+    Json findings = Json::array();
+    for (const auto& finding : source_audit_->findings)
+        findings.push_back({finding.path, finding.content_hash, finding.rule});
+    return digest(Json::array({fingerprint_, digest(metadata), output, links_, source_audit_->scanned_files,
+                               source_audit_->excluded_files, findings}).dump());
+}
+
+void GenerationAdmission::verify_observed_content(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
+                                                   const WorktreeInventory& inventory) const {
+    if (!same_inventory(sources_, inventory) || !worktree_observation_complete(inventory)) changed();
+    verify_snapshot_bytes(snapshot);
+    verify_unchanged(options, true);
+}
+
+void GenerationAdmission::verify_snapshot_bytes(const VerifiedSnapshot& snapshot) const {
+    if (snapshot.out_root != out_root_ || snapshot.fingerprints.size() != outputs_.size() ||
+        snapshot.snapshot_id != snapshot_) changed();
+    for (const auto& [path, expected] : outputs_) {
+        const auto found = snapshot.fingerprints.find(path);
+        if (found == snapshot.fingerprints.end() || found->second.metadata != expected.metadata ||
+            found->second.content_hash != expected.content_hash) changed();
+    }
+}
+
+std::size_t GenerationAdmission::publish_staged_copy(const RuntimeOptions& candidate, const RuntimeOptions& destination,
+                                                     const std::function<void()>& before_commit, bool allow_clone) const {
+    std::size_t cloned = 0;
     verify_binding(candidate);
     verify_generation_binding(destination, root_, destination.out_root, profile_hash_);
     if (destination.out_root == out_root_) changed();
@@ -142,6 +196,13 @@ void GenerationAdmission::publish_staged_copy(const RuntimeOptions& candidate, c
         for (const auto& [path, expected] : outputs_) {
             const auto target = stage / fs::path(path).lexically_relative(kGeneratedDir);
             fs::create_directories(target.parent_path());
+            if (allow_clone && generated_io::clone_staged_file(out_root_ / path, target)) {
+                const auto actual = stream_snapshot_file(target, expected.metadata.byte_count, [](std::string_view) {});
+                if (actual.content_hash != expected.content_hash) changed();
+                staged.emplace(target, actual.metadata);
+                ++cloned;
+                continue;
+            }
             std::ofstream output(target, std::ios::binary | std::ios::trunc);
             if (!output) throw_index_error("publication-stage-failed", "Cannot write publication staging.");
             const auto actual = stream_snapshot_file(out_root_ / path, expected.metadata.byte_count,
@@ -159,12 +220,23 @@ void GenerationAdmission::publish_staged_copy(const RuntimeOptions& candidate, c
         for (const auto& [path, metadata] : staged)
             if (!fs::is_regular_file(fs::symlink_status(path)) || file_metadata(path) != metadata) changed();
     });
+    return cloned;
+}
+
+std::shared_ptr<const GenerationAdmission> GenerationAdmission::bind_published_copy(
+    const RuntimeOptions& source, const RuntimeOptions& destination, const VerifiedSnapshot& snapshot) const {
+    verify_binding(source);
+    auto published = std::shared_ptr<const GenerationAdmission>(new GenerationAdmission(
+        destination, &snapshot, false, nullptr, unchanged_source_membership_, nullptr, &sources_));
+    if (published->portable_fingerprint_ != portable_fingerprint_ || !worktree_observation_complete(sources_)) changed();
+    return published;
 }
 
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::published_copy(
     const RuntimeOptions& source, const RuntimeOptions& destination) const {
     verify_binding(source);
-    auto published = std::shared_ptr<const GenerationAdmission>(new GenerationAdmission(destination));
+    auto published = std::shared_ptr<const GenerationAdmission>(new GenerationAdmission(
+        destination, nullptr, false, nullptr, unchanged_source_membership_));
     if (!worktree_observation_complete(sources_) ||
         !worktree_observation_complete(published->sources_) ||
         published->portable_fingerprint_ != portable_fingerprint_) changed();
@@ -250,7 +322,7 @@ std::size_t IdleGenerationCheckpoint::retained_bytes() const noexcept {
         storage(outputs_) + storage(links_);
 }
 
-void GenerationAdmission::append_content_files(std::map<fs::path, FileFingerprint>& files) const {
+void GenerationAdmission::append_source_files(std::map<fs::path, FileFingerprint>& files) const {
     for (const auto* sources : {&sources_.documents, &sources_.source_facts})
         for (const auto& [path, state] : *sources) {
             const FileFingerprint expected{state.metadata, state.content_hash};
@@ -258,6 +330,9 @@ void GenerationAdmission::append_content_files(std::map<fs::path, FileFingerprin
             if (!inserted && (entry->second.metadata != expected.metadata ||
                               entry->second.content_hash != expected.content_hash)) changed();
         }
+}
+
+void GenerationAdmission::append_output_files(std::map<fs::path, FileFingerprint>& files) const {
     for (const auto& [path, expected] : outputs_) {
         const auto [entry, inserted] = files.emplace(out_root_ / path, expected);
         if (!inserted && (entry->second.metadata != expected.metadata ||
@@ -270,20 +345,33 @@ void GenerationAdmission::verify_content(const RuntimeOptions& options) const {
     // byte pass. The final full inventory still fences every verified byte.
     verify_unchanged(options);
     std::map<fs::path, FileFingerprint> files;
-    append_content_files(files);
+    append_source_files(files);
+    append_output_files(files);
     verify_files(files);
     verify_unchanged(options, true);
 }
 
+VerifiedSnapshot GenerationAdmission::verify_and_load_snapshot(
+    const RuntimeOptions& options, std::uintmax_t max_bytes, std::uintmax_t max_file_bytes) const {
+    verify_unchanged(options);
+    std::map<fs::path, FileFingerprint> files;
+    append_source_files(files);
+    VerifiedSnapshot snapshot;
+    verify_files(files, [&] { snapshot = load_verified_snapshot(out_root_, max_bytes, max_file_bytes); });
+    verify_snapshot_bytes(snapshot);
+    verify_unchanged(options, true);
+    return snapshot;
+}
+
 std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& options,
-    const GenerationAdmission& other, const RuntimeOptions& other_options) const {
+    const GenerationAdmission& other, const RuntimeOptions& other_options,
+    std::unique_ptr<AuditedWorktree>* capture) const {
+    if (capture) capture->reset();
     // Sharing a live inventory walk requires equal observations, including
     // metadata and external dependencies, not just the portable content digest.
     if (root_ != other.root_ || profile_hash_ != other.profile_hash_ ||
         portable_fingerprint_ != other.portable_fingerprint_ ||
-        sources_.documents != other.sources_.documents || sources_.source_facts != other.sources_.source_facts ||
-        sources_.source_fact_candidate_files != other.sources_.source_fact_candidate_files ||
-        sources_.source_fact_capped_files != other.sources_.source_fact_capped_files ||
+        !same_inventory(sources_, other.sources_) ||
         links_ != other.links_ || retool_ != other.retool_ || retool_environment_ != other.retool_environment_ ||
         !worktree_observation_complete(sources_) || !worktree_observation_complete(other.sources_)) changed();
     const auto verify_both = [&] {
@@ -295,10 +383,20 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
     };
     verify_both();
     std::map<fs::path, FileFingerprint> files;
-    append_content_files(files);
-    other.append_content_files(files);
-    const auto verified_files = verify_files(files);
+    // Each source path occurs once. The two output trees must each be
+    // checked against their own stamps and bytes, even on clone-capable disks.
+    std::unique_ptr<AuditedWorktree> live;
+    if (capture && options.profile.automatic_project_files &&
+        unchanged_source_membership_ && unchanged_source_membership_()) {
+        live = std::make_unique<AuditedWorktree>();
+        live->inventory = observe_worktree(options, &live->audit, unchanged_source_membership_);
+        if (!same_inventory(sources_, live->inventory) || !worktree_observation_complete(live->inventory)) changed();
+    } else append_source_files(files);
+    append_output_files(files);
+    other.append_output_files(files);
+    const auto verified_files = verify_files(files) + (live ? live->inventory.source_facts.size() : 0);
     verify_both();
+    if (capture) *capture = std::move(live);
     return verified_files;
 }
 

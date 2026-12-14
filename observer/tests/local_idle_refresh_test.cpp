@@ -3,6 +3,9 @@
 #include "shin/observer/local_worker_process.h"
 #include "shin/observer/local_service.h"
 #include "context_internal.h"
+#include "source_discovery.h"
+#include "incremental_sources.h"
+#include "execution_io.h"
 #include "../src/local_refresh_guard.h"
 #include "../src/local_refresh_session.h"
 #include "../src/local_refresh_deadline.h"
@@ -71,6 +74,191 @@ LocalProjectRequest project(const fs::path& base, const fs::path& profiles, cons
     check(local_project(request).at("local_ready") == true, "initial preparation failed");
     return request;
 }
+void incremental_refresh(const fs::path& base, const fs::path& profiles) {
+    namespace core = shin::context;
+    auto request = project(base, profiles, "incremental", 17);
+    const auto workspace = request.home / "projects" / digest(request.root.string());
+    const auto cache = workspace / "observer/source-cache";
+    core::RuntimeOptions options;
+    options.root = request.root; options.out_root = workspace / "index";
+    options.profile_dir = profiles; options.profile = core::make_profile("generic-source", profiles);
+    const std::vector<std::string> queries{"quotaLimit", "TwinMarker", "newTrigger", "quotaTitle", "removedMarker"};
+    // Model a verified directory and a different on-disk artifact. A single
+    // bad length or digest must invalidate the entire pair before either pass.
+    {
+        const auto lock = core::lock_index_for_read(options.out_root);
+        core::IncrementalSources segments(digest);
+        const auto clean = core::generate_outputs(options.profile, options.root, nullptr, &segments);
+        const auto facts = segments.fact_bytes, terms = segments.term_bytes;
+        const auto facts_hash = segments.facts_sha256, terms_hash = segments.terms_sha256;
+        segments.previous = std::move(segments.next);
+        const auto probe = [&](const std::string& fact_hash, const std::string& term_hash, bool eligible) {
+            segments.load_segments(options.out_root, facts, terms, fact_hash, term_hash);
+            const auto generated = core::generate_outputs(options.profile, options.root, nullptr, &segments);
+            check(generated.files == clean.files && (segments.reused_fact_rows > 0) == eligible,
+                  "segment binding mismatch or incorrect clean fallback");
+        };
+        probe(facts_hash, terms_hash, true);
+        probe(std::string(64, '0'), terms_hash, false);
+        probe(facts_hash, std::string(64, '0'), false);
+        ++segments.previous.begin()->second.facts.bytes;
+        probe(facts_hash, terms_hash, false);
+    }
+    LocalRefreshWorker worker;
+    const auto compare = [&](bool full = false) {
+        const auto tick = current(worker, request);
+        check(tick.value("rebuilt", false), "changed input did not publish");
+        const auto& work = tick.at("refresh_work");
+        check(work.at("source_cache_builds") == (full ? 1 : 0), "unexpected incremental cache fallback");
+        check(work.at("validation_generation_runs") == 1 && work.at("validation_reuses").get<unsigned>() >= 2,
+              "candidate validation lost its independent expectation");
+        check(work.at("validation_verified_source_files").get<unsigned>() >= work.at("source_files").get<unsigned>(),
+              "refresh omitted its closing source verification");
+        if (full) {
+            check(work.at("retained_source_segments") == 0 && work.at("reused_fact_segments") == 0 &&
+                  work.at("copied_term_records") == 0 && work.at("candidate_reused_bytes") == 0 &&
+                  work.at("candidate_reused_files") == 0 &&
+                  work.at("publication_cloned_files") == 0 && work.at("validation_metadata_only_files") == 0,
+                  "unsealed input enabled incremental validation or publication");
+        }
+        const auto expected = core::generate_outputs(options.profile, options.root);
+        for (const auto& [path, bytes] : expected.files)
+            check(read_text(options.out_root / path, 256U * 1024 * 1024, false) == bytes,
+                  "incremental artifact differs from a clean generation");
+        core::SourceDiscoveryIndex cached(options, cache), clean(options);
+        const auto got = cached.query(options, queries), wanted = clean.query(options, queries);
+        check(got.at("cache").at("status") == "restored", "unreadable cache hid behind an automatic rebuild");
+        for (const auto* key : {"snapshot_id", "files", "source_bytes", "chunks", "fallback_chunks",
+                                "indexed_text_bytes", "redacted_files"})
+            check(got.at(key) == wanted.at(key), "incremental index counters differ from clean build");
+        for (std::size_t n = 0; n < queries.size(); ++n)
+            check(got.at("results")[n].at("candidates") == wanted.at("results")[n].at("candidates"),
+                  "incremental ranking, ranges or scores differ from a clean build");
+        return work;
+    };
+    const auto source = request.root / "quota.cpp";
+    const auto timestamp = fs::last_write_time(source);
+    write(source, "int quotaLimit() { return 18; }\n");
+    fs::last_write_time(source, timestamp);
+    auto work = compare();
+    check(work.at("source_reused_files") == 1 && work.at("source_reused_extractions") == 1 &&
+          work.at("source_reused_documents") == 1,
+          "restored mtime hid changed content or dropped the unaffected file");
+    const auto twins = "export const TwinMarker = 19;\n";
+    write(request.root / "z.ts", twins);
+    write(request.root / "a.ts", twins);
+    write(request.root / "consumer.ts", "import { TwinMarker } from './m';\nexport const removedMarker = TwinMarker;\n");
+    compare();
+    write(request.root / "m.ts", twins);
+    work = compare();
+    check(work.at("source_reused_files") == 5, "inserting between equal scores reindexed unchanged sources");
+    check(work.at("retained_source_segments").get<unsigned>() >= 3 &&
+          work.at("reused_fact_segments").get<unsigned>() >= 2 &&
+          work.at("reused_fact_rows").get<unsigned>() > 0 && work.at("reused_fact_bytes").get<unsigned>() > 0 &&
+          work.at("remapped_fact_postings").get<unsigned>() > 0,
+          "an insertion must keep unaffected slices and rebase their lexical references");
+    fs::rename(request.root / "m.ts", request.root / "q.ts");
+    fs::remove(request.root / "consumer.ts");
+    compare();
+    write(request.root / "a.ts", std::string(8000, ' ') + "export const newTrigger = 123;\n");
+    write(request.root / "README.md", "# quotaTitle\n\n[limits](quota.cpp)\n");
+    check(compare().at("source_reused_documents") == 0, "changed Markdown reused an old section");
+    write(request.root / ".shinignore", "z.ts\n");
+    compare();
+    fs::remove(request.root / ".shinignore");
+    compare();
+    // A new owner marker invalidates the previously negative membership probe.
+    write(request.root / "values.yaml", "quotaLimit: 1\n");
+    compare();
+    write(request.root / "Chart.yaml", "apiVersion: v2\nname: pilot\nversion: 1.0.0\n");
+    work = compare();
+    check(work.at("source_reused_extractions").get<unsigned>() < work.at("source_reused_files").get<unsigned>() &&
+          work.at("retained_source_segments").get<unsigned>() < work.at("source_reused_files").get<unsigned>(),
+          "a new owner did not invalidate dependent evidence");
+    // A formerly visible line must also disappear from the old FTS postings.
+    const auto token = "sk-" + std::string(64, 'Q');
+    const auto style = request.root / "colors.css";
+    write(style, "/* quotaLimit */\n.removedMarker { color: inherit; }\n");
+    compare();
+    write(style, "/* quotaLimit */\n.removedMarker { content: \"" + token + "\"; }\n");
+    compare();
+    {
+        core::SourceDiscoveryIndex cached(options, cache);
+        const auto result = cached.query(options, {"removedMarker"});
+        check(result.at("redacted_files") == 1 && result.at("results")[0].at("candidates").empty(),
+              "stale text from a hidden line survived the update");
+    }
+    // Change SQLite's user_version without damaging the database. A valid
+    // SQLite file with the wrong digest must never supply extraction results.
+    for (const auto& file : fs::directory_iterator(cache)) {
+        if (file.path().extension() != ".sqlite") continue;
+        check(read_text(file.path(), 1024 * 1024, false).find(token) == std::string::npos,
+              "unredacted text leaked into the incremental cache");
+        std::fstream stream(file.path(), std::ios::in | std::ios::out | std::ios::binary);
+        stream.seekp(63); stream.put('A'); stream.close();
+        check(!stream.fail(), "could not alter cache identity fixture");
+    }
+    write(source, "int quotaLimit() { return 19; }\n");
+    check(compare(true).at("source_reused_extractions") == 0, "unbound prior cache supplied facts");
+    // A damaged cache cannot supply facts or search rows for the next generation.
+    for (const auto& file : fs::directory_iterator(cache))
+        if (file.path().extension() == ".sqlite") write(file.path(), "damaged");
+    write(source, "int quotaLimit() { return 20; }\n");
+    work = compare(true);
+    check(work.at("source_reused_extractions") == 0 && work.at("source_reused_files") == 0,
+          "damaged image supplied incremental evidence");
+    write(source, "int quotaLimit() { return 21; }\n");
+    compare();
+
+    // Change project membership in the middle of validation, then change
+    // policy just before staging. Neither candidate may replace the head or
+    // its receipt. A subsequent stable attempt must recover without repair.
+    const auto race = [&](const char* stage, const fs::path& path, const std::string& bytes) {
+        const auto head = options.out_root / core::kGeneratedDir / "manifest.json";
+        const auto receipt = workspace / "qualification/state.json";
+        const auto old_head = read_text(head, 1024 * 1024, false);
+        const auto old_receipt = read_text(receipt, 256 * 1024, true);
+        const auto stale = worker.execute(payload(request), [] { return false; });
+        check(stale.value("phase", "") == "coalescing", "race fixture did not start with stale sources");
+        auto frame = payload(request, stale.at("observation").at("worktree_id"));
+        frame["diagnostics"] = true;
+        bool injected = false;
+        const auto result = worker.execute(frame, [] { return false; }, [&](const Json& progress) {
+            if (!injected && progress.at("stage") == stage) {
+                write(path, bytes);
+                injected = true;
+            }
+        });
+        check(injected && !result.value("rebuilt", false) && result.value("phase", "") != "current",
+              "a moving generation was accepted");
+        check(old_head == read_text(head, 1024 * 1024, false) && old_receipt == read_text(receipt, 256 * 1024, true),
+              "superseded candidate replaced the published generation or receipt");
+        compare();
+    };
+    write(source, "int quotaLimit() { return 22; }\n");
+    race("validation-freshness", request.root / "arrived.ts", "export const newTrigger = 22;\n");
+    write(source, "int quotaLimit() { return 23; }\n");
+    race("publication", request.root / ".shinignore", "arrived.ts\n");
+
+    // An edit after the swap must stop qualification and leave the prior receipt intact.
+    const auto receipt = workspace / "qualification/state.json";
+    const auto prior = read_text(receipt, 256 * 1024, true);
+    write(source, "int quotaLimit() { return 24; }\n");
+    const auto stale = worker.execute(payload(request), [] { return false; });
+    auto refresh = payload(request, stale.at("observation").at("worktree_id"));
+    refresh["diagnostics"] = true;
+    bool changed = false;
+    const auto rejected = worker.execute(refresh, [] { return false; }, [&](const Json& progress) {
+        if (!changed && progress.at("stage") == "qualification") {
+            write(source, "int quotaLimit() { return 25; }\n");
+            changed = true;
+        }
+    });
+    check(changed && rejected.value("phase", "") != "current" && !rejected.contains("live_qualification") &&
+          prior == read_text(receipt, 256 * 1024, true), "post-swap edit acquired a qualification");
+    compare(true);
+}
+
 void fresh_kit_rebuild(const LocalProjectRequest& request, const fs::path& cache) {
     const auto workspace = request.home / "projects" / digest(request.root.string());
     LocalRefreshWorker worker;
@@ -117,6 +305,11 @@ void fresh_kit_rebuild(const LocalProjectRequest& request, const fs::path& cache
         "bootstrap validation did not reuse one independently verified expectation");
     check(rebuilt.at("refresh_work").at("source_cache_builds") == 1,
         "bootstrap publication rebuilt its transferred reader cache");
+    if (rebuilt.at("refresh_work").contains("candidate_reused_bytes")) {
+        const auto& work = rebuilt.at("refresh_work");
+        check(work.at("candidate_reused_bytes") == 0 && work.at("publication_cloned_files") == 0 &&
+              work.at("validation_metadata_only_files") == 0, "new kit reused an old snapshot or validation");
+    }
     check(current_index_generation(workspace, snapshot), "fresh generation policy was not committed");
     for (const auto& path : artifacts)
         check(fs::last_write_time(path) != old_time, "fresh generation reused an earlier reader cache");
@@ -236,7 +429,102 @@ void qualification_progress(const LocalProjectRequest& request) {
     check(bounded.observe("qualification-adoption", 118000, start + 118s), "adoption stage rejected");
     check(bounded.observe("qualification-ready", 177000, start + 177s), "full qualification stage rejected");
     check(bounded.expired(start + 180s), "substage progress escaped the operation deadline");
+    LocalRefreshDeadline validation(start);
+    check(validation.observe("validation-check", 0, start) &&
+          validation.observe("validation-doctor", 58000, start + 58s) &&
+          !validation.expired(start + 61s), "independent validation gates shared a stall deadline");
+    check(validation.observe("validation-doctor", 70000, start + 70s) && validation.expired(start + 118s),
+          "repeated doctor stage renewed its stall deadline");
 }
+
+void verified_handoff(const fs::path& base, const fs::path& profiles) {
+    const auto request = project(base, profiles, "continuation", 39);
+    const auto other = project(base, profiles, "different-scope", 39);
+    auto fresh = [&](const LocalProjectRequest& input, const std::string& previous = "") {
+        auto frame = payload(input);
+        frame["diagnostics"] = true;
+        if (!previous.empty()) frame["live_qualification"] = previous;
+        LocalRefreshWorker replacement;
+        return replacement.execute(frame, [] { return false; });
+    };
+    const auto first = fresh(request);
+    const auto identity = first.at("live_qualification").get<std::string>();
+    check(identity.size() == 64 && !first.at("refresh_work").at("live_checks_reused").get<bool>(),
+          "first admission reused an unverified decision");
+    const auto resumed = fresh(request, identity);
+    check(resumed.at("refresh_work").at("live_checks_reused") == true && !hit(resumed),
+          "replacement worker did not distinguish fresh byte verification from idle metadata");
+    check(fresh(other, identity).at("refresh_work").at("live_checks_reused") == false,
+          "another project used this scope's doctor decision");
+    check(fresh(request, std::string(64, 'a')).at("refresh_work").at("live_checks_reused") == false,
+          "an unrelated identity skipped doctor");
+    check(!fresh(request, "/untrusted").value("ok", true), "invalid handoff identity was accepted");
+
+    // A byte-identical file replacement changes the observed identity, even
+    // with the old modification time. A different body must also stop retrieval.
+    const auto source = request.root / "quota.cpp";
+    const auto stamp = fs::last_write_time(source);
+    fs::rename(source, base / "moved.cpp");
+    write(source, "int quotaLimit() { return 39; }\n");
+    fs::last_write_time(source, stamp);
+    const auto replacement = fresh(request, identity);
+    check(replacement.at("refresh_work").at("live_checks_reused") == false,
+          "a replaced source reused the previous doctor decision");
+    write(source, "int quotaLimit() { return 91; }\n");
+    fs::last_write_time(source, stamp);
+    const auto stale = fresh(request, replacement.at("live_qualification"));
+    check(stale.at("phase") == "coalescing" && !stale.contains("live_qualification"),
+          "a stale generation issued a live handoff");
+    auto refresh = payload(request, stale.at("observation").at("worktree_id"));
+    refresh["diagnostics"] = true;
+    std::vector<std::string> stages;
+    LocalRefreshWorker worker;
+    const auto rebuilt = worker.execute(refresh, [] { return false; },
+        [&](const Json& frame) { stages.push_back(frame.at("stage")); });
+    check(rebuilt.value("rebuilt", false) && stages.size() <= 32, "candidate did not finish within progress bounds");
+    const auto committed = rebuilt.at("live_qualification").get<std::string>();
+    check(committed != identity && rebuilt.at("refresh_work").at("live_checks_reused") == false,
+          "publication skipped live doctor or reused the old identity");
+    auto reader = payload(request);
+    reader.erase("worktree");
+    reader["schema_version"] = "shin.local-resident.v1";
+    const auto reused = [&](const std::string& hint) {
+        reader["live_qualification"] = hint;
+        const auto ready = LocalResidentWorker(reader).ready();
+        return ready.at("preparation").at("live_checks_reused").get<bool>();
+    };
+    check(reused(committed) && !reused(identity), "reader did not bind the new publication exactly");
+    const auto receipt = request.home / "projects" / digest(request.root.string()) / "qualification/state.json";
+    auto state = parse_json(read_text(receipt, 256 * 1024, true));
+    state["qualified_at_ms"] = state.at("qualified_at_ms").get<std::int64_t>() + 1;
+    write(receipt, state.dump());
+    check(!reused(committed), "a replaced receipt reused a superseded doctor decision");
+    auto next = stages.begin();
+    for (const auto* gate : {"validation-profile-check", "validation-check", "validation-doctor",
+                            "validation-vacuum", "validation-freshness", "validation-generation", "publication"}) {
+        next = std::find(next, stages.end(), gate);
+        check(next != stages.end(), "missing or out-of-order validation progress");
+        ++next;
+    }
+}
+
+#ifndef _WIN32
+void component_links(const fs::path& base) {
+    namespace core = shin::context;
+    const auto root = base / "path-fence";
+    fs::create_directories(root / "nested");
+    write(root / "nested/value", "normal");
+    fs::create_directory_symlink("nested", root / "alias");
+    fs::create_symlink("nested/value", root / "leaf");
+    check(core::read_bounded_source_file(root, "nested/value", 6) == "normal", "ordinary path was refused");
+    for (const auto* path : {"alias/value", "leaf", "../path-fence/nested/value"}) {
+        bool refused = false;
+        try { (void)core::read_execution_file(root, path, 6); }
+        catch (const core::CliError& error) { refused = error.code() == "unsafe-execution-file"; }
+        check(refused, "a linked or escaping path was read");
+    }
+}
+#endif
 
 void monitor_root_replacement(const fs::path& base, const fs::path& profiles) {
     auto request = project(base, profiles, "replaced-root", 31);
@@ -306,22 +594,25 @@ void image_digest_directory_events(const fs::path& base) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    int reads = 0;
-    while (reads < 24 || changes.sequence() == before) {
-        if (std::chrono::steady_clock::now() >= deadline)
-            throw std::runtime_error("directory invalidation fixture did not settle: reads=" + std::to_string(reads) +
-                ", events=" + std::to_string(changes.sequence() - before));
+    // The event delivery bound is independent of disk/hash throughput.
+    // Exercise all 24 full reads while the invalidating writer is running.
+    for (int reads = 0; reads < 24; ++reads) {
         check(qualification_image_digest(binary, true) == expected,
               "directory events changed an unchanged executable digest");
-        ++reads;
         changes.flush();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     writer.request_stop(); writer.join();
     changes.flush();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (changes.sequence() == before && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        changes.flush();
+    }
     check(!failed && changes.healthy() && changes.sequence() > before,
           "fixture did not deliver real directory invalidations");
+    check(qualification_image_digest(binary, true) == expected,
+          "the final directory invalidation changed the executable digest");
 #else
     (void)base;
 #endif
@@ -685,6 +976,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "_refresh-worker") return shin::observer::local_refresh_worker();
         if (argc != 2 && argc != 3) return 2;
         Fixture fixture; const auto profiles = fs::canonical(fs::path(argv[1]));
+        if (argc == 3 && std::string_view(argv[2]) == "--incremental") {
+            stage = "incremental vs clean";
+            incremental_refresh(fixture.path, profiles);
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[2]) == "--metadata-audit") {
             stage = "compacted metadata and shared source audit";
             compact_metadata_and_reader_audit(fixture.path, profiles);
@@ -703,6 +999,12 @@ int main(int argc, char** argv) {
         const auto first = project(fixture.path, profiles, "first", 17), second = project(fixture.path, profiles, "second", 99);
         stage = "qualification progress";
         qualification_progress(first);
+        stage = "verified handoff";
+        verified_handoff(fixture.path, profiles);
+#ifndef _WIN32
+        stage = "component links";
+        component_links(fixture.path);
+#endif
         stage = "monitor root replacement";
         monitor_root_replacement(fixture.path, profiles);
         stage = "persistent process";

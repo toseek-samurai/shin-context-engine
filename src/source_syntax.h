@@ -27,7 +27,7 @@ struct SyntaxImport {
 
 enum class SyntaxRelationDomain {
     workflow, kubernetes_config, helm_template, helm_value, terraform,
-    python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage
+    python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage, jsx_symbol
 };
 
 struct SyntaxRelation {

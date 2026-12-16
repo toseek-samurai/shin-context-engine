@@ -2,6 +2,7 @@
 #include "context_internal.h"
 #include "source_read.h"
 #include "source_relations.h"
+#include "source_query_terms.h"
 
 namespace shin::context {
 namespace {
@@ -17,16 +18,6 @@ void require_context(bool condition) {
     if (!condition) throw CliError("source-context-binding", "source-context",
         "Source context could not preserve its bounded publication binding.", 1, false,
         "Use a current, complete source publication.");
-}
-
-bool mentions_identifier(std::string_view text, std::string_view name) {
-    if (name.empty()) return false;
-    const auto part = [](unsigned char c) { return is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128; };
-    for (auto at = text.find(name); at != std::string_view::npos; at = text.find(name, at + name.size())) {
-        const auto end = at + name.size();
-        if ((at == 0 || !part(text[at - 1])) && (end == text.size() || !part(text[end]))) return true;
-    }
-    return false;
 }
 
 // An import resolves a file. A shared identifier can select evidence inside it
@@ -57,7 +48,7 @@ std::optional<FactRow> matching_declaration(const RuntimeOptions& options, const
 Json collect_source_context(const RuntimeOptions& options, const std::string& snapshot,
                             const Json& candidates, const std::map<std::string, std::string>& sources,
                             const std::optional<std::vector<std::string>>& incoming_terms, std::string_view query,
-                            SourceContextScope scope) {
+                            SourceContextScope scope, const SourceGraph* ranked_graph) {
     require_context(candidates.is_array() && candidates.size() <= 8);
     Json context = {{"policy", "selected-source-and-declared-target-ranges-v5"},
         {"answer_complete", false}, {"compiler_semantics", false}, {"readiness_assessed", false},
@@ -145,7 +136,8 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         return RetrievalSession(options, RetrievalSessionOpenMode::verified_snapshot);
     }();
     require_context(inspection.freshness().snapshot_id == snapshot);
-    const auto graph = load_source_graph(options);
+    const auto local_graph = ranked_graph ? SourceGraph{} : load_source_graph(options);
+    const auto& graph = ranked_graph ? *ranked_graph : local_graph;
     struct RelatedLink { const LinkRow* link; bool incoming; };
     std::vector<RelatedLink> retained;
     std::size_t incoming_count = 0;
@@ -161,8 +153,12 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         const auto edges = adjacency.find(seed);
         if (edges == adjacency.end()) return;
         std::size_t total = 0, returned = 0;
-        const bool named_target = incoming && std::any_of(edges->second.begin(), edges->second.end(),
+        const auto owner = std::find_if(candidates.begin(), candidates.end(), [&](const Json& row) {
+            return row.at("path") == seed && row.contains("jsx_consumer_files");
+        });
+        const bool named_target = incoming && owner == candidates.end() && std::any_of(edges->second.begin(), edges->second.end(),
             [&](std::size_t index) { return names_target(graph.links.at(index)); });
+        std::set<std::string_view> jsx_consumers;
         const auto select_edge = [&](std::size_t index) {
             const auto& link = graph.links.at(index);
             if (!source_relation_kind(link.kind)) return;
@@ -170,6 +166,8 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             // question selects that declaration even if a neighboring source
             // range ranked above it.
             if (incoming && link.target_start_line <= 0) return;
+            if (incoming && owner != candidates.end() &&
+                (link.kind != "source-jsx" || owner->at("target_symbol") != link.target)) return;
             const int first = incoming ? link.target_start_line : link.line;
             const int last = incoming ? link.target_end_line : link.line;
             const bool selected_owner = named_target ? names_target(link) : std::any_of(candidates.begin(), candidates.end(), [&](const Json& c) {
@@ -188,6 +186,8 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             ++total;
             context["eligible_relations"] = context.at("eligible_relations").get<std::size_t>() + 1;
             if (context["relations"].size() == kLinks || (incoming && incoming_count == kIncomingSites)) return;
+            if (incoming && link.kind == "source-jsx" &&
+                ((owner != candidates.end() && jsx_test_file(link.path)) || !jsx_consumers.insert(link.path).second)) return;
             if (incoming) ++incoming_count;
             ++returned;
             context["relations"].push_back({{"direction", incoming ? "incoming" : "outgoing"},
@@ -204,12 +204,15 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             retained.push_back({&link, incoming});
         };
         // Usage questions reserve their existing incoming budget for actual
-        // call sites before filling it with other declared references.
-        if (incoming) for (const auto index : edges->second) {
-            if (graph.links.at(index).kind == "source-call") select_edge(index);
-        }
+        // call and JSX sites before filling it with other declared references.
+        const auto is_site = [&](auto index) {
+            const auto& kind = graph.links.at(index).kind;
+            return kind == "source-call" || kind == "source-jsx";
+        };
+        if (incoming) for (const auto index : edges->second)
+            if (is_site(index)) select_edge(index);
         for (const auto index : edges->second) {
-            if (!incoming || graph.links.at(index).kind != "source-call") select_edge(index);
+            if (!incoming || !is_site(index)) select_edge(index);
         }
         if (selected_only) return;
         context["relation_inventories"].push_back({{"path", seed},
@@ -269,7 +272,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         });
         // Keep a precise, typed call locator even when a ranked fragment
         // already contains the line along with unrelated source.
-        if (covered && !(incoming && link->kind == "source-call")) continue;
+        if (covered && !(incoming && (link->kind == "source-call" || link->kind == "source-jsx"))) continue;
         if (attempted_related == kRelatedBodies) { omit_related("related-body-budget"); continue; }
         ++attempted_related;
         if (materialized.redaction.intersects(begin, end) && trim(text).empty()) { omit_related("redacted"); continue; }

@@ -6,6 +6,27 @@
 #include <vector>
 
 namespace shin::context {
+struct SourceGraph;
+bool mentions_identifier(std::string_view text, std::string_view name);
+bool jsx_test_file(std::string_view path);
+enum class SourceFocus { lexical, styles, documentation, components, named };
+struct ComponentTarget {
+    std::string path;
+    std::string symbol;
+    int line;
+    int end_line;
+    std::size_t consumers;
+};
+struct SourcePreference {
+    SourceFocus focus = SourceFocus::lexical;
+    std::vector<ComponentTarget> declarations;
+    bool prefers_files() const { return focus == SourceFocus::styles || focus == SourceFocus::documentation; }
+    bool prefers_path(std::string_view path) const;
+};
+SourceFocus source_query_focus(std::string_view query, const std::vector<std::string>& terms, bool incoming);
+std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceFocus focus, std::string_view query,
+                                               const std::vector<std::string>& terms);
+
 struct SourceOperationQuery {
     enum class Kind { approval, event_dispatch };
     Kind kind;

@@ -143,6 +143,7 @@ void fields(Stream& io, Facts& facts, Relations& in) {
     io.list(in.bindings, [&](auto& r) {
         io(r.scope); io(r.symbol); io(r.declaration_path); io(r.payload_path);
         io(r.line); io(r.end_line); io(r.range_origin);
+        if (r.scope.starts_with(kJsxSymbolScope)) io(r.declared_name);
     });
     io.list(in.references, [&](auto& r) {
         io(r.scope); io(r.path); io(r.target_symbol); io(r.line); io(r.kind);

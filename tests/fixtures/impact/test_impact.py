@@ -20,7 +20,8 @@ FIXTURE = Path(__file__).resolve().parent
 MEMBER = "src/PriceService.ts"
 PAYLOAD = "apps/admin/Impact/lib/LoadPrice.js"
 SMOKE = "apps/admin/Impact/tests/smoke.test.js"
-STRUCTURAL_RELATIONS = {"source-include", "source-payload", "source-reference", "source-import"}
+STRUCTURAL_RELATIONS = {"source-include", "source-payload", "source-reference", "source-import",
+                        "source-call", "source-jsx"}
 PROVENANCE_FIELDS = ("evidence_kind", "verification_level", "status", "authority_level")
 
 

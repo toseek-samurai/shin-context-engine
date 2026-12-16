@@ -408,6 +408,105 @@ void operation_checks(const fs::path& parent) {
            "event dispatch retrieval selects the route and the listener implementation");
 }
 
+void jsx_controls(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("kit/rows.tsx", "import { Table } from 'antd';\nexport function ListTable<T>() { return <Table />; }\n"
+            "export function UnusedFilter() { return <input />; }\n");
+    f.write("kit/action.jsx", "export default function AddDialog() { return <button />; }\n");
+    f.write("kit/fields/index.tsx", "export const SearchFilter = () => <input />;\n");
+    f.write("kit/button.tsx", "const Button = () => <button />;\nexport { Button as Trigger };\n");
+    f.write("buttons.tsx", "import { Trigger as Click } from './kit/button';\nconst view = <Click />;\n");
+    f.write("00.test.tsx", "import { ListTable } from './kit/rows';\nconst sample = <ListTable />;\n");
+    f.write("kit/demo.tsx", "export function DemoTable() { return <table />; }\n");
+    f.write("00.spec.jsx", "import { DemoTable } from './kit/demo';\nconst sample = <DemoTable />;\n");
+    const auto secret = "sk-" + std::string(64, 'Q');
+    f.write("kit/notice.tsx", "export function NoticePanel() {\n  const key = \"" + secret +
+            "\";\n  return <aside />;\n}\n");
+    f.write("notice.tsx", "import { NoticePanel } from './kit/notice';\nconst view = <NoticePanel />;\n");
+    f.write("one.tsx", "import { ListTable as Rows, UnusedFilter } from './kit/rows.js';\n"
+            "import Action from './kit/action';\nimport * as Fields from './kit/fields';\n"
+            "export const View = () => <><Rows<number> />\n<Action></Action>\n<Fields.SearchFilter /></>;\n");
+    f.write("two.jsx", "import { ListTable } from './kit/rows';\nimport Other from './kit/action.jsx';\n"
+            "export function OtherView() { return <><ListTable />\n<Other /></>; }\n");
+    f.write("shadow.tsx", "import { ListTable } from './kit/rows';\n"
+            "function Page({ListTable}: Props) { return <ListTable />; }\n");
+    f.write("unused.tsx", "import type { ListTable } from './kit/rows';\n"
+            "const text = '<ListTable />'; // <ListTable />\nconst Page = () => <ListTable />;\n");
+    f.write("ambiguous/button.jsx", "export function TinyButton() {return <button />;}\n");
+    f.write("ambiguous/button.tsx", "export function TinyButton() {return <button />;}\n");
+    f.write("ambiguous/page.tsx", "import { TinyButton } from './button';\nconst page = <TinyButton />;\n");
+    f.write("kit/single.tsx", "export function DialogFilterTable() { return <table />; }\n");
+    f.write("single.tsx", "import { DialogFilterTable } from './kit/single';\n"
+            "const page = <><DialogFilterTable />\n<DialogFilterTable />\n<DialogFilterTable /></>;\n");
+    for (int i = 0; i < 12; ++i)
+        f.write("style" + std::to_string(i) + ".css",
+                ".ant-theme .shared-ui-components .tables .filters .forms .dialogs { color: red; }\n");
+    f.write("docs/guide.md", "# Shared UI components\n\nDocumentation for reusable controls and forms.\n");
+    f.publish();
+    SourceDiscoveryIndex index(f.options);
+    const auto shared = index.context(f.options,
+        "Which shared Ant Design UI components implement table filters and dialogs across several screens?");
+    const auto& ranked = shared.at("results")[0].at("candidates");
+    expect(ranked.size() <= 8 && ranked.size() >= 2 &&
+           ranked[0].at("jsx_consumer_files") == 2 && ranked[1].at("jsx_consumer_files") == 2 &&
+           std::set<std::string>{ranked[0].at("path"), ranked[1].at("path")} ==
+               std::set<std::string>{"kit/rows.tsx", "kit/action.jsx"},
+           "shared component declarations must outrank styles, unused imports and repeated tags in one file");
+    const auto graph = load_source_graph(f.options);
+    const auto edges = [&](const std::string& path, int line, const std::string& name, const std::string& owner, int start) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& link) {
+            return link.path == path && link.kind == "source-jsx" && link.status == "resolved" &&
+                link.line == line && link.target == name && link.resolved_path == owner &&
+                link.target_start_line == start && link.target_end_line >= start;
+        });
+    };
+    expect(edges("one.tsx", 4, "ListTable", "kit/rows.tsx", 2) == 1 &&
+           edges("one.tsx", 5, "AddDialog", "kit/action.jsx", 1) == 1 &&
+           edges("one.tsx", 6, "SearchFilter", "kit/fields/index.tsx", 1) == 1 &&
+           edges("two.jsx", 3, "ListTable", "kit/rows.tsx", 2) == 1, "JSX aliases, generics, defaults and namespaces");
+    expect(std::count_if(graph.links.begin(), graph.links.end(), [](const LinkRow& link) {
+        return link.kind == "source-jsx" && link.status == "resolved";
+    }) == 12, "no closing tags, type imports, shadowed or ambiguous names may count as uses");
+    const auto masked = index.context(f.options, "NoticePanel");
+    const auto& notice = masked.at("context").at("bodies")[0];
+    expect(notice.at("range_origin") == "jsx-declaration-window" && notice.at("state") == "redacted" &&
+           notice.at("redacted_line_ranges")[0].at("start_line") == 2 && masked.dump().find(secret) == std::string::npos,
+           "a JSX locator must preserve the redaction marker and withhold the hidden line");
+    const auto names = index.query(f.options, {"Where is Button used?", "Where is DemoTable used?",
+        "shared TypeScript UI components for tables and dialogs"});
+    const auto& button = names["results"][0]["candidates"][0];
+    expect(button.at("target_symbol") == "Button" && button.at("jsx_consumer_files") == 1 &&
+           edges("buttons.tsx", 2, "Button", "kit/button.tsx", 1) == 1, "single-word name with export and import aliases");
+    expect(!names["results"][1]["candidates"][0].contains("jsx_consumer_files"), "test-only sites do not imply product use");
+    expect(names["results"][2]["candidates"][0].at("jsx_consumer_files") == 2,
+           "a language name in a broad question must not require a matching component");
+    const auto incoming = index.context(f.options, "Where is ListTable used?");
+    expect(incoming.at("context").at("bodies")[0].at("jsx_consumer_files") == 2, "test files do not count as consumers");
+    expect(incoming.at("context").at("bodies")[0].at("start_line") == 2 &&
+           incoming.at("context").at("bodies")[0].at("end_line") == 2 &&
+           incoming.at("context").at("bodies")[0].at("text") == "export function ListTable<T>() { return <Table />; }\n",
+           "the selected declaration excludes adjacent imports and unrelated definitions");
+    std::set<std::string> sites;
+    for (const auto& body : incoming.at("context").at("bodies"))
+        if (body.value("relation_kind", "") == "source-jsx" && body.value("target_symbol", "") == "ListTable")
+            sites.insert(body.at("path"));
+    expect(sites == std::set<std::string>{"one.tsx", "two.jsx"}, "deliver the JSX sites, including the alias");
+    const auto controls = index.query(f.options, {"Какие общие контролы таблиц и диалогов используются в разных разделах?",
+        "CSS styles for shared dialog controls and tables", "Documentation for shared UI components"});
+    expect(controls["results"][0]["candidates"][0]["path"].get<std::string>().starts_with("kit/"), "Russian shared UI query");
+    expect(controls["results"][1]["candidates"][0]["path"].get<std::string>().ends_with(".css"), "style query stays on CSS");
+    expect(controls["results"][2]["candidates"][0]["path"] == "docs/guide.md", "documentation query stays on docs");
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    SourceDiscoveryIndex reader(binding);
+    const auto partial = reader.selected_context_at_snapshot(binding, "Where is ListTable used?");
+    expect(partial.at("context").at("relations").empty() && partial.dump().find("jsx_consumer_files") == std::string::npos,
+           "selected-only verification does not reuse graph counts from a prior generation");
+}
+
 void source_language_relation_checks(const fs::path& parent) {
     Fixture f(parent);
     f.options.profile.automatic_project_files = true;
@@ -528,6 +627,12 @@ void large_automatic_source_checks(const fs::path& parent) {
         "\nThe Quillmarimba identifier crosses the final archive boundary. Лимонник cr\xc3\xa8me.\n";
     f.write("zz/final", last);
     f.write("src/owners.ts", "export class Grove {\n  harvest() {}\n  plant() {}\n}\n");
+    f.write("ui/rows.tsx", "export const FruitTable = () => <table />;\n");
+    f.write("ui/front.tsx", "import { FruitTable as Rows } from './rows';\nconst view = <Rows />;\n");
+    f.write("ui/back.jsx", "import { FruitTable } from './rows';\nconst view = <FruitTable />;\n");
+    for (int i = 0; i < 20; ++i)
+        f.write("theme/part" + std::to_string(i) + ".css", ".shared-ui-controls .tables { padding: 0; }\n");
+    f.write("manual/guide.md", "# Documentation\n\nShared controls for entries in the orchard.\n");
     const auto secret = "sk-" + std::string(64, 'Q');
     f.write("private.custom", "RoutedWitness\nRoutedquarantine " + secret + "\nRoutedConclusion\n");
     f.publish();
@@ -567,6 +672,16 @@ void large_automatic_source_checks(const fs::path& parent) {
         const auto broad = reader->context_at_snapshot(binding, "Orchardcommon").at("context");
         expect(broad.at("collection_complete") == false && broad.at("file_coverage").at("more_matching_files") == true &&
                broad.at("file_coverage").at("verified_files") == 16, "bounded broad query reports its file window");
+        const auto ui = reader->context_at_snapshot(binding, "shared UI controls for tables").at("context");
+        expect(ui.at("file_coverage").at("verified_files") == 16 &&
+               ui.at("file_coverage").at("more_matching_files") == true &&
+               ui.at("bodies")[0].at("target_symbol") == "FruitTable" &&
+               ui.at("bodies")[0].at("jsx_consumer_files") == 2,
+               "a JSX owner shares the file window even when styles occupy all lexical slots");
+        const auto guide = reader->context_at_snapshot(binding, "documentation for shared UI controls and tables").at("context");
+        expect(guide.at("file_coverage").at("verified_files") == 16 &&
+               guide.at("bodies")[0].at("path") == "manual/guide.md",
+               "documentation is a routing hint before subject matching in the verified fragments");
         for (const auto* query : {"Where are workspace packages declared and built from the root?",
                                   "Где объявлены пакеты workspace и как запускается сборка монорепозитория?"}) {
             const auto context = reader->context_at_snapshot(binding, query).at("context");
@@ -593,6 +708,8 @@ void large_automatic_source_checks(const fs::path& parent) {
                "file-first search refines unmasked lines from a protected file");
         reader.reset();
         SourceDiscoveryIndex restored(binding, cache);
+        expect(restored.context_at_snapshot(binding, "shared UI controls for tables").at("context") == ui,
+               "restored file routing preserves JSX declaration and site evidence");
         expect(restored.context_at_snapshot(binding, "RoutedWitness").at("context") == projected,
                "restored file vocabulary keeps safe evidence from protected files");
         const auto again = restored.query_at_snapshot(binding, {"Quillmarimba", "Routedquarantine", "QUILLMARIMBA",
@@ -1425,6 +1542,7 @@ int main(int argc, char** argv) {
         shin::context::automatic_source_checks(argv[1]);
         shin::context::structure_source_checks(argv[1]);
         shin::context::operation_checks(argv[1]);
+        shin::context::jsx_controls(argv[1]);
         shin::context::source_language_relation_checks(argv[1]);
         shin::context::resident_checks(argv[1]);
         shin::context::snapshot_checks(argv[1]);

@@ -540,6 +540,8 @@ SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view pat
     if (structure.empty()) facts.language = syntax_tag(language);
     visit_tree(facts, tree.get(), language, content, path, input.syntax_nodes);
     if (facts.error_nodes != 0) facts.complete = false;
+    if (language == SyntaxLanguage::Tsx && facts.complete)
+        structure::inspect_jsx_links({facts, content}, ts_tree_root_node(tree.get()));
     if (language == SyntaxLanguage::Structure && facts.complete)
         inspect_structure_links(facts, ts_tree_root_node(tree.get()), content);
     return facts;

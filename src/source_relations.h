@@ -5,6 +5,7 @@
 namespace shin::context {
 
 inline constexpr std::string_view kPythonSymbolScope = "python-symbol:";
+inline constexpr std::string_view kJsxSymbolScope = "jsx-symbol:";
 
 struct SourceBinding {
     std::string scope;
@@ -14,6 +15,7 @@ struct SourceBinding {
     int line = 1;
     int end_line = 0;
     std::string range_origin{};
+    std::string declared_name{};
 };
 
 struct SourceReference {

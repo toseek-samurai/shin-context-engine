@@ -82,7 +82,8 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
     core::RuntimeOptions options;
     options.root = request.root; options.out_root = workspace / "index";
     options.profile_dir = profiles; options.profile = core::make_profile("generic-source", profiles);
-    const std::vector<std::string> queries{"quotaLimit", "TwinMarker", "newTrigger", "quotaTitle", "removedMarker"};
+    const std::vector<std::string> queries{"quotaLimit", "TwinMarker", "newTrigger", "quotaTitle", "removedMarker",
+                                            "Where is QuotaPanel used?"};
     // Model a verified directory and a different on-disk artifact. A single
     // bad length or digest must invalidate the entire pair before either pass.
     {
@@ -175,6 +176,27 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
     check(work.at("source_reused_extractions").get<unsigned>() < work.at("source_reused_files").get<unsigned>() &&
           work.at("retained_source_segments").get<unsigned>() < work.at("source_reused_files").get<unsigned>(),
           "a new owner did not invalidate dependent evidence");
+    // Both positive and negative membership probes must survive segment
+    // reuse. Adding another module with the same stem invalidates the site.
+    const auto has_panel = [&]() {
+        core::SourceDiscoveryIndex reader(options, cache);
+        const auto hits = reader.query(options, {queries.back()}).at("results")[0].at("candidates");
+        return !hits.empty() && hits[0].value("target_symbol", "") == "QuotaPanel" &&
+               hits[0].value("jsx_consumer_files", 0) == 1;
+    };
+    write(request.root / "panel.tsx", "export default function QuotaPanel() { return <div />; }\n");
+    write(request.root / "view.tsx", "import Panel from './panel';\nexport const view = <Panel />;\n");
+    compare();
+    check(has_panel(), "missing JSX default binding");
+    write(request.root / "panel.jsx", "export default function OtherPanel() { return <div />; }\n");
+    compare();
+    check(!has_panel(), "ambiguous JSX module retained its prior binding");
+    fs::remove(request.root / "panel.jsx");
+    compare();
+    check(has_panel(), "reused JSX declaration lost its original name");
+    write(request.root / "view.tsx", "import Panel from './panel';\nexport const view = null;\n");
+    compare();
+    check(!has_panel(), "an import without a JSX site retained a usage");
     // A formerly visible line must also disappear from the old FTS postings.
     const auto token = "sk-" + std::string(64, 'Q');
     const auto style = request.root / "colors.css";

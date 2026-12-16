@@ -100,6 +100,7 @@ struct Observations {
 
 void inspect_python(const Observations& out, TSNode node);
 void inspect_python_links(const Observations& out, TSNode root);
+void inspect_jsx_links(const Observations& out, TSNode root);
 void inspect_kotlin(const Observations& out, TSNode node);
 void inspect_gradle(const Observations& out, TSNode node, std::string_view path);
 void inspect_gradle_catalog(const Observations& out, TSNode node);

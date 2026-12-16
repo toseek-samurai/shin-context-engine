@@ -101,6 +101,7 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
             }
         }
     }
+    std::map<std::string_view, std::string> jsx_modules;
     for (const auto& entry : syntax.relations) {
         std::string scope;
         switch (entry.domain) {
@@ -123,6 +124,27 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
                 const auto target = entry.definition ? path : relative_python_module(file, entry.qualifier, selected_paths);
                 if (target.empty()) continue;
                 scope = std::string(kPythonSymbolScope) + target;
+                break;
+            }
+            case SyntaxRelationDomain::jsx_symbol: {
+                if (entry.definition) {
+                    relations.bindings.push_back({std::string(kJsxSymbolScope) + path, entry.qualifier, path, "",
+                        entry.line, entry.end_line, "syntax-declaration", entry.name});
+                    continue;
+                }
+                // Record negative probes too. Adding a sibling can make a
+                // previously unique module ambiguous on an incremental build.
+                auto [module, first] = jsx_modules.try_emplace(entry.qualifier);
+                auto& target = module->second;
+                if (first) {
+                    for (const auto& candidate : import_candidates(path, entry.qualifier)) {
+                        if (!selected_paths.contains(candidate)) continue;
+                        if (!target.empty()) { target.clear(); break; }
+                        target = candidate;
+                    }
+                }
+                if (target.empty() || target == path) continue;
+                scope = std::string(kJsxSymbolScope) + target;
                 break;
             }
             case SyntaxRelationDomain::gradle_module:

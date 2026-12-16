@@ -118,6 +118,7 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/scoped_retrieval.cpp
     src/source_relations.cpp
     src/source_syntax.cpp
+    src/jsx_structure.cpp
     src/structure_syntax.cpp
     src/program_structure.cpp
     src/build_structure.cpp

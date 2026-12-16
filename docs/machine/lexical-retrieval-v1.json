@@ -9,7 +9,8 @@
     "prefix": "Prefix completion is bounded, counts at least four Unicode letters/numbers rather than bytes, and is used only where the query form permits it."
   },
   "nativeSourceQuery": {
-    "policy": "source-software-terms-en-ru-porter-bm25-diversity-v4",
+    "policy": "source-software-terms-en-ru-porter-bm25-diversity-v5",
+    "ui": "EN/RU shared component queries and explicit component names can reserve up to four owner paths inside the existing eight results and sixteen-file routing window. Resolved JSX references rank owners by distinct consumer files, excluding .test and .spec TSX/JSX paths. Each jsx-declaration-window contains up to 24 whole lines and 640 bytes from the verified redacted declaration. The optional jsx_consumer_files count describes observed static references only. Explicit stylesheet and documentation questions prefer matching paths in a bounded lexical shortlist. For multi-term documentation topics the generic English intent word can be omitted from scoring.",
     "status": "implemented",
     "scope": "Native source_context and explicit source discovery. These query hints do not redefine Core query-group coverage, evidence authority or source permissions; Core Unicode normalization is specified separately.",
     "terms": "Tokenize the original query with unicode61. Remove EN/RU question stop words only from multi-token queries. Keep original meaningful terms; add bounded English hints for reviewed Russian software concepts and inflections from src/source_query_terms.cpp. No repository names, source paths, known-answer symbols, external translation service or model are part of this lexicon.",
@@ -96,7 +97,7 @@
   },
   "compactLexicalCandidate": {
     "version": "2.0.5-dev.1",
-    "generator": "shin-generator-v27-structured-source",
+    "generator": "shin-generator-v28-jsx-references",
     "format": "shin.lexical.v1",
     "evidenceRowsChanged": false,
     "installed": false,
@@ -134,7 +135,7 @@
   },
   "unicodePublication": {
     "status": "implemented",
-    "generator": "shin-generator-v27-structured-source",
+    "generator": "shin-generator-v28-jsx-references",
     "format": "shin.lexical.v1",
     "compatibility": "One current reader/writer. Older generator retrieval is rejected; there is no legacy JSONL/TSV term reader or writer. Raw prior manifest integrity/ownership may be inspected only to authorize rebuilding from current approved sources.",
     "rebuild": "The normal granted or bootstrap publisher detects generator drift, qualifies a fresh candidate and atomically publishes it. No old lexical data conversion, manual index repair, grant takeover or history deletion. Failed preparation preserves the current publication and reports the failure. Standalone Core requires an explicit build.",

@@ -1,4 +1,5 @@
 #include "source_query_terms.h"
+#include "source_relations.h"
 #include "context_internal.h"
 #include <re2/re2.h>
 
@@ -21,6 +22,9 @@ struct Concept { std::string_view stem, english; };
 // evaluation questions. A finite hint lexicon is not a sentence translator.
 // Match a whole word or a reviewed inflection, never an arbitrary prefix.
 constexpr auto concepts = std::to_array<Concept>({
+    {"общ", "shared"}, {"переиспользуем", "reusable"}, {"компонент", "component"},
+    {"контрол", "control"}, {"виджет", "widget"}, {"диалог", "dialog"},
+    {"кнопк", "button"}, {"форм", "form"}, {"документаци", "documentation"},
     {"абсолютн", "absolute"}, {"актуальн", "current freshness"}, {"архив", "archive"},
     {"асинхронн", "asynchronous"}, {"атрибут", "attribute"}, {"баз", "database"},
     {"байт", "byte"}, {"блокиров", "lock block"}, {"буфер", "buffer"},
@@ -102,6 +106,128 @@ std::vector<std::string> source_query_terms(const std::vector<std::string>& toke
             std::istringstream words{std::string(entry.english)};
             for (std::string word; words >> word;) append_unique_string(result, word);
             break;
+        }
+    }
+    const auto has = [&](const char* term) { return std::find(tokens.begin(), tokens.end(), term) != tokens.end(); };
+    if (has("ant") && has("design")) append_unique_string(result, "antd");
+    if (has("material") && has("ui")) append_unique_string(result, "mui");
+    return result;
+}
+
+bool mentions_identifier(std::string_view text, std::string_view name) {
+    if (name.empty()) return false;
+    const auto part = [](unsigned char c) { return is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128; };
+    for (auto at = text.find(name); at != std::string_view::npos; at = text.find(name, at + name.size())) {
+        const auto end = at + name.size();
+        if ((at == 0 || !part(text[at - 1])) && (end == text.size() || !part(text[end]))) return true;
+    }
+    return false;
+}
+
+bool jsx_test_file(std::string_view path) {
+    return path.ends_with(".test.tsx") || path.ends_with(".spec.tsx") ||
+           path.ends_with(".test.jsx") || path.ends_with(".spec.jsx");
+}
+
+SourceFocus source_query_focus(std::string_view query, const std::vector<std::string>& terms, bool incoming) {
+    const auto any = [&](std::initializer_list<std::string_view> choices) {
+        return std::any_of(choices.begin(), choices.end(), [&](auto word) {
+            return std::find(terms.begin(), terms.end(), word) != terms.end();
+        });
+    };
+    if (any({"docs", "documentation", "readme", "handbook"})) return SourceFocus::documentation;
+    if (any({"css", "scss", "sass", "stylesheet", "stylesheets", "styles"})) return SourceFocus::styles;
+    const bool ui = any({"ui", "tsx", "jsx", "react", "antd", "mui"});
+    const bool shared = any({"shared", "common", "reusable", "reuse", "reused"});
+    const bool component = any({"component", "components", "widgets", "widget", "controls", "control"});
+    if ((shared && (component || ui)) || (ui && component)) return SourceFocus::components;
+    // A single-word name such as Button is also useful in a usage question.
+    // Only case-sensitive identifiers backed by JSX sites will be promoted.
+    bool capitalized = false;
+    for (std::size_t i = 0; i < query.size(); ++i) {
+        if (!i || !is_ascii_alnum(query[i - 1])) {
+            capitalized = is_ascii_upper(query[i]);
+            if (capitalized && (terms.size() == 1 || (incoming && i > 0))) return SourceFocus::named;
+        } else if (capitalized && is_ascii_lower(query[i - 1]) && is_ascii_upper(query[i])) {
+            return SourceFocus::named;
+        }
+    }
+    return SourceFocus::lexical;
+}
+
+bool SourcePreference::prefers_path(std::string_view path) const {
+    if (focus == SourceFocus::styles)
+        return path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".sass") || path.ends_with(".less");
+    if (focus == SourceFocus::documentation)
+        return path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".mdc") || path.ends_with(".markdown") ||
+               path.ends_with(".adoc") || path.ends_with(".rst");
+    return false;
+}
+
+std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceFocus focus, std::string_view query,
+                                               const std::vector<std::string>& terms) {
+    // Count independent importing files with actual JSX sites. Multiple
+    // renders and alternate local spellings in a single file count once.
+    struct Usage {
+        const LinkRow* declaration = nullptr;
+        std::string_view last_file;
+        std::size_t count = 0;
+    };
+    constexpr auto controls = std::to_array<std::string_view>({
+        "table", "dialog", "filter", "toolbar", "button", "form", "input", "select",
+        "picker", "menu", "title", "tab", "list", "modal", "chart", "grid", "panel", "field"
+    });
+    std::vector<std::string_view> topics;
+    for (const auto& word : terms) {
+        std::string_view term(word);
+        if (term.ends_with('s')) term.remove_suffix(1);
+        if (std::find(controls.begin(), controls.end(), term) == controls.end()) continue;
+        topics.push_back(term);
+        if (term == "dialog") topics.push_back("modal");
+        if (term == "modal") topics.push_back("dialog");
+    }
+    // Retain only the best declaration per file and only four files.
+    // Ties follow the graph's stable path and declaration ordering.
+    std::vector<ComponentTarget> result;
+    bool named = false;
+    for (const auto& [path, incoming] : graph.incoming) {
+        std::map<std::string_view, Usage> uses;
+        for (const auto index : incoming) {
+            const auto& link = graph.links.at(index);
+            if (link.kind != "source-jsx" || link.target_start_line <= 0 ||
+                link.path == path || jsx_test_file(link.path)) continue;
+            auto& use = uses[link.target];
+            use.declaration = &link;
+            // Resolved links are ordered by consumer path, then line.
+            if (use.last_file != link.path) ++use.count;
+            use.last_file = link.path;
+        }
+        for (const auto& [name, use] : uses) {
+            // In broad prose, "Table" or "Form" may simply name the topic.
+            const bool exact = (focus == SourceFocus::named ||
+                std::adjacent_find(name.begin(), name.end(), [](char a, char b) {
+                    return is_ascii_lower(a) && is_ascii_upper(b);
+                }) != name.end()) && mentions_identifier(query, name);
+            if (!exact && (focus == SourceFocus::named || named)) continue;
+            if (exact && !named) {
+                named = true;
+                result.clear();
+            }
+            if (!exact && !topics.empty() &&
+                std::none_of(topics.begin(), topics.end(), [&](auto word) { return identifier_contains_word(name, word); }))
+                continue;
+            auto duplicate = std::find_if(result.begin(), result.end(), [&](const auto& row) { return row.path == path; });
+            if (duplicate != result.end()) {
+                if (duplicate->consumers >= use.count) continue;
+                result.erase(duplicate);
+            }
+            const auto position = std::find_if(result.begin(), result.end(), [&](const auto& row) {
+                return row.consumers < use.count;
+            });
+            if (position == result.end() && result.size() == 4) continue;
+            result.insert(position, ComponentTarget{path, std::string(name), use.declaration->target_start_line,
+                                                     use.declaration->target_end_line, use.count});
+            if (result.size() > 4) result.pop_back();
         }
     }
     return result;
@@ -219,7 +345,7 @@ bool source_query_incoming_references(const std::vector<std::string>& tokens) {
     static constexpr auto requests = std::to_array<std::string_view>({
         "caller", "callers", "callsites", "dependents", "usages",
         "вызывает", "вызывают", "вызывается", "вызываются", "вызовы", "вызовов",
-        "использует", "используют", "ссылается", "ссылаются", "затронет"
+        "использует", "используют", "используется", "используются", "ссылается", "ссылаются", "затронет"
     });
     return std::any_of(requests.begin(), requests.end(), has) ||
         (has("call") && (has("site") || has("sites"))) ||

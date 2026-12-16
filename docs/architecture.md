@@ -118,6 +118,22 @@ to have been searched. No CSS cascade, template rendering or framework symbol
 resolution is claimed. In the current preview, unfamiliar formats also
 supply bounded lexical evidence and managed selection is independent of extension.
 
+In development source, Core links opening and self-closing JSX tags in
+`.tsx` and `.jsx` to named declarations through unambiguous relative imports.
+The syntax pass handles local import names, namespace members, named default
+exports and local export aliases. Type-only imports, shadowed names and
+ambiguous modules cannot establish a use. A change to the set of possible
+modules invalidates dependent extractions during incremental refresh.
+
+For a shared-control question, the source reader can reserve up to four of
+eight candidates for matching declarations. It ranks reuse by distinct
+importing files with observed tags. Large projects use the same sixteen-file
+verification window for those owners and lexical matches. Returned excerpts
+start at the declaration and retain the ordinary hash and redaction checks.
+The compact view can also show two exact usage lines. The graph describes
+observed source relationships. It cannot establish runtime rendering,
+transitive reuse, path aliases configured by a bundler or package re-exports.
+
 ## Quality gates and performance limitations
 
 Observer dev.75 adds an idle refresh path shared by Windows, macOS and Linux.

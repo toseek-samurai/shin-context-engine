@@ -188,7 +188,8 @@
       "source-payload",
       "source-reference",
       "source-import",
-      "source-call"
+      "source-call",
+      "source-jsx"
     ],
     "retool": {
       "include": "Static Retool Include src observations emit source-include.",
@@ -234,6 +235,11 @@
       "scope": "Literal package-relative from imports resolve one indexed Python module and one unambiguous top-level declaration.",
       "calls": "A direct call through a uniquely imported local name emits source-call; the import emits source-import. Competing bindings and wildcard imports suppress call edges.",
       "delivery": "Related source locators expose relation_kind. Usage queries prefer call sites within their existing incoming evidence budget."
+    },
+    "jsx": {
+      "scope": "The TSX/JSX parser observes opening and self-closing tags through literal relative imports, including aliases, namespace members and named default exports. A unique module and exported declaration are required for traversal.",
+      "limits": "Skip type-only imports, local shadowing, computed targets and ambiguous module choices. Resolution does not follow re-export chains or infer runtime rendering.",
+      "delivery": "Resolved source-jsx rows retain the tag line, declared name and syntax range. An incoming site uses the declared-reference-site origin. Repeated sites in one file count once for reuse ranking."
     },
     "buildAndSql": {
       "gradle": "Literal module names bind their settings declarations within the current build. Direct libs accessors bind default version-catalog aliases in the same build.",

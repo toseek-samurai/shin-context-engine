@@ -133,7 +133,8 @@
       "source-payload",
       "source-reference",
       "source-import",
-      "source-call"
+      "source-call",
+      "source-jsx"
     ],
     "resolution": "Source graph edges with status=resolved and explicit declared document links with status=ok are traversable. unresolved and ambiguous rows remain provenance and omission evidence; they do not become guessed edges."
   },

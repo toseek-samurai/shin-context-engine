@@ -370,6 +370,15 @@ task. Broad descriptions can return the relevant contract without locating the
 implementation. Retain relevant code names in a Russian question; the UI language
 does not control the search language.
 
+With the development build, try “Which shared React controls implement table
+filters and dialogs?” or “Где используются общие компоненты таблиц и фильтров?”
+A `jsx-declaration-window` starts at the component definition and can contain
+only its first lines. The optional `jsx_consumer_files` field counts distinct
+indexed files with directly linked JSX tags, excluding `.test` and `.spec`
+TSX/JSX files. Several renders in one file count once. A `source-jsx`
+reference shows the actual tag, which may use a local alias. Ask about CSS
+or documentation explicitly to prioritize those files instead.
+
 When `shin_status` reports `state=preparing`, submit the useful `shin_query`.
 `query_available=true` explicitly permits that call while `local_ready=false`.
 `project_state=qualified` and `reader_state=warming` mean the verified context
@@ -424,7 +433,7 @@ once. A skipped binary extension may also fall under the built-in exclusions.
 See [project text and exclusions](local-kit.md#project-text-and-exclusions) for
 project `.gitignore` files and the optional root `.shinignore`.
 
-The current Core source uses one index format, `shin-generator-v27-structured-source`.
+The current Core source uses one index format, `shin-generator-v28-jsx-references`.
 The service rebuilds older managed indexes from approved project sources before
 serving them. Project settings, permissions, histories and recovery notes remain
 intact. Standalone Core users run `build` explicitly; old indexes are not queried

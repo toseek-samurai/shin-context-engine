@@ -115,6 +115,44 @@ class LocalProjectTests(unittest.TestCase):
         self.assertEqual(locators[index]["range_origin"], "query-matched-declaration")
         self.assertEqual(bodies[index], definition.encode())
 
+    def test_shared_controls_deliver_verified_declarations_and_jsx_sites(self):
+        from source_query_test import decode_source_view
+
+        declarations = {
+            "GridTable": "export function GridTable() { return <table />; }\n",
+            "EditDialog": "export const EditDialog = () => <dialog />;\n",
+            "ItemFilter": "export default function ItemFilter() { return <input />; }\n",
+        }
+        for name, source in declarations.items():
+            (self.root / f"{name}.tsx").write_text("// unrelated header\n" + source)
+        for screen in ("north", "east", "west"):
+            (self.root / f"{screen}.tsx").write_text(
+                "import { GridTable as Rows } from './GridTable';\n"
+                "import { EditDialog } from './EditDialog';\n"
+                "import Filter from './ItemFilter';\n"
+                "export const View = () => <>\n<Rows />\n<Filter />\n<EditDialog />\n</>;\n")
+        for i in range(12):
+            (self.root / f"noise{i}.css").write_text(
+                ".shared-ui .react-components .filters .dialogs .tables { color: red; }\n" * 15)
+        self.init()
+        for query in ("Which shared UI components implement filters, dialogs and tables?",
+                      "Где общие React-компоненты для таблиц, фильтров и диалогов?"):
+            with self.subTest(query=query):
+                result = self.run_ce("query", query)
+                header, locators, bodies, receipt = decode_source_view(result["source_context"].encode())
+                self.assertEqual(header["max_bytes"], 8192)
+                owners = {locators[i]["target_symbol"]: i for i in receipt["shown"]
+                          if locators[i].get("range_origin") == "jsx-declaration-window"}
+                self.assertEqual(owners.keys(), declarations.keys())
+                for name, i in owners.items():
+                    self.assertEqual(locators[i]["jsx_consumer_files"], 3)
+                    self.assertEqual(bodies[i], declarations[name].encode())
+                sites = [i for i in receipt["shown"] if locators[i].get("relation_kind") == "source-jsx"]
+                self.assertTrue(sites)
+                for i in sites:
+                    line = locators[i]["source_line"]
+                    self.assertEqual(bodies[i], (self.root / locators[i]["path"]).read_bytes().splitlines(True)[line - 1])
+
     def test_wiki_without_readme_serves_root_pages(self):
         (self.root / "README.md").unlink()
         (self.root / "limits.js").unlink()

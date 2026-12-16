@@ -129,10 +129,12 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         {"snapshot_id", native.at("snapshot_id")}, {"source_observed", true}, {"answer_complete", false},
         {"native_collection_complete", complete}, {"upstream_omissions", upstream},
         {"bodies", bodies.size()}, {"max_bytes", maximum_bytes}};
-    const std::vector<std::string> locator_columns = {"path", "start_line", "end_line", "byte_start", "byte_end",
+    std::vector<std::string> locator_columns = {"path", "start_line", "end_line", "byte_start", "byte_end",
         "range_origin", "source_content_hash", "span_hash", "state", "role", "reason", "source_path", "source_line",
         "target_symbol", "relation_kind"};
     if (context) {
+        if (std::any_of(bodies.begin(), bodies.end(), [](const Json& row) { return row.contains("jsx_consumer_files"); }))
+            locator_columns.emplace_back("jsx_consumer_files");
         if (evidence.contains("file_coverage")) header["file_coverage"] = evidence.at("file_coverage");
         header["audit_relations"] = evidence.at("relations").size();
         header["body_selection"] = evidence.value("policy", "") == "verified-selected-spans" ?

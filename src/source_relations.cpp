@@ -41,7 +41,7 @@ bool source_relation_kind(std::string_view kind) noexcept {
 }
 
 bool named_source_relation_kind(std::string_view kind) noexcept {
-    return kind == "source-reference" || kind == "source-import" || kind == "source-call";
+    return kind == "source-reference" || kind == "source-import" || kind == "source-call" || kind == "source-jsx";
 }
 
 std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationInputs>& inputs,
@@ -50,21 +50,24 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
     std::map<Key, std::vector<const SourceBinding*>> bindings;
     std::vector<LinkRow> links;
     std::size_t input_count = 0;
-    std::set<std::pair<std::string_view, std::string_view>> imported_python_symbols;
+    std::set<std::pair<std::string_view, std::string_view>> imported_symbols;
+    const auto local_symbol = [](std::string_view scope) {
+        return scope.starts_with(kPythonSymbolScope) || scope.starts_with(kJsxSymbolScope);
+    };
     for (const SourceRelationInputs& input : inputs) {
         input_count += input.direct.size() + input.references.size() + input.imports.size();
         require_relation_budget(input_count);
         for (const auto& reference : input.references) {
-            if (reference.scope.starts_with(kPythonSymbolScope))
-                imported_python_symbols.emplace(reference.scope, reference.target_symbol);
+            if (local_symbol(reference.scope))
+                imported_symbols.emplace(reference.scope, reference.target_symbol);
         }
     }
     for (const SourceRelationInputs& input : inputs) {
         for (const SourceBinding& binding : input.bindings) {
-            // Keep declaration facts for search. The graph needs only Python
-            // exports reached by an observed local import or call.
-            if (binding.scope.starts_with(kPythonSymbolScope) &&
-                !imported_python_symbols.contains({binding.scope, binding.symbol})) continue;
+            // Keep declaration facts for search. Only referenced module
+            // exports need entries in the graph.
+            if (local_symbol(binding.scope) &&
+                !imported_symbols.contains({binding.scope, binding.symbol})) continue;
             require_relation_budget(++input_count);
             if (!binding.scope.empty() && !binding.symbol.empty() &&
                 indexed_paths.contains(binding.declaration_path)) {
@@ -103,6 +106,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                              reference.target_symbol, status, std::move(target), reference.line});
             if (status == "resolved") {
                 const auto& binding = *found->second.front();
+                if (!binding.declared_name.empty()) links.back().target = binding.declared_name;
                 if (binding.payload_path.empty() && binding.end_line >= binding.line && binding.line > 0) {
                     if (binding.range_origin != "rsx-opening-tag" && binding.range_origin != "syntax-declaration")
                         throw std::logic_error("Invalid structural declaration range origin.");

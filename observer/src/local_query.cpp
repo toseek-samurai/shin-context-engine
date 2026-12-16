@@ -352,7 +352,8 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
             throw Error("partial-file-path-required", "Partial context reads require an explicit project-relative file path.");
         if (state.partial && !verified_file(request.path)) {
             source = Json{{"complete", false}, {"records", Json::array()}};
-        } else if (request.command == "inspect") source = session.inspect(request.path);
+        } else if (request.command == "inspect")
+            source = session.inspect(request.path, request.inspect_symbol, request.inspect_cursor);
         else {
             const bool file = request.record.empty();
             if (file) {

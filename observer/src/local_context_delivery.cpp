@@ -4,6 +4,31 @@
 #include "context_internal.h"
 
 namespace shin::observer {
+namespace {
+Json jsx_usage(const Json& bodies, const Json& shown) {
+    Json usage = Json::array();
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        const auto& owner = bodies[i];
+        if (!owner.contains("jsx_reference_sites")) continue;
+        const auto found = owner.at("jsx_reference_sites").get<std::size_t>();
+        // Count only explicit reference lines in the final delivery receipt.
+        // A ranked fragment can overlap a site or contain just its import.
+        std::size_t examples = 0;
+        for (const auto& number : shown) {
+            const auto& site = bodies.at(number.get<std::size_t>() - 1);
+            if (site.value("relation_kind", "") == "source-jsx" && site.at("state") == "complete" &&
+                site.at("range_origin") == "declared-reference-site" && site.at("target_path") == owner.at("path") &&
+                site.at("target_symbol") == owner.at("target_symbol")) ++examples;
+        }
+        if (examples > found) throw Error("source-view-invalid", "JSX examples exceed the observed reference count.");
+        usage.push_back({{"symbol", owner.at("target_symbol")}, {"declaration_source", i + 1},
+                         {"consumer_files", owner.at("jsx_consumer_files")}, {"sites_found", found},
+                         {"sites_shown", examples}, {"sites_omitted", found - examples}});
+    }
+    return usage;
+}
+} // namespace
+
 Json source_read_selection(const LocalProjectRequest& request) {
     const bool file = request.record.empty();
     Json selection{{"schema_version", file ? "shin.source-read-request.v2" : "shin.source-read-request.v1"},
@@ -22,6 +47,7 @@ Json LocalContextDelivery::wrap(const Json& source, const char* schema, const ch
 void LocalContextDelivery::query(Json documents, const Json& source, const Json& scope) {
     auto projection = project_source_view(wrap(source, "shin.observer-source-context.v1", "source_context"));
     shown_ = projection.receipt.at("shown").size();
+    jsx_usage_ = jsx_usage(source.at("context").at("bodies"), projection.receipt.at("shown"));
     response_["source_context"] = std::move(projection.text);
     response_["source_scope"] = scope;
     response_["snapshot_id"] = source.at("snapshot_id");
@@ -70,6 +96,7 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
             {"verification_ms", phases.value("final_verification", 0.0)},
             {"process_peak_rss_bytes", peak > 0 ? Json(peak) : Json(nullptr)},
             {"memory_scope", "reader-process-lifetime-peak-not-query-allocation"}}}};
+    if (!jsx_usage_.empty()) result["context_result"]["jsx_usage"] = jsx_usage_;
     const auto readiness = result.value("background_readiness", result.value("readiness", Json::object()));
     const bool resource_warning = readiness.value("qualified_resources", Json::object())
         .value("resource_check", Json::object()).value("ok", true) == false;

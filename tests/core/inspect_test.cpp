@@ -174,6 +174,21 @@ void inspect_relation_limits(const fs::path& parent) {
     expect(links.at("total") == 30 && links.at("returned") == 16 && links.at("omitted") == 14 &&
            links.at("complete") == false, "link count cap is explicit");
     expect(links.dump(2).size() <= 8192 && result.dump(2).size() + 1 <= 65536, "link and envelope byte caps");
+    const auto cursor = result.at("relation_page").at("next_cursor").get<std::string>();
+    const auto tail = session.inspect("src/owner.ts", "", cursor);
+    expect(tail.at("relation_page").at("offset") == 16 && tail.at("relation_page").at("remaining") == 0 &&
+           tail.at("relation_page").at("next_cursor").is_null() && tail.at("relations").at("returned") == 14 &&
+           tail.at("records").empty() && tail.at("coverage").at("probed_records") == 0 &&
+           tail.at("coverage").at("unprobed_records").is_null(), "last page has just the remaining links");
+    std::set<std::string> targets;
+    for (const auto* page : {&result, &tail})
+        for (const auto& link : page->at("relations").at("items")) targets.insert(link.at("target_path"));
+    expect(targets.size() == 30 && session.inspect("src/owner.ts", "", cursor) == tail, "no gaps, stable replay");
+    rejects([&] { (void)session.inspect("src/unit1.ts", "", cursor); }, "invalid-inspect-cursor");
+    rejects([&] { (void)session.inspect("src/owner.ts", "Panel", cursor); }, "invalid-inspect-cursor");
+    rejects([&] { (void)session.inspect("src/owner.ts", "", cursor + "0"); }, "invalid-inspect-cursor");
+    rejects([&] { (void)session.inspect("src/owner.ts", "Panel*"); }, "invalid-inspect-symbol");
+    rejects([&] { (void)session.inspect("src/owner.ts", std::string(129, 'a')); }, "invalid-inspect-symbol");
     Fixture wide(parent);
     wide.options.profile.source_fact_extensions = {".ts"};
     source.clear();
@@ -191,6 +206,57 @@ void inspect_relation_limits(const fs::path& parent) {
     expect(wide_links.at("total") == 20 && wide_links.at("returned").get<int>() < 16 &&
            wide_links.at("complete") == false && wide_links.dump(2).size() <= 8192,
            "wide relation records honor separate byte budget");
+    auto page = bounded;
+    targets.clear();
+    for (;;) {
+        const auto& position = page.at("relation_page");
+        expect(position.at("offset") == targets.size(), "resume after actual byte-capped page");
+        for (const auto& edge : page.at("relations").at("items"))
+            expect(targets.insert(edge.at("target_path")).second, "no repeated wide link");
+        if (position.at("next_cursor").is_null()) break;
+        page = wide_session.inspect("src/owner.ts", "", position.at("next_cursor"));
+    }
+    expect(targets.size() == 20, "all wide links delivered");
+}
+
+void inspect_component(const fs::path& parent) {
+    Fixture fixture(parent), other(parent);
+    const std::string path = "src/controls.tsx";
+    const std::string definitions = "export function Row() {return <div />;}\n"
+                                    "export function Panel() {return <aside />;}\n";
+    std::string client = "import { Row as Cell, Panel } from './controls';\nconst rows = <>\n";
+    for (int line = 0; line < 33; ++line) client += "<Cell /><Cell />\n";
+    client += "<Panel /></>;\n";
+    for (auto* f : {&fixture, &other}) {
+        f->options.profile.source_fact_extensions = {".tsx"};
+        f->write(path, definitions);
+        f->write("src/page.tsx", client);
+        f->write("src/page.test.tsx", client);
+        f->publish();
+    }
+    std::string cursor;
+    {
+        RetrievalSession disk(fixture.options, true), warm(GeneratedSnapshot::load(fixture.options), true);
+        const auto all = disk.inspect(path);
+        const auto& items = all.at("relations").at("items");
+        expect(items.at(0).at("target_symbol") == "Row" && items.at(1).at("target_symbol") == "Panel",
+               "a second component gets a site before a second example for the first");
+        const auto row = disk.inspect(path, "Row");
+        expect(row == warm.inspect(path, "Row") && row.at("relation_page").at("total") == 33,
+               "count unique non-test lines, including aliases");
+        expect(disk.inspect(path, "Cell").at("relation_page").at("total") == 0 &&
+               disk.inspect(path, "row").at("relation_page").at("total") == 0, "exact declaration spelling");
+        cursor = row.at("relation_page").at("next_cursor");
+        expect(disk.inspect(path, "Row", cursor) == warm.inspect(path, "Row", cursor), "cold and warm cursor parity");
+        rejects([&] { (void)disk.inspect(path, "Panel", cursor); }, "invalid-inspect-cursor");
+        RetrievalSession another(other.options, true);
+        expect(another.freshness().snapshot_id == disk.freshness().snapshot_id, "identical project content");
+        rejects([&] { (void)another.inspect(path, "Row", cursor); }, "invalid-inspect-cursor");
+    }
+    fixture.write(path, definitions + "// revision\n");
+    fixture.publish();
+    RetrievalSession changed(fixture.options, true);
+    rejects([&] { (void)changed.inspect(path, "Row", cursor); }, "invalid-inspect-cursor");
 }
 
 }  // namespace
@@ -203,6 +269,7 @@ int main(int argc, char** argv) {
         shin::context::inspect_limits(argv[1]);
         shin::context::inspect_relations_checks(argv[1]);
         shin::context::inspect_relation_limits(argv[1]);
+        shin::context::inspect_component(argv[1]);
         std::cout << "inspect: inventory, admission, immutable parity and bounds passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -124,11 +124,6 @@ bool mentions_identifier(std::string_view text, std::string_view name) {
     return false;
 }
 
-bool jsx_test_file(std::string_view path) {
-    return path.ends_with(".test.tsx") || path.ends_with(".spec.tsx") ||
-           path.ends_with(".test.jsx") || path.ends_with(".spec.jsx");
-}
-
 SourceFocus source_query_focus(std::string_view query, const std::vector<std::string>& terms, bool incoming) {
     const auto any = [&](std::initializer_list<std::string_view> choices) {
         return std::any_of(choices.begin(), choices.end(), [&](auto word) {
@@ -166,12 +161,13 @@ bool SourcePreference::prefers_path(std::string_view path) const {
 
 std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceFocus focus, std::string_view query,
                                                const std::vector<std::string>& terms) {
-    // Count independent importing files with actual JSX sites. Multiple
-    // renders and alternate local spellings in a single file count once.
+    // The graph deduplicates tags on the same source line. Keep all
+    // observed sites for reporting, but rank by distinct importing files.
     struct Usage {
         const LinkRow* declaration = nullptr;
         std::string_view last_file;
         std::size_t count = 0;
+        std::size_t sites = 0;
     };
     constexpr auto controls = std::to_array<std::string_view>({
         "table", "dialog", "filter", "toolbar", "button", "form", "input", "select",
@@ -194,10 +190,10 @@ std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceF
         std::map<std::string_view, Usage> uses;
         for (const auto index : incoming) {
             const auto& link = graph.links.at(index);
-            if (link.kind != "source-jsx" || link.target_start_line <= 0 ||
-                link.path == path || jsx_test_file(link.path)) continue;
+            if (!jsx_usage_site(link)) continue;
             auto& use = uses[link.target];
             use.declaration = &link;
+            ++use.sites;
             // Resolved links are ordered by consumer path, then line.
             if (use.last_file != link.path) ++use.count;
             use.last_file = link.path;
@@ -226,7 +222,7 @@ std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceF
             });
             if (position == result.end() && result.size() == 4) continue;
             result.insert(position, ComponentTarget{path, std::string(name), use.declaration->target_start_line,
-                                                     use.declaration->target_end_line, use.count});
+                                                     use.declaration->target_end_line, use.count, use.sites});
             if (result.size() > 4) result.pop_back();
         }
     }

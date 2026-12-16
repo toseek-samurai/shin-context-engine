@@ -467,7 +467,8 @@ void add_followup_context(LocalContextDelivery& delivery, const Config& config, 
     if (request.snapshot != prepared_snapshot.get<std::string>())
         throw Error("source-snapshot-mismatch", "Follow-up must use the current prepared snapshot returned by query.");
     if (request.command == "inspect") {
-        const auto source = inspect_source(config, request.path, request.snapshot, options.generation_admission);
+        const auto source = inspect_source(config, request.path, request.snapshot, options.generation_admission,
+                                           request.inspect_symbol, request.inspect_cursor);
         delivery.followup(source.at("source_inspection"));
     } else {
         const auto source = read_source(config, source_read_selection(request).dump(), options.generation_admission);

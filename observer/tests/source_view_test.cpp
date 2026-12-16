@@ -97,6 +97,37 @@ void context_delivery() {
     check(response.at("context_result").at("document_records") == 1);
     check(response.at("context_result").at("evidence") == "partial");
     check(response.at("context_result").at("search_checks") == "warning");
+    check(!response.at("context_result").contains("jsx_usage"));
+
+    // Two modules can export the same name. Only complete incoming examples
+    // actually shown to the client count against a declaration's site total.
+    auto owner = body("export const Row = () => <tr />;", "a.tsx");
+    owner.update({{"range_origin", "jsx-declaration-window"}, {"target_symbol", "Row"},
+                  {"jsx_reference_sites", 5}, {"jsx_consumer_files", 3}});
+    auto other = owner;
+    other["path"] = "b.tsx";
+    auto site = body("<Entry />", "one.tsx");
+    site.update({{"role", "related"}, {"relation_kind", "source-jsx"},
+                 {"range_origin", "declared-reference-site"}, {"target_symbol", "Row"}, {"target_path", "a.tsx"}});
+    auto clipped = site;
+    clipped["path"] = "two.tsx";
+    clipped["text"] = std::string(3800, '\t');
+    auto outgoing = site;
+    outgoing["range_origin"] = "syntax-declaration";
+    auto examples = envelope(Json::array({owner, other, site, clipped, outgoing})).at("source_context");
+    response.erase("source_coverage");
+    delivery.query({{"evidence", Json::array()}}, examples, scope);
+    delivery.summarize();
+    const auto rendered = verify(response.at("source_context"));
+    check(rendered.contains(3) && !rendered.contains(4) && rendered.contains(5));
+    const auto& usage = response.at("context_result").at("jsx_usage");
+    check(usage.size() == 2 && usage[0].at("declaration_source") == 1 && usage[1].at("declaration_source") == 2);
+    check(usage[0].at("consumer_files") == 3 && usage[0].at("sites_found") == 5 &&
+          usage[0].at("sites_shown") == 1 && usage[0].at("sites_omitted") == 4);
+    check(usage[1].at("sites_shown") == 0 && usage[1].at("sites_omitted") == 5);
+    delivery.query({{"evidence", Json::array()}}, visible, scope);
+    delivery.summarize();
+    check(!response.at("context_result").contains("jsx_usage"));
 
     // A retained partial reply has no native projection. Unknown stays distinct
     // from a measured empty view, even if its notice contains footer-like text.
@@ -205,11 +236,12 @@ int main() {
         check(verify(source_view(read)).at(1) == source);
         auto inspected = saved;
         inspected["schema_version"] = "shin.observer-source-inspection.v1";
-        inspected["source_inspection"] = {{"ok", true}, {"path", "src/example.cpp"},
+        inspected["source_inspection"] = {{"ok", true}, {"root", "/fixture"}, {"path", "src/example.cpp"},
             {"snapshot_id", "fnv1a64:abcdefabcdefabcd"},
             {"coverage", {{"complete", false}, {"unprobed_records", nullptr}}},
             {"records", Json::array()},
-            {"relations", {{"total", 1}, {"omitted", 0}, {"complete", true},
+            {"relation_page", {{"offset", 0}, {"total", 1}, {"returned", 1}, {"remaining", 0}, {"next_cursor", nullptr}}},
+            {"relations", {{"total", 1}, {"omitted", 0}, {"complete", true}, {"offset", 0}, {"scope", "one-hop-resolved-declared-links"},
                            {"items", Json::array({{{"path", "dep.cpp"}, {"direction", "outgoing"}}})}}}};
         for (int i = 0; i < 30; ++i) inspected["source_inspection"]["records"].push_back({
             {"id", "record:" + std::to_string(i)}, {"record_type", "source_operation"},
@@ -224,6 +256,23 @@ int main() {
         check(inventory_small_text.size() <= 2048 && inventory_small.at("native_coverage").at("unprobed_records").is_null());
         check(inventory_small.at("view").at("omitted_records").get<std::size_t>() + inventory_small.at("records").size() == 30);
         check(inventory_small.at("view").at("omitted_relations").get<std::size_t>() + inventory_small.at("relations").size() == 1);
+        check(inventory_small.at("relations").size() == 1 && !inventory_small.at("records").empty());
+
+        auto& native = inspected.at("source_inspection");
+        auto& links = native.at("relations");
+        links.update({{"total", 25}, {"offset", 9}, {"complete", false}, {"omitted", 9},
+                      {"scope", "incoming-jsx-sites"}, {"symbol", "Panel"}, {"items", Json::array()}});
+        native["records"] = Json::array();
+        for (int line = 10; line <= 25; ++line)
+            links["items"].push_back({{"source_path", std::string(120, 'a') + ".tsx"}, {"source_line", line},
+                {"direction", "incoming"}, {"target_symbol", "Panel"}, {"kind", "source-jsx"}});
+        native["relation_page"] = {{"offset", 9}, {"total", 25}, {"returned", 16}, {"remaining", 0}, {"next_cursor", nullptr}};
+        const auto compact = Json::parse(source_view(inspected, 2048));
+        const auto& page = compact.at("relation_page");
+        const auto delivered = compact.at("relations").size();
+        check(delivered > 0 && delivered < 16 && page.at("returned") == delivered);
+        check(page.at("offset") == 9 && page.at("remaining") == 16 - delivered && page.at("next_cursor").is_string());
+        check(compact.at("relations").back().at("source_line") == 9 + delivered);
         std::cout << "source view tests passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

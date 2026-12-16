@@ -148,7 +148,7 @@ int run(int argc, char** argv, char** environment) {
                      "Read commands also accept --service to require an explicit-root service.\n"
                      "shin-ce identity [--root DIR] [--home DIR] (read-only local identity, not login)\n"
                      "shin-ce query TEXT [--root DIR] [--home DIR]\n"
-                     "shin-ce inspect PATH --snapshot ID [--root DIR] [--home DIR]\n"
+                     "shin-ce inspect PATH --snapshot ID [--symbol NAME] [--cursor TOKEN] [--root DIR] [--home DIR]\n"
                      "shin-ce read PATH --snapshot ID [--root DIR] [--home DIR]\n"
                      "shin-ce read --record ID --snapshot ID [--root DIR] [--home DIR]\n";
         return 0;
@@ -306,6 +306,14 @@ int run(int argc, char** argv, char** environment) {
             continue;
         }
         const bool followup = request.command == "inspect" || request.command == "read";
+        if (request.command == "inspect" && (option == "--symbol" || option == "--cursor")) {
+            if (!seen.insert(option).second || i + 1 == argc || !*argv[i + 1] ||
+                std::string_view(argv[i + 1]).starts_with("--"))
+                throw Error("invalid-arguments", "Inspection option is duplicated or missing its value.");
+            if (option == "--symbol") request.inspect_symbol = argv[++i];
+            else request.inspect_cursor = argv[++i];
+            continue;
+        }
         if ((option == "--snapshot" && followup) || (option == "--record" && request.command == "read")) {
             if (!seen.insert(option).second || i + 1 == argc)
                 throw Error("invalid-arguments", "Follow-up option is duplicated or missing its value.");

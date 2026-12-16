@@ -379,6 +379,40 @@ TSX/JSX files. Several renders in one file count once. A `source-jsx`
 reference shows the actual tag, which may use a local alias. Ask about CSS
 or documentation explicitly to prioritize those files instead.
 
+For a usage question, check `context_result.jsx_usage` in the query reply.
+Each entry names a component and points to its declaration by the one-based
+`declaration_source` number in `SOURCE`. For example, `sites_found: 5`,
+`sites_shown: 2` and `sites_omitted: 3` mean that Shin found five directly
+linked JSX lines and included two explicit examples. `consumer_files` counts
+distinct files, so two lines in one file contribute two sites and one file.
+
+For a component refactor, pass the declaration path and the exact `symbol`
+from that entry to `shin_inspect`. Keep the project and snapshot from the
+query. This lists **all observed direct JSX sites** for that name, including
+the examples already shown. A local import alias resolves to the declared
+name. An empty page cannot rule out indirect uses or unresolved imports.
+
+1. Read `source_inventory.relations`. Each `source_path` and `source_line`
+   locates one consumer line. Use a focused `shin_read` with that line range
+   to verify a change.
+2. Check `source_inventory.relation_page`. It gives the zero-based `offset`,
+   rows `returned`, `total` and `remaining`. If `next_cursor` is a string,
+   repeat the call with that value as `cursor` and the same inputs.
+3. Stop at a null `next_cursor`. If the snapshot changes, start over with
+   the new query snapshot. Do not combine pages from different snapshots.
+
+Without `symbol`, the same paging mechanism lists resolved file links,
+including imports and links from test files. Only the first page carries
+the bounded declaration inventory. Its omissions are independent of the
+link count. Under a partial or stale response, report missing coverage.
+
+The CLI accepts the same selectors. Omit `--cursor` on the first call.
+
+```sh
+shin-ce inspect src/grid.tsx --snapshot "$SNAPSHOT" --symbol ItemGrid
+shin-ce inspect src/grid.tsx --snapshot "$SNAPSHOT" --symbol ItemGrid --cursor "$NEXT_CURSOR"
+```
+
 When `shin_status` reports `state=preparing`, submit the useful `shin_query`.
 `query_available=true` explicitly permits that call while `local_ready=false`.
 `project_state=qualified` and `reader_state=warming` mean the verified context

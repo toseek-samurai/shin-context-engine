@@ -77,5 +77,6 @@ struct SourceGraph {
 SourceGraph load_source_graph(const RuntimeOptions& options);
 bool source_relation_kind(std::string_view kind) noexcept;
 bool named_source_relation_kind(std::string_view kind) noexcept;
+bool jsx_usage_site(const LinkRow& link) noexcept;
 
 }  // namespace shin::context

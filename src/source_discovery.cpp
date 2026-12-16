@@ -250,6 +250,7 @@ void append_declaration(Json& rows, const ComponentTarget& target, const std::st
     row["range_origin"] = "jsx-declaration-window";
     row["target_symbol"] = target.symbol;
     row["jsx_consumer_files"] = target.consumers;
+    row["jsx_reference_sites"] = target.sites;
     rows.push_back(std::move(row));
 }
 

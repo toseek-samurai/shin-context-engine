@@ -31,7 +31,8 @@ Json query_source(const Config& config, const std::string& query, bool materiali
                   const fs::path& private_cache = {},
                   std::shared_ptr<const shin::context::GenerationAdmission> admission = {});
 Json inspect_source(const Config& config, const std::string& path, const std::string& snapshot,
-                    std::shared_ptr<const shin::context::GenerationAdmission> admission = {});
+                    std::shared_ptr<const shin::context::GenerationAdmission> admission = {},
+                    const std::string& symbol = {}, const std::string& cursor = {});
 Json read_source(const Config& config, const std::string& request,
                  std::shared_ptr<const shin::context::GenerationAdmission> admission = {});
 std::string source_view(const Json& result, std::size_t maximum_bytes = 8192);

@@ -485,6 +485,17 @@ void jsx_controls(const fs::path& parent) {
            "a language name in a broad question must not require a matching component");
     const auto incoming = index.context(f.options, "Where is ListTable used?");
     expect(incoming.at("context").at("bodies")[0].at("jsx_consumer_files") == 2, "test files do not count as consumers");
+    expect(incoming.at("context").at("bodies")[0].at("jsx_reference_sites") == 2,
+           "test-only and shadowed tags must not contribute to the usage total");
+    const auto& inventories = incoming.at("context").at("relation_inventories");
+    expect(std::any_of(inventories.begin(), inventories.end(), [](const Json& inventory) {
+        return inventory.at("path") == "kit/rows.tsx" && inventory.at("scope") == "incoming-declared-references" &&
+               inventory.at("total") == 2;
+    }), "the incoming inventory and JSX usage counter must share the same site policy");
+    const auto repeated = index.context(f.options, "Where is DialogFilterTable used?");
+    const auto& declaration = repeated.at("context").at("bodies")[0];
+    expect(declaration.at("jsx_consumer_files") == 1 && declaration.at("jsx_reference_sites") == 3,
+           "uses on three lines in the same consumer are distinct sites but only one consuming file");
     expect(incoming.at("context").at("bodies")[0].at("start_line") == 2 &&
            incoming.at("context").at("bodies")[0].at("end_line") == 2 &&
            incoming.at("context").at("bodies")[0].at("text") == "export function ListTable<T>() { return <Table />; }\n",

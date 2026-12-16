@@ -282,6 +282,40 @@ class SourceQueryTests(unittest.TestCase):
         (self.fixture.root / "src/cache.sql").write_text("SELECT changedBoundary;\n")
         self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
 
+    def test_compact_inspection_cursor_tracks_visible_links_across_cli_views(self):
+        f = self.fixture
+        profile = json.loads(f.profile_path.read_text())
+        profile["sourceFactExtensions"].append(".tsx")
+        f.profile_path.write_text(json.dumps(profile))
+        (f.root / "src/grid.tsx").write_text("export function Grid() { return <table />; }\n")
+        (f.root / "src/page.tsx").write_text("import { Grid } from './grid';\nconst page = <>\n" +
+                                            "<Grid />\n" * 18 + "</>;\n")
+        self.build()
+        self.sample()
+        snapshot = self.context()["source_context"]["snapshot_id"]
+        args = [str(OBSERVER), "source-inspect", "--config", str(f.config), "--path", "src/grid.tsx",
+                "--snapshot", snapshot, "--projection", "compact", "--max-bytes", "2048", "--symbol", "Grid"]
+        def compact(*extra):
+            result = subprocess.run([*args, *extra], capture_output=True, timeout=30, env={"PATH": "", "LC_ALL": "C"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertLessEqual(len(result.stdout), 2048)
+            return json.loads(result.stdout)
+        first = compact()
+        visible = len(first["relations"])
+        self.assertGreater(visible, 0)
+        self.assertGreater(first["view"]["omitted_relations"], 0)
+        cursor = first["relation_page"]["next_cursor"]
+        page = compact("--cursor", cursor)
+        self.assertEqual(page["relation_page"]["offset"], visible)
+        self.assertEqual(page["relations"][0]["source_line"], 3 + visible)
+        result = subprocess.run([str(CORE), "--root", str(f.root), "--out-dir", str(f.out),
+                                 "--profile-dir", str(f.profiles), "--profile", "observer-fixture",
+                                 "inspect", "src/grid.tsx", "--symbol", "Grid", "--cursor", cursor, "--require-current"],
+                                capture_output=True, timeout=30, env={"PATH": "", "LC_ALL": "C"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        native = json.loads(result.stdout)
+        self.assertEqual(native["relations"]["items"][:len(page["relations"])], page["relations"])
+
     def test_followup_whole_file_shares_context_snapshot_without_mutation(self):
         self.sample()
         snapshot = self.context()["source_context"]["snapshot_id"]
@@ -359,13 +393,19 @@ class SourceQueryTests(unittest.TestCase):
 
     def test_followup_whole_file_redaction_and_oversize_are_explicit(self):
         path = self.fixture.root / "src/cache.sql"
-        path.write_text("SELECT persistentBoundary;\n-- pass" "word = 'privateSyntheticPassword12345'\n")
+        hidden = "-- pass" "word = 'privateSyntheticPassword12345'"
+        path.write_text("SELECT persistentBoundary;\n" + hidden + "\n")
         self.build()
         self.sample()
         snapshot = self.query()["source_candidates"]["snapshot_id"]
         result = self.read(snapshot)["source_read"]
         self.assertFalse(result["complete"])
-        self.assertIsNone(result["evidence"]["bodies"][0]["text"])
+        body = result["evidence"]["bodies"][0]
+        self.assertEqual(body["state"], "redacted")
+        self.assertEqual(body["text"], "SELECT persistentBoundary;\n" + " " * len(hidden) + "\n")
+        self.assertEqual(body["redacted_line_ranges"], [
+            {"start_line": 2, "end_line": 2, "rules": ["credential-assignment"], "copied_rules": []}])
+        self.assertNotIn("privateSyntheticPassword12345", json.dumps(result))
         path.write_text("-- " + "benign " * 5000 + "\nSELECT persistentBoundary;\n")
         self.build()
         snapshot = self.query()["source_candidates"]["snapshot_id"]

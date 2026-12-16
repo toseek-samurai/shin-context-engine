@@ -18,5 +18,6 @@ private:
     Json& response_;
     const Config& config_;
     std::optional<std::size_t> shown_;
+    Json jsx_usage_;
 };
 } // namespace shin::observer

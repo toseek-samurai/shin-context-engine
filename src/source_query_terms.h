@@ -8,7 +8,6 @@
 namespace shin::context {
 struct SourceGraph;
 bool mentions_identifier(std::string_view text, std::string_view name);
-bool jsx_test_file(std::string_view path);
 enum class SourceFocus { lexical, styles, documentation, components, named };
 struct ComponentTarget {
     std::string path;
@@ -16,6 +15,7 @@ struct ComponentTarget {
     int line;
     int end_line;
     std::size_t consumers;
+    std::size_t sites;
 };
 struct SourcePreference {
     SourceFocus focus = SourceFocus::lexical;

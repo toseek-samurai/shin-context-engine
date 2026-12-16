@@ -1,5 +1,6 @@
 #include "source_view.h"
 #include "source_read.h"
+#include "retrieval_session.h"
 
 #include <algorithm>
 
@@ -29,16 +30,44 @@ std::string inventory_view(const Json& result, std::size_t maximum_bytes) {
         row["name"] = record.contains("symbol_name") ? record.at("symbol_name") : record.at("title");
         view["records"].push_back(std::move(row));
     }
-    const auto rendered = [&] { return view.dump(2) + "\n"; };
-    while (rendered().size() > maximum_bytes && !view.at("relations").empty()) {
-        view["relations"].erase(view.at("relations").size() - 1);
-        view["view"]["omitted_relations"] = view["view"]["omitted_relations"].get<std::size_t>() + 1;
+    view["relation_page"] = native.at("relation_page");
+    auto output = view.dump(2) + "\n";
+    // Drop indentation before dropping evidence. Keep line breaks so the
+    // transport's per-line bound still applies to individual fields.
+    if (output.size() > maximum_bytes) output = view.dump(0) + "\n";
+    const auto& edges = view.at("relations");
+    // Preserve a prefix so the next cursor always follows the last delivered
+    // edge. File overviews share space with declarations. Symbol pages focus
+    // on callers, even in modules with many sibling declarations.
+    std::size_t reserve = edges.empty() ? 0 : 1;
+    if (native.at("relations").contains("symbol")) {
+        reserve = edges.size();
+    } else if (output.size() > maximum_bytes) {
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < edges.size(); ++i) {
+            const auto& edge = edges.at(i);
+            if (edge.at("direction") != "incoming" || edge.at("kind") != "source-jsx") break;
+            bytes += edge.dump(0).size() + 2;
+            if (bytes > maximum_bytes / 2) break;
+            reserve = i + 1;
+        }
     }
-    while (rendered().size() > maximum_bytes && !view.at("records").empty()) {
-        view["records"].erase(view.at("records").size() - 1);
-        view["view"]["omitted_records"] = view["view"]["omitted_records"].get<std::size_t>() + 1;
-    }
-    const auto output = rendered();
+    const auto trim = [&](const char* field, std::size_t minimum) {
+        auto& rows = view.at(field);
+        auto& omitted = view.at("view").at(std::string("omitted_") + field);
+        while (output.size() > maximum_bytes && rows.size() > minimum) {
+            rows.erase(rows.size() - 1);
+            omitted = omitted.get<std::size_t>() + 1;
+            if (std::string_view(field) == "relations")
+                view["relation_page"] = shin::context::inspection_relation_page(native, rows.size());
+            output = view.dump(0) + "\n";
+        }
+    };
+    trim("relations", reserve);
+    trim("records", 0);
+    trim("relations", 1);
+    if (output.size() > maximum_bytes && !edges.empty())
+        throw Error("inspect-page-budget", "The next relation exceeds the inspection view limit.");
     require_view(output.size() <= maximum_bytes);
     std::size_t begin = 0;
     while (begin < output.size()) {

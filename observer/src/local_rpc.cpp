@@ -73,7 +73,8 @@ std::string string_field(const Json& value, const char* key, std::size_t limit) 
 void validate_request(const Json& value) {
     const std::set<std::string> allowed{"schema_version", "request_id", "observer_version", "core_version",
                                         "command", "root", "query", "path", "record", "snapshot"};
-    const std::set<std::string> optional{"diagnostic", "session_id", "parent_request_id", "model_id", "wait_for_ready", "readiness_wait_ms", "session", "mcp_runtime", "status_projection", "range"};
+    const std::set<std::string> optional{"diagnostic", "session_id", "parent_request_id", "model_id", "wait_for_ready",
+        "readiness_wait_ms", "session", "mcp_runtime", "status_projection", "range", "symbol", "cursor"};
     if (!value.is_object())
         throw Error("service-request-invalid", "Unexpected local request fields.");
     for (const auto& key : allowed)
@@ -97,6 +98,13 @@ void validate_request(const Json& value) {
     if (string_field(value, "request_id", 96).empty())
         throw Error("service-request-invalid", "A request identity is required.");
     const auto command = string_field(value, "command", 32);
+    if (value.contains("symbol") || value.contains("cursor")) {
+        if (command != "inspect" || string_field(value, "path", 4096).empty() ||
+            !string_field(value, "record", 1024).empty() ||
+            (value.contains("symbol") && string_field(value, "symbol", 128).empty()) ||
+            (value.contains("cursor") && string_field(value, "cursor", 64).empty()))
+            throw Error("service-request-invalid", "Symbol and cursor require a file inspection and nonempty values.");
+    }
     if (value.contains("range")) {
         if (command != "read" || !string_field(value, "record", 1024).empty() || string_field(value, "path", 4096).empty())
             throw Error("service-request-invalid", "A source range belongs to an explicit file read.");

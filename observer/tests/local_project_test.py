@@ -697,7 +697,28 @@ class StorageTests(unittest.TestCase):
         self.workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
 
     def stop(self):
-        subprocess.run([str(TOOL), 'service-stop', '--home', str(self.home)], capture_output=True, timeout=10)
+        deadline = time.monotonic() + 10
+        if (self.home / 'service/rpc.sock').exists():
+            result = subprocess.run([str(TOOL), 'service-stop', '--home', str(self.home)],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.wait_for_service_exit(deadline)
+
+    def wait_for_service_exit(self, deadline):
+        # The stop reply acknowledges the request. The service still owns its
+        # writer lock while it flushes watch state and closes the endpoint.
+        lease = self.home / 'service/observer.lock'
+        if lease.exists():
+            with lease.open('rb') as lock:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            self.fail('Storage fixture service did not release its writer lock')
+                        time.sleep(.02)
+        self.assertFalse((self.home / 'service/rpc.sock').exists(), 'Storage fixture service endpoint is still present')
 
     def files(self, root):
         return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -974,9 +995,7 @@ class StorageTests(unittest.TestCase):
         self.call('project-add','--profile-dir',REGISTRY)
         self.call('detach')
         self.call('service-stop')
-        until = time.monotonic() + 5
-        while (self.home / 'service/rpc.sock').exists() and time.monotonic() < until:
-            time.sleep(.1)
+        self.wait_for_service_exit(time.monotonic() + 5)
         self.assertGreater(self.preview()['reclaimable_bytes'], 0)
         self.call('storage-policy','--auto-clean','on')
         self.call('service-start')

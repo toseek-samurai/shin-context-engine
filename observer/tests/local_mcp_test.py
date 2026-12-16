@@ -629,6 +629,143 @@ class McpTests(unittest.TestCase):
         self.assertEqual(document['error']['code'], 'source-read-document-only')
         self.assertEqual(document['recovery']['next_action'], 'read-authorized-document-directly')
 
+    def test_query_distinguishes_jsx_usage_totals_from_displayed_examples(self):
+        from source_query_test import decode_source_view
+
+        # More dependencies than the inspection limit must not hide the sites.
+        for n in range(20):
+            (self.root / f'theme{n}.ts').write_text(f'export const token{n} = {n};\n')
+        imports = ''.join(f"import './theme{n}';\n" for n in range(20))
+        (self.root / 'grid.tsx').write_text(imports + 'export function ItemGrid() { return <table />; }\n')
+        for n in range(5):
+            (self.root / f'page{n}.tsx').write_text(
+                "import { ItemGrid as Rows } from './grid';\nexport const View = () => <Rows />;\n")
+        (self.root / 'grid.test.tsx').write_text(
+            "import { ItemGrid } from './grid';\nconst sample = <ItemGrid />;\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+        for question in ('Where is ItemGrid used?', 'Где используется ItemGrid?'):
+            with self.subTest(question=question):
+                answer = self.tool(child, 'shin_query', {'query': question})
+                self.assertTrue(answer['ok'], answer)
+                header, sources, bodies, receipt = decode_source_view(answer['source_context'].encode())
+                self.assertEqual(header['max_bytes'], 8192)
+                sites = [n for n in receipt['shown'] if sources[n].get('relation_kind') == 'source-jsx'
+                         and sources[n]['range_origin'] == 'declared-reference-site']
+                self.assertEqual(len(sites), 2)
+                self.assertTrue(all(b'<Rows />' in bodies[n] for n in sites))
+                self.assertEqual(answer['context_result']['jsx_usage'], [{
+                    'symbol': 'ItemGrid', 'declaration_source': 1, 'consumer_files': 5,
+                    'sites_found': 5, 'sites_shown': 2, 'sites_omitted': 3,
+                }])
+                self.assertEqual(sources[1]['path'], 'grid.tsx')
+                self.assertFalse(answer['answer_complete'])
+                inspection = self.tool(child, 'shin_inspect', {
+                    'path': sources[1]['path'], 'snapshot': answer['snapshot_id']})
+                self.assertTrue(inspection['ok'], inspection)
+                inventory = inspection['source_inventory']
+                self.assertEqual(inventory['native_relation_coverage']['total'], 32)
+                self.assertFalse(inventory['native_relation_coverage']['complete'])
+                self.assertLessEqual(len(inventory['relations']), 16)
+                locations = {(edge['source_path'], edge['source_line']) for edge in inventory['relations']
+                             if edge['direction'] == 'incoming' and edge.get('target_symbol') == 'ItemGrid'
+                             and edge['kind'] == 'source-jsx'}
+                self.assertEqual(locations, {(f'page{n}.tsx', 2) for n in range(5)})
+                self.assertTrue(any(edge['direction'] == 'outgoing' for edge in inventory['relations']))
+
+    def test_inspect_pages_follow_symbol_and_delivered_rows(self):
+        # Wide module, many declarations, one very frequent component, one
+        # rare component and two uses of the same alias on each source line.
+        for n in range(20):
+            (self.root / f'base{n}.ts').write_text(f'export const token{n} = {n};\n')
+        imports = ''.join(f"import './base{n}';\n" for n in range(20))
+        siblings = ''.join(f'export const sibling{n} = {n};\n' for n in range(55))
+        (self.root / 'controls.tsx').write_text(imports + siblings +
+            'export function EarlyField() { return <input />; }\n'
+            'export function LateToggle() { return <button />; }\n')
+        (self.root / 'form.tsx').write_text(
+            "import { EarlyField as Field, LateToggle } from './controls';\n"
+            "export const view = <>\n" + "<Field /><Field />\n" * 33 + "<LateToggle /></>;\n")
+        (self.root / 'demo.spec.jsx').write_text(
+            "import { EarlyField } from './controls';\nconst demo = <EarlyField />;\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+        tools = self.rpc(child, 'tools/list', {})['result']['tools']
+        for tool in tools:
+            for field in ('symbol', 'cursor'):
+                self.assertEqual(field in tool['inputSchema']['properties'], tool['name'] == 'shin_inspect')
+        query = self.tool(child, 'shin_query', {'query': 'Where is EarlyField used?'})
+        args = {'path': 'controls.tsx', 'snapshot': query['snapshot_id']}
+
+        def inspect(**options):
+            answer = self.tool(child, 'shin_inspect', {**args, **options})
+            self.assertTrue(answer['ok'], answer)
+            self.assertFalse(answer['answer_complete'])
+            return answer['source_inventory']
+
+        overview = inspect()
+        self.assertGreater(overview['view']['omitted_records'], 0)
+        self.assertGreater(overview['view']['omitted_relations'], 0)
+        self.assertTrue(overview['records'])
+        self.assertEqual([e['target_symbol'] for e in overview['relations'][:2]], ['EarlyField', 'LateToggle'])
+        self.assertEqual(overview['relation_page']['returned'], len(overview['relations']))
+        rest = inspect(cursor=overview['relation_page']['next_cursor'])
+        self.assertEqual(rest['relation_page']['offset'], len(overview['relations']))
+        self.assertFalse(rest['records'])
+        links = list(overview['relations'])
+        while True:
+            self.assertEqual(rest['relation_page']['offset'], len(links))
+            self.assertTrue(rest['relations'])
+            links.extend(rest['relations'])
+            if rest['relation_page']['next_cursor'] is None:
+                break
+            rest = inspect(cursor=rest['relation_page']['next_cursor'])
+        self.assertEqual(len(links), overview['relation_page']['total'])
+        self.assertEqual(len(links), len({json.dumps(e, sort_keys=True) for e in links}))
+        self.assertEqual({e['source_line'] for e in links if e['direction'] == 'outgoing'}, set(range(1, 21)))
+
+        scope = {'symbol': 'EarlyField'}
+        first = inspect(**scope)
+        cursor = first['relation_page']['next_cursor']
+        self.assertTrue(cursor)
+        self.assertTrue(all(row['name'] == 'EarlyField' for row in first['records']))
+        for changes, code in (({'symbol': 'LateToggle'}, 'invalid-inspect-cursor'),
+                              ({'path': 'form.tsx'}, 'invalid-inspect-cursor'),
+                              ({'cursor': cursor + 'x'}, 'invalid-inspect-cursor'),
+                              ({'symbol': 'Bad.Name'}, 'invalid-inspect-symbol'),
+                              ({'snapshot': 'fnv1a64:0000000000000000'}, 'source-snapshot-mismatch')):
+            response = self.tool(child, 'shin_inspect', {**args, **scope, 'cursor': cursor, **changes})
+            self.assertEqual(response['error']['code'], code, response)
+            self.assertEqual(response['recovery']['kind'], 'request-correction')
+        for method, options in [('read', scope), ('query', {'cursor': cursor}), ('inspect', {'cursor': ''})]:
+            self.assertEqual(self.raw(method, **args, **options)['error']['code'], 'service-request-invalid')
+        self.assertEqual(first, inspect(**scope))
+        inventory = first
+        lines = []
+        while True:
+            page = inventory['relation_page']
+            self.assertEqual((page['symbol'], page['scope'], page['offset'], page['total']),
+                             ('EarlyField', 'incoming-jsx-sites', len(lines), 33))
+            self.assertEqual(page['returned'], len(inventory['relations']))
+            self.assertGreater(page['returned'], 0)
+            for edge in inventory['relations']:
+                self.assertEqual((edge['kind'], edge['direction'], edge['target_symbol'], edge['source_path']),
+                                 ('source-jsx', 'incoming', 'EarlyField', 'form.tsx'))
+                lines.append(edge['source_line'])
+            self.assertEqual(page['remaining'], 33 - len(lines))
+            if page['next_cursor'] is None:
+                break
+            inventory = inspect(**scope, cursor=page['next_cursor'])
+        self.assertEqual(lines, list(range(3, 36)))
+        self.assertEqual(inspect(symbol='LateToggle')['relations'][0]['source_line'], 36)
+        self.assertEqual(inspect(symbol='Field')['relation_page']['total'], 0)
+        self.assertEqual(inspect(), overview)
+        cli = self.run_ce('inspect', 'controls.tsx', '--snapshot', args['snapshot'],
+                          '--symbol', 'EarlyField', '--cursor', cursor, '--service')
+        self.assertEqual(cli['source_inventory'], inspect(**scope, cursor=cursor))
+
     def test_file_reads_accept_exact_lines_or_bytes_without_silent_omissions(self):
         from source_query_test import decode_source_view
 

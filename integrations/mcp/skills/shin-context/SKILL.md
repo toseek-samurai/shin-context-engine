@@ -87,6 +87,14 @@ connection require the exact returned snapshot. Inspect context_result when
 available: found evidence is not an assessed answer. Engine misses do not require
 restructuring project documentation.
 
+For a JSX refactor, compare `sites_shown` and `sites_found` in
+`context_result.jsx_usage`. To list direct sites, pass the entry's `symbol`
+and the path at `declaration_source` to `shin_inspect`. Follow
+`source_inventory.relation_page.next_cursor` as `cursor` until null, keeping
+project, snapshot, path and symbol fixed. Verify relevant `source_path` and
+`source_line` ranges. Counts exclude test and spec JSX/TSX files. Inspect the
+file without a symbol for other links. Report partial coverage.
+
 ## Project setup and recovery
 
 The owner chooses a project folder and the agents that may use it. The kit

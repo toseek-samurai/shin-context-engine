@@ -10,6 +10,9 @@ namespace shin::context {
 
 std::unique_ptr<shin::generated_io::IndexLock> lock_index_for_read(const fs::path& out_root);
 
+// The compact client can fit fewer edges than the native inspection.
+Json inspection_relation_page(const Json& inspection, std::size_t delivered);
+
 enum class RetrievalSessionOpenMode {
     fast_freshness,
     require_current,
@@ -35,7 +38,7 @@ public:
     const Json& manifest() const;
     void verify_project_exclusions() const;
 
-    Json inspect(const std::string& path) const;
+    Json inspect(const std::string& path, const std::string& symbol = {}, const std::string& cursor = {}) const;
     Json read(std::string_view request) const;
     // Immutable publication only; verifies selected files, not corpus freshness.
     Json read_selected(std::string_view request) const;

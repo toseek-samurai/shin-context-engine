@@ -31,10 +31,11 @@ int run(int argc, char** argv) {
             {"compact_source_inventory_available", SHIN_OBSERVER_SOURCE_DISCOVERY != 0}}).dump() << '\n';
         return 0;
     }
-    if (argc < 4 || argc > 12 || argc % 2 != 0) throw Error("invalid-arguments", "Use an Observer command --config FILE with explicit options.");
+    if (argc < 4 || argc % 2 != 0) throw Error("invalid-arguments", "Use an Observer command --config FILE with explicit options.");
     const std::string_view command(argv[1]);
     const bool source_command = command == "source-query" || command == "source-context";
     const bool source_inspect = command == "source-inspect";
+    if (argc > (source_inspect ? 16 : 12)) throw Error("invalid-arguments", "Too many Observer options.");
     const bool source_read = command == "source-read";
     const bool archive_command = command == "outbox-export" || command == "outbox-verify";
     if ((!archive_command && !source_command && !source_inspect && !source_read && command != "sample" && command != "watch" && command != "status" && command != "metrics") || std::string_view(argv[2]) != "--config")
@@ -43,7 +44,7 @@ int run(int argc, char** argv) {
     bool count_seen = false;
     std::optional<fs::path> archive_path;
     std::optional<std::string> query;
-    std::optional<std::string> source_path, snapshot;
+    std::optional<std::string> source_path, snapshot, symbol, cursor;
     std::optional<fs::path> input_path;
     std::optional<std::string> projection;
     std::optional<std::size_t> view_bytes;
@@ -61,6 +62,8 @@ int run(int argc, char** argv) {
         }
         if (source_inspect && option == "--path" && !source_path) { source_path = value; continue; }
         if (source_inspect && option == "--snapshot" && !snapshot) { snapshot = value; continue; }
+        if (source_inspect && option == "--symbol" && !symbol && !value.empty()) { symbol = value; continue; }
+        if (source_inspect && option == "--cursor" && !cursor && !value.empty()) { cursor = value; continue; }
         if (source_read && option == "--input" && !input_path) { input_path = fs::path(value); continue; }
         if (source_command && option == "--query" && !query) {
             query = value;
@@ -88,7 +91,7 @@ int run(int argc, char** argv) {
         throw Error("signal-setup-failed", "Cannot install Observer stop handlers.");
     Json result;
     if (source_command) result = query_source(config, *query, command == "source-context");
-    else if (source_inspect) result = inspect_source(config, *source_path, *snapshot);
+    else if (source_inspect) result = inspect_source(config, *source_path, *snapshot, {}, symbol.value_or(""), cursor.value_or(""));
     else if (source_read) result = read_source(config, read_text(*input_path, 128 * 1024, true));
     else if (command == "status") result = observer_status(config);
     else if (archive_command) result = archive_outbox(config, *archive_path, command == "outbox-verify");

@@ -167,7 +167,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             // range ranked above it.
             if (incoming && link.target_start_line <= 0) return;
             if (incoming && owner != candidates.end() &&
-                (link.kind != "source-jsx" || owner->at("target_symbol") != link.target)) return;
+                (!jsx_usage_site(link) || owner->at("target_symbol") != link.target)) return;
             const int first = incoming ? link.target_start_line : link.line;
             const int last = incoming ? link.target_end_line : link.line;
             const bool selected_owner = named_target ? names_target(link) : std::any_of(candidates.begin(), candidates.end(), [&](const Json& c) {
@@ -186,8 +186,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             ++total;
             context["eligible_relations"] = context.at("eligible_relations").get<std::size_t>() + 1;
             if (context["relations"].size() == kLinks || (incoming && incoming_count == kIncomingSites)) return;
-            if (incoming && link.kind == "source-jsx" &&
-                ((owner != candidates.end() && jsx_test_file(link.path)) || !jsx_consumers.insert(link.path).second)) return;
+            if (incoming && link.kind == "source-jsx" && !jsx_consumers.insert(link.path).second) return;
             if (incoming) ++incoming_count;
             ++returned;
             context["relations"].push_back({{"direction", incoming ? "incoming" : "outgoing"},
@@ -291,6 +290,9 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             body["source_path"] = link->path;
             body["source_line"] = link->line;
             body["relation_kind"] = link->kind;
+            // Keep equal component names from different modules distinct
+            // when the client counts the examples that fit its final view.
+            if (incoming && link->kind == "source-jsx") body["target_path"] = link->resolved_path;
         }
         append_body(std::move(body), text, offsets, selected_only ? "selected" : "related");
     }

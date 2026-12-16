@@ -14,7 +14,8 @@ enum class SourceOperation { query, context, inspect, read };
 
 Json source_operation(const Config& config, SourceOperation operation, const std::string& input,
                       const std::string& expected_snapshot, const fs::path& private_cache,
-                      std::shared_ptr<const shin::context::GenerationAdmission> admission) {
+                      std::shared_ptr<const shin::context::GenerationAdmission> admission,
+                      const std::string& symbol = {}, const std::string& cursor = {}) {
 #if SHIN_OBSERVER_SOURCE_DISCOVERY
     namespace core = shin::context;
     const bool search = operation == SourceOperation::query || operation == SourceOperation::context;
@@ -58,7 +59,7 @@ Json source_operation(const Config& config, SourceOperation operation, const std
             // Follow-up inherits strict Core admission; source-hash-only search
             // admission is not silently substituted for ordinary inspect/read.
             core::RetrievalSession session(options, core::RetrievalSessionOpenMode::verified_current);
-            result = session.inspect(input);
+            result = session.inspect(input, symbol, cursor);
             const auto freshness = core::assess_index_freshness(options, true);
             core::require_current_index_or_throw(freshness);
             if (freshness.snapshot_id != snapshot)
@@ -87,6 +88,8 @@ Json source_operation(const Config& config, SourceOperation operation, const std
             {"duration_ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count()},
             {key, std::move(result)}};
     } catch (const core::CliError& error) {
+        if (error.code() == "invalid-inspect-cursor" || error.code() == "invalid-inspect-symbol" ||
+            error.code() == "inspect-page-budget") throw Error(error.code(), error.what());
         throw Error(error.code(), "Source query refused incomplete, stale or unsafe input.");
     }
 #else
@@ -96,6 +99,8 @@ Json source_operation(const Config& config, SourceOperation operation, const std
     (void)expected_snapshot;
     (void)private_cache;
     (void)admission;
+    (void)symbol;
+    (void)cursor;
     throw Error("source-discovery-unavailable", "This Observer build does not include source discovery.");
 #endif
 }
@@ -106,8 +111,9 @@ Json query_source(const Config& config, const std::string& query, bool materiali
     return source_operation(config, materialize ? SourceOperation::context : SourceOperation::query, query, {}, private_cache, std::move(admission));
 }
 Json inspect_source(const Config& config, const std::string& path, const std::string& snapshot,
-                    std::shared_ptr<const shin::context::GenerationAdmission> admission) {
-    return source_operation(config, SourceOperation::inspect, path, snapshot, {}, std::move(admission));
+                    std::shared_ptr<const shin::context::GenerationAdmission> admission,
+                    const std::string& symbol, const std::string& cursor) {
+    return source_operation(config, SourceOperation::inspect, path, snapshot, {}, std::move(admission), symbol, cursor);
 }
 Json read_source(const Config& config, const std::string& request,
                  std::shared_ptr<const shin::context::GenerationAdmission> admission) {

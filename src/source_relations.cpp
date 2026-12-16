@@ -44,6 +44,13 @@ bool named_source_relation_kind(std::string_view kind) noexcept {
     return kind == "source-reference" || kind == "source-import" || kind == "source-call" || kind == "source-jsx";
 }
 
+bool jsx_usage_site(const LinkRow& link) noexcept {
+    const auto& path = link.path;
+    return link.kind == "source-jsx" && link.target_start_line > 0 &&
+           path != link.resolved_path && !path.ends_with(".test.tsx") && !path.ends_with(".spec.tsx") &&
+           !path.ends_with(".test.jsx") && !path.ends_with(".spec.jsx");
+}
+
 std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationInputs>& inputs,
                                              const std::set<std::string>& indexed_paths) {
     using Key = std::pair<std::string, std::string>;

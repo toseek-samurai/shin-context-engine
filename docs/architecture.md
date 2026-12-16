@@ -130,8 +130,20 @@ eight candidates for matching declarations. It ranks reuse by distinct
 importing files with observed tags. Large projects use the same sixteen-file
 verification window for those owners and lexical matches. Returned excerpts
 start at the declaration and retain the ordinary hash and redaction checks.
-The compact view can also show two exact usage lines. The graph describes
-observed source relationships. It cannot establish runtime rendering,
+The compact view can also show two exact usage lines. Observer counts only
+examples delivered in that view. Core counts distinct resolved consumer lines
+separately from the number of importing files. Both counts exclude test and
+spec TSX/JSX files.
+
+For file inspection, Core shares the first eight priority positions across
+components, one example per component per round. Symbol inspection selects
+the direct JSX sites of one declaration. Both modes page the same immutable
+graph in bounded groups of up to 16 links. When the compact view trims a
+page, Observer derives the next cursor from the last link actually delivered.
+Each page requires the usual project access and freshness checks. A cursor
+records a position and grants no access.
+
+The graph describes observed source relationships. It cannot establish runtime rendering,
 transitive reuse, path aliases configured by a bundler or package re-exports.
 
 ## Quality gates and performance limitations

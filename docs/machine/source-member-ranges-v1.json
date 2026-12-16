@@ -239,7 +239,8 @@
     "jsx": {
       "scope": "The TSX/JSX parser observes opening and self-closing tags through literal relative imports, including aliases, namespace members and named default exports. A unique module and exported declaration are required for traversal.",
       "limits": "Skip type-only imports, local shadowing, computed targets and ambiguous module choices. Resolution does not follow re-export chains or infer runtime rendering.",
-      "delivery": "Resolved source-jsx rows retain the tag line, declared name and syntax range. An incoming site uses the declared-reference-site origin. Repeated sites in one file count once for reuse ranking."
+      "delivery": "Resolved source-jsx rows retain the tag line, declared name and syntax range. An incoming site uses the declared-reference-site origin. jsx_reference_sites counts distinct consumer lines. jsx_consumer_files counts distinct files for reuse ranking. Both exclude test and spec TSX/JSX files.",
+      "inspection": "File inspection prioritizes up to eight incoming non-test JSX sites, one per component per round, then outgoing and remaining incoming links. An exact symbol selects only the corresponding incoming JSX sites under the same rules as jsx_reference_sites. Each edge counts once. Pages carry at most sixteen links within the byte limits. Use relation_page.next_cursor to continue after the last delivered edge."
     },
     "buildAndSql": {
       "gradle": "Literal module names bind their settings declarations within the current build. Direct libs accessors bind default version-catalog aliases in the same build.",

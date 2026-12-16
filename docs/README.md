@@ -2,15 +2,32 @@
 
 ## Current preview
 
-The documented download baseline is [dev.151](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151).
-It contains Core **2.0.5-dev.43** and Observer/CLI/MCP/Monitor **2.0.5-dev.151**.
-Its macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive have each
-passed their platform's guarded publication checks. Each download group has a
+[Download preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157)
+or read the [release notes](releases/v2.0.5-dev.157.md).
+The packages use Core **2.0.5-dev.47** and Observer, CLI and MCP **2.0.5-dev.157**.
+The desktop packages also include Monitor **2.0.5-dev.157**.
+The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
+their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
 CI run, attempt and SHA-256 values.
 Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
+
+**Upgrading to dev.157?** [Reconnect Shin once](native-client-setup.md#upgrading-to-dev157)
+in agents that were running during the update. Existing project access stays in place.
+
+### Finding code before a refactor
+
+- [Find JSX usages](native-client-setup.md#find-jsx-usages) by declaration name.
+  The query counts direct usage lines separately from the examples it shows.
+  [Page through the locations in the CLI](cli.md#list-jsx-usages) or use MCP.
+- [Incremental indexing](architecture.md#incremental-indexing) reuses verified
+  work from unchanged files within the same kit. A new kit rebuilds derived
+  indexes. During refresh, [partial results](architecture.md#source-access-during-an-automatic-refresh)
+  can show verified unchanged code while other files are still being indexed.
+
+### Setup and coverage
 
 Shin uses syntax to find declarations in languages including C, C#, Python,
 Kotlin and Groovy. Source discovery also follows static references in Gradle,
@@ -34,10 +51,8 @@ the kit, local data and verified Shin MCP entries together.
 Source identities are maintained in [VERSION](../VERSION),
 [observer/VERSION](../observer/VERSION) and the
 [development policy](machine/shin-development-v1.json). An installed process can
-still belong to an earlier kit. Compatible MCP connections resume automatically;
-reconnect an older integration if it reports a version mismatch. IDE-hosted
-clients have their own sessions; restarting another desktop client does not
-restart them.
+still belong to an earlier kit. Each IDE and desktop client manages its own
+MCP connection.
 
 ## Desktop layout
 

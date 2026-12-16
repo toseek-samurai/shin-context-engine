@@ -11,12 +11,14 @@ interactive desktop and installation lifecycle checks remain separate proof.
 
 ## Download a preview
 
-The [documented dev.151 preview](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151) provides these Windows downloads.
+Choose a Windows x64 package from [preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157).
 
-- `shin-desktop-2.0.5-dev.151-windows-AMD64.msi` for desktop installation.
-- `shin-desktop-2.0.5-dev.151-windows-AMD64.zip` for portable use.
-- The matching `.sha256` file for each package. In PowerShell, compare it with
-  `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package` before use.
+- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.msi.sha256)
+- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.zip.sha256)
+
+In PowerShell, compare `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package`
+with the matching checksum before use. After upgrading to dev.157,
+[reconnect Shin](native-client-setup.md#upgrading-to-dev157) in each running agent.
 
 Installation and new-project connection are separate steps. The MSI Finish action
 prepares already enrolled projects and opens Monitor. In published previews, use
@@ -148,8 +150,8 @@ files and project-owned profiles are not rewritten; revision checks remain stric
 
 After Windows Installer confirms success and the installed inventory is verified,
 the helper runs the newly installed `shin-ce prepare-projects` as the ordinary
-desktop user. The development source rebuilds managed indexes from enrolled
-folders with their `.gitignore` files and optional root `.shinignore` and preserves agent settings.
+desktop user. Shin rebuilds managed indexes from enrolled folders, applies
+their `.gitignore` files and optional root `.shinignore`, and preserves agent settings.
 Preparation is complete once the current service admits every enrolled project.
 Changed identities, missing roots and concurrent enrollment changes require review.
 

@@ -5,6 +5,19 @@ package, and Windows Monitor. The CLI provides the reviewed setup workflow
 on macOS, Linux and Windows. See the [Windows guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/windows-desktop.md)
 for MSI and portable-kit ownership.
 
+## Upgrading to dev.157
+
+This preview adds `symbol` and `cursor` to `shin_inspect`. If your client kept
+an older connection open, reload or reconnect the **Shin** MCP server once in
+that client. Restart the client only if it has no reconnect action. This also
+resolves `mcp-protocol-changed` after the upgrade. Keep your existing projects
+and permissions.
+
+To check the connection, look for both options in the client's `shin_inspect`
+tool description. If you use the optional `shin-context` skill, review its
+update separately for [Codex](#codex-instruction-updates) or
+[Claude Code](#claude-code). The kit update leaves installed skill files unchanged.
+
 ## Automatic setup
 
 Manual configuration remains available for clients without automatic writers.
@@ -370,8 +383,11 @@ task. Broad descriptions can return the relevant contract without locating the
 implementation. Retain relevant code names in a Russian question; the UI language
 does not control the search language.
 
-With the development build, try “Which shared React controls implement table
-filters and dialogs?” or “Где используются общие компоненты таблиц и фильтров?”
+### Find JSX usages
+
+Try “Where is ItemGrid used?” or “Где используется ItemGrid?” with a component
+name from your project. For broader discovery, ask “Which shared React controls
+implement table filters and dialogs?”
 A `jsx-declaration-window` starts at the component definition and can contain
 only its first lines. The optional `jsx_consumer_files` field counts distinct
 indexed files with directly linked JSX tags, excluding `.test` and `.spec`
@@ -386,11 +402,13 @@ Each entry names a component and points to its declaration by the one-based
 linked JSX lines and included two explicit examples. `consumer_files` counts
 distinct files, so two lines in one file contribute two sites and one file.
 
-For a component refactor, pass the declaration path and the exact `symbol`
-from that entry to `shin_inspect`. Keep the project and snapshot from the
-query. This lists **all observed direct JSX sites** for that name, including
-the examples already shown. A local import alias resolves to the declared
-name. An empty page cannot rule out indirect uses or unresolved imports.
+For a component refactor, use `declaration_source` to find the declaration's
+`path` in `SOURCE`. Pass this path and the entry's exact `symbol` to
+`shin_inspect`. On a multi-project connection, keep the same `project` and
+pass `mcp_snapshot` as `snapshot`. On a single-root connection, use
+`snapshot_id`. The list includes examples already shown. A local import
+alias resolves to the declared name. An empty page cannot rule out indirect
+uses or unresolved imports.
 
 1. Read `source_inventory.relations`. Each `source_path` and `source_line`
    locates one consumer line. Use a focused `shin_read` with that line range
@@ -406,12 +424,12 @@ including imports and links from test files. Only the first page carries
 the bounded declaration inventory. Its omissions are independent of the
 link count. Under a partial or stale response, report missing coverage.
 
-The CLI accepts the same selectors. Omit `--cursor` on the first call.
+In the terminal, use `shin-ce inspect src/grid.tsx --snapshot SNAPSHOT_ID --symbol ItemGrid`
+with your declaration path, snapshot and symbol. Add `--cursor NEXT_CURSOR`
+only when the response gives a continuation.
+[CLI walkthrough](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/cli.md#list-jsx-usages).
 
-```sh
-shin-ce inspect src/grid.tsx --snapshot "$SNAPSHOT" --symbol ItemGrid
-shin-ce inspect src/grid.tsx --snapshot "$SNAPSHOT" --symbol ItemGrid --cursor "$NEXT_CURSOR"
-```
+### Queries during preparation and refresh
 
 When `shin_status` reports `state=preparing`, submit the useful `shin_query`.
 `query_available=true` explicitly permits that call while `local_ready=false`.
@@ -424,7 +442,7 @@ display elapsed-time notifications; cancellation releases the pending request.
 A pending status has no snapshot or source evidence. After the query deadline or
 a real policy/permission blocker, direct-source work remains available.
 
-In the development build, a pending status can also report
+A pending status can also report
 `verified_source_selection=true`. A warm automatic project can answer
 `shin_query` with unchanged source excerpts while it indexes other files.
 Look for `state=refreshing`, `retrieval_ready=true` and
@@ -438,7 +456,9 @@ range. In a multi-project connection, keep the same project and use its
 If a selected file has changed, the same call can wait for the new reader
 within its original deadline. No results from different generations are merged.
 
-The dev.45 native source search removes common EN/RU question words,
+### Search language and coverage
+
+Native source search removes common EN/RU question words,
 normalizes English word forms, and adds English hints for a bounded vocabulary
 of Russian software terms. It runs offline and retains the original search
 words. For descriptions with at least four meaningful words, it shows different
@@ -467,11 +487,10 @@ once. A skipped binary extension may also fall under the built-in exclusions.
 See [project text and exclusions](local-kit.md#project-text-and-exclusions) for
 project `.gitignore` files and the optional root `.shinignore`.
 
-The current Core source uses one index format, `shin-generator-v28-jsx-references`.
-The service rebuilds older managed indexes from approved project sources before
-serving them. Project settings, permissions, histories and recovery notes remain
-intact. Standalone Core users run `build` explicitly; old indexes are not queried
-through a compatibility reader.
+The current generator is `shin-generator-v28-jsx-references`. Each new kit
+[rebuilds managed indexes](local-kit.md#core-transitions-and-index-rebuilds)
+from approved project sources. Project settings, permissions, histories and
+recovery notes remain intact. Standalone Core users run `build` explicitly.
 
 Read a known file or search a known symbol directly. After discovery, use the
 returned source locators or an ordinary local reader. If the evidence does not

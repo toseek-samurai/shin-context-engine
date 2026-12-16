@@ -1,30 +1,30 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Qualified dev.151 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.151)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151)
+[![Qualified dev.157 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.157)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157)
 
 **Local code and documentation context for coding agents.**
 
 Shin indexes your project, watches for changes and gives your agent focused
 source evidence through **MCP or a native CLI**. Use it to find unfamiliar code,
-understand a contract or gather context across projects; follow the result's
+understand a contract or gather context across projects. Follow the result's
 snapshot to inspect the matching source.
 
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
 [Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
-[Download preview dev.151](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151)
+[Download preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157)
 
-**Development preview.** The documented download baseline is dev.151, with
-qualified macOS, Windows and Linux packages. There is no stable release yet.
-[Source, package identities and platform support](docs/README.md#current-preview).
+**Preview dev.157** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
+There is no stable release yet. If an agent was open during the upgrade,
+[reconnect Shin once](docs/native-client-setup.md#upgrading-to-dev157) to load the new inspection options.
 
 ## Get started on macOS
 
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.151/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -97,6 +97,14 @@ project profile, adoption marker or evaluation cases. A new kit rebuilds
 previously registered folders under these rules and keeps their
 agent connections and history. Indexes live in the private data home.
 [Setup, startup and recovery](docs/local-kit.md) · [Inspect and read evidence](docs/cli.md#inspect-evidence).
+
+### Before a React refactor
+
+Ask **“Where is ItemGrid used?”** Shin can find the declaration, count the
+files and lines that use it, and show examples. If you see two examples for
+five indexed lines, your agent can [list all five locations](docs/native-client-setup.md#find-jsx-usages)
+and read the relevant code before editing. This covers direct JSX uses through
+relative imports. Dynamic rendering and re-exports can require further checks.
 
 ## See your project's state
 

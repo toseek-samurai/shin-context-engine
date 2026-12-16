@@ -15,7 +15,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to the [versioned preview release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.151).
+Use the assets attached to [preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -23,7 +23,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.151/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -41,10 +41,14 @@ with the same archive contents.
 
 ## Download a CI candidate
 
-After a successful [Source qualification workflow run](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml),
-open its **Artifacts** section and download `shin-local-macos-<arch>-<run>-<attempt>`.
-GitHub requires you to sign in to download Actions artifacts. These development
-candidates expire after 14 days; they are not published GitHub Releases.
+For a regular installation, use the [published preview](#download-a-preview-release).
+To inspect a specific tag build, open the
+[Build, test and publish workflow](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml).
+After macOS attestation passes, select
+`shin-local-macos-ARM64-<run>-<attempt>` under **Artifacts**.
+For a branch build without release attestation, the package checks produce
+`staged-preview-macos-<run>-<attempt>`.
+GitHub requires sign-in for Actions downloads. These artifacts expire after 14 days.
 
 Extract the downloaded artifact wrapper to get the original kit ZIP and its
 `.zip.sha256` file. Keep both files together and verify the checksum before
@@ -182,6 +186,10 @@ text recursively, including extensionless files and unfamiliar suffixes. Known
 formats can supply structured evidence. Other text supplies bounded lexical
 excerpts with source locations. Adding a README, defining a source layout or
 writing a project profile, adoption marker or evaluation suite is unnecessary.
+
+In JSX and TSX, Shin follows direct relative imports to component declarations.
+It can count usage lines, show examples and list the remaining locations.
+See [Find JSX usages](native-client-setup.md#find-jsx-usages).
 
 C, C#, Python, Kotlin, Groovy, and shell scripts supply syntax ranges for
 declarations. CSS supplies selector and custom-property ranges, and Jenkinsfiles
@@ -354,13 +362,18 @@ commands for full removal. The installer keeps its removal record for recovery.
 
 ## Update an existing kit
 
+To update through Monitor, choose **Check for updates…** from the menu bar
+icon and review the [release offer](#release-offers-in-monitor). After
+upgrading to dev.157, [reconnect Shin once](native-client-setup.md#upgrading-to-dev157)
+in agents that were running during the update.
+
 Monitor always displays its installed version, including while offline.
 The current layout keeps it in the fixed footer; previews before the new
 navigation show it beneath the panel title. An available newer version appears separately in
 the update offer.
 
-Download and verify the new complete kit, then extract it outside the installed
-folder. Close Monitor and run the **new kit's** executable:
+For a manual update, download and verify the new complete kit, then extract it
+outside the installed folder. Close Monitor and run the **new kit's** executable.
 
 ```sh
 ./bin/shin-ce update
@@ -399,9 +412,8 @@ kit. The same cleanup runs for Monitor and CLI updates. If it is interrupted, th
 new kit remains installed. A later update or `shin-ce installation --cleanup-previous`
 can finish the removal. Changed or unexpected files are kept for review.
 
-The current Core uses the Objective-C++ v24 index format. A new native kit
-rebuilds derived indexes from approved project sources under their existing
-authority, even when the format stays the same. During rollback to an
+A new native kit [rebuilds managed indexes](#core-transitions-and-index-rebuilds)
+from approved sources even when the format stays the same. During rollback to an
 older kit, a private bootstrap index that the old CLI cannot read is atomically
 retired through the owned temporary-publication lifecycle before the old CLI
 builds it again. The installation journal retains pending recovery throughout.
@@ -452,10 +464,11 @@ model-usage settings. The project view shows preparation progress.
 
 ### Preview publication and CI
 
-Only a CI-qualified published Release is offered to users. Maintainers prepare
-`docs/releases/<tag>.md`, commit the matching Observer version, and push its
-reviewed `vX.Y.Z-dev.N` tag. Each platform waits for its own Core/Observer
-source jobs and exact package qualification. Linux, Windows and macOS publish
+Monitor offers qualified, published releases. Maintainers can start
+**Actions → Release preview** from `main` or push a reviewed `vX.Y.Z-dev.N`
+tag with the matching Observer version and release notes. Each platform waits
+for its own Core/Observer source jobs, exact package qualification and
+attestation. Linux, Windows and macOS publish
 independently; a queued macOS ARM runner does not hold ready Windows or Linux
 downloads. The Linux terminal archive targets Ubuntu 24.04 x86_64, with its
 declared system libraries; it does not include a desktop Monitor.
@@ -483,15 +496,12 @@ published Releases; its checks do not expose draft releases or Actions artifacts
 GitHub may briefly report a completed native job before its step metadata is
 complete. The publisher refetches missing package proof for up to 27 seconds;
 failed proof still refuses immediately, and no download or release mutation
-precedes qualification. If only the publication job failed, maintainers can run
-**Recover qualified preview publication** from `main` with the existing tag,
-source qualification run ID, exact attempt and platform. It checks out that
-source and publishes its original CI archive after the same platform gates.
-Rerunning all jobs is required if a rerun attempt lacks either of that platform's
-source jobs. Recovery cannot qualify failed native tests, change a tag, rebuild
-binaries or replace release assets. The current publisher and platform receipts
-must belong to this independently qualified workflow; an older all-platform
-candidate needs a new reviewed tag rather than retroactive publication policy.
+precedes qualification. If only **attest-preview** failed, use **Re-run failed
+jobs** to retry with the same staged package. If attestation succeeded and
+only publication failed, run **Retry artifact publication (advanced)** from
+`main` with the tag, run ID, qualified attempt and platform.
+See the [maintainer release guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/releasing.md)
+for recovery steps and artifact retention.
 
 ### Adopt a previous manually installed kit
 
@@ -547,7 +557,7 @@ CMake downloads pinned dependencies with checked hashes, including FTXUI 7.0.3
 (MIT) for the terminal monitor. FTXUI is linked statically; users need no
 additional terminal UI library. Its license ships under
 `share/shin-observer/licenses/ftxui/`.
-Development source also pins libuv 1.53.0 for the event-driven local coordinator.
+The local coordinator uses libuv 1.53.0 for event handling and timers.
 It is linked statically; its license and supplemental notices ship under
 `share/shin-observer/licenses/libuv/`. No separate runtime installation is needed.
 
@@ -609,6 +619,11 @@ to govern access after the new generation qualifies. A previous project profile
 or generator-pinned marker can remain in the source tree. Its contents are
 unneeded for managed registration and rebuilding, even if a profile changed or
 is missing. The kit leaves those files and existing external indexes intact.
+
+Once a project is ready, Shin can reuse verified index entries for unchanged
+files within the same kit. Missing or damaged index data triggers a full
+rebuild. During a refresh the agent may receive
+[partial results from unchanged files](native-client-setup.md#queries-during-preparation-and-refresh).
 
 A confirmed kit/service update may report projects as preparing or blocked.
 They stay visible in Monitor and provide no context until the new generation

@@ -66,7 +66,7 @@ fragments and add related current owners under existing output and safety budget
 Cycles, drafts and incomplete relation inventories remain explicit uncertainty.
 The [lexical contract](machine/lexical-retrieval-v1.json) owns these rules.
 
-Development source also recovers ordinary prose split across Markdown sections
+Core also recovers ordinary prose split across Markdown sections
 when a shorter query initially returns incomplete context from one document.
 With one record per file, an allowed section representing a more complete
 document unit can replace its shorter typed summary. The selected unit keeps
@@ -90,7 +90,7 @@ for admission, source verification or safety checks. Full Brief/Eval diagnostics
 separate computed and reused scores from the unchanged logical visit counters.
 The estimate describes retained scoring data, not process RSS.
 
-Development source also bounds planned section scores before normalizing large
+Core also bounds planned section scores before normalizing large
 bodies. Complete posting groups establish a conservative membership superset.
 A section may skip full scoring only when it cannot enter ordinary/near-complete
 ranking or improve any group/type representative in its exact provenance unit,
@@ -98,7 +98,7 @@ including the original tie order. Missing/capped posting proof uses normal
 scoring. Candidate discovery and optional-work ceilings still account for the
 whole admitted row set; full diagnostics report `section_score_prunes` separately.
 
-Compact Pack output uses unindented JSON in development source. The CLI, Pack
+Compact Pack output uses unindented JSON. The CLI, Pack
 evaluation, benchmark and telemetry share its serializer, so byte ceilings measure
 the emitted representation before the record-terminating newline. Evidence,
 verification, completion and receipts remain identical to the full projection.
@@ -118,7 +118,7 @@ to have been searched. No CSS cascade, template rendering or framework symbol
 resolution is claimed. In the current preview, unfamiliar formats also
 supply bounded lexical evidence and managed selection is independent of extension.
 
-In development source, Core links opening and self-closing JSX tags in
+Core links opening and self-closing JSX tags in
 `.tsx` and `.jsx` to named declarations through unambiguous relative imports.
 The syntax pass handles local import names, namespace members, named default
 exports and local export aliases. Type-only imports, shadowed names and
@@ -151,7 +151,7 @@ transitive reuse, path aliases configured by a bundler or package re-exports.
 Observer dev.75 adds an idle refresh path shared by Windows, macOS and Linux.
 Package availability follows guarded CI publication. The local service retains
 one owned serial refresh process rather than starting one for every timer tick.
-In development source, a continuously watched private index can step from
+A continuously watched private index can step from
 15 to 30 and 60 seconds between reconciliations after consecutive unchanged
 checks with a healthy native watcher. File events and pending reader demand
 can advance the next check. Loss of observation restores the short cadence,
@@ -186,7 +186,7 @@ rechecks source and authority before swapping the active index.
 Refresh diagnostics include gate durations, sampled peak RSS per stage and
 worker elapsed time on idle checkpoint hits.
 
-For automatic projects, the development build hands the observed inventory,
+For automatic projects, the refresh worker hands the observed inventory,
 source audit and verified snapshot directly to qualification under the same
 publication lock. The visitor consumes eligible text in traversal order.
 Independent reads use at most two workers and 512 KiB of queued file data,
@@ -194,7 +194,7 @@ with larger files handled individually under the existing file limit.
 On macOS a single relative open rejects symlinks at any component. Other
 platforms retain their native path checks.
 
-### Incremental updates in the development build
+### Incremental indexing
 
 An automatic project can reuse work from its last qualified snapshot within
 the same kit. A new kit always rebuilds from source. The refresh worker
@@ -300,7 +300,7 @@ the plan and the locked file again.
 
 ### Source access during an automatic refresh
 
-The development build can retain one already prepared reader in its existing
+The service can retain one already prepared reader in its existing
 slot. A source event withdraws project readiness immediately. Only a successful
 observation of a complete but changed worktree against that same published
 snapshot permits a limited selection. This path applies to managed automatic

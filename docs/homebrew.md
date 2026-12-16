@@ -1,9 +1,11 @@
 # Homebrew installation
 
 The [Homebrew tap](https://github.com/toseek-samurai/homebrew-tap) pins a published
-source preview. After installing, check the version selected by the tap with
-`brew info toseek-samurai/tap/shin-context-engine`. Use `brew upgrade` to install
-the version selected by the formula.
+source preview. It can lag GitHub Releases while its macOS checks run.
+`brew info toseek-samurai/tap/shin-context-engine` shows the version Homebrew
+offers. After installation, run `"$(brew --prefix shin-context-engine)/bin/shin-ce" --version`
+to check the installed kit. The [JSX inspection options](cli.md#list-jsx-usages)
+require dev.157 or later.
 
 The project-owned tap distributes the complete macOS preview: Core, Observer,
 CLI, MCP, usage collector, Sand TUI and Shin Monitor. It builds from the pinned

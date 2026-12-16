@@ -146,7 +146,7 @@ outside explicit update actions, the dashboard observes existing state.
 the selected service, their search and observer states, recent memory usage,
 active queries, and request counters for the current run. Omit `--text` for JSON.
 
-Query responses include `source_scope`. In the development source,
+Query responses include `source_scope`. For managed projects,
 `selection=automatic-project-text` describes discovery throughout the selected
 folder. The empty `extensions` list means eligible text may have any extension
 or none. Project `.gitignore` files set the baseline and a root `.shinignore` can override it. Inspect limits, omissions
@@ -195,7 +195,7 @@ From dev.142, quiet projects with a private Shin index and healthy native
 observation can go up to a minute between scheduled reconciliations. File events
 advance the scheduled check. Periodic checks cover missed notifications.
 
-In the development build, `service-status` can show
+During refresh, `service-status` can show
 `verified_source_selection=true` while `query_ready=false`. An existing
 automatic reader may return verified unchanged excerpts and explicit file
 reads during an update. These replies carry `state=refreshing`,
@@ -265,13 +265,49 @@ portable extraction also needs the same explicit `--home` used at initialization
 See [installation](local-kit.md) and [MCP setup](native-client-setup.md).
 
 In MCP, pass `range` to `shin_read` to retrieve a fragment omitted from the
-query response. Keep the same `project` and `path`, and pass the query's
-`mcp_snapshot` as `snapshot`. Copy the locator's `byte_start` and `byte_end`
+query response. Keep the same `path`. On a multi-project connection, keep
+`project` and pass the query's `mcp_snapshot` as `snapshot`. On a single-root
+connection, use `snapshot_id`. Copy the locator's `byte_start` and `byte_end`
 into `range` for exact bytes. The start is
 zero-based and the end is exclusive. Alternatively, use inclusive, one-based
 `start_line` and `end_line` for complete physical lines. A larger range can be
 split into smaller reads. `read_complete` describes the delivered source span,
 including the effect of the response budget and hidden lines.
+
+### List JSX usages
+
+In dev.157, ask `shin-ce query "Where is ItemGrid used?"` from an enrolled
+folder. Substitute a component in your project. In `context_result.jsx_usage`,
+`sites_found` counts distinct usage lines and `sites_shown` counts examples
+in the answer. Use `declaration_source` to find the declaration file in
+`SOURCE`. Use its declared name even if callers import it under an alias.
+
+For example, suppose `ItemGrid` is declared in `src/grid.tsx`. Replace
+`SNAPSHOT_ID` with the query's `snapshot_id`.
+
+```sh
+shin-ce inspect src/grid.tsx --snapshot SNAPSHOT_ID --symbol ItemGrid
+```
+
+Each entry in `source_inventory.relations` gives a `source_path` and
+`source_line`. A file with 19 uses on separate lines can produce one
+example in the query and two pages of locations, with 16 on the first page
+and three on the second. The byte limit can shorten a page.
+
+If `source_inventory.relation_page.next_cursor` is a string, substitute it
+for `NEXT_CURSOR` and repeat with the same snapshot, path and symbol.
+
+```sh
+shin-ce inspect src/grid.tsx --snapshot SNAPSHOT_ID --symbol ItemGrid --cursor NEXT_CURSOR
+```
+
+Stop when `next_cursor` is null. If the snapshot changes, query again and
+start from the first page. This list covers direct JSX uses through resolved
+relative imports and excludes `.test` and `.spec` TSX/JSX files. Omit
+`--symbol` to page through the file's other links, including tests and imports.
+See [the MCP equivalent](native-client-setup.md#find-jsx-usages).
+
+### Usage and service history
 
 Shin's usage collector observes supported local client usage records. It is not
 required for indexing or retrieval. On macOS and Linux, adding a project enables
@@ -350,8 +386,8 @@ When `query_available=true`, submit the useful `shin_query` once, even if
 `local_ready=false`: it waits up to 20 seconds for preparation inside the existing
 service and transport deadlines. Cancellation ends that wait. A client-supplied MCP progress
 token permits elapsed-time notifications; the client decides how to display them.
-The status response itself does not spend that wait. In development builds,
-an expired wait reports `waiting-for-qualification` while the index is being
+The status response itself does not spend that wait. An expired wait
+reports `waiting-for-qualification` while the index is being
 checked or `reader-preparing` once it has qualified. In both cases
 `execution_started=false`. A separate `refresh-timeout` means the background
 worker exceeded its own deadline. Follow the recovery guidance and continue

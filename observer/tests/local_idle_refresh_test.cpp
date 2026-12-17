@@ -197,6 +197,21 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
     write(request.root / "view.tsx", "import Panel from './panel';\nexport const view = null;\n");
     compare();
     check(!has_panel(), "an import without a JSX site retained a usage");
+    write(request.root / "tsconfig.json", R"({"compilerOptions":{"paths":{"kit":["./panel.tsx"]}}})");
+    write(request.root / "view.tsx", "import Panel from 'kit';\nexport const view = <Panel />;\n");
+    compare();
+    check(has_panel(), "configuration alias missing");
+    write(request.root / "other.tsx", "export default function OtherPanel() { return <div />; }\n");
+    write(request.root / "tsconfig.json", R"({"compilerOptions":{"paths":{"kit":["./other.tsx"]}}})");
+    compare();
+    check(!has_panel(), "cached importer retained the old configuration");
+    write(request.root / "barrel.ts", "export {default} from './panel';\n");
+    write(request.root / "tsconfig.json", R"({"compilerOptions":{"paths":{"kit":["./barrel"]}}})");
+    compare();
+    check(has_panel(), "a forwarded export failed to rebind");
+    write(request.root / "barrel.ts", "export {default} from './other';\n");
+    compare();
+    check(!has_panel(), "a changed re-export retained the old declaration");
     // A formerly visible line must also disappear from the old FTS postings.
     const auto token = "sk-" + std::string(64, 'Q');
     const auto style = request.root / "colors.css";

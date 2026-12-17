@@ -1,6 +1,6 @@
 # Change-Aware Impact
 
-Use a current `shin-generator-v28-jsx-references` publication.
+Use a current `shin-generator-v29-static-impact` publication.
 Older indexes are not readable and require an authorized rebuild of the same
 canonical output. A read does not migrate or manually rebuild a managed index.
 
@@ -23,6 +23,12 @@ historical snapshot ranges. Java and TypeScript/JavaScript use valid syntax
 declarations; other supported languages retain explicitly lexical ranges.
 `span_hash` compares whole physical source-line bytes, not behavior or symbol
 identity. A moved unchanged span does not prove unchanged meaning.
+
+For a script change, use `--depth 2` to review `symbol_chains` when present.
+These edges belong to the historical snapshot. Each example proceeds
+outward from the old declaration through named callers. Confirm current
+source lines before editing. Check `chain_review_limited` on the path and
+`budget_exhausted` on the chain. A function passed as a value may never run.
 
 The graph contains explicit documentation links, recognized imports, physical
 includes and named structured references. It is not a compiler call graph.

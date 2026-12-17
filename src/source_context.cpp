@@ -84,6 +84,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     const auto omit = [&](const std::string& path, const char* reason, const char* role) {
         context["omissions"].push_back({{"path", path}, {"reason", reason}, {"role", role}});
     };
+    std::size_t serialized_bodies = 2; // array delimiters
     const auto append_body = [&](Json body, const std::string& text,
                                  const std::vector<std::size_t>& offsets, const char* role) {
         const auto& redaction = contents.at(body.at("path").get_ref<const std::string&>()).redaction;
@@ -92,18 +93,18 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         body["evidence_kind"] = "source-code";
         body["verification_level"] = "source-observed";
         redaction.annotate_body(body, offsets, body.at("byte_start"), body.at("byte_end"));
-        context["bodies"].push_back(std::move(body));
         // Reserve space for bounded metadata; never clip an evidence body.
-        if (context["bodies"].dump().size() > 16 * 1024) {
-            const auto rejected = context["bodies"].back();
-            const auto path = rejected.at("path").get<std::string>();
-            context["bodies"].erase(context["bodies"].size() - 1);
-            omit(path, "serialized-body-budget", role);
+        const auto bytes = body.dump().size() + !context["bodies"].empty();
+        if (serialized_bodies + bytes > 16 * 1024) {
+            omit(body.at("path"), "serialized-body-budget", role);
             // Keep the exact missing declaration address, not its rejected text.
             // Otherwise a bounded follow-up cannot distinguish targets in a file.
             for (const char* key : {"start_line", "end_line", "target_symbol"})
-                if (rejected.contains(key)) context["omissions"].back()[key] = rejected.at(key);
+                if (body.contains(key)) context["omissions"].back()[key] = body.at(key);
+            return;
         }
+        serialized_bodies += bytes;
+        context["bodies"].push_back(std::move(body));
     };
     std::vector<std::string> seeds;
     for (const auto& candidate : candidates) {
@@ -136,11 +137,12 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         return RetrievalSession(options, RetrievalSessionOpenMode::verified_snapshot);
     }();
     require_context(inspection.freshness().snapshot_id == snapshot);
-    const auto local_graph = ranked_graph ? SourceGraph{} : load_source_graph(options);
-    const auto& graph = ranked_graph ? *ranked_graph : local_graph;
+    const auto local_graph = ranked_graph ? nullptr : reader_source_graph(options);
+    const auto& graph = ranked_graph ? *ranked_graph : *local_graph;
     struct RelatedLink { const LinkRow* link; bool incoming; };
     std::vector<RelatedLink> retained;
     std::size_t incoming_count = 0;
+    const bool function_values = incoming_terms && source_query_function_values(*incoming_terms);
     const auto names_target = [&](const LinkRow& link) {
         if (link.target_start_line <= 0) return false;
         const auto separator = link.target.find_last_of(".:");
@@ -154,20 +156,31 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         if (edges == adjacency.end()) return;
         std::size_t total = 0, returned = 0;
         const auto owner = std::find_if(candidates.begin(), candidates.end(), [&](const Json& row) {
-            return row.at("path") == seed && row.contains("jsx_consumer_files");
+            return row.at("path") == seed && (row.contains("jsx_consumer_files") || row.contains("caller_files") ||
+                                                 row.contains("function_value_files"));
         });
         const bool named_target = incoming && owner == candidates.end() && std::any_of(edges->second.begin(), edges->second.end(),
             [&](std::size_t index) { return names_target(graph.links.at(index)); });
-        std::set<std::string_view> jsx_consumers;
+        std::set<std::string_view> site_consumers;
         const auto select_edge = [&](std::size_t index) {
             const auto& link = graph.links.at(index);
             if (!source_relation_kind(link.kind)) return;
+            if (!incoming && script_site_kind(link.kind) && (link.path == link.resolved_path ||
+                ((function_reference_kind(link.kind) || link.kind == "source-construct") &&
+                 !mentions_identifier(query, link.target)))) return;
             // Incoming references must point to a declaration. A name in the
             // question selects that declaration even if a neighboring source
             // range ranked above it.
             if (incoming && link.target_start_line <= 0) return;
+            if (incoming && function_values && !function_reference_kind(link.kind)) return;
             if (incoming && owner != candidates.end() &&
-                (!jsx_usage_site(link) || owner->at("target_symbol") != link.target)) return;
+                (owner->at("target_symbol") != link.target ||
+                 (owner->value("cross_file_only", false) && link.path == seed) ||
+                 (owner->contains("function_value_files") ? !function_reference_kind(link.kind) :
+                  owner->contains("caller_files") ? link.kind != "source-call" : !jsx_usage_site(link)))) return;
+            // An outgoing import already offers a named declaration probe.
+            // Do not spend the body budget on every other call in a fragment.
+            if (!incoming && link.kind == "source-call" && !mentions_identifier(query, link.target)) return;
             const int first = incoming ? link.target_start_line : link.line;
             const int last = incoming ? link.target_end_line : link.line;
             const bool selected_owner = named_target ? names_target(link) : std::any_of(candidates.begin(), candidates.end(), [&](const Json& c) {
@@ -186,13 +199,18 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             ++total;
             context["eligible_relations"] = context.at("eligible_relations").get<std::size_t>() + 1;
             if (context["relations"].size() == kLinks || (incoming && incoming_count == kIncomingSites)) return;
-            if (incoming && link.kind == "source-jsx" && !jsx_consumers.insert(link.path).second) return;
+            if (incoming && script_site_kind(link.kind) &&
+                !site_consumers.insert(link.path).second) return;
             if (incoming) ++incoming_count;
             ++returned;
             context["relations"].push_back({{"direction", incoming ? "incoming" : "outgoing"},
                 {"path", incoming ? link.path : link.resolved_path},
                 {"source_path", link.path}, {"source_line", link.line}, {"target_path", link.resolved_path},
                 {"kind", link.kind}, {"status", link.status}});
+            if (!link.source_symbol.empty()) {
+                context["relations"].back()["source_symbol"] = link.source_symbol;
+                context["relations"].back()["source_start_line"] = link.source_start_line;
+            }
             if (link.target_start_line > 0) {
                 auto& edge = context["relations"].back();
                 edge["target_start_line"] = link.target_start_line;
@@ -206,7 +224,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         // call and JSX sites before filling it with other declared references.
         const auto is_site = [&](auto index) {
             const auto& kind = graph.links.at(index).kind;
-            return kind == "source-call" || kind == "source-jsx";
+            return script_site_kind(kind);
         };
         if (incoming) for (const auto index : edges->second)
             if (is_site(index)) select_edge(index);
@@ -228,6 +246,13 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     const auto selected_count = context["bodies"].size();
     for (const auto& [link, incoming] : retained) {
         const auto& path = incoming ? link->path : link->resolved_path;
+        // The import probe requires one unambiguous identifier in the
+        // question. A second path to the same file must not bypass it.
+        if (!incoming && link->kind == "source-call" &&
+            std::any_of(retained.begin(), retained.end(), [&](const RelatedLink& item) {
+                return !item.incoming && item.link->kind == "source-import" &&
+                       item.link->path == link->path && item.link->resolved_path == path;
+            })) continue;
         int first = incoming ? link->line : link->target_start_line;
         int last = incoming ? link->line : link->target_end_line;
         if (!related.emplace(path, first, last).second) continue;
@@ -271,7 +296,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         });
         // Keep a precise, typed call locator even when a ranked fragment
         // already contains the line along with unrelated source.
-        if (covered && !(incoming && (link->kind == "source-call" || link->kind == "source-jsx"))) continue;
+        if (covered && !(incoming && script_site_kind(link->kind))) continue;
         if (attempted_related == kRelatedBodies) { omit_related("related-body-budget"); continue; }
         ++attempted_related;
         if (materialized.redaction.intersects(begin, end) && trim(text).empty()) { omit_related("redacted"); continue; }
@@ -292,11 +317,12 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             body["relation_kind"] = link->kind;
             // Keep equal component names from different modules distinct
             // when the client counts the examples that fit its final view.
-            if (incoming && link->kind == "source-jsx") body["target_path"] = link->resolved_path;
+            if (incoming && script_site_kind(link->kind))
+                body["target_path"] = link->resolved_path;
         }
         append_body(std::move(body), text, offsets, selected_only ? "selected" : "related");
     }
-    // The compact view gives one dependency first chance to fit.
+    // Keep selected locators stable. The compact view schedules text by intent.
     auto& bodies = context["bodies"];
     const auto extra = bodies.begin() + static_cast<std::ptrdiff_t>(selected_count);
     if (selected_only) std::rotate(bodies.begin(), extra, bodies.end());

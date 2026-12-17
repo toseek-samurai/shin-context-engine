@@ -9,6 +9,7 @@
 #include "local_source_relevance.h"
 #include "source_discovery.h"
 #include "source_read.h"
+#include "source_relations.h"
 #include "local_context_delivery.h"
 
 namespace shin::observer {
@@ -61,7 +62,7 @@ void collect_paths(const Json& value, const SourceBindings& sources, std::set<st
         for (const auto& entry : value) collect_paths(entry, sources, selected);
     } else if (value.is_object()) {
         for (const auto& [key, entry] : value.items()) {
-            if ((key == "path" || key == "source_path" || key == "target_path" ||
+            if ((key == "path" || key == "source_path" || key == "target_path" || key == "via" ||
                  key == "declared_in" || key == "older" || key == "newer") && entry.is_string() &&
                 sources.contains(entry.get_ref<const std::string&>())) selected.insert(entry.get<std::string>());
             else if (entry.is_structured()) collect_paths(entry, sources, selected);
@@ -140,13 +141,24 @@ struct LocalQuerySession::Impl {
         for (const auto& path : paths) artifacts.emplace(path, core::file_metadata(config.out_dir / path));
         // Link existence is an additional generation input, including targets
         // outside the project. Its bounded published inventory is not a scan.
-        core::GeneratedInput input_links(options, config.out_dir / core::kGeneratedDir / "links.jsonl");
-        for (std::string line; std::getline(input_links, line);) {
-            const auto row = core::parse_json_text(line, "published link");
-            const auto kind = row.value("kind", "");
-            const auto state = row.value("status", "");
-            if ((kind == "markdown-link" || kind == "path-reference") && (state == "ok" || state == "broken"))
-                links.emplace(row.at("resolved_path").get<std::string>(), state == "ok");
+        if (!partial && qualification.prepare_source_discovery) {
+            // Build the reader's graph in the same pass that checks document
+            // targets. Incoming queries and inspect share this snapshot.
+            const auto graph = core::reader_source_graph(options);
+            for (const auto& row : graph->links) {
+                if ((row.kind == "markdown-link" || row.kind == "path-reference") &&
+                    (row.status == "ok" || row.status == "broken"))
+                    links.emplace(row.resolved_path, row.status == "ok");
+            }
+        } else {
+            // A document-only session must not retain the entire source graph.
+            core::GeneratedInput input_links(options, config.out_dir / core::kGeneratedDir / "links.jsonl");
+            for (std::string line; std::getline(input_links, line);) {
+                const auto row = core::parse_link_row(line);
+                if ((row.kind == "markdown-link" || row.kind == "path-reference") &&
+                    (row.status == "ok" || row.status == "broken"))
+                    links.emplace(row.resolved_path, row.status == "ok");
+            }
         }
         if (!partial && qualification.prepare_source_discovery) {
             stage("reader-source-cache");

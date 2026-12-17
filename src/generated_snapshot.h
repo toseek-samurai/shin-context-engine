@@ -5,6 +5,7 @@
 namespace shin::context {
 
 struct VerifiedSnapshot;
+struct SourceGraph;
 
 struct SnapshotLoadLimits {
     std::uintmax_t maximum_payload_bytes = 256ULL * 1024ULL * 1024ULL;
@@ -33,6 +34,9 @@ public:
     std::uintmax_t payload_bytes() const noexcept { return payload_bytes_; }
     std::string_view file(const fs::path& path) const;
     bool contains(const fs::path& path) const;
+    // The graph is an interpretation of this immutable publication only.
+    // No current-file observations, grants or verification results are cached.
+    friend std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions&);
 
 private:
     static std::shared_ptr<const GeneratedSnapshot> load_impl(
@@ -47,6 +51,8 @@ private:
     std::unique_ptr<Backing> backing_;
     std::map<std::string, std::string_view> files_;
     std::uintmax_t payload_bytes_ = 0;
+    mutable std::once_flag graph_once_;
+    mutable std::shared_ptr<const SourceGraph> graph_;
 };
 
 // An independent cursor over either the CLI file stream or shared immutable bytes.

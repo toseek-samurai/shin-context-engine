@@ -231,7 +231,7 @@ IndexedFragment index_fragment(const std::string& path, SyntaxChunk chunk,
 // Start at the declaration rather than a partition that may end at
 // its signature. Only whole lines of the verified, masked projection
 // participate. Fall back to ordinary search for an oversized signature.
-void append_declaration(Json& rows, const ComponentTarget& target, const std::string& content,
+void append_declaration(Json& rows, const DeclarationTarget& target, const std::string& content,
                         const std::vector<std::size_t>& offsets, const std::string& hash) {
     if (target.line < 1 || target.end_line < target.line ||
         static_cast<std::size_t>(target.end_line) > offsets.size()) return;
@@ -247,10 +247,13 @@ void append_declaration(Json& rows, const ComponentTarget& target, const std::st
     const auto text = std::string_view(content).substr(begin, end - begin);
     if (!mentions_identifier(text, target.symbol)) return;
     auto row = index_fragment(target.path, {begin, end}, offsets, text).locator(hash);
-    row["range_origin"] = "jsx-declaration-window";
+    const bool value = target.usage == UsageKind::function_value, call = target.usage == UsageKind::call;
+    row["range_origin"] = value ? "function-value-declaration-window" :
+        call ? "call-declaration-window" : "jsx-declaration-window";
     row["target_symbol"] = target.symbol;
-    row["jsx_consumer_files"] = target.consumers;
-    row["jsx_reference_sites"] = target.sites;
+    if (target.usage == UsageKind::shared_jsx) row["cross_file_only"] = true;
+    row[value ? "function_value_files" : call ? "caller_files" : "jsx_consumer_files"] = target.consumers;
+    row[value ? "function_value_sites" : call ? "call_sites" : "jsx_reference_sites"] = target.sites;
     rows.push_back(std::move(row));
 }
 
@@ -1117,16 +1120,24 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
     Json results = Json::array();
     FileRefinementWork work;
     std::optional<std::vector<std::string>> incoming_terms;
-    std::optional<SourceGraph> graph;
+    std::shared_ptr<const SourceGraph> graph;
     for (const auto& query : queries) {
         check_time();
         const auto query_started = SteadyClock::now();
         auto [terms, distinct_paths_first, incoming, workspace_configuration, operation, focus] = prepare_source_query(raw, query);
         incoming_terms = std::move(incoming);
         SourcePreference preference{focus, {}};
-        if (has_jsx && scope != SourceContextScope::selected &&
+        const bool values = incoming_terms && source_query_function_values(*incoming_terms);
+        if (incoming_terms && scope != SourceContextScope::selected && !preference.prefers_files() &&
+            (focus != SourceFocus::components || values) &&
+            !workspace_configuration) {
+            if (!graph) graph = reader_source_graph(options);
+            const auto usage = values ? UsageKind::function_value : UsageKind::call;
+            preference.declarations = call_targets(*graph, query, usage);
+        }
+        if (!values && has_jsx && preference.declarations.empty() && scope != SourceContextScope::selected &&
             (focus == SourceFocus::components || focus == SourceFocus::named)) {
-            if (!graph) graph = load_source_graph(options);
+            if (!graph) graph = reader_source_graph(options);
             preference.declarations = component_targets(*graph, focus, query, terms);
             if (!preference.declarations.empty() && focus == SourceFocus::components && !incoming_terms)
                 incoming_terms = terms;

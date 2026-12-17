@@ -325,11 +325,26 @@ class ProtocolTests(HookFixture):
             process.stdout.close()
             process.stderr.close()
 
+    def python_fixture(self):
+        # A newly written shebang executable can spend the entire protocol
+        # deadline in macOS launch checks. Assert the exact executable and
+        # arguments, then start the real Python fixture via its interpreter.
+        # Keep the original pipes, environment, process group and deadlines.
+        popen = subprocess.Popen
+
+        def launch(command, **kwargs):
+            self.assertEqual(command, [str(self.binary), "status", "--config", str(self.fixture.config)])
+            self.assertFalse(kwargs.get("shell"))
+            self.assertTrue(kwargs["start_new_session"])
+            return popen([sys.executable, *command] if sys.platform == "darwin" else command, **kwargs)
+
+        return patch.object(hook.subprocess, "Popen", side_effect=launch)
+
     def test_fixed_argv_minimal_environment_and_successful_exit_not_killed(self):
         self.binary.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
                                "print(json.dumps({'args': sys.argv[1:], 'cwd': os.getcwd(), 'env': dict(os.environ)}))\n")
         with patch.dict(os.environ, {"OPENAI_API_KEY": "not-for-child", "SHIN_TEST_PRIVATE": "secret"}):
-            with patch.object(hook.os, "killpg") as kill:
+            with self.python_fixture(), patch.object(hook.os, "killpg") as kill:
                 result = hook.observer_status(self.binary, self.fixture.config)
                 kill.assert_not_called()
         self.assertEqual(result["args"], ["status", "--config", str(self.fixture.config)])
@@ -358,7 +373,7 @@ class ProtocolTests(HookFixture):
                                "if os.fork() == 0:\n"
                                f"    time.sleep(0.5)\n    pathlib.Path({str(marker)!r}).touch()\n"
                                "else:\n    os._exit(0)\n")
-        with patch.object(hook, "CHILD_TIMEOUT", 0.1):
+        with self.python_fixture(), patch.object(hook, "CHILD_TIMEOUT", 0.1):
             with self.assertRaises(TimeoutError):
                 hook.observer_status(self.binary, self.fixture.config)
         time.sleep(0.6)
@@ -374,6 +389,7 @@ class NativeTests(HookFixture):
                       "--root", str(self.fixture.root), "--out-dir", str(self.fixture.out), "build"])
         self.state = native.state_from_result(self.observe("sample")["result"])
         self.registry = self.make_registry(OBSERVER, self.state["binding_key"])
+        self.assertEqual(self.state["root_identity"], self.registry["bindings"][0]["root_identity"])
         self.save_registry()
 
     def command(self, args):
@@ -504,8 +520,10 @@ if __name__ == "__main__":
                   "failures": len(program.result.failures), "errors": len(program.result.errors),
                   "ok": program.result.wasSuccessful(), "real_host_dispatch": False,
                   "installed": False, "measurements": MEASUREMENTS,
-                  "sha256": {str(path.relative_to(ROOT)): hook.digest(path.read_bytes())
-                             for path in (SCRIPT, Path(__file__), CORE, OBSERVER) if path is not None}}
+                  "sha256": {(str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else role):
+                             hook.digest(path.read_bytes()) for role, path in
+                             (("hook", SCRIPT), ("tests", Path(__file__)), ("core", CORE), ("observer", OBSERVER))
+                             if path is not None}}
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     raise SystemExit(0 if program.result.wasSuccessful() else 1)

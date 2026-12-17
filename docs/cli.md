@@ -302,8 +302,20 @@ shin-ce inspect src/grid.tsx --snapshot SNAPSHOT_ID --symbol ItemGrid --cursor N
 ```
 
 Stop when `next_cursor` is null. If the snapshot changes, query again and
-start from the first page. This list covers direct JSX uses through resolved
-relative imports and excludes `.test` and `.spec` TSX/JSX files. Omit
+start from the first page. The development build also accepts a function name.
+For the development build, try two questions about the same declaration.
+
+```sh
+shin-ce query "Who calls saveEntry?"
+shin-ce query "Where is saveEntry passed as a callback?"
+```
+
+`context_result.call_usage` and `context_result.function_value_usage` count
+different sites. With the latest snapshot, inspect the declaration file and
+symbol. In `relation_page.impact`, `same_file_sites` overlaps the other totals.
+`chains.examples` lists named consumers outward from that declaration.
+Check the recorded lines before changing code. The separate
+`indirect_examples` field suggests files for review. JSX counts exclude `.test` and `.spec` TSX/JSX files. Omit
 `--symbol` to page through the file's other links, including tests and imports.
 See [the MCP equivalent](native-client-setup.md#find-jsx-usages).
 

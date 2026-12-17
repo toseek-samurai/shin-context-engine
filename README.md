@@ -103,8 +103,10 @@ agent connections and history. Indexes live in the private data home.
 Ask **“Where is ItemGrid used?”** Shin can find the declaration, count the
 files and lines that use it, and show examples. If you see two examples for
 five indexed lines, your agent can [list all five locations](docs/native-client-setup.md#find-jsx-usages)
-and read the relevant code before editing. This covers direct JSX uses through
-relative imports. Dynamic rendering and re-exports can require further checks.
+and read the relevant code before editing. Dynamic rendering can require
+further checks. The [development build](docs/native-client-setup.md#review-change-impact)
+also shows where a function is called, passed to a handler or used as a
+JSX prop. Follow a static chain from a helper to the components that use it.
 
 ## See your project's state
 

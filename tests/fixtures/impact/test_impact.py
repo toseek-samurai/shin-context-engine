@@ -21,7 +21,7 @@ MEMBER = "src/PriceService.ts"
 PAYLOAD = "apps/admin/Impact/lib/LoadPrice.js"
 SMOKE = "apps/admin/Impact/tests/smoke.test.js"
 STRUCTURAL_RELATIONS = {"source-include", "source-payload", "source-reference", "source-import",
-                        "source-call", "source-jsx"}
+                        "source-call", "source-jsx", "source-construct", "source-callback", "source-jsx-prop"}
 PROVENANCE_FIELDS = ("evidence_kind", "verification_level", "status", "authority_level")
 
 
@@ -279,6 +279,23 @@ class ImpactTests(unittest.TestCase):
                 self.assertTrue(result["coverage"]["evidence_complete"])
                 self.assertTrue(result["coverage"]["inspection_complete"])
                 self.assertEqual(result["next_actions"], [])
+
+    def test_review_follows_previous_owner_not_neighboring_export(self):
+        leaf = self.root / "src" / "leaf.ts"
+        leaf.write_text("export function compute() {return 1}\nexport function sibling() {}\n")
+        (leaf.parent / "run.ts").write_text(
+            "import { compute, sibling } from './leaf'\n"
+            "export function run() {return compute()}\nexport function unrelated() {sibling()}\n")
+        (leaf.parent / "entry.ts").write_text(
+            "import { run, unrelated } from './run'\n"
+            "export function view() {run()}\nexport function wrong() {unrelated()}\n")
+        self.build()
+        leaf.write_text("export function compute() {return 2}\nexport function sibling() {}\n")
+        record = self.record(self.impact("--depth", "2"), "src/leaf.ts")
+        review, = record["symbol_chains"]
+        self.assertEqual((review["symbol"], review["basis"]), ("compute", "historical-snapshot"))
+        self.assertEqual([s["symbol"] for s in review["examples"][0]], ["run", "view"])
+        self.assertNotIn("symbol_chains", self.record(self.impact("--depth", "0"), "src/leaf.ts"))
 
     def test_stale_default_require_current_and_strict_are_distinct(self):
         current_bytes = self.change_member(preserve_mtime=True)

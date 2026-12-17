@@ -5,24 +5,30 @@
 
 namespace shin::observer {
 namespace {
-Json jsx_usage(const Json& bodies, const Json& shown) {
+enum class Usage { jsx, calls, values };
+Json direct_usage(const Json& bodies, const Json& shown, Usage kind) {
+    const bool values = kind == Usage::values, calls = kind == Usage::calls;
+    const char* sites = values ? "function_value_sites" : calls ? "call_sites" : "jsx_reference_sites";
     Json usage = Json::array();
     for (std::size_t i = 0; i < bodies.size(); ++i) {
         const auto& owner = bodies[i];
-        if (!owner.contains("jsx_reference_sites")) continue;
-        const auto found = owner.at("jsx_reference_sites").get<std::size_t>();
+        if (!owner.contains(sites)) continue;
+        const auto found = owner.at(sites).get<std::size_t>();
         // Count only explicit reference lines in the final delivery receipt.
         // A ranked fragment can overlap a site or contain just its import.
         std::size_t examples = 0;
         for (const auto& number : shown) {
             const auto& site = bodies.at(number.get<std::size_t>() - 1);
-            if (site.value("relation_kind", "") == "source-jsx" && site.at("state") == "complete" &&
+            const auto relation = site.value("relation_kind", "");
+            const bool matches = values ? (relation == "source-callback" || relation == "source-jsx-prop")
+                                        : relation == (calls ? "source-call" : "source-jsx");
+            if (matches && site.at("state") == "complete" &&
                 site.at("range_origin") == "declared-reference-site" && site.at("target_path") == owner.at("path") &&
                 site.at("target_symbol") == owner.at("target_symbol")) ++examples;
         }
-        if (examples > found) throw Error("source-view-invalid", "JSX examples exceed the observed reference count.");
+        if (examples > found) throw Error("source-view-invalid", "Usage examples exceed the observed reference count.");
         usage.push_back({{"symbol", owner.at("target_symbol")}, {"declaration_source", i + 1},
-                         {"consumer_files", owner.at("jsx_consumer_files")}, {"sites_found", found},
+                         {"consumer_files", owner.at(values ? "function_value_files" : calls ? "caller_files" : "jsx_consumer_files")}, {"sites_found", found},
                          {"sites_shown", examples}, {"sites_omitted", found - examples}});
     }
     return usage;
@@ -47,7 +53,11 @@ Json LocalContextDelivery::wrap(const Json& source, const char* schema, const ch
 void LocalContextDelivery::query(Json documents, const Json& source, const Json& scope) {
     auto projection = project_source_view(wrap(source, "shin.observer-source-context.v1", "source_context"));
     shown_ = projection.receipt.at("shown").size();
-    jsx_usage_ = jsx_usage(source.at("context").at("bodies"), projection.receipt.at("shown"));
+    const auto& bodies = source.at("context").at("bodies");
+    const auto& shown = projection.receipt.at("shown");
+    jsx_usage_ = direct_usage(bodies, shown, Usage::jsx);
+    call_usage_ = direct_usage(bodies, shown, Usage::calls);
+    function_usage_ = direct_usage(bodies, shown, Usage::values);
     response_["source_context"] = std::move(projection.text);
     response_["source_scope"] = scope;
     response_["snapshot_id"] = source.at("snapshot_id");
@@ -96,6 +106,8 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
             {"verification_ms", phases.value("final_verification", 0.0)},
             {"process_peak_rss_bytes", peak > 0 ? Json(peak) : Json(nullptr)},
             {"memory_scope", "reader-process-lifetime-peak-not-query-allocation"}}}};
+    if (!call_usage_.empty()) result["context_result"]["call_usage"] = call_usage_;
+    if (!function_usage_.empty()) result["context_result"]["function_value_usage"] = function_usage_;
     if (!jsx_usage_.empty()) result["context_result"]["jsx_usage"] = jsx_usage_;
     const auto readiness = result.value("background_readiness", result.value("readiness", Json::object()));
     const bool resource_warning = readiness.value("qualified_resources", Json::object())

@@ -1,5 +1,6 @@
 #include "context_internal.h"
 #include "generated_snapshot.h"
+#include "generated_row_decoder.h"
 #include "source_relations.h"
 
 namespace shin::context {
@@ -40,14 +41,25 @@ bool source_relation_kind(std::string_view kind) noexcept {
     return kind == "source-include" || kind == "source-payload" || named_source_relation_kind(kind);
 }
 
+bool function_reference_kind(std::string_view kind) noexcept {
+    return kind == "source-callback" || kind == "source-jsx-prop";
+}
+
+bool script_site_kind(std::string_view kind) noexcept {
+    return kind == "source-call" || kind == "source-jsx" || kind == "source-construct" ||
+        function_reference_kind(kind);
+}
+
 bool named_source_relation_kind(std::string_view kind) noexcept {
-    return kind == "source-reference" || kind == "source-import" || kind == "source-call" || kind == "source-jsx";
+    return kind == "source-reference" || kind == "source-import" || script_site_kind(kind) ||
+        kind == "source-module" || kind == "source-dependency" || kind == "source-implements" ||
+        kind == "source-handler" || kind == "source-member";
 }
 
 bool jsx_usage_site(const LinkRow& link) noexcept {
     const auto& path = link.path;
     return link.kind == "source-jsx" && link.target_start_line > 0 &&
-           path != link.resolved_path && !path.ends_with(".test.tsx") && !path.ends_with(".spec.tsx") &&
+           !path.ends_with(".test.tsx") && !path.ends_with(".spec.tsx") &&
            !path.ends_with(".test.jsx") && !path.ends_with(".spec.jsx");
 }
 
@@ -55,11 +67,13 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                                              const std::set<std::string>& indexed_paths) {
     using Key = std::pair<std::string, std::string>;
     std::map<Key, std::vector<const SourceBinding*>> bindings;
+    std::map<std::string_view, std::string_view> namespaces;
     std::vector<LinkRow> links;
     std::size_t input_count = 0;
     std::set<std::pair<std::string_view, std::string_view>> imported_symbols;
     const auto local_symbol = [](std::string_view scope) {
-        return scope.starts_with(kPythonSymbolScope) || scope.starts_with(kJsxSymbolScope);
+        return scope.starts_with(kPythonSymbolScope) || scope.starts_with(kScriptExportScope) || scope.starts_with(kScriptLocalScope) ||
+               scope.starts_with("member:");
     };
     for (const SourceRelationInputs& input : inputs) {
         input_count += input.direct.size() + input.references.size() + input.imports.size();
@@ -69,6 +83,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                 imported_symbols.emplace(reference.scope, reference.target_symbol);
         }
     }
+    links.reserve(input_count);
     for (const SourceRelationInputs& input : inputs) {
         for (const SourceBinding& binding : input.bindings) {
             // Keep declaration facts for search. Only referenced module
@@ -79,6 +94,8 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             if (!binding.scope.empty() && !binding.symbol.empty() &&
                 indexed_paths.contains(binding.declaration_path)) {
                 bindings[{binding.scope, binding.symbol}].push_back(&binding);
+                if (binding.scope.starts_with("member:property:") && !input.namespaces.empty())
+                    namespaces.emplace(binding.declaration_path, input.namespaces.front());
             }
         }
         for (LinkRow link : input.direct) {
@@ -96,10 +113,22 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
         for (const SourceReference& reference : input.references) {
             if (!indexed_paths.contains(reference.path)) continue;
             const auto found = bindings.find({reference.scope, reference.target_symbol});
+            // Dependency names can designate external packages. Only a
+            // matching in-project declaration is evidence of a local edge.
+            if (function_reference_kind(reference.kind) &&
+                (found == bindings.end() || found->second.size() != 1 || !found->second.front()->function_value))
+                continue;
+            if (found == bindings.end() && (reference.scope.starts_with("member:") ||
+                reference.kind == "source-dependency" || reference.kind == "source-implements")) continue;
             std::string target;
             std::string status = "unresolved";
             if (found != bindings.end() && found->second.size() == 1) {
                 const auto& binding = *found->second.front();
+                if (reference.kind == "source-member") {
+                    const auto ns = namespaces.find(binding.declaration_path);
+                    if (ns == namespaces.end() || std::find(input.namespaces.begin(), input.namespaces.end(),
+                                                          ns->second) == input.namespaces.end()) continue;
+                }
                 target = binding.payload_path.empty() ? binding.declaration_path : binding.payload_path;
                 if (relative_source_path(target) && indexed_paths.contains(target)) status = "resolved";
             } else if (found != bindings.end()) {
@@ -120,6 +149,8 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                     links.back().target_start_line = binding.line;
                     links.back().target_end_line = binding.end_line;
                     links.back().target_range_origin = binding.range_origin;
+                    links.back().source_symbol = reference.source_symbol;
+                    links.back().source_start_line = reference.source_start_line;
                 }
             }
         }
@@ -135,13 +166,13 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
         }
     }
     for (const LinkRow& link : links) require_relation_fields(link);
-    std::sort(links.begin(), links.end(), [](const LinkRow& a, const LinkRow& b) {
-        return std::tie(a.path, a.line, a.kind, a.target, a.status, a.resolved_path) <
-               std::tie(b.path, b.line, b.kind, b.target, b.status, b.resolved_path);
-    });
-    links.erase(std::unique(links.begin(), links.end(), [](const LinkRow& a, const LinkRow& b) {
-        return std::tie(a.path, a.line, a.kind, a.target, a.status, a.resolved_path) ==
-               std::tie(b.path, b.line, b.kind, b.target, b.status, b.resolved_path);
+    const auto key = [](const LinkRow& row) {
+        return std::tie(row.path, row.line, row.kind, row.target, row.status, row.resolved_path,
+                        row.source_symbol, row.source_start_line, row.resolution_reason);
+    };
+    std::sort(links.begin(), links.end(), [&](const LinkRow& a, const LinkRow& b) { return key(a) < key(b); });
+    links.erase(std::unique(links.begin(), links.end(), [&](const LinkRow& a, const LinkRow& b) {
+        return key(a) == key(b);
     }), links.end());
     return links;
 }
@@ -149,22 +180,35 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
 SourceGraph load_source_graph(const RuntimeOptions& options) {
     const fs::path path = options.out_root / kGeneratedDir / "links.jsonl";
     SourceGraph graph;
-    auto append = [&](const std::string& line) {
+    auto append = [&](std::string_view line) {
         require_relation_budget(graph.links.size() + 1);
-        LinkRow link = parse_link_row(line);
+        LinkRow link = decode_generated_link_row(line);
         if (source_relation_kind(link.kind) &&
             (link.line < 1 || link.path.size() > 4096 || link.target.size() > 4096 ||
              link.text.size() > 4096 || link.resolved_path.size() > 4096)) {
             throw_index_error("index-corrupt", "Generated relation has an invalid path or line bound.");
         }
         const std::size_t index = graph.links.size();
-        if (link.line >= 1 && (link.status == "resolved" || link.status == "ok") && relative_source_path(link.path) &&
-            relative_source_path(link.resolved_path)) {
-            graph.outgoing[link.path].push_back(index);
-            graph.incoming[link.resolved_path].push_back(index);
-        } else if (source_relation_kind(link.kind)) {
-            ++graph.unresolved;
+        // Keys already in either adjacency map were validated byte for byte
+        // in this publication. Avoid normalizing a popular target per caller.
+        bool connected = false;
+        if (link.line >= 1 && (link.status == "resolved" || link.status == "ok")) {
+            auto out = graph.outgoing.lower_bound(link.path);
+            auto in = graph.incoming.lower_bound(link.resolved_path);
+            if (((out != graph.outgoing.end() && out->first == link.path) || relative_source_path(link.path)) &&
+                ((in != graph.incoming.end() && in->first == link.resolved_path) || relative_source_path(link.resolved_path))) {
+                graph.outgoing.try_emplace(out, link.path)->second.push_back(index);
+                graph.incoming.try_emplace(in, link.resolved_path)->second.push_back(index);
+                connected = true;
+            }
         }
+        if (connected && !link.source_symbol.empty() &&
+            (link.kind == "source-call" || jsx_usage_site(link) || link.kind == "source-construct")) {
+            static_assert(kMaxRelationInputs <= UINT32_MAX);
+            graph.named_callers.push_back(static_cast<std::uint32_t>(index));
+        }
+        if (!connected && source_relation_kind(link.kind)) ++graph.unresolved;
+        if (!link.resolution_reason.empty()) ++graph.resolution_issues[link.path][link.resolution_reason];
         graph.links.push_back(std::move(link));
     };
     if (options.generated_snapshot) {
@@ -173,15 +217,13 @@ SourceGraph load_source_graph(const RuntimeOptions& options) {
             throw CliError("source-graph-unavailable", "index", "Source graph is unsafe, missing or exceeds 64 MiB.",
                            1, false, "Rebuild a bounded verified index.");
         }
-        GeneratedInput input(options, path);
-        std::string line;
-        while (std::getline(input, line)) {
-            const std::string compact = trim(line);
-            if (!compact.empty()) append(compact);
-        }
-        if (input.bad()) {
-            throw CliError("source-graph-unavailable", "index", "Source graph is unsafe, missing or exceeds 64 MiB.",
-                           1, false, "Rebuild a bounded verified index.");
+        graph.links.reserve(std::min(kMaxRelationInputs, static_cast<std::size_t>(std::count(bytes.begin(), bytes.end(), '\n'))));
+        for (std::size_t start = 0; start < bytes.size();) {
+            const auto end = bytes.find('\n', start);
+            const auto line = bytes.substr(start, end - start);
+            if (line.find_first_not_of(" \t\r") != line.npos) append(line);
+            if (end == bytes.npos) break;
+            start = end + 1;
         }
     } else {
         std::error_code error;
@@ -193,7 +235,28 @@ SourceGraph load_source_graph(const RuntimeOptions& options) {
         }
         for_each_jsonl_line_if_exists(path, append);
     }
+    // Keep consumer order stable within a declaration, independent of
+    // the order used by file inspection and its pagination cursors.
+    std::sort(graph.named_callers.begin(), graph.named_callers.end(), [&](auto a, auto b) {
+        const auto& left = graph.links[a];
+        const auto& right = graph.links[b];
+        return std::tie(left.resolved_path, left.target, a) < std::tie(right.resolved_path, right.target, b);
+    });
     return graph;
+}
+
+std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions& options) {
+    const auto& snapshot = options.generated_snapshot;
+    if (!snapshot || snapshot->options().out_root != options.out_root)
+        return std::make_shared<const SourceGraph>(load_source_graph(options));
+    std::call_once(snapshot->graph_once_, [&] {
+        auto graph = load_source_graph(options);
+        // Only locators and typed targets are consumed by resident queries.
+        // The original link text remains available in the verified artifact.
+        for (auto& edge : graph.links) std::string{}.swap(edge.text);
+        snapshot->graph_ = std::make_shared<const SourceGraph>(std::move(graph));
+    });
+    return snapshot->graph_;
 }
 
 }  // namespace shin::context

@@ -159,13 +159,26 @@ bool SourcePreference::prefers_path(std::string_view path) const {
     return false;
 }
 
-std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceFocus focus, std::string_view query,
+namespace {
+// Prefer a named application or module over a more frequently used
+// declaration with the same name in a sibling package.
+int path_hint(std::string_view query, std::string_view path) {
+    if (mentions_identifier(query, path)) return 2;
+    const auto first = path.find('/');
+    if (first == path.npos) return 0;
+    const auto second = path.find('/', first + 1);
+    return second != path.npos && mentions_identifier(query, path.substr(0, second));
+}
+}
+
+std::vector<DeclarationTarget> component_targets(const SourceGraph& graph, SourceFocus focus, std::string_view query,
                                                const std::vector<std::string>& terms) {
-    // The graph deduplicates tags on the same source line. Keep all
-    // observed sites for reporting, but rank by distinct importing files.
+    // A single line can have more than one named owner. The compact
+    // query still counts lines, while inspection preserves each owner.
     struct Usage {
         const LinkRow* declaration = nullptr;
         std::string_view last_file;
+        int last_line = 0;
         std::size_t count = 0;
         std::size_t sites = 0;
     };
@@ -184,19 +197,20 @@ std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceF
     }
     // Retain only the best declaration per file and only four files.
     // Ties follow the graph's stable path and declaration ordering.
-    std::vector<ComponentTarget> result;
+    std::vector<DeclarationTarget> result;
     bool named = false;
     for (const auto& [path, incoming] : graph.incoming) {
         std::map<std::string_view, Usage> uses;
         for (const auto index : incoming) {
             const auto& link = graph.links.at(index);
-            if (!jsx_usage_site(link)) continue;
+            if (!jsx_usage_site(link) || (link.path == path && focus != SourceFocus::named)) continue;
             auto& use = uses[link.target];
             use.declaration = &link;
-            ++use.sites;
             // Resolved links are ordered by consumer path, then line.
+            if (use.last_file != link.path || use.last_line != link.line) ++use.sites;
             if (use.last_file != link.path) ++use.count;
             use.last_file = link.path;
+            use.last_line = link.line;
         }
         for (const auto& [name, use] : uses) {
             // In broad prose, "Table" or "Form" may simply name the topic.
@@ -217,14 +231,64 @@ std::vector<ComponentTarget> component_targets(const SourceGraph& graph, SourceF
                 if (duplicate->consumers >= use.count) continue;
                 result.erase(duplicate);
             }
+            const auto preferred = exact ? path_hint(query, path) : 0;
             const auto position = std::find_if(result.begin(), result.end(), [&](const auto& row) {
-                return row.consumers < use.count;
+                const auto explicit_path = exact ? path_hint(query, row.path) : 0;
+                return preferred != explicit_path ? preferred : row.consumers < use.count;
             });
             if (position == result.end() && result.size() == 4) continue;
-            result.insert(position, ComponentTarget{path, std::string(name), use.declaration->target_start_line,
-                                                     use.declaration->target_end_line, use.count, use.sites});
+            result.insert(position, DeclarationTarget{path, std::string(name), use.declaration->target_start_line,
+                                                     use.declaration->target_end_line, use.count, use.sites,
+                                                     focus == SourceFocus::named ? UsageKind::jsx : UsageKind::shared_jsx});
             if (result.size() > 4) result.pop_back();
         }
+    }
+    return result;
+}
+
+std::vector<DeclarationTarget> call_targets(const SourceGraph& graph, std::string_view query, UsageKind usage) {
+    std::vector<DeclarationTarget> result;
+    // A generic word in a question can also be the name of a very
+    // popular function. Prefer an explicit owner path and code spelling
+    // before ranking equally plausible targets by distinct consumers.
+    const auto specificity = [](std::string_view s) {
+        return s.find_first_of("_$") != s.npos || std::any_of(s.begin(), s.end(), is_ascii_upper);
+    };
+    std::pair<int, bool> best{-1, false};
+    for (const auto& [path, incoming] : graph.incoming) {
+        const LinkRow* first = nullptr;
+        std::size_t consumers = 0, sites = 0;
+        std::string_view previous;
+        int previous_line = 0;
+        for (auto i : incoming) {
+            const auto& edge = graph.links[i];
+            const bool matches = usage == UsageKind::function_value ? function_reference_kind(edge.kind)
+                                                                     : edge.kind == "source-call";
+            if (!matches || !edge.target_start_line || !mentions_identifier(query, edge.target)) continue;
+            const auto rank = std::pair{path_hint(query, path), specificity(edge.target)};
+            if (rank < best) continue;
+            if (rank > best) {
+                result.clear();
+                best = rank;
+                first = nullptr;
+                consumers = sites = 0;
+                previous = {};
+            }
+            if (!first) first = &edge;
+            if (edge.target != first->target || edge.target_start_line != first->target_start_line) continue;
+            if (previous != edge.path || previous_line != edge.line) ++sites;
+            if (previous != edge.path) ++consumers;
+            previous = edge.path;
+            previous_line = edge.line;
+        }
+        if (!first) continue;
+        const auto pos = std::find_if(result.begin(), result.end(), [&](const auto& other) {
+            return consumers > other.consumers;
+        });
+        if (pos == result.end() && result.size() == 4) continue;
+        result.insert(pos, {path, first->target, first->target_start_line, first->target_end_line,
+                            consumers, sites, usage});
+        if (result.size() > 4) result.pop_back();
     }
     return result;
 }
@@ -334,19 +398,30 @@ bool source_fragment_matches_operation(const SourceOperationQuery& query, std::s
     return false;
 }
 
+bool source_query_function_values(const std::vector<std::string>& tokens) {
+    static constexpr auto words = std::to_array<std::string_view>({
+        "callback", "callbacks", "колбэк", "колбек", "коллбэк", "коллбек", "обработчиком"
+    });
+    const auto has = [&](std::string_view t) { return std::find(tokens.begin(), tokens.end(), t) != tokens.end(); };
+    return std::any_of(words.begin(), words.end(), has) ||
+        ((has("passed") || has("pass") || has("передают") || has("передается")) &&
+         (has("prop") || has("props") || has("argument") || has("аргумент") || has("обработчик")));
+}
+
 bool source_query_incoming_references(const std::vector<std::string>& tokens) {
     const auto has = [&](std::string_view token) {
         return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
     };
     static constexpr auto requests = std::to_array<std::string_view>({
-        "caller", "callers", "callsites", "dependents", "usages",
+        "caller", "callers", "callsites", "dependents", "usages", "затрагивает", "использования", "рендерится",
         "вызывает", "вызывают", "вызывается", "вызываются", "вызовы", "вызовов",
         "использует", "используют", "используется", "используются", "ссылается", "ссылаются", "затронет"
     });
-    return std::any_of(requests.begin(), requests.end(), has) ||
+    return source_query_function_values(tokens) || std::any_of(requests.begin(), requests.end(), has) ||
         (has("call") && (has("site") || has("sites"))) ||
         ((has("who") || has("what") || has("which")) &&
-            (has("calls") || has("uses") || has("imports") || has("references"))) ||
-        (has("where") && (has("used") || has("called")));
+            (has("calls") || has("uses") || has("imports") || has("references") ||
+             (!has("does") && !has("do") && (has("call") || has("use") || has("import") || has("reference"))))) ||
+        (has("where") && (has("used") || has("called") || has("render") || has("rendered")));
 }
 }

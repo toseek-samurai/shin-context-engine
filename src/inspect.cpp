@@ -52,7 +52,7 @@ std::vector<std::size_t> sample_sites(const SourceGraph& graph, const std::strin
     std::array<std::vector<std::size_t>, limit> rounds;
     for (auto index : edges->second) {
         const auto& link = graph.links.at(index);
-        if (!jsx_usage_site(link)) continue;
+        if (!jsx_usage_site(link) && (link.kind != "source-call" || !link.target_start_line)) continue;
         auto& count = counts[link.target];
         if (count < limit) rounds[count++].push_back(index);
         if (counts.size() == limit) break;
@@ -67,19 +67,69 @@ std::vector<std::size_t> sample_sites(const SourceGraph& graph, const std::strin
     return result;
 }
 
+bool test_or_example(std::string_view path) {
+    for (const auto part : {"test/", "tests/", "e2e/", "__tests__/", "examples/", "demo/", "stories/"})
+        if (path.starts_with(part) || path.find(std::string("/") + part) != path.npos) return true;
+    return path.find(".spec.") != path.npos || path.find(".test.") != path.npos ||
+        path.find(".stories.") != path.npos || path.ends_with("Test.java") || path.ends_with("Tests.cs");
+}
+
+// A second edge into a caller file need not call that particular function.
+// Keep those review candidates separate from the exact, pageable direct sites.
+Json symbol_impact(const SourceGraph& graph, const std::string& path, const std::set<std::string>& direct,
+                   std::size_t calls, std::size_t jsx, std::size_t other) {
+    const auto ext = fs::path(path).extension().generic_string();
+    const bool supported = ext == ".ts" || ext == ".js" || ext == ".tsx" || ext == ".jsx" ||
+        ext == ".mts" || ext == ".cts" || ext == ".mjs" || ext == ".cjs" || ext == ".py" ||
+        ext == ".java" || ext == ".cs" || ext == ".cpp" || ext == ".cc" || ext == ".cxx";
+    Json result = {{"coverage", calls + jsx + other ? "observed-static-sites" :
+                     supported ? "no-indexed-sites" : "symbol-analysis-unsupported"},
+        {"exhaustive", false}, {"call_sites", calls}, {"jsx_sites", jsx}, {"other_references", other},
+        {"direct_files", direct.size()}, {"test_or_example_files", std::count_if(direct.begin(), direct.end(), test_or_example)},
+        {"indirect_examples", Json::array()}};
+    result["indirect_scope"] = "file-neighbors-only";
+    std::set<std::string_view> seen;
+    std::size_t work = 0;
+    for (const auto& via : direct) {
+        if (work >= 2048) break;
+        auto it = graph.incoming.find(via);
+        if (it == graph.incoming.end()) continue;
+        for (auto id : it->second) {
+            if (++work > 2048) break;
+            const auto& link = graph.links[id];
+            if (link.path == path || direct.contains(link.path) || !source_relation_kind(link.kind) ||
+                !seen.insert(link.path).second) continue;
+            auto& examples = result["indirect_examples"];
+            if (examples.size() < 2 && link.path.size() + via.size() < 240)
+                examples.push_back({{"path", link.path}, {"via", via}, {"line", link.line}, {"kind", link.kind}});
+        }
+    }
+    result["indirect_files_observed"] = seen.size();
+    result["traversal_limited"] = work >= 2048;
+    return result;
+}
+
 Json inspect_relations(const RuntimeOptions& options, const std::string& path, const std::string& symbol,
                        std::size_t offset) {
-    const auto graph = load_source_graph(options);
+    const auto store = reader_source_graph(options);
+    const auto& graph = *store;
     Json result = {{"scope", symbol.empty() ? "one-hop-resolved-declared-links" : "incoming-jsx-sites"},
         {"compiler_semantics", false}, {"max_records", kInspectRelations}, {"max_bytes", kInspectRelationBytes},
         {"items", Json::array()}, {"offset", offset}};
     if (!symbol.empty()) result["symbol"] = symbol;
     const auto priority = symbol.empty() ? sample_sites(graph, path) : std::vector<std::size_t>{};
     std::size_t total = 0;
+    std::size_t calls = 0, jsx = 0, other = 0;
+    std::size_t local = 0, callbacks = 0, props = 0, constructs = 0;
+    if (auto issues = graph.resolution_issues.find(path); issues != graph.resolution_issues.end())
+        result["unresolved_in_file"] = issues->second;
+    std::set<std::string> direct;
     auto& items = result["items"];
     const auto append = [&](const LinkRow& link, bool outgoing) {
         const auto& neighbor = outgoing ? link.resolved_path : link.path;
-        if (neighbor == path) return;
+        if (neighbor == path && !script_site_kind(link.kind) &&
+            link.kind != "source-handler" && link.kind != "source-dependency") return;
+        if (neighbor == path && outgoing) return;
         if (total++ < offset || items.size() == kInspectRelations) return;
         items.push_back({{"direction", outgoing ? "outgoing" : "incoming"},
             {"path", neighbor}, {"source_path", link.path}, {"source_line", link.line},
@@ -89,7 +139,16 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
             edge["target_start_line"] = link.target_start_line;
             edge["target_end_line"] = link.target_end_line;
             edge["target_range_origin"] = link.target_range_origin;
-            if (link.kind == "source-jsx") edge["target_symbol"] = link.target;
+            if (!link.source_symbol.empty()) {
+                edge["source_symbol"] = link.source_symbol;
+                edge["source_start_line"] = link.source_start_line;
+            }
+            if (link.path == link.resolved_path) edge["same_file"] = true;
+            if (script_site_kind(link.kind) || link.kind == "source-member" ||
+                link.kind == "source-handler" || link.kind == "source-implements" || link.kind == "source-dependency") {
+                edge["target_symbol"] = link.target;
+                if (test_or_example(link.path)) edge["test_or_example"] = true;
+            }
         }
     };
     for (auto index : priority) append(graph.links.at(index), false);
@@ -101,11 +160,38 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
     if (const auto incoming = graph.incoming.find(path); incoming != graph.incoming.end()) {
         for (auto index : incoming->second) {
             const auto& link = graph.links.at(index);
-            if (!symbol.empty() && (!jsx_usage_site(link) || link.target != symbol)) continue;
+            if (!symbol.empty()) {
+                const bool implementation = link.kind == "source-implements" &&
+                    (link.target == symbol || link.target.ends_with("." + symbol));
+                if ((link.target != symbol && !implementation) || link.target_start_line <= 0 ||
+                    (link.path == path && !script_site_kind(link.kind) && link.kind != "source-handler")) continue;
+                if (link.kind == "source-call") ++calls;
+                else if (jsx_usage_site(link)) ++jsx;
+                else if (function_reference_kind(link.kind) || link.kind == "source-construct" ||
+                         implementation || link.kind == "source-member" || link.kind == "source-handler") ++other;
+                else continue;
+                if (link.path == path) ++local;
+                if (link.kind == "source-callback") ++callbacks;
+                if (link.kind == "source-jsx-prop") ++props;
+                if (link.kind == "source-construct") ++constructs;
+                direct.insert(link.path);
+            }
             if (std::find(priority.begin(), priority.end(), index) == priority.end()) append(link, false);
         }
     }
     if (offset && offset >= total) invalid_cursor();
+    if (!symbol.empty()) {
+        result["scope"] = other ? "incoming-static-sites" : calls && jsx ? "incoming-call-and-jsx-sites" :
+            calls ? "incoming-call-sites" : jsx ? "incoming-jsx-sites" : "incoming-static-sites";
+        auto impact = symbol_impact(graph, path, direct, calls, jsx, other);
+        impact["same_file_sites"] = local;
+        impact["callback_arguments"] = callbacks;
+        impact["jsx_function_props"] = props;
+        impact["constructor_sites"] = constructs;
+        std::size_t remaining = 2048;
+        impact["chains"] = symbol_chains(graph, path, symbol, 3, remaining);
+        result["impact"] = std::move(impact);
+    }
     result["total"] = total;
     relation_coverage(result);
     while (result.dump(2).size() > kInspectRelationBytes && !items.empty()) {
@@ -136,6 +222,8 @@ Json inspection_relation_page(const Json& inspection, std::size_t delivered) {
     Json page = {{"offset", offset}, {"returned", delivered}, {"total", total}, {"remaining", total - next},
                  {"scope", links.at("scope")}, {"next_cursor", nullptr}};
     if (!symbol.empty()) page["symbol"] = symbol;
+    if (links.contains("impact")) page["impact"] = links.at("impact");
+    if (links.contains("unresolved_in_file")) page["unresolved_in_file"] = links.at("unresolved_in_file");
     if (next < total && delivered)
         page["next_cursor"] = cursor_for(inspection.at("root"), inspection.at("snapshot_id"),
                                          inspection.at("path"), symbol, next);
@@ -148,7 +236,7 @@ Json RetrievalSession::inspect(const std::string& path, const std::string& symbo
     if (symbol.size() > 128 || std::any_of(symbol.begin(), symbol.end(), [](unsigned char c) {
             return c < 128 && !is_ascii_alnum(c) && c != '_' && c != '$';
         }))
-        throw_usage_error("invalid-inspect-symbol", "Use an exact JSX declaration name of up to 128 bytes.");
+        throw_usage_error("invalid-inspect-symbol", "Use an exact declaration name of up to 128 bytes.");
     const auto offset = cursor_offset(cursor, options_.root.generic_string(), freshness_.snapshot_id, path, symbol);
     // Cursor pages enumerate links only. The declaration probe is bounded
     // independently and does not participate in resolving or verifying edges.

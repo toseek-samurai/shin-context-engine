@@ -1526,6 +1526,87 @@ class McpTests(unittest.TestCase):
         self.assertEqual(json.loads(response['content'][0]['text'])['error']['code'],'mcp-project-denied')
         self.assertNotIn('must-not-escape',json.dumps(response))
 
+    def test_managed_local_callers_and_function_values(self):
+        (self.root / 'actions.tsx').write_text(
+            "export const saveEntry = () => 1;\n"
+            "const apply = () => saveEntry();\n"
+            "export const Panel = () => <button onClick={saveEntry}>{apply()}</button>;\n"
+            "export function unrelated() {return 2}\n")
+        (self.root / 'screen.tsx').write_text(
+            "import {Panel, saveEntry as fn, unrelated} from './actions';\n"
+            "export const Screen = () => <Panel/>;\n"
+            "export function register(){listen(fn)}\n"
+            "export function noise(){unrelated()}\n")
+        (self.root / 'broken.ts').write_text("export function saveEntry(\n")
+        (self.root / 'barrel.ts').write_text("export * from './actions'\nexport * from './broken'\n")
+        (self.root / 'uncertain.ts').write_text("import {saveEntry} from './barrel'\nsaveEntry()\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+        values = self.tool(child, 'shin_query', {'query': 'Where is saveEntry passed as a callback?'})
+        use = values['context_result']['function_value_usage'][0]
+        self.assertEqual((use['symbol'], use['consumer_files'], use['sites_found']), ('saveEntry', 2, 2))
+        self.assertGreater(use['sites_shown'], 0)
+        self.assertNotIn('call_usage', values['context_result'])
+        calls = self.tool(child, 'shin_query', {'query': 'Who calls saveEntry?'})
+        self.assertEqual(calls['context_result']['call_usage'][0]['sites_found'], 1)
+        args = {'snapshot': calls['snapshot_id'], 'path': 'actions.tsx'}
+        view = self.tool(child, 'shin_inspect', dict(args, symbol='saveEntry'))['source_inventory']
+        impact = view['relation_page']['impact']
+        self.assertEqual((impact['call_sites'], impact['callback_arguments'], impact['jsx_function_props']), (1, 1, 1))
+        self.assertEqual((impact['same_file_sites'], view['relation_page']['total']), (2, 3))
+        self.assertEqual([step['symbol'] for step in impact['chains']['examples'][-1]], ['apply', 'Panel', 'Screen'])
+        self.assertFalse(impact['chains']['runtime_reachability_proven'])
+        uncertain = self.tool(child, 'shin_inspect', dict(args, path='uncertain.ts'))['source_inventory']
+        self.assertEqual(uncertain['relation_page']['unresolved_in_file']['partial-module'], 1)
+
+    def test_managed_static_impact_and_scoped_http(self):
+        (self.root / 'client.ts').write_text(
+            'const base = "/api/sample";\n'
+            'export function loadItems() { return fetch(`${base}/items`); }\n'
+            'export function other() { return request(`${base}/pending`); }\n')
+        (self.root / 'start.ts').write_text("import { loadItems as refresh } from './client';\nrefresh();\nrefresh();\n")
+        self.init()
+        other = self.base / 'server'
+        other.mkdir()
+        (other / 'Api.java').write_text(
+            '@RequestMapping("/api/sample") class Api {\n'
+            ' @GetMapping("/items") String list() {return "";}\n'
+            ' @PostMapping("/items") void save() {}\n'
+            ' @GetMapping("/pending") String pending() {return "";}\n}\n')
+        (other / 'openapi.yaml').write_text('openapi: 3.0.1\npaths:\n  /api/sample/items:\n    get:\n      operationId: loadItems\n')
+        self.init(root=other)
+        self.roots.append(other)
+        self.start()
+        child = self.adapter(roots=[self.root, other])
+        handles = {r['root']: r['project'] for r in self.tool(child, 'shin_projects', {})['projects']}
+        a, b = handles[str(self.root)], handles[str(other)]
+        left = self.tool(child, 'shin_query', {'project': a, 'query': 'Which helpers call loadItems?'})
+        right = self.tool(child, 'shin_query', {'project': b, 'query': 'sample items'})
+        usage = left['context_result']['call_usage'][0]
+        self.assertEqual((usage['sites_found'], usage['consumer_files'], usage['sites_shown']), (2, 1, 1))
+        args = {'project': a, 'snapshot': left['mcp_snapshot'], 'path': 'client.ts'}
+        page = self.tool(child, 'shin_inspect', dict(args, symbol='loadItems'))['source_inventory']['relation_page']
+        self.assertEqual((page['total'], page['impact']['call_sites']), (2, 2))
+        self.assertFalse(page['impact']['exhaustive'])
+        peer = {'project': b, 'snapshot': right['mcp_snapshot'], 'path': 'Api.java'}
+        def compare(**extra):
+            return self.tool(child, 'shin_inspect', dict(args, compare_http={**peer, **extra}))
+        match = compare()
+        self.assertTrue(match['ok'], match)
+        found = match['http_comparison']
+        self.assertFalse(found['runtime_verified'])
+        self.assertEqual({(m['basis'], m['route'], m['peer_method']) for m in found['matches']},
+                         {('method-and-path', '/api/sample/items', 'GET'), ('path-only', '/api/sample/pending', 'GET')})
+        api = compare(path='openapi.yaml')
+        self.assertEqual([m['basis'] for m in api['http_comparison']['matches']], ['method-and-path'], api)
+        for invalid in (dict(snapshot=left['mcp_snapshot']), dict(project=a), dict(extra='unsupported'),
+                        dict(project='p' + '0' * 64)):
+            error = compare(**invalid)
+            self.assertFalse(error['ok'])
+            self.assertNotIn('source_inventory', error)
+            self.assertNotIn('http_comparison', error)
+
     def test_multi_project_navigation_parallel_and_scoped_followup(self):
         other = self.base / 'nested' / self.root.name
         other.mkdir(parents=True)

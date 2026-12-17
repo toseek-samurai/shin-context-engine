@@ -141,9 +141,9 @@
     "headersAndImports": {
       "javaPackage": "The first valid package declaration yields a package fact and package_line.",
       "javaImports": "Only explicit Java imports are observed. Static and wildcard imports are excluded from this exact relation path.",
-      "relativeModuleSyntax": "TypeScript/JavaScript/TSX/JSX syntax relations accept only plain quoted relative literals beginning with ./ or ../, without escapes or embedded line breaks, from import_statement or export_statement nodes.",
-      "externalModules": "Non-relative module specifiers are not resolved by this bounded source relation adapter and are skipped without a relation row.",
-      "unsupportedImportSyntax": "Imports that are not recognized plain quoted relative literals are skipped entirely. A recognized relative literal with no indexed candidate is unresolved; unsupported syntax is not converted into an unresolved row."
+      "relativeModuleSyntax": "Plain quoted literal module specifiers and named value imports are observed without executing code.",
+      "externalModules": "Indexed tsconfig and jsconfig paths, baseUrl, local extends, literal package workspace members and workspace dependencies can resolve bare specifiers. No lookup in node_modules, external directories or registries.",
+      "unsupportedImportSyntax": "A missing relative module remains unresolved. Dynamic targets, unmapped external packages and unsupported syntax do not create guessed edges."
     },
     "fallback": {
       "mode": "existing lexical source-fact extraction and bounded text fragments",
@@ -156,7 +156,7 @@
       "headers": "Valid C++ .h/.hh/.hpp/.hxx retain the C++ parser. On syntax errors only, the Objective-C++ grammar may be selected when actual Objective-C constructs are observed. Implementation fragments may use an internal implementation envelope only when that parse is complete and real methods/properties exist. Envelope coordinates are deleted before traversal; its empty name emits no declaration or owner. The original source alone determines names, byte offsets, physical lines and chunk coverage.",
       "identity": "objc-/objcpp- source facts use the existing row schema and name byte-offset suffix. Class and instance selector scopes are retained in syntactic qualified terms. Declaration and implementation, including same-line names, retain distinct identities. Selectors preserve every keyword and colon; headers exclude method bodies.",
       "bounds": "Existing 1 MiB source, 200000 syntax-node, parser-progress and 64-level owner/declarator limits remain. Header retries share the same progress and traversal budgets. Source fragments are bounded by the same caps with only a constant parser envelope.",
-      "limits": "Syntactic source observation only: no preprocessing, SDK lookup, type checking or call resolution. Upstream grammar does not cover structured bindings or lambda init-captures in Objective-C++; malformed or unsupported syntax remains explicit as syntax-incomplete. Ordinary C++ retains its established grammar.",
+      "limits": "Skip type-only imports, local shadowing, computed targets and ambiguous module choices. Follow up to eight levels of explicit forwarding and star exports with a 64-visit budget. Runtime rendering is unknown.",
       "compatibility": "One current reader/writer. Rebuild older indexes explicitly; no compatibility reader or implicit conversion. This source change does not update an installed kit or enrolled project."
     }
   },
@@ -189,22 +189,34 @@
       "source-reference",
       "source-import",
       "source-call",
-      "source-jsx"
+      "source-jsx",
+      "source-construct",
+      "source-callback",
+      "source-jsx-prop",
+      "source-handler",
+      "source-member",
+      "source-implements",
+      "source-module",
+      "source-dependency"
     ],
     "retool": {
       "include": "Static Retool Include src observations emit source-include.",
       "payload": "Static include(...) observations in supported Retool runtime expressions emit source-payload.",
-      "runtimeNameReferences": "Lexically observed Retool runtime names, Event pluginId references, and scope bindings emit source-reference candidates. They are structural observations, not calls proven to execute.",
+      "runtimeNameReferences": "Lexically observed Retool runtime names, Event pluginId references, direct trigger wrapper arguments and scope bindings emit source-reference candidates. They are structural observations, not calls proven to execute.",
       "scope": "Retool bindings and references resolve only within their recorded source scope."
     },
     "java": {
-      "binding": "Only exact top-level Java declaration bindings are added, keyed by package-qualified type name when a package exists.",
+      "binding": "Top-level Java types use qualified names. Calls through explicitly imported field and parameter types require a unique method declaration. Interface implementation and a call to that interface have different kinds.",
       "import": "An explicit non-static, non-wildcard qualified Java import references that exact type name. It resolves only when exactly one indexed binding exists in the matching scope and the target path is indexed."
     },
     "typescript": {
       "candidatePolicy": "Relative module candidates are bounded and repository-relative. Extensionless targets try .ts, index.ts, .tsx, index.tsx, .js, index.js, .jsx, index.jsx, .mts, index.mts, .cts, index.cts, .mjs, index.mjs, .cjs, and index.cjs. Explicit .js targets also try .ts and .tsx; explicit .mjs and .cjs targets also try .mts and .cts respectively.",
       "resolution": "A candidate resolves only when exactly one valid indexed path matches. No extension preference is used.",
-      "scope": "Resolution is bounded to the importing source path's lexical parent and the indexed relative path policy."
+      "values": "Declared functions and direct arrow or function initializers can supply source-callback arguments and source-jsx-prop values. Only static direct uses count. A new expression has kind source-construct.",
+      "owner": "When present source_symbol and source_start_line identify a named lexical owner in path. A nested anonymous function stops owner attribution. Same-file uses have equal path and resolved_path.",
+      "optionalGenericCalls": "Only a fully traversed tree whose errors are all the known missing property in a typed optional call initializer can recover script sites from intact top-level statements. Affected statements still participate in shadow checks. The module keeps its syntax-incomplete marker and cannot forward exports.",
+      "exports": "Literal relative paths including . and .., supported tsconfig paths and workspace entries can select an indexed module. Conditional types and default targets must agree with no extra conditions. Star lookup uses a negative mask and exact verification with depth 8, 64 visits and 96 edge probes. Partial, ambiguous, unknown and over-budget competing branches cannot establish a unique binding.",
+      "scope": "Module resolution uses the scanned generation only. Rebind cached file observations after configuration, export and inventory changes."
     },
     "failClosed": {
       "duplicate": "Exact duplicate LinkRows are removed after deterministic sorting; distinct status, target, or resolved_path values remain distinct.",
@@ -237,12 +249,18 @@
       "delivery": "Related source locators expose relation_kind. Usage queries prefer call sites within their existing incoming evidence budget."
     },
     "jsx": {
-      "scope": "The TSX/JSX parser observes opening and self-closing tags through literal relative imports, including aliases, namespace members and named default exports. A unique module and exported declaration are required for traversal.",
-      "limits": "Skip type-only imports, local shadowing, computed targets and ambiguous module choices. Resolution does not follow re-export chains or infer runtime rendering.",
+      "scope": "The TSX/JSX parser binds opening and self-closing tags to local declarations and statically resolved imports, including aliases, namespace members and named default exports.",
+      "limits": "Skip type-only imports, local shadowing, computed targets and ambiguous module choices. Supported re-exports use the bounded module resolver. Runtime rendering is unknown.",
       "delivery": "Resolved source-jsx rows retain the tag line, declared name and syntax range. An incoming site uses the declared-reference-site origin. jsx_reference_sites counts distinct consumer lines. jsx_consumer_files counts distinct files for reuse ranking. Both exclude test and spec TSX/JSX files.",
-      "inspection": "File inspection prioritizes up to eight incoming non-test JSX sites, one per component per round, then outgoing and remaining incoming links. An exact symbol selects only the corresponding incoming JSX sites under the same rules as jsx_reference_sites. Each edge counts once. Pages carry at most sixteen links within the byte limits. Use relation_page.next_cursor to continue after the last delivered edge."
+      "inspection": "Exact symbols select local and imported calls, non-test JSX sites and other typed references. Links are grouped by declaration, source line, kind and named owner. Page up to sixteen links within the byte limits. Static named chains and file neighbors have separate scopes."
+    },
+    "mixedSources": {
+      "native": "Physical includes use unique indexed local and ancestor include paths. A direct C call can point to an explicit C ABI definition with a shared local header.",
+      "dotnet": "Partial type methods, named Map handlers and typed parameter member reads are static references. Overload resolution and runtime binding are outside this scope.",
+      "http": "Literal client paths, Spring mappings and OpenAPI operations can be compared across two independently verified MCP inventories. Unknown client methods support only a path hint."
     },
     "buildAndSql": {
+      "buildFiles": "Maven module paths and local sibling coordinates, literal CMake subdirectories and local target links, and Gradle module configuration blocks are distinct from runtime calls.",
       "gradle": "Literal module names bind their settings declarations within the current build. Direct libs accessors bind default version-catalog aliases in the same build.",
       "sql": "Unique SQL table and view declarations bind direct static references. CTE names take precedence within their statement; ambiguous names remain ambiguous.",
       "workflows": "A single simple literal command can link a GitHub Actions, GitLab CI or Buildkite step to an indexed local shell script.",
@@ -265,12 +283,11 @@
     "A changed whole-line span hash may include formatting, comments, neighboring declarations, or line-ending changes. It identifies bytes, not behavior or a minimal member edit."
   ],
   "nonGoals": [
-    "no compiler, type checker, linker, build graph, or semantic call graph",
+    "no compiler, type checker, linker, evaluated build graph, or semantic call graph",
     "no semantic source diff or behavioral equivalence inference",
     "no runtime reachability, deployment, production, or executed proof",
     "no complete declaration grammar claim for Java, TypeScript, JavaScript, TSX, JSX, C++, C#, or Kotlin",
     "no automatic execution, mutation, publication, index repair, or compaction",
-    "no scoring, ranking, query coverage, or retrieval policy change",
     "no cryptographic authenticity claim"
   ]
 }

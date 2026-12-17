@@ -46,7 +46,8 @@ std::string inventory_view(const Json& result, std::size_t maximum_bytes) {
         std::size_t bytes = 0;
         for (std::size_t i = 0; i < edges.size(); ++i) {
             const auto& edge = edges.at(i);
-            if (edge.at("direction") != "incoming" || edge.at("kind") != "source-jsx") break;
+            if (edge.at("direction") != "incoming" ||
+                (edge.at("kind") != "source-jsx" && edge.at("kind") != "source-call")) break;
             bytes += edge.dump(0).size() + 2;
             if (bytes > maximum_bytes / 2) break;
             reserve = i + 1;
@@ -167,7 +168,7 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         if (evidence.contains("file_coverage")) header["file_coverage"] = evidence.at("file_coverage");
         header["audit_relations"] = evidence.at("relations").size();
         header["body_selection"] = evidence.value("policy", "") == "verified-selected-spans" ?
-            "verified-selected-spans" : "one-dependency-then-ranked-fragments-v1";
+            "verified-selected-spans" : "intent-then-ranked-fragments-v2";
         header["locator_columns"] = locator_columns;
     }
     std::string output = "SHIN " + header.dump() + "\n";
@@ -201,16 +202,26 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     require_view(output.size() + receipt_reserve <= maximum_bytes);
     Json shown = Json::array(), omitted = Json::array();
     std::vector<std::size_t> order;
-    // Reserve an opportunity for one complete declared dependency before
-    // similar ranked excerpts consume the view. Source-read keeps request order.
-    if (context) {
-        for (std::size_t i = 0; i < bodies.size(); ++i) {
-            if (bodies[i].value("role", "") == "related" && bodies[i].at("state") == "complete" &&
-                bodies[i].at("text").is_string()) { order.push_back(i); break; }
-        }
+    order.reserve(bodies.size());
+    for (std::size_t i = 0; i < bodies.size(); ++i) order.push_back(i);
+    if (context && evidence.value("policy", "") != "verified-selected-spans") {
+        const bool incoming = evidence.value("relation_scope", "") ==
+                              "selected-ranges-and-incoming-declared-references";
+        // Only change TEXT delivery order. Preserve SOURCE numbering, whole
+        // bodies, hidden-line markers and the exact receipt for every omission.
+        const auto rank = [&](std::size_t i) {
+            const auto& body = bodies[i];
+            const auto origin = body.value("range_origin", "");
+            if (body.value("role", "") == "related") {
+                if (incoming)
+                    return origin == "declared-reference-site" ? 0 : 4;
+                if (origin == "query-matched-declaration") return 0;
+                return body.at("state") == "complete" ? 2 : 4;
+            }
+            return i == 0 ? 1 : 3;
+        };
+        std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return rank(a) < rank(b); });
     }
-    for (std::size_t i = 0; i < bodies.size(); ++i)
-        if (order.empty() || order.front() != i) order.push_back(i);
     for (const auto i : order) {
         const auto& body = bodies[i];
         if (!body.at("text").is_string() || (body.at("state") != "complete" && body.at("state") != "redacted")) continue;

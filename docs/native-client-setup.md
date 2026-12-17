@@ -429,6 +429,58 @@ with your declaration path, snapshot and symbol. Add `--cursor NEXT_CURSOR`
 only when the response gives a continuation.
 [CLI walkthrough](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/cli.md#list-jsx-usages).
 
+### Review change impact
+
+In a build with generator v29, ask “Which files call loadItems?” or “Кто
+вызывает loadItems?” Check `context_result.call_usage`. Follow the same
+inspection steps as for JSX, using the declaration file and exact name.
+`sites_found` counts distinct lines, even when several belong to one file.
+`sites_shown` counts the explicit examples that reached the agent. Use the
+same snapshot to read any missing range.
+
+Ask “Where is loadItems passed as a callback?” to check
+`context_result.function_value_usage`. For a known declaration use
+`shin_inspect` with its exact symbol. `source_inventory.relation_page.impact`
+separates direct calls, JSX sites and other references. The latter include
+`callback_arguments`, `jsx_function_props` and `constructor_sites`.
+`same_file_sites` is a subset of the total. A callback can be passed without
+ever running. Test and example counts use path conventions.
+
+Read `impact.chains.examples` from the inspected symbol out to its named
+consumers, up to three hops. Each step includes a source path, the owner's
+declaration line and the use line. A chain stops at an unknown owner.
+Check `budget_exhausted` before drawing conclusions. The separate
+`indirect_examples` list suggests neighboring files to review. When a file
+has unresolved exports, `relation_page.unresolved_in_file` groups recorded
+failures by reason for that file. `no-indexed-sites` leaves dynamic or unsupported uses open.
+`symbol-analysis-unsupported` means file inspection or a direct source
+search is needed. The end of paging only covers indexed links.
+
+To compare a client with a service or OpenAPI definition, first query
+each authorized project separately. In a multi-project MCP connection
+use `shin_inspect` with both explicit snapshot handles and the file paths
+from those queries. Omit `symbol` and `cursor`.
+
+```json
+{
+  "project": "CLIENT_HANDLE",
+  "snapshot": "CLIENT_MCP_SNAPSHOT",
+  "path": "src/client.ts",
+  "compare_http": {
+    "project": "API_HANDLE",
+    "snapshot": "API_MCP_SNAPSHOT",
+    "path": "src/ItemsController.java"
+  }
+}
+```
+
+`http_comparison.matches` lists up to six static candidates. Check the
+method for a `path-only` match. Literal fetch calls, simple request wrappers,
+Spring mappings and OpenAPI operations cover a subset of routes. Dynamic
+prefixes, rewrites, hosts and runtime authorization require separate checks.
+Each side retains its own grant and snapshot. A changed snapshot requires a
+fresh query.
+
 ### Queries during preparation and refresh
 
 When `shin_status` reports `state=preparing`, submit the useful `shin_query`.
@@ -487,7 +539,7 @@ once. A skipped binary extension may also fall under the built-in exclusions.
 See [project text and exclusions](local-kit.md#project-text-and-exclusions) for
 project `.gitignore` files and the optional root `.shinignore`.
 
-The current generator is `shin-generator-v28-jsx-references`. Each new kit
+The current generator is `shin-generator-v29-static-impact`. Each new kit
 [rebuilds managed indexes](local-kit.md#core-transitions-and-index-rebuilds)
 from approved project sources. Project settings, permissions, histories and
 recovery notes remain intact. Standalone Core users run `build` explicitly.

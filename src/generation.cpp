@@ -349,6 +349,11 @@ static std::string links_jsonl(const std::vector<LinkRow>& rows) {
             << ",\"target\":" << json_string(row.target)
             << ",\"status\":" << json_string(row.status)
             << ",\"resolved_path\":" << json_string(row.resolved_path);
+        if (!row.source_symbol.empty())
+            out << ",\"source_symbol\":" << json_string(row.source_symbol)
+                << ",\"source_start_line\":" << row.source_start_line;
+        if (!row.resolution_reason.empty())
+            out << ",\"resolution_reason\":" << json_string(row.resolution_reason);
         if (row.target_start_line > 0) {
             out << ",\"target_start_line\":" << row.target_start_line
                 << ",\"target_end_line\":" << row.target_end_line
@@ -356,7 +361,7 @@ static std::string links_jsonl(const std::vector<LinkRow>& rows) {
         }
         out << "}\n";
     }
-    return out.str();
+    return std::move(out).str();
 }
 
 static std::string topics_jsonl(const Profile& profile, const std::map<std::string, std::set<std::string>>& topic_docs) {
@@ -876,7 +881,8 @@ static void sort_generated_rows(GeneratedRows& rows) {
         if (a.text != b.text) {
             return a.text < b.text;
         }
-        return a.status < b.status;
+        return std::tie(a.status, a.resolved_path, a.source_symbol, a.source_start_line, a.resolution_reason) <
+               std::tie(b.status, b.resolved_path, b.source_symbol, b.source_start_line, b.resolution_reason);
     });
     std::sort(rows.facts.begin(), rows.facts.end(), [](const FactRow& a, const FactRow& b) {
         if (a.path != b.path) {
@@ -1123,6 +1129,13 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     generated.link_count = static_cast<int>(rows.links.size());
     generated.topic_count = static_cast<int>(rows.topic_docs.size());
     auto phase_start = SteadyClock::now();
+    // The publication no longer needs individual edges after sorting.
+    // Release their paths and owner strings before the postings and fact
+    // buffers reach their peak. Keep the serialized artifact exactly once.
+    generated.files[(kGeneratedDir / "links.jsonl").generic_string()] = links_jsonl(rows.links);
+    std::vector<LinkRow>().swap(rows.links);
+    if (timings) timings->json_render_ms += elapsed_ms_since(phase_start);
+    phase_start = SteadyClock::now();
     // Release the posting map before rendering the other full-corpus files.
     auto term_index = [&] {
         auto term_posting_build = build_term_postings(rows, timings, plan.retained);
@@ -1165,7 +1178,6 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     generated.files[(kGeneratedDir / "documents.jsonl").generic_string()] = documents_jsonl(rows.docs);
     generated.files[(kGeneratedDir / "document-rows.json").generic_string()] = render_document_row_index(rows);
     generated.files[(kGeneratedDir / "sections.jsonl").generic_string()] = sections_jsonl(rows.sections);
-    generated.files[(kGeneratedDir / "links.jsonl").generic_string()] = links_jsonl(rows.links);
     generated.files[(kGeneratedDir / "topics.jsonl").generic_string()] = topics_jsonl(profile, rows.topic_docs);
     generated.files[(kGeneratedDir / "terms.lex").generic_string()] = std::move(term_index.postings_jsonl);
     generated.files[(kGeneratedDir / "decisions.jsonl").generic_string()] = decisions_jsonl(rows.decisions);

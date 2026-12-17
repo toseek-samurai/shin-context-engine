@@ -292,6 +292,24 @@ LinkRow decode_generated_link_row(std::string_view line) {
             throw_index_error("index-corrupt", "Generated source relation has an invalid target range.");
         }
     }
+    if (row_field(object, "source_symbol") || row_field(object, "source_start_line")) {
+        row.source_symbol = row_string(object, "source_symbol");
+        row.source_start_line = row_integer(object, "source_start_line", 0);
+        if (!script_site_kind(row.kind) || row.target_start_line < 1 || row.source_start_line < 1 ||
+            row.source_start_line > row.line || row.source_symbol.empty() || row.source_symbol.size() > 128 ||
+            std::any_of(row.source_symbol.begin(), row.source_symbol.end(), [](unsigned char c) {
+                return c < 128 && !is_ascii_alnum(c) && c != '_' && c != '$';
+            }))
+            throw_index_error("index-corrupt", "Generated source relation has an invalid lexical owner.");
+    }
+    if (row_field(object, "resolution_reason")) {
+        row.resolution_reason = row_string(object, "resolution_reason");
+        const auto& reason = row.resolution_reason;
+        if (!script_site_kind(row.kind) || !row.resolved_path.empty() || row.status != "unresolved" ||
+            (reason != "ambiguous-export" && reason != "partial-module" &&
+             reason != "unknown-module" && reason != "export-budget"))
+            throw_index_error("index-corrupt", "Generated source relation has an invalid resolution diagnostic.");
+    }
     return row;
 }
 

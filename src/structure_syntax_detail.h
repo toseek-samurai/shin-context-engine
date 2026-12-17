@@ -98,9 +98,19 @@ struct Observations {
     }
 };
 
+inline void route(const Observations& out, TSNode node, std::string_view verb, std::string_view path,
+                  std::string_view role) {
+    if (path.size() < 2 || path.size() > 240 || !path.starts_with('/') || path.starts_with("//") ||
+        path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./{}-") != path.npos)
+        return;
+    const auto label = std::string(verb) + " " + std::string(path);
+    out.declaration(node, node, label, role);
+}
+
 void inspect_python(const Observations& out, TSNode node);
 void inspect_python_links(const Observations& out, TSNode root);
-void inspect_jsx_links(const Observations& out, TSNode root);
+void inspect_script_links(const Observations& out, TSNode root);
+void inspect_member_links(const Observations& out, TSNode root);
 void inspect_kotlin(const Observations& out, TSNode node);
 void inspect_gradle(const Observations& out, TSNode node, std::string_view path);
 void inspect_gradle_catalog(const Observations& out, TSNode node);

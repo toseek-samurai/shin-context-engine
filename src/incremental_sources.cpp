@@ -59,6 +59,8 @@ struct Budget {
         left -= n;
     }
 };
+// Discard observations with a different structure before decoding them.
+constexpr std::uint32_t extraction_format = 3;
 struct Pack : Budget {
     std::string bytes;
     std::unordered_map<std::string_view, std::uint32_t> dictionary;
@@ -143,7 +145,9 @@ void fields(Stream& io, Facts& facts, Relations& in) {
     io.list(in.bindings, [&](auto& r) {
         io(r.scope); io(r.symbol); io(r.declaration_path); io(r.payload_path);
         io(r.line); io(r.end_line); io(r.range_origin);
-        if (r.scope.starts_with(kJsxSymbolScope)) io(r.declared_name);
+        if (r.scope.starts_with(kScriptExportScope) || r.scope.starts_with(kScriptLocalScope)) {
+            io(r.declared_name); io(r.function_value);
+        }
     });
     io.list(in.references, [&](auto& r) {
         io(r.scope); io(r.path); io(r.target_symbol); io(r.line); io(r.kind);
@@ -151,6 +155,11 @@ void fields(Stream& io, Facts& facts, Relations& in) {
     io.list(in.imports, [&](auto& r) {
         io(r.path); io(r.target); strings(r.candidates); io(r.line);
     });
+    io.list(in.script, [&](auto& r) {
+        io(r.module); io(r.name); io(r.exported); io(r.kind); io(r.line);
+        io(r.source_symbol); io(r.source_start_line);
+    });
+    strings(in.namespaces);
 }
 template<class Stream>
 void document_fields(Stream& io, std::vector<SectionRow>& sections, DocumentFactBuildResult& facts,
@@ -347,7 +356,7 @@ bool IncrementalSources::reuse(std::size_t index, const SourceFactPathResult& pa
     try {
         std::string scratch;
         Unpack data{unpack(*old->second.extraction, scratch)};
-        if (data.number() != unsigned(vocabulary) || data.number() != unsigned(large)) return false;
+        if (data.number() != extraction_format || data.number() != unsigned(vocabulary) || data.number() != unsigned(large)) return false;
         SourceMembership selected(paths.paths);
         for (auto left = data.number(); left; --left) {
             std::string path;
@@ -375,6 +384,7 @@ void IncrementalSources::remember(std::size_t index, bool vocabulary, bool large
     if (retained_.load(std::memory_order_relaxed) >= max_extractions) return;
     try {
         Pack record;
+        record(extraction_format);
         record(unsigned(vocabulary)); record(unsigned(large));
         record(static_cast<std::uint32_t>(dependencies.size()));
         for (const auto& [key, present] : dependencies) { record(key); record(unsigned(present)); }

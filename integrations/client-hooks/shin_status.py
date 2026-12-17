@@ -24,7 +24,7 @@ CHILD_TIMEOUT = 1.0
 RECURSION_FLAG = "SHIN_STATUS_HOOK_ACTIVE"
 SHA = re.compile(r"[0-9a-f]{64}")
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,62}")
-IDENTITY = re.compile(r"[0-9]{1,32}:[0-9]{1,32}")
+IDENTITY = re.compile(r"(?:mac-volume-v1:[0-9a-f]{32}:[0-9]{1,32}:)?[0-9]{1,32}:[0-9]{1,32}")
 FINGERPRINT = re.compile(r"fnv1a64:[0-9a-f]{16}")
 
 
@@ -66,7 +66,38 @@ def canonical(value):
     return path
 
 
+def mac_directory_identity(path):
+    # Match persistent_identity in observer/src/io.cpp. The creation time
+    # returned by stat in Python can lose nanoseconds in a float conversion.
+    import ctypes
+    import struct
+
+    lookup = ctypes.CDLL(None, use_errno=True).fgetattrlist
+    lookup.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    lookup.restype = ctypes.c_int
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        def attribute(common, volume):
+            attrs = struct.pack("=HH5I", 5, 0, common, volume, 0, 0, 0)
+            buf = ctypes.create_string_buffer(20)
+            if lookup(fd, attrs, buf, len(buf), 0) != 0:
+                raise OSError(ctypes.get_errno(), "Persistent directory identity unavailable")
+            size, data = struct.unpack("=I16s", buf.raw)
+            require(size == len(buf))
+            return data
+
+        info = os.fstat(fd)
+        uuid = attribute(0, 0x80040000)  # ATTR_VOL_INFO | ATTR_VOL_UUID
+        seconds, nanos = struct.unpack("=qq", attribute(0x200, 0))  # ATTR_CMN_CRTIME
+        require(any(uuid) and seconds >= 0 and 0 <= nanos < 1_000_000_000)
+        return f"mac-volume-v1:{uuid.hex()}:{info.st_ino}:{seconds}:{nanos}"
+    finally:
+        os.close(fd)
+
+
 def identity(path):
+    if sys.platform == "darwin":
+        return mac_directory_identity(path)
     info = path.stat()
     require(stat.S_ISDIR(info.st_mode))
     return f"{info.st_dev}:{info.st_ino}"

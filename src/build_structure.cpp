@@ -80,7 +80,12 @@ void inspect_gradle(const Observations& out, TSNode node, std::string_view path)
         }
     } else if (call == "project") {
         const auto arg = child(args, 0);
-        out.relation(SyntaxRelationDomain::gradle_module, node, module_path(arg, out.content), false);
+        const auto host = parent(node);
+        const bool block = node_type(host) == "source_file" ||
+            (node_type(host) == "call_expression" && ts_node_eq(child(host, 0), node) &&
+             node_type(child(host, 1)) == "annotated_lambda");
+        out.relation(SyntaxRelationDomain::gradle_module, node, module_path(arg, out.content), false,
+                     {}, block ? "source-module" : "source-reference");
     } else if (!kotlin && node_type(node) == "juxt_function_call") {
         // Groovy's grammar splits "implementation project(\":mod\")" into
         // adjacent nodes. An exact juxtaposition still identifies the literal.

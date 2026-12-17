@@ -314,7 +314,7 @@ void inspect_java_import(SyntaxFacts &facts, TSNode node, std::string_view conte
     facts.imports.push_back({node_text(target, content), false, source_line(ts_node_start_point(target))});
 }
 
-bool plain_relative_literal(TSNode node, std::string_view content, std::string &target) {
+bool plain_module_literal(TSNode node, std::string_view content, std::string &target) {
     if (!byte_range_valid(node, content)) return false;
     const std::string_view literal = content.substr(ts_node_start_byte(node), ts_node_end_byte(node) - ts_node_start_byte(node));
     if (literal.size() < 3 || (literal.front() != '\'' && literal.front() != '"') ||
@@ -322,8 +322,9 @@ bool plain_relative_literal(TSNode node, std::string_view content, std::string &
         return false;
     }
     const std::string_view value = literal.substr(1, literal.size() - 2);
-    if (value.find_first_of("\\\r\n") != std::string_view::npos ||
-        !(value.starts_with("./") || value.starts_with("../"))) {
+    // Keep even oversized relative targets until the graph producer applies
+    // the mandatory field limit. The bounded resolver may decline to bind.
+    if (value.find_first_of("\\\r\n:") != std::string_view::npos || value.starts_with('/')) {
         return false;
     }
     target.assign(value);
@@ -335,8 +336,9 @@ void inspect_typescript_import(SyntaxFacts &facts, TSNode node, std::string_view
     const TSNode source = ts_node_child_by_field_name(node, "source", 6);
     if (ts_node_is_null(source) || std::string_view(ts_node_type(source)) != "string") return;
     std::string target;
-    if (plain_relative_literal(source, content, target)) {
-        facts.imports.push_back({std::move(target), true, source_line(ts_node_start_point(source))});
+    if (plain_module_literal(source, content, target)) {
+        const bool relative = target.starts_with("./") || target.starts_with("../");
+        facts.imports.push_back({std::move(target), relative, source_line(ts_node_start_point(source))});
     }
 }
 
@@ -465,8 +467,22 @@ void inspect_cpp_declaration(SyntaxFacts& facts, TSNode node, std::string_view c
     }
 }
 
+// The TS grammar can insert a missing property name in f<T>?.().
+// Recover independent statements only when every error has this exact
+// shape within a variable initializer. The module remains incomplete.
+bool optional_type_gap(TSNode node, std::string_view content) {
+    using namespace structure;
+    if (!ts_node_is_missing(node) || node_type(node) != "property_identifier") return false;
+    const auto member = parent(node), call = parent(member), lhs = field(member, "object");
+    const auto pos = ts_node_start_byte(node);
+    return node_type(member) == "member_expression" && node_type(call) == "call_expression" &&
+           node_type(lhs) == "instantiation_expression" && ts_node_end_byte(lhs) + 2 == pos &&
+           pos >= 2 && content.substr(pos - 2, 3) == "?.(" &&
+           node_type(parent(call)) == "variable_declarator";
+}
+
 void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::string_view content,
-                std::string_view path, std::size_t& visited) {
+                std::string_view path, std::size_t& visited, std::size_t& optional_gaps) {
     TreeCursor cursor(ts_tree_root_node(tree));
     for (;;) {
         if (++visited > kMaxSyntaxNodes) {
@@ -475,7 +491,11 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
         }
         const TSNode node = ts_tree_cursor_current_node(cursor.get());
         const std::string_view type(ts_node_type(node));
-        if (type == "ERROR" || ts_node_is_missing(node)) ++facts.error_nodes;
+        if (type == "ERROR" || ts_node_is_missing(node)) {
+            ++facts.error_nodes;
+            if ((language == SyntaxLanguage::Tsx || language == SyntaxLanguage::TypeScript) &&
+                optional_type_gap(node, content)) ++optional_gaps;
+        }
 
         if (language == SyntaxLanguage::Java) {
             append_declaration(facts, node, java_declaration_kind(type), content, language);
@@ -484,6 +504,29 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
         } else if (language == SyntaxLanguage::C || language == SyntaxLanguage::Cpp || language == SyntaxLanguage::ObjC ||
                    language == SyntaxLanguage::ObjCpp) {
             inspect_cpp_declaration(facts, node, content);
+            if (language == SyntaxLanguage::C || language == SyntaxLanguage::Cpp) {
+                const structure::Observations out{facts, content};
+                if (type == "preproc_include") {
+                    const auto file = structure::field(node, "path");
+                    auto literal = structure::node_text(file, content);
+                    if (literal.size() > 2 && ((literal.front() == '<' && literal.back() == '>') ||
+                        (literal.front() == '"' && literal.back() == '"')))
+                        out.relation(SyntaxRelationDomain::native_header, file, literal.substr(1, literal.size()-2), false);
+                } else if (type == "function_definition" && language == SyntaxLanguage::Cpp) {
+                    auto owner = structure::parent(node);
+                    if (structure::node_type(owner) == "declaration_list") owner = structure::parent(owner);
+                    if (structure::node_type(owner) == "linkage_specification" &&
+                        structure::node_text(structure::field(owner, "value"), content) == "\"C\"") {
+                        const auto name = cpp_function_name(facts, structure::field(node, "declarator"));
+                        if (structure::node_type(name) == "identifier")
+                            out.relation(SyntaxRelationDomain::native_function, node, structure::node_text(name, content), true);
+                    }
+                } else if (type == "call_expression" && language == SyntaxLanguage::C) {
+                    const auto name = structure::field(node, "function");
+                    if (structure::node_type(name) == "identifier")
+                        out.relation(SyntaxRelationDomain::native_function, name, structure::node_text(name, content), false);
+                }
+            }
             if (language == SyntaxLanguage::ObjC || language == SyntaxLanguage::ObjCpp)
                 inspect_objective_c_declaration(facts, node, content);
         } else if (language == SyntaxLanguage::Structure) {
@@ -538,10 +581,14 @@ SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view pat
 
     facts.complete = true;
     if (structure.empty()) facts.language = syntax_tag(language);
-    visit_tree(facts, tree.get(), language, content, path, input.syntax_nodes);
+    std::size_t optional_gaps = 0;
+    visit_tree(facts, tree.get(), language, content, path, input.syntax_nodes, optional_gaps);
+    const bool only_optional_gaps = facts.complete && optional_gaps && optional_gaps == facts.error_nodes;
     if (facts.error_nodes != 0) facts.complete = false;
-    if (language == SyntaxLanguage::Tsx && facts.complete)
-        structure::inspect_jsx_links({facts, content}, ts_tree_root_node(tree.get()));
+    if ((language == SyntaxLanguage::Java || facts.language == "csharp") && facts.complete)
+        structure::inspect_member_links({facts, content}, ts_tree_root_node(tree.get()));
+    if ((language == SyntaxLanguage::Tsx || language == SyntaxLanguage::TypeScript) && (facts.complete || only_optional_gaps))
+        structure::inspect_script_links({facts, content}, ts_tree_root_node(tree.get()));
     if (language == SyntaxLanguage::Structure && facts.complete)
         inspect_structure_links(facts, ts_tree_root_node(tree.get()), content);
     return facts;

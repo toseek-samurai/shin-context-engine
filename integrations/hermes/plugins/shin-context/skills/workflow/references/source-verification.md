@@ -26,12 +26,19 @@ resolved Core contract directory. In this workflow:
   never repairs or publishes it. Observer refreshes managed publications; an
   explicitly unmanaged output requires authorized Core publication and the
   consumer's strict validation route.
-- The current generator is `shin-generator-v28-jsx-references`. Older indexes
+- The current generator is `shin-generator-v29-static-impact`. Older indexes
   are not readable. A reader never rebuilds a publication. Unsupported formats
   require an authorized rebuild with the
   current binary at the same canonical external index, preserving publisher
   ownership. Release approval is separate from installation, deployment and
   consumer cutover. Keep the reviewed index, freshness and execution boundaries.
+
+## Reviewing callers
+
+Follow direct calls in `context_result.call_usage` and function arguments
+or JSX props in `context_result.function_value_usage`. For a named symbol,
+verify each use line in `relation_page.impact.chains.examples`. Passing a
+function does not prove execution. File neighbors are review hints only.
 
 ## MCP Failure Guidance
 

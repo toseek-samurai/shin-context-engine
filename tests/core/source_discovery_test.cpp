@@ -6,12 +6,14 @@
 #include "source_context.h"
 #include "source_routing.h"
 #include "source_relations.h"
+#include "incremental_sources.h"
 #include "generation_admission.h"
 
 #include <chrono>
 #include <future>
 #include <iostream>
 #include <latch>
+#include <tuple>
 #ifdef _WIN32
 #include "windows_private_acl.h"
 #endif
@@ -61,18 +63,19 @@ public:
     RuntimeOptions options;
 };
 
+void source_capacity_checks(const fs::path& parent) {
+    // Extraction and discovery must share the reviewed file-count budget.
+    // Empty sources make the >10k boundary independent of row/byte limits.
+    Fixture capacity(parent);
+    capacity.options.profile.source_fact_max_files = 10001;
+    for (int i = 0; i < 10001; ++i)
+        capacity.write("src/unit" + std::to_string(i) + ".sql", "");
+    capacity.publish();
+    const auto indexed = discover_source_candidates(capacity.options, {"unknownCapacityMarker"});
+    expect(indexed.at("ok") == true && indexed.at("files") == 10001, "discovery honors source file budget above ten thousand");
+}
+
 void check(const fs::path& parent) {
-    {
-        // Extraction and discovery must share the reviewed file-count budget.
-        // Empty sources make the >10k boundary independent of row/byte limits.
-        Fixture capacity(parent);
-        capacity.options.profile.source_fact_max_files = 10001;
-        for (int i = 0; i < 10001; ++i)
-            capacity.write("src/unit" + std::to_string(i) + ".sql", "");
-        capacity.publish();
-        const auto indexed = discover_source_candidates(capacity.options, {"unknownCapacityMarker"});
-        expect(indexed.at("ok") == true && indexed.at("files") == 10001, "discovery honors source file budget above ten thousand");
-    }
     expect(source_search_projection("SqlRowWindow HTTPServer foo_bar a2B unchanged") ==
            "SqlRowWindow HTTPServer foo_bar a2B unchanged\nSql Row Window HTTP Server a2 B", "identifier projection");
     const std::string unicode = "\xd0\xba\xd0\xbe\xd0\xb4";
@@ -406,6 +409,395 @@ void operation_checks(const fs::path& parent) {
     expect(selected_text(dispatch, "src/ShipmentBatchRouter.java", "handler.onShipmentBatchOpened(") &&
            selected_text(dispatch, "src/ShipmentBatchListener.java", "service.onShipmentBatchOpened("),
            "event dispatch retrieval selects the route and the listener implementation");
+}
+
+void mixed_impact(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.options.profile.source_fact_extractors = {"language", "retool"};
+    f.write("service/Store.java", "package db; public interface Store { void save(); void put(int x); void put(String s); }");
+    f.write("service/Db.java", "package db; public class Db implements Store { public void save() {} }");
+    f.write("service/Job.java", "package jobs; import db.Store; class Job { final Store store;\n"
+        "void run() { store.save(); store.put(1); }\nvoid hidden(Object store) { store.save(); }\n"
+        "void local() { Other store = create(); store.save(); } }\n");
+    f.write("app/Routes.cs", "namespace Sample; partial class Routes { void Register() { Bind(); } }\n");
+    f.write("app/Read.cs", "namespace Sample; partial class Routes {\n"
+        "void Bind() { api.MapGet(\"/list\", List); }\nvoid List(Catalog c) { var rows = c.Rows; } }\n");
+    f.write("app/Catalog.cs", "namespace Sample; class Catalog { public int Rows { get; set; } }");
+    f.write("other/Routes.cs", "namespace Other; partial class Routes { void Bind() {} }");
+    f.write("native/include/api.h", "int run_job(int x);\n");
+    f.write("native/example/demo.c", "#include <api.h>\nint demo(void) {return run_job(3);}\n");
+    f.write("native/src/abi.cpp", "#include \"api.h\"\nextern \"C\" int run_job(int x) {return x;}\n");
+    f.write("native/unbound.c", "int unrelated(void) {return run_job(4);}\n");
+    f.write("native/CMakeLists.txt", "add_subdirectory(src)\nadd_executable(example example/demo.c)\n"
+        "target_link_libraries(example PRIVATE render)\n#target_link_libraries(example PRIVATE wrong)\n");
+    f.write("native/src/CMakeLists.txt", "add_library(render STATIC abi.cpp)\n");
+    f.write("project/pom.xml", "<project><groupId>dev</groupId><artifactId>parent</artifactId><version>1</version>"
+        "<modules><module>api</module><module>app</module></modules></project>\n");
+    const std::string common = "<project><parent><groupId>dev</groupId><artifactId>parent</artifactId><version>1</version></parent>\n";
+    f.write("project/api/pom.xml", common + "<artifactId>api</artifactId></project>\n");
+    f.write("project/app/pom.xml", common + "<artifactId>app</artifactId>\n<dependencies><dependency>"
+        "<groupId>${project.groupId}</groupId><artifactId>api</artifactId><version>${project.version}</version></dependency>\n"
+        "<dependency><groupId>dev</groupId><artifactId>api</artifactId><version>7</version></dependency>"
+        "</dependencies></project>\n");
+    f.write("gradle/settings.gradle.kts", "include(\":one\", \":two\")\n");
+    f.write("gradle/build.gradle.kts", "project(\":one\") {\n dependencies { implementation(project(\":two\")) }\n}\n");
+    f.write("apps/box/metadata.json", "{}\n");
+    f.write("apps/box/main.rsx", "<App><RESTQuery id=\"StartAction\" /></App>\n");
+    f.write("apps/box/lib/go.js", "const execute = (action) => action.trigger({});\nexecute(StartAction);\n"
+        "const ignored = (action) => action;\nignored(StartAction);\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    const auto graph = reader_source_graph(binding);
+    expect(reader_source_graph(binding) == graph, "immutable graph lifetime belongs to its snapshot");
+    auto edge = [&](std::string_view from, int line, std::string_view kind, std::string_view to) {
+        return std::count_if(graph->links.begin(), graph->links.end(), [&](const LinkRow& row) {
+            return row.path == from && (!line || row.line == line) && row.kind == kind &&
+                   row.status == "resolved" && row.resolved_path == to;
+        });
+    };
+    expect(edge("service/Job.java", 0, "source-call", "service/Store.java") == 1 &&
+           edge("service/Job.java", 2, "source-call", "service/Store.java") == 1 &&
+           edge("service/Db.java", 1, "source-implements", "service/Store.java") == 1,
+           "Java typed fields, ambiguous overloads, shadowing and explicit interfaces");
+    expect(edge("app/Routes.cs", 1, "source-call", "app/Read.cs") == 1 &&
+           edge("app/Read.cs", 2, "source-handler", "app/Read.cs") == 1 &&
+           edge("app/Read.cs", 3, "source-member", "app/Catalog.cs") == 1, "partial type and handler");
+    expect(edge("native/example/demo.c", 1, "source-include", "native/include/api.h") == 1 &&
+           edge("native/example/demo.c", 2, "source-call", "native/src/abi.cpp") == 1 &&
+           edge("native/unbound.c", 0, "source-call", "native/src/abi.cpp") == 0, "local header and C ABI");
+    expect(edge("native/CMakeLists.txt", 1, "source-module", "native/src/CMakeLists.txt") == 1 &&
+           edge("native/CMakeLists.txt", 3, "source-dependency", "native/src/CMakeLists.txt") == 1,
+           "CMake local target");
+    expect(edge("project/pom.xml", 1, "source-module", "project/api/pom.xml") == 1 &&
+           edge("project/app/pom.xml", 0, "source-dependency", "project/api/pom.xml") == 1,
+           "Maven local module and versioned sibling dependency");
+    expect(edge("gradle/build.gradle.kts", 1, "source-module", "gradle/settings.gradle.kts") == 1 &&
+           edge("gradle/build.gradle.kts", 2, "source-reference", "gradle/settings.gradle.kts") == 1,
+           "Gradle configuration and dependency are distinct");
+    expect(edge("apps/box/lib/go.js", 2, "source-reference", "apps/box/main.rsx") == 1 &&
+           !edge("apps/box/lib/go.js", 4, "source-reference", "apps/box/main.rsx"), "Retool trigger arguments");
+    RetrievalSession session(binding.generated_snapshot, true);
+    expect(session.inspect("app/Read.cs", "List").at("relations").at("total") == 1,
+           "same-file handler selection");
+    expect(session.inspect("service/Store.java", "Store").at("relations").at("total") == 1,
+           "interface implementations are not class imports");
+}
+
+void script_resolution_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("pkg/package.json", R"({"name":"shared","exports":{".":{"types":"./index.ts","default":"./index.ts"}}})");
+    f.write("app/package.json", R"({"dependencies":{"shared":"workspace:*"}})");
+    f.write("pkg/index.ts", "export * from './api'\n");
+    f.write("pkg/api.ts", "export function beforeGap() {}\n"
+        "export const typed = factory.withTypes<number>?.()\nexport function afterGap() {}\n");
+    f.write("app/use.ts", "import {beforeGap, typed, afterGap} from 'shared'\nbeforeGap(); typed(); afterGap();\n");
+    f.write("lib/index.ts", "export function runAction<T>() {}\n");
+    f.write("lib/use.ts", "import { runAction } from '.'\nasync function run() { await runAction<number>() }\n"
+        "function other(){const runAction = () => 1; runAction()}\n");
+    f.write("lib/nested/index.ts", "import {runAction} from '..'\nrunAction()\n");
+    f.write("other.ts", "export function runAction() {}\n");
+    f.write("nested/index/index.ts", "export function runAction() {}\n");
+    f.write("nested/use.ts", "import {runAction} from '.'; runAction()\n");
+    f.write("competing.ts", "export function runAction() {}\nexport {runAction} from './other'\n");
+    f.write("competingUse.ts", "import {runAction} from './competing'; runAction()\n");
+    f.write("invalid.ts", "export function runAction(\n");
+    f.write("broken.ts", "export * from './lib'\nexport * from './invalid'\n");
+    f.write("incomplete.ts", "export const spare = (helper.typed<number>?.())\nexport function runAction() {}\n");
+    f.write("conflict.ts", "export * from './lib'\nexport * from './incomplete'\n");
+    std::string fan = "export * from './lib'\n";
+    for (int i = 0; i < 70; ++i) {
+        const auto leaf = "leaf" + std::to_string(i);
+        f.write(leaf + ".ts", "export function " + leaf + "(){}\n");
+        fan += "export * from './" + leaf + "'\n";
+    }
+    f.write("wide.ts", fan);
+    f.write("diamond.ts", "export * from './wide'\nexport * from './lib'\n");
+    f.write("late.ts", fan + "export * from './other'\n");
+    f.write("loop.ts", fan + "export * from './loop'\n");
+    for (const std::string name : {"wide", "diamond", "late", "loop", "conflict", "broken"})
+        f.write(name + "Use.ts", "import {runAction} from './" + name + "'\nrunAction()\n");
+    f.publish();
+    auto graph = load_source_graph(f.options);
+    const auto count = [&](const std::string& path) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& row) {
+            return row.path == path && row.kind == "source-call" && row.status == "resolved";
+        });
+    };
+    expect(count("app/use.ts") == 3, "equal package branches and independent declarations around a typed optional call");
+    expect(count("lib/use.ts") == 1 && count("lib/nested/index.ts") == 1,
+           "directory indexes and awaited typed call outside a shadowing block");
+    expect(!count("nested/use.ts") && !count("competingUse.ts"), "no nested directory guess or conflicting named export");
+    expect(count("wideUse.ts") == 1 && count("diamondUse.ts") == 1, "wide unambiguous star and diamond");
+    expect(!count("lateUse.ts") && !count("loopUse.ts") && !count("conflictUse.ts") && !count("brokenUse.ts"),
+           "a late conflicting export, cycle or incomplete competing branch cannot prove uniqueness");
+    f.write("pkg/package.json", R"({"name":"shared","exports":{".":{"types":"./index.ts","default":"./api.ts"}}})");
+    f.publish();
+    graph = load_source_graph(f.options);
+    expect(!count("app/use.ts"), "divergent conditional exports must not be guessed");
+}
+
+void script_partial_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("helpers.ts", "export function submit() {}\n");
+    f.write("actions.ts",
+        "import {submit as send} from './helpers';\n"
+        "export function saveItem(){send()}\n"
+        "export const typed = factory.withTypes<number>?.(saveItem(), send);\n"
+        "function broken(){const t = factory.withTypes<number>?.(); saveItem(); send()}\n"
+        "const other = factory.withTypes<number>?.(send()); export function applyNow(){saveItem()}\n"
+        "function wire(){listen(send)}\n"
+        "function shadow(send: any){send()}\n"
+        "function skip(){broken()}\n");
+    f.write("unsafe.ts", "import {submit} from './helpers';\nfunction ok(){submit()}\n"
+        "const t = factory.withTypes<number>?.();\nexport function unfinished(\n");
+    f.write("duplicate.ts", "import {submit} from './helpers';\nfunction run(){submit()}\n"
+        "const submit = factory.withTypes<number>?.();\n");
+    f.publish();
+    const auto graph = load_source_graph(f.options);
+    std::multiset<std::tuple<std::string, std::string, std::string, std::string, int>> sites;
+    for (const auto& row : graph.links) {
+        if (row.kind != "source-call" && row.kind != "source-callback") continue;
+        expect(row.status == "resolved" && row.path == "actions.ts", "unexpected partial-module site");
+        sites.emplace(row.source_symbol, row.kind, row.resolved_path, row.target, row.line);
+    }
+    expect(sites == decltype(sites){
+        {"saveItem", "source-call", "helpers.ts", "submit", 2},
+        {"applyNow", "source-call", "actions.ts", "saveItem", 5},
+        {"wire", "source-callback", "helpers.ts", "submit", 6}},
+        "only independent bindings, calls and callbacks survive a known optional generic gap");
+    std::ifstream facts(f.options.out_root / kGeneratedDir / "facts.jsonl");
+    std::set<std::string> incomplete;
+    for (std::string line; std::getline(facts, line);) {
+        const auto fact = Json::parse(line);
+        if (fact.at("record_type") == "ts-syntax-incomplete") incomplete.insert(fact.at("path").get<std::string>());
+    }
+    expect(incomplete == std::set<std::string>{"actions.ts", "duplicate.ts", "unsafe.ts"},
+           "recovery preserves each incomplete syntax marker");
+}
+
+void script_usage_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("core.tsx",
+        "export const commitItem = () => 42;\n"
+        "const action = () => commitItem();\n"
+        "export const Panel = () => <button onClick={commitItem}>{action()}</button>;\n"
+        "export function Page() {return <Panel/>}\n"
+        "export function sibling() {}\n"
+        "export class Batch {}\n"
+        "const local = require('./dep'); local();\n"
+        "const text = 'unused'; consume(text);\n"
+        "function shadow(commitItem: any) {commitItem()}\n"
+        "function loop(){ for(const [commitItem] of items) commitItem(); }\n"
+        "function install(){queue(() => commitItem())}\n"
+        "export function recursive(){ recursive() }\n");
+    f.write("use.tsx",
+        "import {sibling, commitItem as save, Batch} from './core';\n"
+        "import * as actions from './core';\n"
+        "export function Other(){sibling()}\n"
+        "export function wire(){[1].map(save); submit(actions.commitItem);}\n"
+        "export const Print = () => <button onClick={save}/>;\n"
+        "export const start = () => new Batch();\n"
+        "export const render = () => <actions.Page/>;\n");
+    f.write("twin.ts", "export function twice() {}\nfunction one(){twice()} function two(){twice()}\n");
+    f.write("tile.tsx", "export function TileButton(){return <button/>}\nconst Local = () => <TileButton/>;\n");
+    f.write("tile-user.tsx", "import {TileButton} from './tile';\nconst External = () => <TileButton/>;\n");
+    f.write("indirect.ts", "import {wire, Other} from './use';\nexport function via(){wire(); Other()}\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    RetrievalSession session(binding.generated_snapshot, true);
+    const auto report = session.inspect("core.tsx", "commitItem");
+    const auto& page = report.at("relation_page");
+    const auto& impact = page.at("impact");
+    expect(page.at("total") == 5 && impact.at("call_sites") == 2 && impact.at("same_file_sites") == 3 &&
+           impact.at("callback_arguments") == 1 && impact.at("jsx_function_props") == 2,
+           "callback lines and local calls are distinct, parameters and loop bindings are excluded");
+    const auto& chains = impact.at("chains");
+    expect(chains.at("distinct_owners_by_hop") == Json::array({1, 1, 1}) &&
+           chains.at("examples").size() == 2 && !chains.at("budget_exhausted").get<bool>() &&
+           chains.at("examples")[1][0].at("symbol") == "action" &&
+           chains.at("examples")[1][1].at("symbol") == "Panel" &&
+           chains.at("examples")[1][2].at("symbol") == "Page" &&
+           chains.at("examples")[1][2].at("kind") == "source-jsx",
+           "chains join by owner, never by a sibling, function reference or nested callback");
+    expect(session.inspect("core.tsx", "Batch").at("relation_page").at("impact").at("constructor_sites") == 1,
+           "constructor invocation is distinct");
+    expect(session.inspect("core.tsx", "recursive").at("relation_page").at("impact").at("chains")
+               .at("distinct_owners_by_hop") == Json::array({0, 0, 0}), "recursion is not an indirect caller");
+    expect(session.inspect("core.tsx", "local").at("relations").at("total") == 0 &&
+           session.inspect("core.tsx", "text").at("relations").at("total") == 0,
+           "CommonJS aliases and literal arguments are not local functions");
+    const auto callers = session.inspect("core.tsx", "Panel").at("relation_page").at("impact");
+    expect(callers.at("jsx_sites") == 1 && callers.at("chains").at("examples")[0][1].at("symbol") == "render",
+           "JSX chain crosses a namespace import");
+    std::size_t work = 1;
+    const auto limited = symbol_chains(*reader_source_graph(binding), "core.tsx", "commitItem", 3, work);
+    expect(limited.at("budget_exhausted") == true && work == 0, "bounded traversal is explicit");
+    work = 3;
+    const auto exact = symbol_chains(*reader_source_graph(binding), "core.tsx", "commitItem", 3, work);
+    expect(!exact.at("budget_exhausted").get<bool>() && exact.at("edges_examined") == 3 &&
+           exact.at("distinct_owners_by_hop") == Json::array({1, 1, 1}),
+           "unrelated symbols and callback arguments consume no caller traversal budget");
+    SourceDiscoveryIndex index(binding);
+    for (auto question : {"Where is commitItem passed as a callback?", "Где передают commitItem как колбэк?"}) {
+        const auto context = index.context_at_snapshot(binding, question);
+        const auto& bodies = context.at("context").at("bodies");
+        expect(bodies.at(0).at("function_value_sites") == 3 && bodies.at(0).at("function_value_files") == 2 &&
+               !bodies.at(0).contains("call_sites"), "value usage is a separate query result");
+    }
+    const auto answer = index.context_at_snapshot(binding, "Who calls commitItem?");
+    expect(answer.at("context").at("bodies")[0].at("call_sites") == 2,
+           "named query includes local calls without counting value references");
+    const auto twin = index.context_at_snapshot(binding, "Who calls twice?");
+    expect(twin.at("context").at("bodies")[0].at("call_sites") == 1 &&
+           session.inspect("twin.ts", "twice").at("relation_page").at("impact").at("chains")
+               .at("distinct_owners_by_hop")[0] == 2, "same line retains both lexical owners");
+    const auto shared = index.context_at_snapshot(binding, "Which shared UI button components are used?");
+    const auto& bodies = shared.at("context").at("bodies");
+    expect(bodies[0].at("jsx_reference_sites") == 1 &&
+           std::none_of(bodies.begin(), bodies.end(), [](const auto& body) {
+               return body.value("relation_kind", "") == "source-jsx" && body.at("path") == "tile.tsx";
+           }), "broad component totals and examples exclude internal uses");
+    expect(index.context_at_snapshot(binding, "Where is TileButton used?").at("context").at("bodies")[0]
+               .at("jsx_reference_sites") == 2, "named JSX query includes internal uses");
+    const auto missing = index.context_at_snapshot(binding, "Where is TileButton passed as a callback?");
+    expect(!missing.at("context").at("bodies").at(0).contains("jsx_reference_sites") &&
+           !missing.at("context").at("bodies").at(0).contains("function_value_sites"),
+           "a rendered component alone does not answer a function-value question");
+    expect(index.selected_context_at_snapshot(binding, "commitItem callback").dump().find("function_value_sites") ==
+           std::string::npos, "no callback inference from selected-only context");
+}
+
+void script_reuse_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("leaf.ts", "export function submit() {}\n");
+    f.write("barrel.ts", "export * from './leaf'\n");
+    f.write("tsconfig.json", R"({"compilerOptions":{"paths":{"lib":["./barrel"]}}})");
+    f.write("caller.ts", "import {submit} from 'lib';\nfunction own(){submit(); register(submit)}\nexport function view(){own()}\n");
+    IncrementalSources::Files previous;
+    auto refresh = [&]() {
+        IncrementalSources delta([](const std::string& data) { return fnv1a64(data); });
+        const bool updated = !previous.empty();
+        delta.previous = std::move(previous);
+        auto fast = generate_outputs(f.options.profile, f.options.root, nullptr, &delta);
+        auto clean = generate_outputs(f.options.profile, f.options.root);
+        expect(fast.files == clean.files, "incremental script binding differs from clean generation");
+        if (updated) expect(delta.reused() >= 2, "unchanged caller syntax must be reused");
+        previous = std::move(delta.next);
+        f.publish();
+        return load_source_graph(f.options);
+    };
+    auto count = [](const SourceGraph& graph) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [](const LinkRow& edge) {
+            return edge.status == "resolved" && edge.target == "submit" && edge.path == "caller.ts";
+        });
+    };
+    expect(count(refresh()) == 2, "function used as call and value");
+    f.write("leaf.ts", "export const submit = factory()\n");
+    expect(count(refresh()) == 1, "rebinding removes a callback without a function declaration");
+    f.write("alt.ts", "export function submit() {}\n");
+    f.write("barrel.ts", "export * from './leaf'\nexport * from './alt'\n");
+    auto graph = refresh();
+    expect(!count(graph) && graph.resolution_issues.at("caller.ts").contains("ambiguous-export"),
+           "competing export removes the old binding");
+    f.write("alt.ts", "export function submit(\n");
+    graph = refresh();
+    expect(!count(graph) && graph.resolution_issues.at("caller.ts").contains("partial-module"),
+           "a partial competing export cannot silently prove uniqueness on refresh");
+    f.write("alt.ts", "export function submit() {}\n");
+    f.write("tsconfig.json", R"({"compilerOptions":{"paths":{"lib":["./alt"]}}})");
+    expect(count(refresh()) == 2, "new alias resolves a prior conflict without reparsing the caller");
+    f.write("caller.ts", "import {submit} from 'lib';\nconst t = factory.withTypes<number>?.(submit());\n"
+        "function own(){submit(); register(submit)}\n");
+    expect(count(refresh()) == 2, "an isolated grammar gap preserves independent sites on refresh");
+    f.write("alt.ts", "export const submit = factory()\n");
+    expect(count(refresh()) == 1, "reuse partial syntax but recheck callback targets");
+    f.write("caller.ts", "import {submit} from 'lib';\nfunction own(){submit()}\nexport function unfinished(\n");
+    expect(!count(refresh()), "an unrelated syntax error invalidates recovered sites");
+}
+
+void module_impact(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("package.json", R"({"workspaces":["apps/*","lib/*"]})");
+    f.write("apps/a/package.json", R"({"name":"workbench"})");
+    f.write("lib/actions/package.json", R"({"name":"@local/actions","exports":{"./start":"./src/init.ts"}})");
+    f.write("lib/actions/src/init.ts", "export function startTask() {}\n");
+    f.write("apps/a/tsconfig.json", R"({"extends":"./tsconfig.base.json"})");
+    f.write("apps/a/tsconfig.base.json", R"({// local rules
+        "compilerOptions":{"baseUrl":".","paths":{"ui/*":["src/*"],"deny/*":["../../../../*"]},},})");
+    f.write("apps/b/tsconfig.json", R"({"compilerOptions":{"paths":{"ui/*":["kit/*"]}}})");
+    f.write("apps/a/src/public/index.ts", "export { Screen as View } from '../screen';\nexport * from '../runner';\n");
+    f.write("apps/a/src/runner.ts", "export function runBatch() { return 1; }\n");
+    f.write("apps/a/src/screen.tsx", "export function Screen() { return <span/>; }\n");
+    f.write("apps/b/kit/public.tsx", "export function View() { return <aside/>; }\n");
+    f.write("apps/a/view.tsx", "import {View as Pane, runBatch as launch} from 'ui/public';\n"
+        "import {startTask} from '@local/actions/start';\nexport const render = () => <Pane/>;\nlaunch();\nstartTask();\n");
+    f.write("apps/b/view.tsx", "import { View } from 'ui/public';\nexport const Root = () => <View/>;\n");
+    f.write("apps/a/tests/run.spec.ts", "import * as api from 'ui/public';\napi.runBatch();\napi.runBatch();\n");
+    f.write("apps/a/src/utility.ts", "export function test() {}\n");
+    for (int i = 0; i < 4; ++i)
+        f.write("apps/a/tests/unit" + std::to_string(i) + ".ts", "import { test } from '../src/utility'; test();\n");
+    f.write("apps/a/trap.ts", "import type {runBatch} from 'ui/public';\nrunBatch();\n");
+    f.write("apps/a/locals.ts", "import {runBatch} from 'ui/public';\nfunction test(runBatch: any) {runBatch();}\n");
+    f.write("apps/a/text.ts", "import {runBatch} from 'ui/public';\nconst text='runBatch()'; // runBatch()\nother.runBatch();\n");
+    f.write("apps/a/unknown.ts", "import {runBatch} from 'deny/secret'; runBatch();\n");
+    f.write("apps/a/start.ts", "import {render} from './view';\nrender();\n");
+    f.write("apps/a/cycle.ts", "export * from './cycle';\nexport * from './src/runner';\n");
+    f.write("apps/a/conflict.ts", "export * from './src/runner';\nexport * from './alternative';\n");
+    f.write("apps/a/alternative.ts", "export function runBatch() {}\n");
+    f.write("apps/a/invalid.ts", "import {runBatch} from './cycle'; runBatch();\n"
+        "import {runBatch as alt} from './conflict'; alt();\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    RetrievalSession session(binding.generated_snapshot, true);
+    const auto report = session.inspect("apps/a/src/runner.ts", "runBatch");
+    const auto& impact = report.at("relation_page").at("impact");
+    expect(impact.at("call_sites") == 3 && impact.at("direct_files") == 2 &&
+           impact.at("test_or_example_files") == 1 && impact.at("indirect_files_observed") == 1 &&
+           impact.at("indirect_examples")[0].at("via") == "apps/a/view.tsx" &&
+           impact.at("exhaustive") == false, "direct calls and bounded indirect review");
+    expect(session.inspect("lib/actions/src/init.ts", "startTask").at("relations").at("total") == 1,
+           "explicit workspace export");
+    expect(session.inspect("apps/a/src/screen.tsx", "Screen").at("relations").at("items")[0].at("path") == "apps/a/view.tsx" &&
+           session.inspect("apps/b/kit/public.tsx", "View").at("relations").at("items")[0].at("path") == "apps/b/view.tsx",
+           "each application resolves its own paths and barrels");
+    expect(session.inspect("apps/a/text.ts", "absent").at("relation_page").at("impact").at("coverage") ==
+           "no-indexed-sites", "zero indexed sites is not an absence guarantee");
+    expect(session.inspect("README.md", "unknown").at("relation_page").at("impact").at("coverage") ==
+           "symbol-analysis-unsupported", "unsupported symbol inspection is explicit");
+    SourceDiscoveryIndex index(binding);
+    for (const auto* question : {"Which test helpers call runBatch from apps/a/src/runner.ts?", "Which test helpers call runBatch?", "Кто вызывает runBatch?"}) {
+        auto result = index.context_at_snapshot(binding, question);
+        const auto& bodies = result.at("context").at("bodies");
+        expect(bodies[0].at("target_symbol") == "runBatch" && bodies[0].at("caller_files") == 2 &&
+               bodies[0].at("call_sites") == 3 &&
+               std::count_if(bodies.begin(), bodies.end(), [](const Json& body) {
+                   return body.value("range_origin", "") == "declared-reference-site" &&
+                          body.value("relation_kind", "") == "source-call";
+               }) == 2, "usage questions return real call lines and total");
+    }
+    const auto partial = index.selected_context_at_snapshot(binding, "Who calls runBatch?");
+    expect(partial.dump().find("caller_files") == std::string::npos, "no caller inference from an old graph");
 }
 
 void jsx_controls(const fs::path& parent) {
@@ -1541,6 +1933,10 @@ void published_cache_transfer_checks(const fs::path& parent) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[2]) == "--capacity") {
+            shin::context::source_capacity_checks(argv[1]);
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[2]) == "--large-automatic") {
             shin::context::large_automatic_source_checks(argv[1]);
             return 0;
@@ -1553,6 +1949,12 @@ int main(int argc, char** argv) {
         shin::context::automatic_source_checks(argv[1]);
         shin::context::structure_source_checks(argv[1]);
         shin::context::operation_checks(argv[1]);
+        shin::context::mixed_impact(argv[1]);
+        shin::context::script_resolution_checks(argv[1]);
+        shin::context::script_partial_checks(argv[1]);
+        shin::context::script_usage_checks(argv[1]);
+        shin::context::script_reuse_checks(argv[1]);
+        shin::context::module_impact(argv[1]);
         shin::context::jsx_controls(argv[1]);
         shin::context::source_language_relation_checks(argv[1]);
         shin::context::resident_checks(argv[1]);

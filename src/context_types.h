@@ -51,7 +51,7 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 
 inline const fs::path kGeneratedDir = fs::path("docs") / "kb" / "generated";
-inline const std::string kGeneratorVersion = "shin-generator-v28-jsx-references";
+inline const std::string kGeneratorVersion = "shin-generator-v29-static-impact";
 inline constexpr std::size_t kMaxSectionIndexedTextBytes = 16384;
 inline constexpr std::size_t kMaxDocumentIndexedTextBytes = 131072;
 inline const std::string kMatchingMode = "field-aware-v1";
@@ -332,6 +332,11 @@ struct LinkRow {
     int target_start_line = 0;
     int target_end_line = 0;
     std::string target_range_origin{};
+    // A lexical owner is identified by declaration, never inferred from
+    // a filename or the proximity of two lines in a rendered snippet.
+    std::string source_symbol{};
+    int source_start_line = 0;
+    std::string resolution_reason{};
 };
 
 struct DecisionRow {

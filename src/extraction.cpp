@@ -4,6 +4,7 @@
 #include "source_read.h"
 #include "source_routing.h"
 #include "source_syntax.h"
+#include "script_modules.h"
 #include <iterator>
 
 namespace shin::context {
@@ -1678,6 +1679,7 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
     if (is_web_text_extension(ext)) scan_lexical_text(profile, path, content, rows, "web", file_routing);
     for (const std::string& extractor : profile.source_fact_extractors) {
         if (extractor == "language") {
+            inspect_build_links(path, content, selected_paths, relations);
             if (ext == ".java") {
                 language = "java";
             } else if (ext == ".kt" || ext == ".kts") {
@@ -1757,12 +1759,17 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     std::atomic<std::size_t> routing_bytes{0}, source_chunks{0};
     result.candidate_file_count = paths.candidate_file_count;
     result.capped_file_count = paths.capped_file_count;
+    std::vector<std::string> configurations(paths.paths.size());
     auto scan_path = [&](std::size_t index, const std::string& path, std::vector<FactRow>& rows,
                          SourceFactSource& source, SourceRelationInputs& relations) -> bool {
         std::string content;
         if (!load_source_fact_content(profile, root, path, source, content)) return false;
         const auto hash = reuse ? reuse->digest(content) : std::string{};
         source.redaction_reason = redact_source(content, path).reason;
+        // Even on a cache hit, resolve aliases against this generation's
+        // observed configuration. Never retain original config in the cache.
+        if (content.size() <= 128 * 1024 && module_configuration(path) && source.redaction_reason.empty())
+            configurations[index] = content;
         std::size_t chunks = 0;
         if (!reuse || !reuse->reuse(index, paths, hash, source, result.file_routing, large_corpus,
                                     rows, relations, source.routing_terms, chunks)) {
@@ -1829,6 +1836,14 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     for (const auto& source : result.sources) {
         if (source.status == "scanned") indexed_paths.insert(source.path);
     }
+    // A partially observed module cannot prove that a competing star
+    // export is absent. Re-evaluate this even for reused extractions.
+    std::set<std::string> partial;
+    for (const auto& row : result.rows)
+        if (row.record_type.ends_with("-syntax-incomplete")) partial.insert(row.path);
+    for (const auto& source : result.sources)
+        if (!source.redaction_reason.empty()) partial.insert(source.path);
+    bind_script_modules(paths.paths, indexed_paths, configurations, relations_by_file, partial);
     result.relations = resolve_source_relations(relations_by_file, indexed_paths);
     return result;
 }

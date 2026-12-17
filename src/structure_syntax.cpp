@@ -199,6 +199,24 @@ void yaml_kubernetes(const Observations& out, TSNode node, std::string_view key_
 
 void inspect_yaml(const Observations& out, TSNode node, std::string_view path) {
     if (!yaml_pair(node)) return;
+    if (unquote_yaml(node_text(field(node, "key"), out.content)) == "paths" &&
+        !ts_node_is_null(yaml_entry(yaml_document(node), "openapi", out.content)) &&
+        ts_node_eq(yaml_entry(yaml_document(node), "paths", out.content), node)) {
+        for (auto item = child(unwrap_yaml(field(node, "value")), 0); !ts_node_is_null(item) && !out.exhausted();
+             item = ts_node_next_named_sibling(item)) {
+            const auto resource = unquote_yaml(node_text(field(item, "key"), out.content));
+            const auto operations = unwrap_yaml(field(item, "value"));
+            for (auto verb = child(operations, 0); !ts_node_is_null(verb) && !out.exhausted();
+                 verb = ts_node_next_named_sibling(verb)) {
+                const auto key_node = field(verb, "key");
+                const auto method = unquote_yaml(node_text(key_node, out.content));
+                if (method != "get" && method != "post" && method != "put" && method != "patch" && method != "delete") continue;
+                std::string upper(method);
+                for (auto& c : upper) c = static_cast<char>(c - 'a' + 'A');
+                route(out, key_node, upper, resource, "http-operation");
+            }
+        }
+    }
     const auto key = yaml_key_path(node, out.content);
     if (key.empty()) return;
     out.declaration(node, field(node, "key"), key, "key");
@@ -360,7 +378,8 @@ std::string_view structure_language(std::string_view path, std::string_view cont
     if (name.ends_with(".cs")) return "csharp";
     if (name.ends_with(".css")) return "css";
     if (name.ends_with(".tf") || name.ends_with(".tfvars") || name.ends_with(".hcl")) return "hcl";
-    const bool yaml = name.ends_with(".yml") || name.ends_with(".yaml") || name == "Chart.lock" || name == ".yamllint";
+    const bool yaml = name.ends_with(".yml") || name.ends_with(".yaml") || name == "Chart.lock" || name == ".yamllint" ||
+        (name.ends_with(".json") && content.find("\"openapi\"") != content.npos && content.find("\"paths\"") != content.npos);
     if (name.ends_with(".gotmpl") || ((yaml || name.ends_with(".tpl")) &&
         (path.starts_with("templates/") || path.find("/templates/") != std::string_view::npos) &&
         content.find("{{") != std::string_view::npos)) return "gotmpl";

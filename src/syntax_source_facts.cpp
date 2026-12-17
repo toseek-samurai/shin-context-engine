@@ -101,10 +101,47 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
             }
         }
     }
-    std::map<std::string_view, std::string> jsx_modules;
+    std::set<std::string> headers;
+    for (const auto& entry : syntax.relations) {
+        if (entry.domain != SyntaxRelationDomain::native_header ||
+            entry.name.find_first_of(":\\\r\n") != std::string::npos || entry.name.starts_with('/')) continue;
+        std::set<std::string> choices;
+        auto consider = [&](const fs::path& full) {
+            auto candidate = full.lexically_normal().generic_string();
+            if (candidate != path && !candidate.starts_with("../") && selected_paths.contains(candidate))
+                choices.insert(std::move(candidate));
+        };
+        consider(file.parent_path() / entry.name);
+        for (auto base = file.parent_path();;) {
+            consider(base / "include" / entry.name);
+            if (base.empty()) break;
+            base = base.parent_path();
+        }
+        if (choices.size() != 1) continue;
+        const auto& header = *choices.begin();
+        relations.direct.push_back({path, "source-include", entry.name, entry.name, "", header, entry.line});
+        if (header.ends_with(".h")) headers.insert(header);
+    }
     for (const auto& entry : syntax.relations) {
         std::string scope;
         switch (entry.domain) {
+            case SyntaxRelationDomain::trigger_argument:
+                if (relations.retool_scope.empty()) continue;
+                scope = relations.retool_scope;
+                break;
+            case SyntaxRelationDomain::native_header: continue;
+            case SyntaxRelationDomain::native_function:
+                if (!syntax.complete || headers.size() > 16) continue;
+                for (const auto& header : headers) {
+                    const auto abi = "member:c-api:" + header;
+                    if (entry.definition)
+                        relations.bindings.push_back({abi, entry.name, path, "", entry.line, entry.end_line, "syntax-declaration"});
+                    else relations.references.push_back({abi, path, entry.name, entry.line, "source-call"});
+                }
+                continue;
+            case SyntaxRelationDomain::typed_member:
+                scope = entry.qualifier;
+                break;
             case SyntaxRelationDomain::workflow:
                 scope = "workflow:" + path;
                 break;
@@ -126,26 +163,15 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
                 scope = std::string(kPythonSymbolScope) + target;
                 break;
             }
-            case SyntaxRelationDomain::jsx_symbol: {
+            case SyntaxRelationDomain::script_export: {
                 if (entry.definition) {
-                    relations.bindings.push_back({std::string(kJsxSymbolScope) + path, entry.qualifier, path, "",
-                        entry.line, entry.end_line, "syntax-declaration", entry.name});
+                    const bool local = entry.qualifier.empty();
+                    relations.bindings.push_back({std::string(local ? kScriptLocalScope : kScriptExportScope) + path,
+                        local ? entry.name : entry.qualifier, path, "", entry.line, entry.end_line,
+                        "syntax-declaration", entry.name, entry.kind == "function-value"});
                     continue;
                 }
-                // Record negative probes too. Adding a sibling can make a
-                // previously unique module ambiguous on an incremental build.
-                auto [module, first] = jsx_modules.try_emplace(entry.qualifier);
-                auto& target = module->second;
-                if (first) {
-                    for (const auto& candidate : import_candidates(path, entry.qualifier)) {
-                        if (!selected_paths.contains(candidate)) continue;
-                        if (!target.empty()) { target.clear(); break; }
-                        target = candidate;
-                    }
-                }
-                if (target.empty() || target == path) continue;
-                scope = std::string(kJsxSymbolScope) + target;
-                break;
+                continue;
             }
             case SyntaxRelationDomain::gradle_module:
                 if (!gradle_root) continue;
@@ -207,7 +233,7 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
         }
     }
     for (const SyntaxDeclaration& declaration : syntax.declarations) {
-        if (language == "yaml") continue;
+        if (language == "yaml" && declaration.kind != "http-operation") continue;
         const bool has_enriched_fact = (language == "csharp" || language == "kotlin" || declaration.kind == "arrow-function") &&
             std::any_of(rows.begin(), rows.end(), [&](const FactRow& row) {
                 return row.path == path && row.source == source &&
@@ -244,13 +270,19 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
                                           declaration.end_line, "syntax-declaration"});
         }
     }
-    if (!syntax.package_name.empty()) {
+    if (language == "csharp") relations.namespaces.push_back(syntax.package_name);
+    if (language == "java" && !syntax.package_name.empty()) {
         add_source_fact_row(rows, profile, path, syntax.package_line, language, "package",
                             syntax.package_name, "package " + syntax.package_name);
         rows.back().range_origin = "syntax-header";
     }
+    relations.script = syntax.script;
     for (const SyntaxImport& import : syntax.imports) {
-        if (import.relative) {
+        if (language == "ts") {
+            relations.script.push_back({import.target, {}, {}, "source-import", import.line});
+        } else if (language == "csharp") {
+            relations.namespaces.push_back(import.target);
+        } else if (import.relative) {
             relations.imports.push_back({path, import.target, import_candidates(path, import.target), import.line});
         } else if (language == "java") {
             relations.references.push_back({"java-qualified-type", path, import.target, import.line, "source-import"});

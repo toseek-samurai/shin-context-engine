@@ -252,6 +252,42 @@ std::string argument(const Json& args, const char* field, std::size_t limit) {
     return text;
 }
 
+// Both responses must be independently admitted. Never treat endpoint
+// spellings as permission to enumerate, query or join a third project.
+Json compare_http_records(const Json& left, const Json& right, const std::string& project,
+                                 const std::string& snapshot, const std::string& path) {
+    Json report = {{"project", project}, {"snapshot", snapshot}, {"path", path},
+                   {"matches", Json::array()}, {"exhaustive", false}, {"runtime_verified", false}};
+    const auto endpoints = [](const Json& response) {
+        Json rows = Json::array();
+        const auto& inventory = response.at("source_inventory");
+        if (!inventory.value("live_source_verified", false))
+            throw Error("source-inspection-unavailable", "Both source inventories must be verified.");
+        for (const auto& row : inventory.at("records")) {
+            auto type = row.at("record_type").get<std::string>();
+            if (type != "ts-http-client" && type != "java-http-handler" && type != "yaml-http-operation") continue;
+            const auto name = row.at("name").get<std::string>();
+            const auto space = name.find(" /");
+            if (space == name.npos || name.size() > 256) continue;
+            rows.push_back({{"role", type}, {"method", name.substr(0, space)}, {"route", name.substr(space+1)},
+                            {"line", row.at("start_line")}});
+        }
+        return rows;
+    };
+    const auto current = endpoints(left), peer = endpoints(right);
+    auto& matches = report["matches"];
+    for (const auto& a : current) for (const auto& b : peer) {
+        if (a.at("role") == b.at("role") || a.at("route") != b.at("route")) continue;
+        const bool known = a.at("method") != "?" && b.at("method") != "?";
+        if (known && a.at("method") != b.at("method")) continue;
+        if (matches.size() >= 6) { report["truncated"] = true; return report; }
+        matches.push_back({{"route", a.at("route")}, {"basis", known ? "method-and-path" : "path-only"},
+            {"local_method", a.at("method")}, {"peer_method", b.at("method")},
+            {"local_line", a.at("line")}, {"peer_line", b.at("line")}});
+    }
+    return report;
+}
+
 std::optional<mcp::ProgressToken> progress_token(const mcp::JsonRpcRequest& request) {
     if (!request.meta || !request.meta->IsObject()) return {};
     const auto* token = request.meta->Find("progressToken");
@@ -369,9 +405,15 @@ int run(int argc, char** argv, char** environment) {
         }
         if (method == "inspect") {
             properties["symbol"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 128},
-                {"description", "Exact case-sensitive JSX declaration name from context_result.jsx_usage. Select this component's direct incoming JSX sites, excluding test and spec files."}};
+                {"description", "Exact declaration name from context_result.call_usage, jsx_usage or function_value_usage. Inspect direct sites, passed functions and bounded chains. Zero sites do not prove absence."}};
             properties["cursor"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 64},
                 {"description", "Copy source_inventory.relation_page.next_cursor to continue. Keep project, snapshot, path and symbol unchanged. Omit for the first page."}};
+            if (scopes) properties["compare_http"] = {
+                {"description", "Optional second allowed project's file for HTTP client, handler or OpenAPI comparison. Supply explicit mcp_snapshot values for both projects. Use without symbol or cursor. Path-only matches need method verification."},
+                {"type", "object"}, {"additionalProperties", false},
+                {"required", Json::array({"project", "snapshot", "path"})},
+                {"properties", {{"project", properties.at("project")}, {"snapshot", properties.at("snapshot")},
+                                {"path", properties.at("path")}}}};
         }
         if (method == "read") {
             const auto coordinates = [](const char* first, const char* last, int minimum) {
@@ -402,7 +444,7 @@ int run(int argc, char** argv, char** environment) {
         }
         mcp::ToolOptions tool;
         std::string description = method == "query" ? "Use first for unfamiliar project code or context recovery, before broad searches. Ask one focused question; read known files directly. Automatically waits up to 20 seconds for readiness in this call; no manual sleep or status polling. No call quotas." :
-            method == "inspect" ? "Inspect declarations and links at the query snapshot. To list direct JSX uses, pass the declaration path and symbol from context_result.jsx_usage. Follow source_inventory.relation_page.next_cursor until null for all indexed sites. Read relevant source_path and source_line ranges." :
+            method == "inspect" ? "Inspect declarations and links at the query snapshot. For change impact, pass the declaration path and symbol from context_result.call_usage, jsx_usage or function_value_usage. Function arguments and props are references. Follow impact.chains for named static callers only. Review scope and coverage before inferring absence. Follow source_inventory.relation_page.next_cursor until null for all indexed sites. Read relevant source_path and source_line ranges." :
             method == "read" ? "Read an indexed source file or an exact range from a query SOURCE locator using its snapshot and path. For an omitted fragment, pass its byte_start and byte_end in range. Document-only evidence and files outside source coverage require an authorized ordinary local reader. After snapshot mismatch, query the same project again before reading." :
             method == "checkpoint" ? "Save compact explicit task notes locally outside the project at a useful milestone or before handoff. Requires a real session ID and stable task key. Notes are caller assertions; omit transcripts, credentials and raw tool output. Use the returned revision for later saves. Total draft bound: 4 KiB." :
             method == "resume" ? "Recover notes for the same project, real chat and task key, checked against current code. ok means assessment succeeded; ready_without_review requires continuation_ready and no review_required. Reconcile drift, expiry and review flags before continuing the saved plan. Missing notes: use a useful current-code query without changing identities. Notes are caller assertions, never proof or authority. This explicit operation can audit the worktree; ordinary queries retain the fast path." :
@@ -432,6 +474,7 @@ int run(int argc, char** argv, char** environment) {
                         ((method == "query" || method == "inspect" || method == "read") && key == "diagnostic") ||
                         ((method == "inspect" || method == "read") && (key == "path" || key == "snapshot")) ||
                         (method == "inspect" && (key == "symbol" || key == "cursor")) ||
+                        (method == "inspect" && scopes && key == "compare_http") ||
                         (method == "read" && key == "range") ||
                         (method == "help" && key == "error_code") ||
                         (scopes && project_operation && key == "project") ||
@@ -512,7 +555,27 @@ int run(int argc, char** argv, char** environment) {
                         request.snapshot = binding.snapshot;
                         if (request.parent_request_id.empty()) request.parent_request_id = binding.parent;
                     }
+                    std::optional<LocalProjectRequest> peer;
+                    std::string peer_handle, peer_snapshot;
+                    if (args.contains("compare_http")) {
+                        const auto& spec = args.at("compare_http");
+                        if (!scopes || !spec.is_object() || spec.size() != 3 || !args.contains("snapshot") ||
+                            args.contains("cursor") || args.contains("symbol"))
+                            throw Error("invalid-arguments", "Compare two explicit project snapshots without a cursor or symbol.");
+                        peer_handle = argument(spec, "project", 65);
+                        if (peer_handle == selected) throw Error("invalid-arguments", "Select a distinct project for comparison.");
+                        peer = scopes->select(peer_handle);
+                        peer_snapshot = argument(spec, "snapshot", 128);
+                        peer->snapshot = scopes->native_snapshot(peer_handle, peer_snapshot);
+                        peer->command = "inspect";
+                        peer->path = argument(spec, "path", 4096);
+                        peer->session_id = request.session_id;
+                        peer->model_id = request.model_id;
+                        peer->task_id = request.task_id;
+                        peer->diagnostic = request.diagnostic;
+                    }
                     const auto verify = [&] {
+                        if (peer) scopes->verify(peer_handle);
                         if (scopes) { if (method != "projects") scopes->verify(selected); return; }
                         if (directory_identity(base.root) != root_identity || directory_identity(base.home, true) != home_identity ||
                             directory_identity(workspace, true) != workspace_identity)
@@ -564,6 +627,23 @@ int run(int argc, char** argv, char** environment) {
                         result["mcp_project"] = selected;
                         if (result.value("ok", false) && result.contains("snapshot_id") && result.at("snapshot_id").is_string())
                             result["mcp_snapshot"] = scopes->snapshot(selected, result.at("snapshot_id").get<std::string>());
+                    }
+                    if (peer && result.value("ok", false)) {
+                        const auto bound = [](const Json& reply, const LocalProjectRequest& expected) {
+                            const auto& inventory = reply.at("source_inventory");
+                            if (reply.at("root") != expected.root.string() || reply.at("snapshot_id") != expected.snapshot ||
+                                inventory.at("path") != expected.path || inventory.at("snapshot_id") != expected.snapshot)
+                                throw Error("mcp-response-scope-mismatch", "HTTP comparison does not match the requested files.");
+                        };
+                        bound(result, request);
+                        const auto other = bridge.request(*peer, cancelled);
+                        verify();
+                        if (!other.value("ok", false))
+                            throw Error(other.at("error").value("code", "source-inspection-unavailable"),
+                                        "Peer inspection failed. Verify readiness and query both projects again.");
+                        bound(other, *peer);
+                        result["http_comparison"] = compare_http_records(result, other, peer_handle, peer_snapshot, peer->path);
+                        verify();
                     }
                     if (cancelled()) throw Error("service-request-cancelled", "Local request was cancelled.");
                     if (query_binding && result.value("ok", false) && result.contains("snapshot_id") && result.at("snapshot_id").is_string())

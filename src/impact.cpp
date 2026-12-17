@@ -140,7 +140,8 @@ Json scope_json(const FactRow& row, const std::string& basis, const std::string&
 Json path_evidence(const RuntimeOptions& options, const std::string& path, const ImpactPath& candidate,
                    const SourceGraph& graph, const WorktreeInventory& inventory,
                    const std::map<std::string, std::string>& baseline, std::size_t& read_bytes,
-                   const std::vector<std::string>& selected_paths, bool file_routing) {
+                   const std::vector<std::string>& selected_paths, bool file_routing, int depth,
+                   std::size_t& chain_budget) {
     const std::string state = source_state(inventory, baseline, path);
     const WorktreeSourceState* current = current_source(inventory, path);
     Json record = {{"path", path}, {"depth", candidate.depth},
@@ -159,6 +160,13 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
             {"source_state", source_state(inventory, baseline, relation.path)},
             {"verification_level", source_relation_kind(relation.kind) ? "source-observed" : "declared"},
             {"runtime_reachability_proven", false}});
+        if (!relation.source_symbol.empty()) {
+            auto& item = record["relations"].back();
+            item["source_symbol"] = relation.source_symbol;
+            item["source_start_line"] = relation.source_start_line;
+            item["target_symbol"] = relation.target;
+            item["target_start_line"] = relation.target_start_line;
+        }
     }
     const GeneratedPathProbe prior = probe_generated_path(options, path, 256);
     std::set<std::string> previous_spans;
@@ -168,6 +176,7 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
     }
     record["baseline_scope_probe_complete"] = prior.complete;
     std::vector<FactRow> rows;
+    std::set<std::string> current_spans;
     if (current != nullptr && !current->content_hash.empty() && inventory.source_facts.contains(path) &&
         current->byte_count <= 2U * 1024U * 1024U && read_bytes + current->byte_count <= 16U * 1024U * 1024U) {
         const fs::path full_path = options.root / path;
@@ -186,6 +195,7 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
             if (row.evidence_kind == "test-source") record["test_source"] = true;
             if (row.record_type.ends_with("-syntax-incomplete")) record["syntax_observation_complete"] = false;
             const std::string key = row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash;
+            if (candidate.depth == 0 && depth > 0 && previous_spans.contains(key)) current_spans.insert(key);
             if (state == "unchanged" || row.span_hash.empty() || !previous_spans.contains(key)) changed.push_back(std::move(row));
         }
         rows = std::move(changed);
@@ -227,6 +237,28 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
                     {"status", section.status}, {"authority_level", section.authority_level}});
             }
         }
+    }
+    // The graph belongs to the publication. Join only declarations whose
+    // previous span disappeared, never an identically named new declaration.
+    if (candidate.depth == 0 && depth > 0 && (state == "changed" || state == "removed") &&
+        !record.at("current_reread_omitted").get<bool>() && !record.contains("redaction_reason")) {
+        Json chains = Json::array();
+        std::set<std::pair<std::string, int>> seen;
+        for (const auto& row : prior.facts) {
+            if (!row.record_type.starts_with("ts-") || row.range_origin != "syntax" ||
+                row.symbol_name.empty() || row.span_hash.empty() ||
+                current_spans.contains(row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash) ||
+                !seen.emplace(row.symbol_name, row.line).second) continue;
+            if (!chain_budget || chains.size() == 3) { record["chain_review_limited"] = true; break; }
+            auto review = symbol_chains(graph, path, row.symbol_name, static_cast<unsigned>(depth), chain_budget, row.line);
+            if (review.at("budget_exhausted") == true) record["chain_review_limited"] = true;
+            if (review.at("distinct_owners_by_hop").at(0) == 0) continue;
+            review["basis"] = "historical-snapshot";
+            review["symbol"] = row.symbol_name;
+            review["declaration_line"] = row.line;
+            chains.push_back(std::move(review));
+        }
+        if (!chains.empty()) record["symbol_chains"] = std::move(chains);
     }
     return record;
 }
@@ -281,17 +313,18 @@ Json evaluate_impact(const RuntimeOptions& input, const ImpactEvaluationOptions&
     Json evidence = Json::array();
     Json test_sources = Json::array();
     std::size_t bytes = 2;
-    std::size_t read_bytes = 0;
+    std::size_t read_bytes = 0, chain_budget = 2048;
     bool byte_limited = false;
     bool evidence_complete = true;
     if (profile_current) {
         for (const auto& [path, candidate] : ordered) {
             if (evidence.size() == static_cast<std::size_t>(command.limit)) break;
-            Json record = path_evidence(options, path, candidate, graph, inventory, baseline, read_bytes, selected_paths, file_routing);
+            Json record = path_evidence(options, path, candidate, graph, inventory, baseline, read_bytes, selected_paths, file_routing, command.depth, chain_budget);
             const std::size_t size = record.dump().size() + (evidence.empty() ? 0 : 1);
             if (bytes + size > command.evidence_bytes) { byte_limited = true; break; }
             bytes += size;
-            evidence_complete = evidence_complete && record.at("baseline_scope_probe_complete").get<bool>() &&
+            evidence_complete = evidence_complete && !record.value("chain_review_limited", false) &&
+                record.at("baseline_scope_probe_complete").get<bool>() &&
                 !record.at("current_reread_omitted").get<bool>() && record.at("syntax_observation_complete").get<bool>() &&
                 record.at("relations_omitted").get<std::size_t>() == 0 &&
                 (record.at("scopes_omitted").is_null() || record.at("scopes_omitted").get<std::size_t>() == 0);

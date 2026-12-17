@@ -34,7 +34,7 @@ Pass real host session IDs only, with the query's request ID for follow-ups.
 Missing correlation is unknown. Never infer model identity, success or token savings
 from call counts; client token usage and Shin requests measure different things.
 
-Use the installed local Shin service (`shin-generator-v28-jsx-references`),
+Use the installed local Shin service (`shin-generator-v29-static-impact`),
 not an archived source checkout or an older project helper that builds indexes.
 
 1. If `shin_projects` is available, choose the exact host-allowed workspace
@@ -94,6 +94,17 @@ and the path at `declaration_source` to `shin_inspect`. Follow
 project, snapshot, path and symbol fixed. Verify relevant `source_path` and
 `source_line` ranges. Counts exclude test and spec JSX/TSX files. Inspect the
 file without a symbol for other links. Report partial coverage.
+
+For callers follow `context_result.call_usage`. For callbacks check
+`context_result.function_value_usage`. Passing a function as an argument or
+JSX prop does not prove invocation. In `relation_page.impact`, follow
+`chains.examples` outward by named owner and verify the use lines. Check
+`chains.budget_exhausted` and `relation_page.unresolved_in_file`. Treat
+`indirect_examples` as file review hints only.
+An empty indexed set cannot prove absence. For HTTP comparisons, query
+each allowed project first. If advertised, pass `compare_http` with the
+peer project, path and scoped snapshot to a file inspection with an explicit
+local snapshot. Verify path-only hints and keep both provenances separate.
 
 ## Project setup and recovery
 

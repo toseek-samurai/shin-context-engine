@@ -18,6 +18,7 @@
     "bounds": "At most 4096 query bytes, 64 distinct unicode61 vocabulary terms and 256 expanded terms. Native service admission and standalone discovery apply the same term budget before reader preparation. Over-budget queries return source-discovery-token-limit with guidance to split or narrow the query. Repeated spellings that normalize to one term share a slot. Source/chunk/time, eight-result, two-per-file and source-view byte limits still apply. Quoted tokens cannot introduce FTS operators.",
     "cache": "The private shin.source-cache.v4 format stores path-owned extraction blocks in source_segments alongside the search index. Each kit prepares its own derived state. Temporary query vocabulary stays outside the serialized database. Query calls never persist search text. Detached storage cleanup recognizes only the corresponding v2, v3 or v4 table set and a matching project, output and key. The v4 segment table must match the writer schema. Unknown or mismatched content is preserved.",
     "limits": "This finite software vocabulary is not general sentence translation or semantic search. Unknown words remain literal, ambiguous concepts may retrieve several owners, and valid fresh locators do not prove relevance or answer completeness. Source code, tests and contracts compete without hard-coded path boosts.",
+    "functionUsage": "Named usage queries include same-file calls and JSX. Broad shared component ranking and its examples count external consumers only. Callback intent selects function_value_sites and function_value_files separately from calls and JSX tags. The function-value-declaration-window keeps the same verified byte and line budgets. A missing callback match does not substitute JSX statistics.",
     "relatedDeclarations": "For a resolved file import over 4096 bytes, a query outside caller search can select one syntax declaration by exact identifier shared with the selected importing fragment. The path probe must be complete within 64 rows per store. Duplicate export records for the same span count once. The query-matched-declaration locator identifies the verified span and keeps the file-level import edge. It makes no call-resolution claim. Ambiguous or missing matches retain the file omission. An oversized declaration reports the range for follow-up. Existing hash checks, redaction and delivery budgets apply.",
     "verification": "tests/core/source_discovery_test.cpp covers EN/RU descriptions, literal Cyrillic, exact identifiers, unknown/stop-word negatives, equal inflection weights, broad-query file diversity and spare-span filling, cold/restored parity, cache-format replacement, transfer query privacy, source identity and redaction. Compare frozen native MCP cohorts separately from hermetic correctness gates.",
     "selection": "Queries with at least four distinct original non-stop vocabulary terms first select the best BM25 span from different files. Second spans fill spare capacity in BM25 order. Descriptive approval and event dispatch questions can refine spans within those files using up to 160 lexical hits and operation evidence in the source body. Short queries retain ordinary span order. Translation expansions do not activate file diversity. The result reports distinct_paths_first."
@@ -97,7 +98,7 @@
   },
   "compactLexicalCandidate": {
     "version": "2.0.5-dev.1",
-    "generator": "shin-generator-v28-jsx-references",
+    "generator": "shin-generator-v29-static-impact",
     "format": "shin.lexical.v1",
     "evidenceRowsChanged": false,
     "installed": false,
@@ -135,7 +136,7 @@
   },
   "unicodePublication": {
     "status": "implemented",
-    "generator": "shin-generator-v28-jsx-references",
+    "generator": "shin-generator-v29-static-impact",
     "format": "shin.lexical.v1",
     "compatibility": "One current reader/writer. Older generator retrieval is rejected; there is no legacy JSONL/TSV term reader or writer. Raw prior manifest integrity/ownership may be inspected only to authorize rebuilding from current approved sources.",
     "rebuild": "The normal granted or bootstrap publisher detects generator drift, qualifies a fresh candidate and atomically publishes it. No old lexical data conversion, manual index repair, grant takeover or history deletion. Failed preparation preserves the current publication and reports the failure. Standalone Core requires an explicit build.",

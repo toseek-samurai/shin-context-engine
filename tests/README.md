@@ -56,6 +56,12 @@ usage message; invoke it from `tests/integration/`, `tests/tooling/` or
 `tests/benchmarks/` as appropriate. See [CONTRIBUTING](../CONTRIBUTING.md) for
 verification and source-only boundaries.
 
+Use `ctest --test-dir /tmp/shin-core-build -R '^shin-context-source-discovery'`
+to run both the functional checks and the 10,001-file capacity check. The
+latter has its own CTest result so storage latency cannot consume the time
+reserved for search, graph and cache assertions. Both Windows smoke presets
+include both checks.
+
 ### Native Windows checks
 
 Configure and build with the [Windows presets](../docs/building.md#native-windows-development-builds).

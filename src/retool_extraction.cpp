@@ -1203,6 +1203,7 @@ void scan_retool_source_facts(const Profile& profile,
         scan_payload(profile, path, lines, rows);
         const std::string scope = starts_with(path, "workflows/") ? workflow_owner(files, path) : app_owner(files, path);
         if (extension == ".js") {
+            relations.retool_scope = scope;
             scan_runtime_relations(content, path, scope, 1, writer);
         } else {
             scan_template_relations(content, path, scope, 1, extension == ".sql" || extension == ".query", writer);

@@ -53,17 +53,23 @@ Json preparation(const LocalProjectRequest& request) {
         {"root", bound.at("root")}, {"home", bound.at("home")}, {"root_identity", bound.at("root_identity")},
         {"workspace_identity", bound.at("workspace_identity")}};
 }
-Json prepare(native::Worker& process, const LocalProjectRequest& request) {
-    process.input().write_frame(preparation(request).dump(), 8192, deadline());
+Json prepare(native::Worker& process, const LocalProjectRequest& request, bool retain = false) {
+    auto frame = preparation(request);
+    if (retain) frame["retain_on_change"] = true;
+    process.input().write_frame(frame.dump(), 8192, deadline());
     const auto ready = parse_json(process.output().read_frame(128 * 1024, deadline()));
     check(ready.at("kind") == "ready", "resident preparation failed");
     return ready.at("preparation");
 }
-Json resident_exchange(native::Worker& process, const LocalProjectRequest& request) {
+Json resident_frame(native::Worker& process, const LocalProjectRequest& request, bool selection) {
     auto input = payload(request);
     for (const auto* field : {"home", "root_identity", "workspace_identity"}) input.erase(field);
+    if (selection) input["refresh_selection"] = true;
     process.input().write_frame(input.dump(), 8192, deadline());
-    const auto result = parse_json(process.output().read_frame(128 * 1024, deadline()));
+    return parse_json(process.output().read_frame(128 * 1024, deadline()));
+}
+Json resident_exchange(native::Worker& process, const LocalProjectRequest& request) {
+    const auto result = resident_frame(process, request, false);
     check(result.at("kind") == "response", "resident reply kind");
     const auto& metric = result.at("metric");
     check(metric.size() == (metric.contains("phase_ms") ? 6 : 5) &&
@@ -120,10 +126,28 @@ void residents(const fs::path& executable, const LocalProjectRequest& first, con
     result = resident_exchange(a, denied);
     check(result.at("reusable") == true && result.at("response").at("error").at("code") == "service-method-denied",
         "resident allowed init");
+    native::Worker retained(executable, "_resident-worker");
+    const auto ready = prepare(retained, first, true);
+    check(ready.at("refresh_selection") == true && ready.at("snapshot_id") == read.snapshot,
+          "expected a reader supporting verified selections during refresh");
     write(first.root / "quota.cpp", "int quotaLimit() { return 8181; }\n");
     const auto invalidated = parse_json(a.output().read_frame(128 * 1024, deadline()));
     check(invalidated.at("kind") == "invalidated" && invalidated.at("code") == "project-updating", "idle edit did not invalidate resident");
     close_resident(a);
+    // Wait for the unsolicited notice before dispatching. A request that
+    // wins the race with idle detection follows a different protocol path.
+    const auto notice = parse_json(retained.output().read_frame(128 * 1024, deadline()));
+    check(notice.at("kind") == "sources-changed" && !notice.contains("request_id"),
+          "retained worker failed to signal an idle source change");
+    const auto pending = resident_frame(retained, read, true);
+    check(pending.at("kind") == "selection-pending" && pending.at("reusable") == true &&
+          !pending.contains("response"), "changed source must be withheld during refresh");
+    read.path = "stable.cpp";
+    const auto selected = resident_frame(retained, read, true);
+    check(selected.at("kind") == "response" && selected.at("reusable") == true &&
+          selected.at("response").at("result").at("source_context").get<std::string>().find("return 42") != std::string::npos,
+          "unchanged source must remain available after the idle notice");
+    close_resident(retained);
     const auto unchanged = resident_exchange(b, second).at("response").at("result");
     check(unchanged.at("snapshot_id") == other.at("snapshot_id") &&
         unchanged.at("source_context").get<std::string>().find("return 99") != std::string::npos, "edit invalidated unrelated project");
@@ -140,6 +164,7 @@ void scenario() {
     for (auto* request : {&first, &second}) {
         ensure_private_directory(request->root);
         write(request->root / "README.md", "# Quota\n\nquotaLimit owns the local quota.\n");
+        write(request->root / "stable.cpp", "int stableValue() { return 42; }\n");
         write(request->root / "quota.cpp", request == &first ? "int quotaLimit() { return 17; }\n" : "int quotaLimit() { return 99; }\n");
         request->command = "init"; check(local_project(*request).at("local_ready") == true, "worker fixture init");
         request->command = "query"; request->query = "quotaLimit";

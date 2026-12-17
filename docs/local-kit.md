@@ -187,8 +187,10 @@ formats can supply structured evidence. Other text supplies bounded lexical
 excerpts with source locations. Adding a README, defining a source layout or
 writing a project profile, adoption marker or evaluation suite is unnecessary.
 
-In JSX and TSX, Shin follows direct relative imports to component declarations.
-It can count usage lines, show examples and list the remaining locations.
+The development build follows direct imports, supported TypeScript aliases and
+local re-exports to JSX components and functions. It also identifies calls
+inside the declaration file, separates passed functions from calls and
+shows bounded chains of named callers.
 See [Find JSX usages](native-client-setup.md#find-jsx-usages).
 
 C, C#, Python, Kotlin, Groovy, and shell scripts supply syntax ranges for
@@ -611,7 +613,7 @@ there is no historical index reader, format conversion or version-pair allowlist
 Downgrades are not normal updates. Transactional rollback uses the verified
 previous payload until the installation journal confirms activation.
 
-The current generator is `shin-generator-v28-jsx-references`. A fresh kit
+The current generator is `shin-generator-v29-static-impact`. A fresh kit
 keeps the enrolled project folders, agent settings, grants and history. It
 rebuilds managed evidence from current files with its own discovery rules and
 each project's `.gitignore` files and optional root `.shinignore`. Existing client selections continue

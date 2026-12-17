@@ -25,9 +25,19 @@ struct SyntaxImport {
     int line = 1;
 };
 
+// Import spelling and exported name are file-local facts. The target
+// depends on other files and must be bound again on every generation.
+struct ScriptUse {
+    std::string module, name, exported, kind;
+    int line;
+    std::string source_symbol{};
+    int source_start_line = 0;
+};
+
 enum class SyntaxRelationDomain {
     workflow, kubernetes_config, helm_template, helm_value, terraform,
-    python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage, jsx_symbol
+    python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage, script_export,
+    typed_member, native_header, native_function, trigger_argument
 };
 
 struct SyntaxRelation {
@@ -53,6 +63,7 @@ struct SyntaxFacts {
     std::vector<SyntaxDeclaration> declarations;
     std::vector<SyntaxImport> imports;
     std::vector<SyntaxRelation> relations;
+    std::vector<ScriptUse> script;
 };
 
 // Use the project-relative path when a name or directory selects the grammar.

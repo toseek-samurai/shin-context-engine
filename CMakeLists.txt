@@ -117,11 +117,15 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/document_lifecycle.cpp
     src/scoped_retrieval.cpp
     src/source_relations.cpp
+    src/symbol_chains.cpp
     src/source_syntax.cpp
     src/jsx_structure.cpp
+    src/script_modules.cpp
+    src/member_links.cpp
     src/structure_syntax.cpp
     src/program_structure.cpp
     src/build_structure.cpp
+    src/build_links.cpp
     src/sql_structure.cpp
     src/objc_syntax.cpp
     src/syntax_source_facts.cpp
@@ -376,12 +380,13 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
         add_executable(shin-resident-storage-bench tests/benchmarks/resident_storage_bench.cpp)
         target_link_libraries(shin-resident-storage-bench PRIVATE shin-source-discovery-provider)
         add_test(NAME shin-context-source-discovery COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR})
+        add_test(NAME shin-context-source-discovery-capacity COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR} --capacity)
         add_test(NAME shin-context-large-automatic-source COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR} --large-automatic)
-        set_tests_properties(shin-context-large-automatic-source PROPERTIES TIMEOUT 60 PROCESSORS 4)
-        # This suite launches eight readers internally and exercises shared
-        # storage. Reserve the four-slot qualification workload rather than
-        # nesting it beside three other full lifecycle/storage suites.
-        set_tests_properties(shin-context-source-discovery PROPERTIES TIMEOUT 60 PROCESSORS 4)
+        # The 10,001-file fixture can occupy most of a test window on NTFS.
+        # Give it an independent result and keep these storage-heavy cases
+        # out of each other's way in the four-slot qualification workload.
+        set_tests_properties(shin-context-source-discovery shin-context-source-discovery-capacity
+            shin-context-large-automatic-source PROPERTIES TIMEOUT 60 PROCESSORS 4)
     endif()
 endif()
 if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)

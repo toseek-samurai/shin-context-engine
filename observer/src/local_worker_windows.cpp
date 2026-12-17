@@ -96,8 +96,12 @@ int local_resident_worker() {
             const auto notice = resident->idle_notification();
             if (!notice) continue;
             output.write_frame(notice->dump(), 128 * 1024, deadline(2));
-            output.finish_reply(deadline(2));
-            if (notice->at("kind") == "invalidated") return 0;
+            // finish_reply waits for the peer to close. After sources-changed
+            // the coordinator keeps this channel open for verified selections.
+            if (notice->at("kind") == "invalidated") {
+                output.finish_reply(deadline(2));
+                return 0;
+            }
             continue;
         }
         WorkerDeadline bound(30000);

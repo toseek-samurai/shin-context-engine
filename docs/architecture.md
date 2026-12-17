@@ -118,12 +118,33 @@ to have been searched. No CSS cascade, template rendering or framework symbol
 resolution is claimed. In the current preview, unfamiliar formats also
 supply bounded lexical evidence and managed selection is independent of extension.
 
-Core links opening and self-closing JSX tags in
-`.tsx` and `.jsx` to named declarations through unambiguous relative imports.
-The syntax pass handles local import names, namespace members, named default
-exports and local export aliases. Type-only imports, shadowed names and
-ambiguous modules cannot establish a use. A change to the set of possible
-modules invalidates dependent extractions during incremental refresh.
+Core extracts file-local declarations and uses from the accepted syntax tree.
+Each generation binds local and imported calls, JSX tags, constructor sites
+and function values against its scanned files.
+Configuration inputs come from already observed, redacted project bytes.
+The binder supports relative imports, literal `paths`, `baseUrl`, local
+`extends`, direct workspace exports and bounded named or star forwarding.
+Type-only bindings, shadowing, competing targets and cycles can prevent
+resolution. A changed configuration or barrel updates dependent edges even
+when the importer reuses cached syntax. No package manager or compiler runs.
+
+A 64-bit mask per module skips impossible names in a star export. A hit
+requires exact binding. For incomplete modules and further star exports
+the filter stays open. The resolver examines up to 96 edges, visits up to
+64 module/name pairs and follows at most eight forwarding steps per site.
+An unknown competing branch prevents a unique result. When every syntax
+error is the known TypeScript grammar gap in an optional generic call
+such as `const action = factory.withTypes<T>?.()`, the file stays marked
+incomplete. Shin records uses in intact top-level statements, even on
+the same line. It checks bindings in affected statements for shadowing
+but excludes their uses and skips re-export forwarding for the module.
+
+The immutable reader lazily decodes its graph once per publication. Readers
+still check live evidence, source exclusions, access and snapshot identity
+on every request. The compact view prioritizes incoming sites for usage
+questions, matching declarations for definition queries and the first
+ranked excerpt ahead of unrelated whole files. Locators, omission receipts
+and byte budgets remain independent of text order.
 
 For a shared-control question, the source reader can reserve up to four of
 eight candidates for matching declarations. It ranks reuse by distinct
@@ -137,14 +158,27 @@ spec TSX/JSX files.
 
 For file inspection, Core shares the first eight priority positions across
 components, one example per component per round. Symbol inspection selects
-the direct JSX sites of one declaration. Both modes page the same immutable
+direct calls, JSX sites, constructor sites and supported references to a
+declaration. The declaration file can be its own consumer. Both modes page the same immutable
 graph in bounded groups of up to 16 links. When the compact view trims a
 page, Observer derives the next cursor from the last link actually delivered.
 Each page requires the usual project access and freshness checks. A cursor
 records a position and grants no access.
 
-The graph describes observed source relationships. It cannot establish runtime rendering,
-transitive reuse, path aliases configured by a bundler or package re-exports.
+For JS and TS, a named owner is a top-level function or a directly bound
+function expression or arrow. Traversal checks its path, name and declaration
+line at every hop. A secondary array of row offsets groups named callers
+by target. Unrelated symbols in the same file consume no traversal budget.
+Nested anonymous callbacks stop the chain. Static call,
+JSX and constructor edges can extend a chain. Passing a function to another
+call or JSX prop is a separate observation with no execution claim.
+Inspection reports file neighbors separately for broader review. The CLI
+impact pack uses the published graph for changed historical declarations
+and labels that evidence with its basis. Typed Java fields, C#
+partial types and route handlers, C ABI entry points, local Maven modules
+and literal CMake links add structural evidence. Explicit HTTP comparisons
+operate on two authorized, independently verified inspection results. They
+do not merge the projects or establish runtime reachability.
 
 ## Quality gates and performance limitations
 

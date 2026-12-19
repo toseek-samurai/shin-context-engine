@@ -50,7 +50,7 @@ class ReferenceTests(unittest.TestCase):
     def test_native_bypass_does_not_call_model_or_use_eval_kind(self):
         model = Mock()
         for mode in ("owner-scoped", "identifier-scoped"):
-            case = {"query": "name", "candidates": [row("one")], "texts": ["body"], "kind": "russian",
+            case = {"query": "name", "candidates": [row("one")], "texts": ["body"], "kind": "paraphrase",
                     "core_retrieval_mode": mode}
             self.assertIsNone(score_case(case, model, POLICY)[2])
         model.rerank.assert_not_called()

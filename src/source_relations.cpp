@@ -56,7 +56,7 @@ bool named_source_relation_kind(std::string_view kind) noexcept {
         kind == "source-handler" || kind == "source-member";
 }
 
-bool jsx_usage_site(const LinkRow& link) noexcept {
+bool jsx_usage_site(const GraphLink& link) noexcept {
     const auto& path = link.path;
     return link.kind == "source-jsx" && link.target_start_line > 0 &&
            !path.ends_with(".test.tsx") && !path.ends_with(".spec.tsx") &&
@@ -177,9 +177,24 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
     return links;
 }
 
-SourceGraph load_source_graph(const RuntimeOptions& options) {
+namespace {
+enum class LinkText { retain, discard };
+
+SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
     const fs::path path = options.out_root / kGeneratedDir / "links.jsonl";
     SourceGraph graph;
+    const auto& empty = *graph.relation_labels.emplace().first;
+    const std::string* last_symbol = &empty;
+    const auto label = [&](std::string& value) -> const std::string& {
+        // Kind and status also occur on document links. Preserve unknown
+        // spellings without growing a dictionary with every distinct value.
+        constexpr std::size_t shared_limit = 64;
+        if (graph.relation_labels.size() < shared_limit)
+            return *graph.relation_labels.insert(std::move(value)).first;
+        const auto it = graph.relation_labels.find(value);
+        if (it != graph.relation_labels.end()) return *it;
+        return graph.relation_strings.emplace_back(std::move(value));
+    };
     auto append = [&](std::string_view line) {
         require_relation_budget(graph.links.size() + 1);
         LinkRow link = decode_generated_link_row(line);
@@ -188,28 +203,55 @@ SourceGraph load_source_graph(const RuntimeOptions& options) {
              link.text.size() > 4096 || link.resolved_path.size() > 4096)) {
             throw_index_error("index-corrupt", "Generated relation has an invalid path or line bound.");
         }
-        const std::size_t index = graph.links.size();
+        static_assert(kMaxRelationInputs <= UINT32_MAX);
+        const auto index = static_cast<std::uint32_t>(graph.links.size());
         // Keys already in either adjacency map were validated byte for byte
         // in this publication. Avoid normalizing a popular target per caller.
-        bool connected = false;
+        const std::string* source = nullptr;
+        const std::string* destination = nullptr;
         if (link.line >= 1 && (link.status == "resolved" || link.status == "ok")) {
             auto out = graph.outgoing.lower_bound(link.path);
             auto in = graph.incoming.lower_bound(link.resolved_path);
             if (((out != graph.outgoing.end() && out->first == link.path) || relative_source_path(link.path)) &&
                 ((in != graph.incoming.end() && in->first == link.resolved_path) || relative_source_path(link.resolved_path))) {
-                graph.outgoing.try_emplace(out, link.path)->second.push_back(index);
-                graph.incoming.try_emplace(in, link.resolved_path)->second.push_back(index);
-                connected = true;
+                out = graph.outgoing.try_emplace(out, link.path);
+                in = graph.incoming.try_emplace(in, link.resolved_path);
+                out->second.push_back(index);
+                in->second.push_back(index);
+                source = &out->first;
+                destination = &in->first;
             }
         }
-        if (connected && !link.source_symbol.empty() &&
-            (link.kind == "source-call" || jsx_usage_site(link) || link.kind == "source-construct")) {
-            static_assert(kMaxRelationInputs <= UINT32_MAX);
-            graph.named_callers.push_back(static_cast<std::uint32_t>(index));
+        const bool connected = source != nullptr;
+        if (!connected) {
+            if (source_relation_kind(link.kind)) ++graph.unresolved;
+            source = &*graph.disconnected_paths.insert(std::move(link.path)).first;
+            destination = &*graph.disconnected_paths.insert(std::move(link.resolved_path)).first;
         }
-        if (!connected && source_relation_kind(link.kind)) ++graph.unresolved;
-        if (!link.resolution_reason.empty()) ++graph.resolution_issues[link.path][link.resolution_reason];
-        graph.links.push_back(std::move(link));
+        if (!link.resolution_reason.empty()) ++graph.resolution_issues[*source][link.resolution_reason];
+        // The verified artifact retains the display text. Resident queries
+        // use only locators and typed targets, so discard it one row at a time.
+        const auto& display = text == LinkText::retain && !link.text.empty()
+            ? graph.relation_strings.emplace_back(std::move(link.text)) : empty;
+        // Most edges have no source symbol. Consecutive calls often have
+        // the same spelling. Share only the string, never the owner location.
+        const auto* symbol = &empty;
+        if (!link.source_symbol.empty()) {
+            if (*last_symbol != link.source_symbol)
+                last_symbol = &graph.relation_strings.emplace_back(std::move(link.source_symbol));
+            symbol = last_symbol;
+        }
+        graph.links.push_back({*source, label(link.kind), display, std::move(link.target),
+            label(link.status), *destination, link.line, link.target_start_line, link.target_end_line,
+            label(link.target_range_origin), *symbol, link.source_start_line,
+            label(link.resolution_reason)});
+        const auto& edge = graph.links.back();
+        if (!edge.source_symbol.empty() && (edge.kind == "source-call" || edge.kind == "source-construct"))
+            graph.calls_by_owner.push_back(index);
+        if (connected && !edge.source_symbol.empty() &&
+            (edge.kind == "source-call" || jsx_usage_site(edge) || edge.kind == "source-construct")) {
+            graph.named_callers.push_back(index);
+        }
     };
     if (options.generated_snapshot) {
         const std::string_view bytes = options.generated_snapshot->file(path);
@@ -242,7 +284,29 @@ SourceGraph load_source_graph(const RuntimeOptions& options) {
         const auto& right = graph.links[b];
         return std::tie(left.resolved_path, left.target, a) < std::tie(right.resolved_path, right.target, b);
     });
+    std::sort(graph.calls_by_owner.begin(), graph.calls_by_owner.end(), [&](auto a, auto b) {
+        return graph.links[a].source_symbol < graph.links[b].source_symbol;
+    });
     return graph;
+}
+
+} // namespace
+
+bool SourceGraph::unique_call_owner(std::string_view name, std::string_view path, int line) const {
+    auto it = std::lower_bound(calls_by_owner.begin(), calls_by_owner.end(), name,
+        [&](auto id, auto key) { return links[id].source_symbol < key; });
+    std::size_t count = 0;
+    for (; it != calls_by_owner.end(); ++it) {
+        const auto& edge = links[*it];
+        if (edge.source_symbol != name) break;
+        if (++count > 512 || edge.path != path || edge.source_start_line != line || edge.status != "resolved")
+            return false;
+    }
+    return count != 0;
+}
+
+SourceGraph load_source_graph(const RuntimeOptions& options) {
+    return read_graph(options, LinkText::retain);
 }
 
 std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions& options) {
@@ -250,11 +314,7 @@ std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions& opt
     if (!snapshot || snapshot->options().out_root != options.out_root)
         return std::make_shared<const SourceGraph>(load_source_graph(options));
     std::call_once(snapshot->graph_once_, [&] {
-        auto graph = load_source_graph(options);
-        // Only locators and typed targets are consumed by resident queries.
-        // The original link text remains available in the verified artifact.
-        for (auto& edge : graph.links) std::string{}.swap(edge.text);
-        snapshot->graph_ = std::make_shared<const SourceGraph>(std::move(graph));
+        snapshot->graph_ = std::make_shared<const SourceGraph>(read_graph(options, LinkText::discard));
     });
     return snapshot->graph_;
 }

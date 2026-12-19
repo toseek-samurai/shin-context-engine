@@ -1,0 +1,11 @@
+{
+  "assertion-trust": "If the files have not changed, can the agent trust an older claim that tests passed? What would a fresh receipt establish?",
+  "checkpoint-binding": "Could a note saved for a different task grant access to a reader or authorize a resume?",
+  "open-integrity": "How can a generated snapshot be intact while its source files are already out of date?",
+  "reader-lock": "What happens if the lock file disappears just before the reader opens the index?",
+  "resident-currentness": "When a newer index goes live, what stops a session from serving the generation it already loaded?",
+  "resume-actions": "If the saved context is stale, what can the client do next and which steps require approval?",
+  "resume-readiness": "How does a returning agent tell whether it can continue or needs a separate review?",
+  "snapshot-layout": "How does the reader reject paths that would lead it outside the generated snapshot?",
+  "writer": "What holds the write lock while the local index switches snapshots, and how is a failed switch undone?"
+}

@@ -60,10 +60,7 @@ bool is_query_stop_word(const std::string& term) {
         "could", "did", "do", "does", "for", "from", "how", "i", "in", "into", "is", "it",
         "me", "my", "of", "on", "or", "our", "please", "run", "show", "tell", "that", "the",
         "them", "these", "this", "those", "through", "to", "us", "was", "we", "were", "what", "when",
-        "where", "which", "who", "why", "will", "with", "without", "would", "you", "your",
-        "в", "во", "где", "для", "до", "если", "и", "из", "или", "к", "как", "когда",
-        "ли", "на", "не", "но", "о", "об", "от", "по", "после", "почему", "при", "с", "со",
-        "у", "что", "чтобы", "это"
+        "where", "which", "who", "why", "will", "with", "without", "would", "you", "your"
     };
     return stop_words.find(term) != stop_words.end();
 }
@@ -100,13 +97,13 @@ std::vector<std::string> parse_terms(const std::string& query) {
     std::vector<std::string> meaningful_terms;
     std::vector<std::pair<std::string,std::string>> tokens;
     std::istringstream input(unicode_query_spacing(query));
-    std::string raw;
-    while (input >> raw) {
-        const std::string term = normalize_query_token(raw);
-        if (!term.empty()) tokens.emplace_back(raw,term);
+    std::string token;
+    while (input >> token) {
+        const std::string term = normalize_query_token(token);
+        if (!term.empty()) tokens.emplace_back(token,term);
     }
     const bool explanatory = !tokens.empty() &&
-        (tokens.front().second == "how" || tokens.front().second == "как") &&
+        tokens.front().second == "how" &&
         tokens.front().first.find_first_of("`\"'(") == std::string::npos;
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const auto& [raw,term] = tokens[index];
@@ -125,8 +122,7 @@ std::vector<std::string> parse_terms(const std::string& query) {
         // as "work queue", quoted/call syntax and qualified identifiers.
         const bool english_verb = (term == "work" || term == "works" || term == "working") &&
             (index + 1 == tokens.size() || tokens[index + 1].second == "with");
-        const bool russian_verb = term == "работает" || term == "работают" || term == "работать";
-        const bool question_verb = explanatory && (english_verb || russian_verb) &&
+        const bool question_verb = explanatory && english_verb &&
             raw.find_first_of("`\"'(") == std::string::npos;
         if (!is_query_stop_word(term) && !question_verb) {
             append_unique_string(meaningful_terms, term);

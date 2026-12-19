@@ -80,14 +80,14 @@ class SemanticPilotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 select_by_path([], [], limit, cap)
 
-    def test_quality_keeps_language_cohorts_and_top_five_separate(self):
-        policy = {"quality": {"cohort_size_per_language": 5,
-                              "english_min_expected_paths_at_20": 3, "russian_min_expected_paths_at_20": 3}}
+    def test_quality_keeps_formulation_cohorts_and_top_five_separate(self):
+        policy = {"quality": {"cohort_size_per_formulation": 5,
+                              "english_min_expected_paths_at_20": 3, "paraphrase_min_expected_paths_at_20": 3}}
         rows = [{"kind": kind, "expected_rank_at_20": 9 if i < 3 else None,
-                 "expected_in_first_5": False} for kind in ("english", "russian") for i in range(5)]
+                 "expected_in_first_5": False} for kind in ("english", "paraphrase") for i in range(5)]
         summary, passed = summarize_quality(rows, policy)
         self.assertTrue(passed)
-        self.assertEqual(summary["russian"]["expected_in_first_5"], 0)
+        self.assertEqual(summary["paraphrase"]["expected_in_first_5"], 0)
         self.assertFalse(summarize_quality(rows[:-1], policy)[1])
         rows[5]["expected_rank_at_20"] = None
         self.assertFalse(summarize_quality(rows, policy)[1])
@@ -374,7 +374,7 @@ class SemanticPilotTests(unittest.TestCase):
                                                       "expected_paths": ["old.cpp"]}]})
             heldout.append({**project, "cases": [{"id": f"new-{i}-{kind}", "kind": kind,
                 "query": f"{kind} query {i}", "expected_paths": [] if kind == "negative" else ["owned.cpp"]}
-                for kind in ("exact", "english", "russian", "negative")]})
+                for kind in ("exact", "english", "paraphrase", "negative")]})
             projects.append({**project, "sources": inventory["sources"]})
             enrolled.extend({**u, "project": project["id"]} for u in units)
         spec, old, manifest = {"projects": heldout}, {"projects": development}, {"projects": projects}

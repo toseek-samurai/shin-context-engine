@@ -35,7 +35,7 @@ void check_qualified_token_boundaries() {
 }
 
 void check_unicode_queries() {
-    const auto terms = parse_terms("ГДЕ «ПРОВЕРКА»\u00a0состояния?");
+    const auto terms = parse_terms("WHERE «ПРОВЕРКА»\u00a0состояния?");
     expect(terms == std::vector<std::string>({"проверка", "состояния"}), "Unicode query words and whitespace");
     expect(normalize_match_text("ПроверкаСостояния CAFÉ Cafe\u0301 Straße Ελληνικά 中文") ==
            "проверка состояния café café strasse ελληνικά 中文", "Unicode case folding, NFC and identifier boundaries");
@@ -53,10 +53,10 @@ void check_unicode_queries() {
 }
 
 void check_explanatory_question_terms() {
-    for (const auto& query : {"how engines work with SQL", "How does an engine work?", "как работает движок", "как движки работают"}) {
+    for (const auto& query : {"how engines work with SQL", "How does an engine work?", "how caching works", "how routing is working"}) {
         const auto terms = parse_terms(query);
         for (const auto& term : terms)
-            expect(term != "work" && term != "работает" && term != "работают", "explanatory verb: " + std::string(query));
+            expect(term != "work" && term != "works" && term != "working", "explanatory verb: " + std::string(query));
     }
     expect(parse_terms("work queue") == std::vector<std::string>({"work","queue"}), "work noun remains meaningful");
     expect(parse_terms("how work queues handle retries") == std::vector<std::string>({"work","queues","handle","retries"}),
@@ -130,7 +130,7 @@ void check_unicode_retrieval_parity(const fs::path& parent) {
 void check_explanatory_retrieval_parity(const fs::path& parent) {
     Fixture fixture(parent);
     fixture.options.profile.root_files = {"README.md", "guide.md"};
-    fixture.write("README.md", "# General operation\n\nConnector PAGE SLICE work native SQL server validation. Connector работает проверка сервера.\n");
+    fixture.write("README.md", "# General operation\n\nConnector PAGE SLICE work native SQL server validation. Connector works проверка сервера.\n");
     fixture.write("guide.md", "# Focused pagination reference\n\nConnector PAGE SLICE native SQL server validation. Connector проверка сервера.\n");
     {
         const auto output = generate_outputs(fixture.options.profile,fixture.options.root);
@@ -141,10 +141,10 @@ void check_explanatory_retrieval_parity(const fs::path& parent) {
     const auto snapshot = GeneratedSnapshot::load(fixture.options);
     RetrievalSession disk(fixture.options,true), resident(snapshot,true);
     for (const std::string query : {"how Connector PAGE and SLICE work with native SQL server validation",
-                                    "как работает Connector PAGE SLICE SQL проверка сервера"}) {
+                                    "How does Connector PAGE SLICE SQL проверка сервера work?"}) {
         const auto request = make_command_query_request(fixture.options.profile,{query},8,3);
         expect(std::find(request.terms.begin(),request.terms.end(),"work") == request.terms.end() &&
-               std::find(request.terms.begin(),request.terms.end(),"работает") == request.terms.end(),
+               std::find(request.terms.begin(),request.terms.end(),"works") == request.terms.end(),
                "question verb remains a required query group: " + query);
         const auto brief = disk.brief(request,BriefProjection::compact);
         expect(brief == resident.brief(request,BriefProjection::compact), "explanatory disk/resident parity");

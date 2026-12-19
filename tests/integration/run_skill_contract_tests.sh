@@ -58,6 +58,8 @@ for workflow in "$skill_md" "$source_root/integrations/hermes/plugins/shin-conte
   require_text "$workflow" 'shin_projects'
   require_text "$workflow" 'shin_status'
   require_text "$workflow" 'shin_query'
+  require_text "$workflow" 'question in English'
+  require_text "$workflow" 'Preserve exact identifiers'
 done
 require_text "$skill/references/setup-and-adoption.md" 'one pattern'
 require_text "$skill/references/setup-and-adoption.md" 'Project `.gitignore` files apply'

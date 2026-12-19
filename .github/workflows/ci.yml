@@ -133,6 +133,9 @@ jobs:
           ccache --print-stats > "$RUNNER_TEMP/ccache-stats.tsv"
       - name: Tests
         run: python3 tools/ci_progress.py tests -- ctest --test-dir "$RUNNER_TEMP/${{ matrix.component }}" --parallel 4 --output-on-failure --no-tests=error --output-junit "$RUNNER_TEMP/${{ matrix.component }}-tests.xml"
+      - name: Verify native source replay ran
+        if: matrix.component == 'observer'
+        run: python3 tools/verify_ctest.py "$RUNNER_TEMP/observer-tests.xml" shin-context-source-retrieval-native
       - name: Strict source profiles
         if: matrix.component == 'core'
         run: python3 tools/verify_source_profiles.py "$RUNNER_TEMP/core/shin-context" "$RUNNER_TEMP/profile-proof"
@@ -317,6 +320,9 @@ jobs:
           ccache --print-stats > "$RUNNER_TEMP/ccache-stats.tsv"
       - name: Tests
         run: python3 tools/ci_progress.py tests -- ctest --test-dir "$RUNNER_TEMP/${{ matrix.component }}" --parallel 4 --output-on-failure --no-tests=error --output-junit "$RUNNER_TEMP/${{ matrix.component }}-tests.xml"
+      - name: Verify native source replay ran
+        if: matrix.component == 'observer'
+        run: python3 tools/verify_ctest.py "$RUNNER_TEMP/observer-tests.xml" shin-context-source-retrieval-native
       - name: Strict source profiles
         if: matrix.component == 'core'
         run: python3 tools/verify_source_profiles.py "$RUNNER_TEMP/core/shin-context" "$RUNNER_TEMP/profile-proof"

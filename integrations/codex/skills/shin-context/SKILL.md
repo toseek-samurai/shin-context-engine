@@ -18,7 +18,9 @@ Retrieval grants no execution, publication or installation authority. Read the r
    the exact root for this task. Pass its `project` handle on every project tool call;
    there is no global current project. Otherwise MCP pins one startup root.
    Call `shin_status` and verify the returned root.
-2. For a ready or preparing route, call `shin_query` with one focused question. Inspect scope,
+2. For a ready or preparing route, call `shin_query` with one focused question in English.
+   Preserve exact identifiers, paths, errors and quoted text. Reply in the user’s language.
+   Inspect scope,
    omissions and source locators; a passing gate is not whole-repository coverage.
 3. Use `shin_inspect` and `shin_read` for returned SOURCE locators with the exact
    snapshot and project-relative path. In multi-project MCP pass `mcp_snapshot`

@@ -125,7 +125,7 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
         result["unresolved_in_file"] = issues->second;
     std::set<std::string> direct;
     auto& items = result["items"];
-    const auto append = [&](const LinkRow& link, bool outgoing) {
+    const auto append = [&](const GraphLink& link, bool outgoing) {
         const auto& neighbor = outgoing ? link.resolved_path : link.path;
         if (neighbor == path && !script_site_kind(link.kind) &&
             link.kind != "source-handler" && link.kind != "source-dependency") return;

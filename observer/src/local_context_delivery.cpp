@@ -3,6 +3,8 @@
 #include "source_view.h"
 #include "context_internal.h"
 
+#include <algorithm>
+
 namespace shin::observer {
 namespace {
 enum class Usage { jsx, calls, values };
@@ -33,6 +35,12 @@ Json direct_usage(const Json& bodies, const Json& shown, Usage kind) {
     }
     return usage;
 }
+
+bool has_visible_site(const Json& usage) {
+    return std::any_of(usage.begin(), usage.end(), [](const Json& entry) {
+        return entry.at("sites_shown").get<std::size_t>() > 0;
+    });
+}
 } // namespace
 
 Json source_read_selection(const LocalProjectRequest& request) {
@@ -52,9 +60,15 @@ Json LocalContextDelivery::wrap(const Json& source, const char* schema, const ch
 
 void LocalContextDelivery::query(Json documents, const Json& source, const Json& scope) {
     auto projection = project_source_view(wrap(source, "shin.observer-source-context.v1", "source_context"));
-    shown_ = projection.receipt.at("shown").size();
-    const auto& bodies = source.at("context").at("bodies");
-    const auto& shown = projection.receipt.at("shown");
+    receipt_ = std::move(projection.receipt);
+    const auto& context = source.at("context");
+    upstream_ = context.at("omissions").size();
+    const auto& bodies = context.at("bodies");
+    const auto& shown = receipt_.at("shown");
+    readable_ = std::any_of(shown.begin(), shown.end(), [&](const Json& number) {
+        const auto& text = bodies.at(number.get<std::size_t>() - 1).at("text").get_ref<const std::string&>();
+        return text.find_first_not_of(" \t\r\n") != std::string::npos;
+    });
     jsx_usage_ = direct_usage(bodies, shown, Usage::jsx);
     call_usage_ = direct_usage(bodies, shown, Usage::calls);
     function_usage_ = direct_usage(bodies, shown, Usage::values);
@@ -93,29 +107,62 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
     auto& result = response_;
     if (result.value("command", std::string{}) != "query" || !result.contains("document_context")) return;
     const auto documents = result.at("document_context").value("evidence", Json::array()).size();
-    const auto shown = shown_.value_or(0);
+    const bool measured = !receipt_.is_null();
+    const auto shown = measured ? receipt_.at("shown").size() : 0;
     const bool partial = result.value("source_coverage", Json::object()).value("state", std::string{}) == "partial";
-    const bool found = documents > 0 || shown > 0;
-    const auto evidence = partial ? "partial" : found ? "found" : shown_ ? "empty" : "not-assessed";
+    const bool found = documents > 0 || readable_;
+    const auto evidence = partial ? "partial" : found ? "found" : measured ? "empty" : "not-assessed";
     const auto phases = result.value("phase_ms", Json::object());
     const auto peak = shin::context::process_peak_rss_bytes();
     result["context_result"] = {{"availability", result.value("ok", false) ? "ready" : "unavailable"},
-        {"evidence", evidence}, {"document_records", documents}, {"source_fragments_shown", shown_ ? Json(shown) : Json(nullptr)},
+        {"evidence", evidence}, {"document_records", documents}, {"source_fragments_shown", measured ? Json(shown) : Json(nullptr)},
         {"answer_assessed", false}, {"next_action", found ? "inspect-returned-sources" : "use-authorized-direct-sources"},
         {"performance", {{"retrieval_ms", phases.value("retrieval", measured_retrieval_ms)},
             {"verification_ms", phases.value("final_verification", 0.0)},
             {"process_peak_rss_bytes", peak > 0 ? Json(peak) : Json(nullptr)},
             {"memory_scope", "reader-process-lifetime-peak-not-query-allocation"}}}};
-    if (!call_usage_.empty()) result["context_result"]["call_usage"] = call_usage_;
-    if (!function_usage_.empty()) result["context_result"]["function_value_usage"] = function_usage_;
-    if (!jsx_usage_.empty()) result["context_result"]["jsx_usage"] = jsx_usage_;
+    auto& summary = result["context_result"];
+    if (!call_usage_.empty()) summary["call_usage"] = call_usage_;
+    if (!function_usage_.empty()) summary["function_value_usage"] = function_usage_;
+    if (!jsx_usage_.empty()) summary["jsx_usage"] = jsx_usage_;
+
+    // Describe what the agent can inspect. A hit, a verified file hash or a
+    // site count alone says nothing about whether the question was answered.
+    if (measured) {
+        const auto& omitted = receipt_.at("omitted_for_view_budget");
+        const auto& redacted = receipt_.at("redacted");
+        if (!omitted.empty()) summary["omitted_sources"] = omitted;
+        if (!redacted.empty()) summary["redacted_sources"] = redacted;
+        if (upstream_) summary["upstream_omissions"] = upstream_;
+        if (has_visible_site(call_usage_) || has_visible_site(function_usage_) || has_visible_site(jsx_usage_)) {
+            summary["source_basis"] = "static-reference-examples";
+            summary["guidance"] = "Check the shown sites and their relation kinds. Static references cannot prove execution.";
+        } else if (readable_) {
+            summary["source_basis"] = "search-candidates";
+            summary["guidance"] = "Verify the relevant statement in TEXT. For missing context read a narrow range at this snapshot.";
+        } else if (!redacted.empty()) {
+            summary["source_basis"] = "withheld";
+            summary["next_action"] = "respect-hidden-ranges";
+            summary["guidance"] = "No readable source text was shown. Respect hidden ranges and report the limitation.";
+        } else if (!omitted.empty()) {
+            summary["source_basis"] = "locators-only";
+            summary["guidance"] = "No source text fit. Read a narrow range of a relevant SOURCE at this snapshot.";
+        } else {
+            summary["source_basis"] = "none";
+            summary["guidance"] = "No source text was shown. This cannot establish absence.";
+        }
+    } else {
+        summary["source_basis"] = "not-assessed";
+    }
+    if (summary.contains("redacted_sources") && readable_)
+        summary["guidance"].get_ref<std::string&>() += " Hidden lines remain unknown.";
     const auto readiness = result.value("background_readiness", result.value("readiness", Json::object()));
     const bool resource_warning = readiness.value("qualified_resources", Json::object())
         .value("resource_check", Json::object()).value("ok", true) == false;
     if (!result.value("quality_warning", Json()).is_null() || resource_warning) {
-        result["context_result"]["search_checks"] = "warning";
-        result["context_result"]["diagnostic_owner"] = "shin";
-        result["context_result"]["notice"] = "Verified context is available. Inspect the returned evidence and omissions. Report a reproducible search miss to Shin with the original query and expected location.";
+        summary["search_checks"] = "warning";
+        summary["diagnostic_owner"] = "shin";
+        summary["notice"] = "Inspect the returned evidence and omissions. Report a reproducible search miss to Shin with the original query and expected location.";
     }
 }
 } // namespace shin::observer

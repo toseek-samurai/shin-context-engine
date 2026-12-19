@@ -117,10 +117,10 @@ def summarize_quality(rows, policy):
     summary = {kind: {"queries": sum(row["kind"] == kind for row in rows),
                      "expected_at_20": sum(row["kind"] == kind and row["expected_rank_at_20"] is not None for row in rows),
                      "expected_in_first_5": sum(row["kind"] == kind and row["expected_in_first_5"] for row in rows)}
-               for kind in ("exact", "english", "russian", "negative")}
-    passed = all(summary[kind]["queries"] == policy["quality"]["cohort_size_per_language"] and
+               for kind in ("exact", "english", "paraphrase", "negative")}
+    passed = all(summary[kind]["queries"] == policy["quality"]["cohort_size_per_formulation"] and
                  summary[kind]["expected_at_20"] >= policy["quality"][kind + "_min_expected_paths_at_20"]
-                 for kind in ("english", "russian"))
+                 for kind in ("english", "paraphrase"))
     return summary, passed
 
 

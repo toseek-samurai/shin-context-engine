@@ -1,4 +1,9 @@
 #include "source_discovery.h"
+#include "source_glossary.h"
+#include "source_behavior.h"
+#include "source_evidence.h"
+#include "source_query_terms.h"
+#include "project_files.h"
 #include "context_internal.h"
 #include "generated_io.h"
 #include "generated_snapshot.h"
@@ -6,6 +11,7 @@
 #include "source_context.h"
 #include "source_routing.h"
 #include "source_relations.h"
+#include "source_syntax.h"
 #include "incremental_sources.h"
 #include "generation_admission.h"
 
@@ -164,7 +170,7 @@ void web_source_checks(const fs::path& parent) {
     f.write("src/private.css", "/* cssSafeMarker */\n.cssHiddenMarker { content: \"" + secret + "\"; }\n");
     f.publish();
     const auto result = discover_source_candidates(f.options, {"lookup-field focus-within border-color",
-        "Where is the search field focus outline?", "Где рамка фокуса поля поиска?", "scss-marker", "inventory-filter",
+        "Where is the search field focus outline?", "Which rule draws the outline on a focused search field?", "scss-marker", "inventory-filter",
         "LegacyMarkupMarker", "Inventory editor template", "ServerViewMarker", "OutsideProfileMarker", "cssSafeMarker", "cssHiddenMarker"});
     const std::vector<std::string> owners = {"src/theme.css", "src/theme.css", "src/theme.css", "src/theme.scss",
         "src/page.html", "src/old.htm", "src/Panel.razor", "src/Index.cshtml"};
@@ -198,6 +204,1944 @@ void web_source_checks(const fs::path& parent) {
     rejected([&] { discover_source_candidates(f.options, {"focus"}); });
 }
 
+std::string billing_source() {
+    // Put a large operation behind unrelated code. The fixed-size syntax
+    // partition may contain only the signature and the first few statements.
+    std::string text = "// " + std::string(662, 'x') + "\n";
+    text += "bool compare_invoice_rows(int left, int right) {\n";
+    for (int i = 0; i < 36; ++i) text += "    if (left < 0) return false;\n";
+    return text + "    return left == right;\n}\nint adjacentUnrelatedFunction() { return 100; }\n";
+}
+
+void passage_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".md");
+    const auto content = billing_source();
+    f.write("src/billing.cpp", content);
+    f.write("src/before.cpp", "void compare_invoice_rows(int left, int right);\n"
+            "void run() { compare_invoice_rows(1,2); } // comparing invoice rows\n");
+    f.write("src/comment.cpp", "/* Comparing invoice rows between two ledgers.\n"
+            "bool compare_invoice_rows(int a, int b) { return true; }\n*/\n");
+    f.write("src/example.md", "Comparing invoice rows across ledgers\n```cpp\n"
+            "bool compare_invoice_rows(int a, int b) { return true; }\n```\n");
+    for (int i = 0; i < 16; ++i)
+        f.write("src/display" + std::to_string(i) + ".cpp",
+                "// Comparing invoice rows between two ledgers.\n"
+                "void present() { label(\"The stored ticket expired before checkout.\"); }\n");
+    f.write("src/guard.cpp", "void guard(Ticket ticket) { if (expired(ticket)) fail(\"Stored ticket expired.\"); }\n");
+    f.write("src/store.cpp", "void ParcelBook::read_image() {}\n" + std::string(1050, ' ') +
+            "\nvoid ParcelBook::store() { writePage(); }\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    const auto cache = f.base / "cache";
+    const std::string question = "Where are invoice rows compared between two ledgers?";
+    Json stable;
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex index(binding, cache);
+        auto result = index.context_at_snapshot(binding, question);
+        const auto& candidates = result.at("results")[0].at("candidates");
+        const auto& context = result.at("context");
+        const auto& bodies = context.at("bodies");
+        const auto& first = bodies.at(0);
+        expect(first.at("path") == "src/billing.cpp" && first.at("start_line") == 2 &&
+               first.at("text").get<std::string>().starts_with("bool compare_invoice_rows("),
+               "an implementation precedes callers, prototypes, comments and documentation examples");
+        std::set<std::string> files;
+        for (const auto& c : candidates) files.insert(c.at("path").get<std::string>());
+        expect(files.size() == 8 && candidates.size() == 8 && bodies.size() <= 12,
+               "passage reranking preserves broad file coverage and budgets");
+        const auto rest = std::find_if(bodies.begin(), bodies.end(), [](const Json& b) {
+            return b.at("range_origin") == "implementation-continuation";
+        });
+        expect(rest != bodies.end() && rest->at("role") == "related" && rest->at("path") == first.at("path") &&
+               rest->at("byte_start") == first.at("byte_end") && rest->at("target_symbol") == "compare_invoice_rows" &&
+               rest->at("text").get<std::string>().find("return left == right;") != std::string::npos &&
+               rest->at("text").get<std::string>().find("adjacentUnrelatedFunction") == std::string::npos,
+               "only the verified continuation of the chosen declaration may join the excerpts");
+        for (const auto* part : {&first, &*rest}) {
+            const auto begin = part->at("byte_start").get<std::size_t>(), end = part->at("byte_end").get<std::size_t>();
+            const auto text = content.substr(begin, end - begin);
+            expect(end > begin && end - begin <= 1024 && part->at("text") == text &&
+                   part->at("span_hash") == fnv1a64(text) && part->at("source_content_hash") == fnv1a64(content),
+                   "exact hash and byte range for the header and its continuation");
+        }
+        const auto partial = index.selected_context_at_snapshot(binding, question);
+        expect(partial.at("context").dump().find("implementation-continuation") == std::string::npos,
+               "a selected-only refresh never infers a continuation");
+        if (pass == 0) stable = context;
+        else expect(stable == context && result.at("cache").at("status") == "restored",
+                    "cold and restored readers select the same passages");
+        const auto diagnostic = index.context_at_snapshot(binding, "Where is the stored ticket rejected when it has expired?");
+        expect(diagnostic.at("context").at("bodies")[0].at("path") == "src/guard.cpp",
+               "a matching diagnostic must be corroborated by code");
+        const auto save = index.context_at_snapshot(binding, "Where is the parcel book image stored?");
+        expect(save.at("context").at("bodies")[0].at("text").get<std::string>().find("writePage()") != std::string::npos,
+               "a full qualified operation beats the shared owner prefix of its sibling");
+    }
+}
+
+// The implementation uses different operations and identifier boundaries
+// than the question. All the easy lexical hits are labels or examples.
+void depot_sources(Fixture& f, int labels) {
+    for (int i = 0; i < labels; ++i)
+        f.write("src/label" + std::to_string(i) + ".cpp",
+                "void hint() { showMessage(\"Delete duplicate parcels at the depot\"); }\n");
+    f.write("src/tests/depot.cpp", "void sample() { shutdown(); depot.deleteDuplicateParcels(); }\n");
+    f.write("src/zz_owner.cpp", "void stopDispatcher() { depot.erase(cloneParcel()); }\n");
+}
+
+void script_passage_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".ts");
+    const std::string prefix = "// Public operations\n";
+    f.write("src/express.ts", prefix +
+        "export const saveTicketStub = async <T extends string>(id: T): Promise<T> => accept(id);\n");
+    f.write("src/ordinary.ts", prefix +
+        "export function openLedgerPage({\n  page,\n  index\n}: { page: Page; index: number }) { return page[index]; }\n");
+    f.write("src/default.ts", prefix +
+        "export function findNextDepot(input: Depot = {}): Depot | undefined { return input; }\n");
+    f.write("src/choice.ts", prefix +
+        "export const parseCargoRecord = (data: Data): Record | undefined => data.entry;\n");
+    f.write("src/inspect.ts", "export function inspectCargoRecord(data: Data) { return data.entry; }\n");
+    f.write("src/distractor.ts", "export function CargoRecord({ title }: Props) { return title; }\n");
+    f.write("src/labels.ts",
+        "/*\nexport const saveTicketStub = (id: number) => display(id);\n*/\n"
+        "const label = `\nexport function openLedgerPage({page}) { return page; }\n`;\n"
+        "export const findNextDepot = (fallback);\n"
+        "function demo() { parseCargoRecord(sample); }\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    Json baseline = Json::array();
+    for (int pass = 0; pass != 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        Json current = Json::array();
+        for (const auto& [question, file] : std::vector<std::pair<std::string, std::string>>{
+                {"Where do we save a ticket stub?", "express"},
+                {"How do we open a ledger page?", "ordinary"},
+                {"Where do we find the next depot?", "default"},
+                {"Which function can parse the cargo record?", "choice"},
+                {"Where does the code examine a cargo record?", "inspect"}}) {
+            const auto result = reader.context_at_snapshot(binding, question);
+            const auto& bodies = result.at("context").at("bodies");
+            const auto& first = bodies.at(0);
+            if (first.at("path") != "src/" + file + ".ts" || first.at("range_origin") != "implementation-window")
+                throw std::runtime_error("Expected the implementation in " + file + " for " + question +
+                                         ", received " + first.at("path").dump() + " " + first.at("range_origin").dump());
+            if (file != "inspect")
+                expect(first.at("start_line") == 2 && first.at("byte_start") == prefix.size(),
+                       "the matched window must start at the original declaration");
+            for (const auto& body : bodies)
+                expect(body.at("path") != "src/labels.ts" || body.at("range_origin") != "implementation-window",
+                       "quoted headers, ordinary calls and parenthesized values do not declare operations");
+            expect(result.at("context").at("relations").empty(), "a lexical name cannot invent a call");
+            current.push_back(bodies);
+        }
+        if (!pass) baseline = current;
+        else expect(baseline == current, "script declarations survive a cache restore");
+    }
+}
+
+void terminology_checks(const fs::path& parent) {
+    Fixture f(parent);
+    depot_sources(f, 105);
+    f.write("src/empty.cpp", "void stop() { erase(clone()); }\n");
+    f.write("src/broker.cpp", "void move() { broker.terminate(); }\n");
+    f.write("src/single.cpp", "void deleteOne() { erase(); remove(); }\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    Json initial = Json::array();
+    for (int pass = 0; pass != 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        Json current = Json::array();
+        const auto lookup = [&](const std::string& query) {
+            return reader.query_at_snapshot(binding, {query}).at("results").at(0).at("candidates");
+        };
+        const auto owners = [](const Json& rows) {
+            return std::count_if(rows.begin(), rows.end(), [](const Json& row) {
+                return row.at("path") == "src/zz_owner.cpp";
+            });
+        };
+        const auto exact = lookup("delete duplicate parcels depot shutdown");
+        expect(exact.size() == 8 && !owners(exact), "ordinary keywords keep the lexical order");
+        for (const auto* question : {"Where does the depot delete duplicate parcels during shutdown?",
+                                     "How are duplicate parcels deleted when the depot stops?",
+                                     "Locate the code that deletes duplicate parcels on depot shutdown."}) {
+            const auto rows = lookup(question);
+            expect(rows.size() == 8 && owners(rows) == 1, "independent concepts can recover a buried implementation");
+            std::set<std::string> paths;
+            for (const auto& row : rows) paths.insert(row.at("path").get<std::string>());
+            expect(paths.size() == 8, "terminology evidence does not displace file diversity");
+            expect(!paths.contains("src/single.cpp"), "three spellings of one operation do not corroborate each other");
+            current.push_back(rows);
+        }
+        if (!pass) initial = current;
+        else expect(current == initial, "restored vocabulary reranking is stable");
+        expect(!owners(lookup("Where does the depot never delete duplicate parcels during shutdown?")) &&
+               !owners(lookup("Where does the depot delete \"duplicate parcels\" during shutdown?")) &&
+               !owners(lookup("Where does the depot test delete duplicate parcels during shutdown?")),
+               "literal, negative and explicit test questions retain their lexical route");
+        expect(!owners(lookup("Where are duplicate parcels deleted during depot shutdown in src/sample.cpp?")),
+               "an explicit path bypasses vocabulary expansion");
+        const auto anchors = lookup("Where does the courier discard copies on termination?");
+        expect(anchors.size() == 1 && anchors[0].at("path") == "src/broker.cpp",
+               "the direct stem survives but aliases alone cannot admit other files");
+    }
+}
+
+void local_terminology_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".ts");
+    const auto padding = std::string(1050, ' ') + "\n";
+    // The remote use has one ordinary anchor. Only the local alias can
+    // connect it to the second topic, even though the names differ entirely.
+    const std::string use = "void ship() { Hub::book(parcel); }\n";
+    f.write("src/owner.cpp", "using Hub = Harbor;\n" + padding + use);
+    f.write("src/unrelated.cpp", use);
+    f.write("src/note.cpp", "/* using Hub = Harbor; */\n" + padding + use);
+    f.write("src/conflict.cpp", "using Hub = Harbor;\nusing Hub = Another;\n" + padding + use);
+    f.write("src/client.ts", "import { Harbor as Dock } from './logistics';\n" + padding +
+            "export function send() { Dock.book(parcel); }\n");
+    for (int i = 0; i < 16; ++i)
+        f.write("src/label" + std::to_string(i) + ".cpp",
+                "void hint() { display(\"Harbor parcel documents\"); }\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass != 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        const auto result = reader.context_at_snapshot(binding, "Where does the harbor process parcel documents?");
+        const auto& context = result.at("context");
+        std::set<std::string> found;
+        for (const auto& body : context.at("bodies")) {
+            if (body.at("text").get<std::string>().find("book(parcel)") != std::string::npos)
+                found.insert(body.at("path").get<std::string>());
+        }
+        expect(found == std::set<std::string>{"src/owner.cpp", "src/client.ts"},
+               "only an unambiguous alias in the same file can support an independent code anchor");
+        expect(context.at("relations").empty(), "a terminology clue cannot establish a relationship");
+    }
+}
+
+void implementation_detail_checks(const fs::path& parent) {
+    Fixture f(parent);
+    const auto pad = std::string(1050, ' ') + "\n";
+    const std::string action = "    if (expired(ticket)) release(seat);\n";
+    const auto source = "void prepare_boarding_queue() { init(); }\n" + pad +
+        "void review() {\n" + std::string(820, ' ') + "\n" + action + "    notifyPassenger();\n}\n" + pad +
+        "void boarding_queue() { begin(); }\n";
+    f.write("src/gate.cpp", source);
+    for (int i = 0; i < 12; ++i)
+        f.write("src/copy" + std::to_string(i) + ".cpp",
+                "void message() { show(\"Seat release for expired tickets in the boarding queue\"); }\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    const auto query = "How does the boarding queue release a seat when a ticket expires?";
+    Json previous;
+    for (int pass = 0; pass != 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        const auto result = reader.selected_context_at_snapshot(binding, query);
+        const auto& bodies = result.at("context").at("bodies");
+        const auto detail = std::find_if(bodies.begin(), bodies.end(), [](const Json& body) {
+            return body.at("range_origin") == "implementation-detail";
+        });
+        expect(bodies.at(0).at("range_origin") == "implementation-window" && detail != bodies.end() &&
+               detail->at("path") == "src/gate.cpp" && detail->at("text").get<std::string>().find(action) != std::string::npos,
+               "a declaration and the distinct operation in the same file can both be inspected");
+        const auto begin = detail->at("byte_start").get<std::size_t>(), end = detail->at("byte_end").get<std::size_t>();
+        expect(begin < end && end - begin <= 1024 && detail->at("text") == source.substr(begin, end - begin) &&
+               detail->at("span_hash") == fnv1a64(source.substr(begin, end - begin)) &&
+               (end <= bodies[0].at("byte_start") || begin >= bodies[0].at("byte_end")),
+               "a detail preserves hash, original bytes, span budget and non-overlap");
+        expect(bodies.size() <= 8 && std::count_if(bodies.begin(), bodies.end(), [](const Json& body) {
+            return body.at("path") == "src/gate.cpp";
+        }) == 2, "implementation details share the two-per-file budget");
+        if (!pass) previous = bodies;
+        else expect(bodies == previous, "same-file selection survives a cache restore");
+    }
+}
+
+constexpr auto sharing_question = "How do multiple threads share a lazy resource?";
+constexpr auto sharing_code = "void acquire() { std::call_once(flag, [] { init(data); }); }\n";
+
+void scoped_operation_sources(Fixture& f) {
+    const std::string signature = "void consume(std::istream& source)";
+    const auto prefix = "/*" + std::string(1014 - signature.size() - 5, 'x') + "*/\n";
+    std::string input = prefix + signature + " {\n    char buffer[64];\n"
+        "    while (source.read(buffer, 64)) dispatch(buffer, source.gcount());\n";
+    for (int i = 0; i < 80; ++i) input += "    flush_pending();\n";
+    input += "}\nvoid unrelated() { complete(); }\n";
+    const auto chunks = chunk_source_syntax(input, "src/loader.cpp");
+    expect(chunks.chunks.size() > 1 && chunks.chunks[0].end == prefix.size() + signature.size(),
+           "fixture must split the declaration from the operation");
+    f.write("src/loader.cpp", input);
+    for (int i = 0; i < 19; ++i)
+        f.write("src/card" + std::to_string(i) + ".cpp",
+            "const char* caption = \"where socket consumed chunks process stream piece pipe incrementally\";\n");
+}
+
+void check_scoped_operations(SourceDiscoveryIndex& reader, const RuntimeOptions& binding, bool routed) {
+    for (const auto question : {"Where is a socket consumed in chunks?",
+                                "How do we process a stream piece by piece?",
+                                "How can a pipe be read incrementally?"}) {
+        const auto result = reader.context_at_snapshot(binding, question);
+        const auto& ctx = result.at("context");
+        if (routed) expect(ctx.at("file_coverage").at("verified_files").get<int>() <= 16,
+                           "a scoped operation cannot expand the verified file budget");
+        const auto& rows = ctx.at("bodies");
+        const auto hit = std::find_if(rows.begin(), rows.end(), [](const auto& row) {
+            return row.at("path") == "src/loader.cpp" && row.at("range_origin") == "implementation-detail";
+        });
+        expect(hit != rows.end(), "recover the declaration across a split signature");
+        const auto& bytes = hit->at("text").get_ref<const std::string&>();
+        expect(bytes.starts_with("void consume(") && bytes.find("source.gcount()") != bytes.npos &&
+               bytes.find("unrelated") == bytes.npos && bytes.ends_with('\n') && bytes.size() <= 1024 &&
+               hit->at("span_hash") == fnv1a64(bytes), "return only the verified operation window");
+    }
+}
+
+void scoped_operation_checks(const fs::path& parent) {
+    Fixture f(parent);
+    scoped_operation_sources(f);
+    f.write("src/units.cpp", "int advance(const char* p, int bytes) {\n"
+        "    int ch = 0;\n    int width = utf8proc_iterate(p, bytes, &ch);\n    return width < 0 ? -1 : width;\n}\n");
+    f.write("src/walk.cpp", "bool inspect(Node node) {\n"
+        "    for (int i = 0; i < node.childCount(); ++i) if (node.child(i).kind() == Token) return true;\n"
+        "    return false;\n}\n");
+    f.write("src/shelf.cpp", "void filter(const fs::path& root, const fs::path& path) {\n"
+        "    if (!permitted(is_relative(root, path))) throw Failure();\n    store(path);\n}\n");
+    f.write("src/launcher.cpp", "void perform(const Options& options) {\n"
+        "    auto argv = options.args;\n    argv.push_back(options.command);\n    if (!argv.empty()) dispatch(argv);\n}\n");
+    f.write("src/locations.cpp", "bool lookup(const fs::path& input) {\n"
+        "    auto suffix = input.extension();\n    if (suffix.empty()) return false;\n    return true;\n}\n");
+    f.write("src/adjacent.cpp", "void supply(std::istream& input) { if (input.bad()) return; }\n"
+        "void dispatch(Packet p) { while (p.read(buffer, 64)) emit(buffer); }\n");
+    f.write("src/literal.cpp", "void describe() { if (notes.empty()) return;\n"
+        "    print(\"std::istream input; input.read(buffer, 64); input.gcount()\"); }\n");
+    f.publish();
+    for (int pass = 0; pass < 2; ++pass) {
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(binding);
+        SourceDiscoveryIndex reader(binding, f.base / "operation-cache");
+        check_scoped_operations(reader, binding, false);
+        const auto check = [&](const char* question, const char* path, const char* proof) {
+            const auto response = reader.context_at_snapshot(binding, question);
+            const auto& rows = response.at("context").at("bodies");
+            expect(std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+                return row.at("path") == path && row.at("text").template get<std::string>().find(proof) != std::string::npos;
+            }), question);
+        };
+        check("Where is a malformed Unicode sequence handled?", "src/units.cpp", "utf8proc_iterate");
+        check("Which parser examines a token in a child node?", "src/walk.cpp", "node.child(i)");
+        check("Where do we guard against paths outside the folder?", "src/shelf.cpp", "!permitted(is_relative");
+        check("How is a command constructed to execute a subprocess?", "src/launcher.cpp", "argv.push_back");
+        check("How is a command assembled for a terminal?", "src/launcher.cpp", "argv.push_back");
+        check("How are suffixes examined while resolving a package?", "src/locations.cpp", "input.extension");
+    }
+    const auto no_detail = [&](std::string question) {
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(binding);
+        SourceDiscoveryIndex reader(binding, f.base / "operation-cache");
+        const auto result = reader.context_at_snapshot(binding, question);
+        for (const auto& row : result.at("context").at("bodies"))
+            expect(row.at("range_origin") != "implementation-detail", "ambiguous or unrelated clues cannot prove an operation");
+    };
+    f.write("src/loader.cpp", "void unused() {}\n");
+    f.write("src/defaults.cpp", "int check(std::istream& input, int count = input.gcount()) { return count < 0; }\n");
+    f.write("src/comment.cpp", "void check(std::istream& input) { /* input.read(buffer, 64); */ if (input.bad()) return; }\n");
+    f.write("src/inline.cpp", "void supply(std::istream& s) { if (s.bad()) return; } "
+                              "void consume(Packet p) { while (p.read(buffer, 64)) emit(buffer); }\n");
+    no_detail("Where is a socket consumed in chunks?");
+    f.write("src/two.cpp", "void alpha(std::istream& input) { while (input.read(buffer, 64)) emit(input.gcount()); }\n"
+                           "void bravo(std::istream& input) { while (input.read(buffer, 64)) emit(input.gcount()); }\n");
+    no_detail("Where is a socket consumed in chunks?");
+    f.write("src/shelf.cpp", "void unused() {}\n");
+    f.write("src/weak.cpp", "void record(const fs::path& root, const fs::path& path) {\n"
+        "    log(is_relative(root, path));\n    if (busy()) return;\n}\n");
+    no_detail("Where do we guard against paths outside the folder?");
+}
+
+void compound_operation_checks(const fs::path& parent) {
+    Fixture f(parent);
+    struct Case { const char* question; const char* path; const char* proof; };
+    constexpr Case questions[] = {
+        {"Where do we compare shipments after concurrent processing?", "src/cargo.cpp", "serial.mass == parallel.mass"},
+        {"Could several workers produce different shipment totals?", "src/cargo.cpp", "serial.mass == parallel.mass"},
+        {"How are missing or different properties detected?", "src/tally.cpp", "actual.at(key)"},
+        {"How are receipts located across prose and source?", "src/ledger.cpp", "code.find(ticket)"},
+        {"Where is a repeated argument rejected during ticket registration?", "src/tickets.cpp", "throw Duplicate"},
+        {"How does a ticket kind determine its rank?", "src/sorting.cpp", "static_cast<int>"},
+        {"What turns a stored line into something a librarian can use?", "src/hydrate.cpp", "book.id = read"},
+        {"How does the program prevent a rooted import path starting with a slash?", "src/import.cpp", "value.front()"},
+        {"Where are filesystem exceptions translated into messages?", "src/folder.cpp", "issue.code()"}
+    };
+    std::string captions;
+    for (auto& q : questions) captions += "    print(\"" + std::string(q.question) + "\");\n";
+    for (int i = 0; i < 16; ++i)
+        f.write("src/caption" + std::to_string(i) + ".cpp", "void printAll() {\n" + captions + "}\n");
+    f.write("src/cargo.cpp", "bool same_load(Load serial, Load parallel) {\n"
+        "    return serial.mass == parallel.mass && serial.id == parallel.id;\n}\n");
+    f.write("src/tally.cpp", "bool different(Map expected, Map actual, Key key) {\n"
+        "    return !actual.contains(key) || actual.at(key) != expected.at(key);\n}\n");
+    f.write("src/ledger.cpp", "int resolve_receipt(Map documents, Map code, Key ticket) {\n"
+        "    if (auto a = documents.find(ticket)) return a->id;\n"
+        "    if (auto b = code.find(ticket)) return b->id;\n    return 0;\n}\n");
+    // The locator words are all in the first partition. Only its verified
+    // continuation contains the failure branch.
+    const std::string setup = "void accept_arguments(Args args) {\n    bool seen = pending();\n    if (args.empty()) return;\n";
+    const auto body = "/*" + std::string(1014 - setup.size() - 5, 'p') + "*/\n" + setup +
+        "    if (seen) { throw Duplicate(); }\n}\n";
+    const auto split = chunk_source_syntax(body, "src/tickets.cpp");
+    expect(split.chunks.size() >= 2 && split.chunks[0].end <= body.find("throw Duplicate"),
+           "fixture must split setup from rejection");
+    f.write("src/tickets.cpp", body);
+    f.write("src/sorting.cpp", "int category_priority(Category type) {\n    return static_cast<int>(type);\n}\n"
+        "void neighbor() { unrelated(); }\n");
+    f.write("src/hydrate.cpp", "Book decode_record(Object object) {\n    Book book;\n"
+        "    book.id = read(object);\n    return book;\n}\n");
+    f.write("src/import.cpp", "bool permitted(const Text& value) {\n"
+        "    return !value.empty() && value.front() != '/';\n}\n");
+    f.write("src/folder.cpp", "template <class Action>\nvoid send_request(Action action) {\n"
+        "    try { action(); } catch (const std::system_error& issue) { throw Fault(issue.code()); }\n}\n");
+    const auto verify = [&](bool expect_match) {
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(binding);
+        for (int pass = 0; pass < 2; ++pass) {
+            SourceDiscoveryIndex reader(binding, f.base / "compound-cache");
+            for (auto& q : questions) {
+                const auto result = reader.context_at_snapshot(binding, q.question);
+                const auto& rows = result.at("context").at("bodies");
+                const auto hit = std::find_if(rows.begin(), rows.end(), [](const auto& row) {
+                    return row.at("range_origin") == "implementation-detail";
+                });
+                if (!expect_match) {
+                    expect(hit == rows.end(), q.question);
+                    continue;
+                }
+                expect(hit != rows.end() && hit->at("path") == q.path, q.question);
+                const auto& text = hit->at("text").get_ref<const std::string&>();
+                expect(text.find(q.proof) != text.npos && text.find("neighbor") == text.npos &&
+                       text.size() <= 1024 && hit->at("span_hash") == fnv1a64(text), q.question);
+            }
+        }
+    };
+    verify(true);
+    // Two implementations with equal support must leave the order alone.
+    f.write("src/other.cpp", "int category_priority(Category type) {\n    return static_cast<int>(type);\n}\n");
+    f.publish();
+    {
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(binding);
+        SourceDiscoveryIndex reader(binding, f.base / "compound-cache");
+        const auto result = reader.context_at_snapshot(binding, "How does a ticket kind determine its rank?");
+        for (const auto& row : result.at("context").at("bodies"))
+            expect(row.at("range_origin") != "implementation-detail", "tied conversions keep the lexical order");
+    }
+    f.write("src/other.cpp", "void unrelated() {}\n");
+    f.write("src/cargo.cpp", "bool same_load(Load serial, Load parallel) {\n"
+        "    return serial.mass == parallel.id && serial.id == serial.id;\n}\n");
+    f.write("src/tally.cpp", "bool different(Map expected, Map actual, Key key) {\n"
+        "    return !actual.contains(key) || actual.at(other) != expected.at(key);\n}\n");
+    f.write("src/ledger.cpp", "int resolve_receipt(Map documents, Map code, Key ticket) {\n"
+        "    if (auto a = documents.find(ticket)) return a->id;\n"
+        "    if (auto b = code.find(other)) return b->id;\n    return 0;\n}\n");
+    f.write("src/tickets.cpp", "void accept_arguments(Args args) {\n    if (seen) record(args);\n"
+        "    if (args.empty()) throw Invalid();\n}\n");
+    f.write("src/sorting.cpp", "int category_priority(Category type);\n"
+        "int other(Category type) { return static_cast<int>(type); }\n");
+    f.write("src/hydrate.cpp", "Book decode_record(Object object) { return {}; }\n"
+        "void neighbor(Object object) { book.id = read(object); }\n");
+    f.write("src/import.cpp", "bool permitted(const Text& value) {\n"
+        "    print(value.front() == '/'); return !value.empty() && value.front() != '.';\n}\n");
+    f.write("src/folder.cpp", "template <class Action>\nvoid send_request(Action action) {\n"
+        "    try { action(); } catch (const std::system_error& issue) { throw Fault(other.code()); }\n}\n");
+    verify(false);
+}
+
+void property_window_checks(const fs::path& parent) {
+    Fixture f(parent);
+    constexpr auto extract = "Can I read the title and text from a row in the catalog?";
+    constexpr auto origin = "Where does the file checksum come from when saving a draft?";
+    for (int i = 0; i < 16; ++i)
+        f.write("src/manual" + std::to_string(i) + ".cpp",
+                "const char* notes = \"" + std::string(extract) + " " + origin + "\";\n");
+
+    // The first partition can nominate a decoder, but cannot confirm
+    // both fields. The second field is just over the partition boundary.
+    const std::string opening = "Entry decode_record(Object object) {\n    Entry copy;\n"
+                                "    copy.heading = read(object);\n";
+    const auto prefix = "/*" + std::string(1010 - opening.size() - 5, 'x') + "*/\n" + opening;
+    const auto decode = prefix + "    copy.body = read(object);\n    return copy;\n}\n"
+        "void neighbor() { discard(); }\n";
+    const auto split = chunk_source_syntax(decode, "src/entries.cpp");
+    expect(split.chunks.size() > 1 && split.chunks[0].end <= decode.find("copy.body"),
+           "requested fields must straddle two partitions");
+    f.write("src/entries.cpp", decode);
+    const std::string lookup = "Value save_info(Path path, Map entries) {\n"
+        "    auto item = entries.find(path);\n    auto state = &item->second;\n";
+    f.write("src/save.cpp", lookup + "    return state->digest;\n}\n");
+    const auto check = [&](bool positive) {
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(binding);
+        for (int pass = 0; pass < 2; ++pass) {
+            SourceDiscoveryIndex reader(binding, f.base / "property-cache");
+            for (auto question : {extract, origin}) {
+                const auto result = reader.context_at_snapshot(binding, question);
+                const auto& rows = result.at("context").at("bodies");
+                const auto hit = std::find_if(rows.begin(), rows.end(), [](const auto& row) {
+                    return row.at("range_origin") == "implementation-detail";
+                });
+                if (!positive) {
+                    expect(hit == rows.end(), question);
+                    continue;
+                }
+                expect(hit != rows.end(), question);
+                const auto& text = hit->at("text").get_ref<const std::string&>();
+                expect(text.size() <= 1024 && text.ends_with('\n') && hit->at("span_hash") == fnv1a64(text),
+                       "a property window must fit in a verified excerpt");
+                if (std::string_view(question) == extract) {
+                    expect(hit->at("path") == "src/entries.cpp" && text.starts_with("Entry decode_record") &&
+                           text.find("copy.heading") != text.npos && text.find("copy.body") != text.npos &&
+                           text.find("neighbor") == text.npos, "keep both requested writes on the same object");
+                } else {
+                    expect(hit->at("path") == "src/save.cpp" && text.find("entries.find(path)") != text.npos &&
+                           text.find("return state->digest;") != text.npos, "the read follows a local alias");
+                }
+            }
+        }
+    };
+    check(true);
+    f.write("src/entries.cpp", prefix + "    other.body = read(object);\n    return copy;\n}\n");
+    f.write("src/save.cpp", lookup + "    state = unrelated;\n    return state->digest;\n}\n");
+    check(false);
+    f.write("src/entries.cpp", opening + "    return copy;\n}\n"
+            "void neighbor(Object object) { copy.body = read(object); }\n");
+    f.write("src/save.cpp", lookup + "    log(\"return state->digest;\");\n    return other->digest;\n}\n");
+    check(false);
+}
+
+void operation_hint_checks(const fs::path& parent) {
+    expect(source_question_intent({"would", "a", "second", "attempt", "succeed"}) == QuestionIntent::implementation &&
+           source_question_intent({"can", "t", "a", "second", "attempt", "succeed"}) == QuestionIntent::literal &&
+           source_question_intent({"would", "this", "run", "without", "a", "cache"}) == QuestionIntent::literal &&
+           source_question_intent({"is", "enabled"}) == QuestionIntent::lookup &&
+           source_question_intent({"who", "calls", "the", "new", "dispatcher"}) == QuestionIntent::callers &&
+           source_question_intent({"what", "does", "the", "dispatcher", "call"}) == QuestionIntent::callees,
+           "modal questions preserve short lookups, exclusions and call direction");
+    expect(source_question_intent({"what", "creates", "a", "value", "clients", "can", "use"}) == QuestionIntent::implementation &&
+           source_question_intent({"which", "files", "use", "orders"}) == QuestionIntent::callers &&
+           source_question_intent({"what", "prevents", "imports", "from", "escaping"}) == QuestionIntent::implementation &&
+           source_question_intent({"which", "module", "imports", "from", "billing"}) == QuestionIntent::callers &&
+           source_question_intent({"which", "part", "parses", "an", "import"}) == QuestionIntent::implementation,
+           "distinguish a capability or an import noun from a dependency verb");
+    expect(source_query_focus("How are source and documentation scanned?", {"source", "documentation", "scanned"}, false)
+               == SourceFocus::lexical &&
+           source_query_focus("Where is the documentation about scanning?", {"documentation", "scanning"}, false)
+               == SourceFocus::documentation,
+           "a documentation input can be the subject of a question about code");
+    expect(source_question_intent({"what", "does", "the", "caller", "receive", "on", "failure"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"what", "is", "sent", "to", "a", "caller"}) == QuestionIntent::implementation &&
+           source_question_intent({"what", "does", "this", "return", "for", "the", "caller"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"who", "is", "the", "caller", "of", "save"}) == QuestionIntent::callers &&
+           source_question_intent({"show", "the", "caller"}) == QuestionIntent::callers &&
+           source_question_intent({"what", "does", "the", "caller", "invoke"}) == QuestionIntent::callees,
+           "a participant in a behavior description is not a request for incoming edges");
+    expect(source_question_intent({"which", "handlers", "reference", "dispatch"}) == QuestionIntent::callers &&
+           source_question_intent({"what", "protects", "a", "reference", "from", "reuse"}) == QuestionIntent::implementation,
+           "distinguish asking about references from asking for the callers");
+    // "calling" can match call_once lexically. The literal matches remain allowed.
+    expect(!source_question_constraint("How do multiple threads share a resource without calling the loader?") &&
+           !source_question_constraint("How do we open a directory without using a symbolic link?") &&
+           source_question_constraint("How do we open a directory without following a symbolic link?"),
+           "constraints cannot request positive evidence of a negated API");
+    Fixture f(parent);
+    for (int i = 0; i < 12; ++i)
+        f.write("src/report" + std::to_string(i) + ".cpp",
+                "const char* prompt = \"multiple threads share a lazy resource\";\n");
+    f.write("src/store.cpp", sharing_code);
+    f.write("src/banner.cpp", "void print() { show(\"std::call_once(flag, init)\"); }\n");
+    f.write("src/tests/copy.cpp", sharing_code);
+    f.write("src/once/call/init.cpp", "bool available() { return true; }\n");
+    f.write("src/first.cpp", "void release() { savepoint.rollback(); abort(); }\n");
+    f.write("src/second.cpp", "void release() { savepoint.rollback(); abort(); }\n");
+    for (int i = 0; i < 12; ++i)
+        f.write("src/form" + std::to_string(i) + ".cpp",
+                "const char* title = \"expired receipts for unclaimed cargo expire at midnight\";\n");
+    f.write("src/dispatch.cpp",
+            "void tick() {\n"
+            "    // Receipts expire for\n"
+            "    // unclaimed cargo at midnight.\n"
+            "    if (pending()) discard();\n"
+            "}\n");
+    f.write("src/history.cpp",
+            "// Obsolete: receipts for unclaimed cargo expire at midnight.\n"
+            "void rollover() { flush(); }\n");
+    f.write("src/banner2.cpp",
+            "// Receipts for unclaimed cargo expire at midnight.\n\n"
+            "void rollover() { flush(); }\n");
+    for (int i = 0; i < 12; ++i)
+        f.write("src/log" + std::to_string(i) + ".cpp",
+                "const char* help = \"split a long line without cutting a multibyte character\";\n");
+    f.write("src/output.cpp",
+            "void emit() {\n"
+            "    // Segment the long line on UTF8 byte boundaries.\n"
+            "    while (cursor < line.size()) advance(cursor);\n"
+            "}\n");
+    f.publish();
+    const auto cache = f.base / "cache";
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    Json initial;
+    for (int pass = 0; pass != 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, cache);
+        auto selected = [&](const std::string& q) {
+            const auto ctx = reader.context_at_snapshot(binding, q).at("context");
+            Json rows = Json::array();
+            for (const auto& row : ctx.at("bodies"))
+                if (row.at("role") == "selected") rows.push_back(row);
+            return rows;
+        };
+        const auto results = selected(sharing_question);
+        if (pass == 0) initial = results;
+        else expect(results == initial, "restored readers make identical operation choices");
+        expect(results.size() == 8 && results.at(3).at("path") == "src/store.cpp" &&
+               results.at(3).at("text") == sharing_code, "recover a library operation without its API name");
+        const auto contains = [](const Json& rows, std::string_view name) {
+            return std::any_of(rows.begin(), rows.end(), [&](const Json& row) {
+                return row.at("path").get_ref<const std::string&>() == name;
+            });
+        };
+        expect(!contains(results, "src/banner.cpp") && !contains(results, "src/once/call/init.cpp") &&
+               !contains(results, "src/tests/copy.cpp"), "a string, path or test alone cannot supply operation evidence");
+        for (const auto* q : {"Which threads never share a lazy resource?",
+                              "How do multiple threads share a lazy resource in a test?",
+                              "How do multiple threads share a \"lazy resource\"?",
+                              "How do multiple threads share a lazy resource in src/report.cpp?",
+                              "How do multiple threads share a lazy resource and undo a database failure?",
+                              "How do multiple threads share a resource without using a loader?"})
+            expect(!contains(selected(q), "src/store.cpp"), q);
+        const auto ties = selected("How can a database undo a failed update?");
+        expect(!contains(ties, "src/first.cpp") && !contains(ties, "src/second.cpp"), "decline tied operation hints");
+        const auto expiry = selected("Where do receipts for unclaimed cargo expire at midnight?");
+        expect(expiry.at(3).at("path") == "src/dispatch.cpp" && !contains(expiry, "src/history.cpp") &&
+               !contains(expiry, "src/banner2.cpp"), "only an adjacent current explanation can raise a statement");
+        const auto lines = selected("How do we split a long line without cutting a multibyte character?");
+        expect(lines.at(3).at("path") == "src/output.cpp", "a constraint can locate its implementing loop");
+        const auto& excerpt = lines.at(3);
+        expect(excerpt.at("range_origin") == "implementation-detail" && excerpt.at("start_line") == 2 &&
+               excerpt.at("end_line") == 3 && excerpt.at("span_hash") == fnv1a64(excerpt.at("text").get<std::string>()) &&
+               excerpt.at("text") ==
+               "    // Segment the long line on UTF8 byte boundaries.\n"
+               "    while (cursor < line.size()) advance(cursor);\n",
+               "a comment clue must travel with the adjacent verified statement");
+    }
+}
+
+void repeated_partition_checks(const fs::path& parent) {
+    Fixture f(parent);
+    std::string description, source = "//" + std::string(700, 'p') + "\n";
+    source += "int compute_parcel_metric(int size) {\n";
+    for (int i = 0; i < 6; ++i) source += "    size += parcel_cost(size);\n";
+    for (int i = 0; i < 55; ++i) source += "    size += 1;\n";
+    for (int i = 0; i < 28; ++i) source += "    size += parcel_cost(size);\n";
+    source += "    return size;\n}\n";
+    for (int i = 0; i < 9; ++i) description += "// parcel weight computed\n";
+    f.write("src/route.cpp", description);
+    f.write("src/ship.cpp", source);
+    f.write("src/store.cpp", "int unrelated;\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    const std::string question = "Where is parcel weight computed?";
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        const auto response = reader.context_at_snapshot(binding, question);
+        const auto& rows = response.at("results").at(0).at("candidates");
+        expect(rows.size() >= 3 && rows[0].at("path") == "src/route.cpp" &&
+               rows[1].at("path") == "src/ship.cpp" && rows[2].at("path") == "src/ship.cpp" &&
+               rows[1].at("start_line") == 2 && rows[1].at("range_origin") == "implementation-window" &&
+               rows[1].at("byte_end") <= rows[2].at("byte_start"),
+               "a repeated file in the leading group must align the winning declaration only once");
+        for (std::size_t i : {1U, 2U}) {
+            const auto first = rows[i].at("byte_start").get<std::size_t>();
+            const auto last = rows[i].at("byte_end").get<std::size_t>();
+            expect(first < last && last <= source.size() && last - first <= 1024 &&
+                   rows[i].at("span_hash") == fnv1a64(std::string_view(source).substr(first, last - first)),
+                   "both excerpts retain the hash of their own bounded bytes");
+        }
+    }
+}
+
+void statement_search_checks(const fs::path& parent) {
+    const auto question = "Where does the code select delivery lanes?";
+    for (const auto& statement : {"if select_delivery_lanes(batch):", "for lane in select_delivery_lanes(batch):",
+                                  "async with select_delivery_lanes(batch):",
+                                  "async for lane in select_delivery_lanes(batch):"}) {
+        Fixture f(parent);
+        f.options.profile.source_fact_extensions.push_back(".py");
+        f.write("src/dispatch.py", std::string("async def dispatch(batch):\n    ") + statement +
+                                   "\n        return batch\n");
+        f.publish();
+        SourceDiscoveryIndex reader(f.options);
+        const auto answer = reader.context(f.options, question);
+        const auto& candidates = answer.at("results")[0].at("candidates");
+        expect(!candidates.empty() && candidates.front().at("path") == "src/dispatch.py" &&
+               candidates.front().at("range_origin") != "implementation-window" &&
+               candidates.front().at("range_origin") != "referenced-definition" &&
+               answer.at("context").at("bodies").front().at("text").get_ref<const std::string&>().find(statement) !=
+                   std::string::npos,
+               "a control statement keeps its code evidence but is not aligned as a definition");
+    }
+}
+
+void adjacent_declaration_checks(const fs::path& parent) {
+    for (const bool script : {false, true}) {
+        Fixture f(parent);
+        f.options.profile.source_fact_extensions.push_back(".ts");
+        const std::string description = script ? "Is the item ready for a midnight sailing?" :
+                                                  "Reports the cost of an overnight shipment.";
+        const std::string method = script ? "export function readyToLeave() { return true; }\n\n" :
+                                            "int parcel_fee() { return dollars; }\n\n";
+        const std::string following = script ?
+            "export function midnightSailingReady(item) {\n    return !!item;\n}\n" :
+            "int overnightShipmentCost() {\n    auto sum = 0;\n    return sum + 1;\n}\n\n";
+        const auto boundary = method + "// " + std::string(20, 'z') + "\n";
+        const auto source = "// " + std::string(16, 'p') + "\n// " + description + "\n" +
+                            boundary + following + "// " + std::string(839, 'e') + "\n";
+        f.write(script ? "src/pier.ts" : "src/pier.cpp", source);
+        f.publish();
+        SourceDiscoveryIndex index(f.options);
+        const auto answer = index.context(f.options, script ?
+            "Which code asks if the item is ready for a midnight sailing?" :
+            "Which method has this responsibility? Reports the cost of an overnight shipment.");
+        const auto& candidates = answer.at("results")[0].at("candidates");
+        expect(candidates.size() == 2 && candidates[0].at("start_line") == 6 &&
+               candidates[0].at("range_origin") == "implementation-window" &&
+               candidates[1].at("range_origin") == "referenced-definition" &&
+               candidates[1].at("byte_end") == candidates[0].at("byte_start") &&
+               candidates[1].at("span_hash") == fnv1a64(boundary) &&
+               answer.at("context").at("bodies")[1].at("text") == boundary,
+               "an adjacent declaration ends on a whole line before the already selected implementation");
+    }
+}
+
+void implementation_evidence_checks(const fs::path& parent) {
+    const std::string branch = "    if not rows:\r\n        return None\r\n"
+                               "    if len(rows) >= limit:\r\n        return 24\r\n    return 12\r\n";
+    const std::string path = "src/shipping.py";
+    const auto question = "When does the code assign cold parcels to delivery lanes by market?";
+    for (bool dense : {false, true}) {
+        Fixture f(parent);
+        f.options.profile.source_fact_extensions.push_back(".py");
+        std::string source;
+        for (int i = 0; i < 94; ++i)
+            source += "def lug" + std::to_string(i) + "():\n    return " + std::to_string(i) + "\n\n";
+        for (int i = 0; i < 90; ++i) source += dense ? "\n" : "# " + std::string(72, 'q') + "\n";
+        source += "def go(rows, limit):\r\n    \"\"\"Assign cold parcels to delivery lanes by market.\r\n    " +
+                  std::string(1330, 'k') + "\r\n    \"\"\"\r\n" + branch + "\r\ndef next_day():\r\n    return 0\r\n";
+        f.write(path, source);
+        for (int i = 0; i < 10; ++i)
+            f.write("src/other" + std::to_string(i) + ".py", "# Alternative parcel record and market summaries\n");
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+        const auto full = probe_generated_path(binding, path, 64);
+        expect(!full.complete, "the complete file must exceed the path probe budget");
+        const auto glossary = read_file(binding.out_root / kSourceGlossaryFile);
+        expect(glossary.find("\t373\t373\t381\t") != glossary.npos &&
+               glossary.find("\tgo\n") != glossary.npos && glossary.find("\tgo\t") == glossary.npos,
+               "a short callable has an exact location without adding a searchable name");
+        Json saved;
+        for (int pass = 0; pass < 2; ++pass) {
+            SourceDiscoveryIndex reader(binding, f.base / "cache");
+            const auto result = reader.context_at_snapshot(binding, question);
+            const auto& bodies = result.at("context").at("bodies");
+            if (pass) expect(bodies == saved, "restored reader returns identical completion evidence");
+            saved = bodies;
+            const auto extra = std::find_if(bodies.begin(), bodies.end(), [](const auto& row) {
+                return row.at("range_origin") == "implementation-detail";
+            });
+            expect(!bodies.empty() && bodies.front().at("path") == path && (extra == bodies.end()) == dense,
+                   "an incomplete local interval retains the leading evidence and infers no continuation");
+            if (!dense) {
+                expect(extra->at("role") == "related" && extra->at("target_symbol") == "go" &&
+                       extra->at("start_line") == 377 && extra->at("end_line") == 381 &&
+                       extra->at("text") == branch && extra->at("span_hash") == fnv1a64(branch) &&
+                       extra->at("byte_start") == source.find(branch) &&
+                       extra->at("byte_end") == source.find(branch) + branch.size(),
+                       "the second early branch is visible with its exact CRLF bytes and no adjacent method");
+            }
+            const auto partial = reader.selected_context_at_snapshot(binding, question);
+            const auto& selected = partial.at("context").at("bodies");
+            expect(std::none_of(selected.begin(), selected.end(), [](const auto& row) {
+                return row.at("role") == "related" || row.at("range_origin") == "implementation-detail";
+            }), "selected-only reads do not consult interval hints");
+        }
+    }
+}
+
+void description_selection_checks(const fs::path& parent) {
+    for (const bool tie : {false, true}) {
+        Fixture f(parent);
+        f.options.profile.source_fact_extensions.push_back(".py");
+        const std::string title = "def arrange_cartons(rows):\n";
+        const std::string opening = "    if not rows:\n        return []\n    return arrange(rows)\n";
+        const auto code = "# " + std::string(960, 'k') + "\n" + title +
+            "    \"\"\"Distribute fragile parcels into numbered bins.\n    " +
+            std::string(1400, 'x') + "\n    \"\"\"\n" + opening + "\ndef pass_other(rows):\n    return 0\n";
+        f.write("src/store.py", code);
+        std::string distractor;
+        for (int i = 0; i < 5; ++i)
+            distractor += std::string(tie ? "# " : "// ") + "fragile parcels distribute numbered bins\n";
+        f.write(tie ? "src/ramp.py" : "src/ramp.cpp", distractor);
+        for (int n = 0; n < 10; ++n)
+            f.write("src/gate" + std::to_string(n) + ".py", "# numbered parcels and crates\n");
+        f.publish();
+        const std::string question = "Where do we distribute fragile parcels into numbered bins?";
+        auto options = f.options;
+        options.generated_snapshot = GeneratedSnapshot::load(f.options);
+        SourceDiscoveryIndex reader(options);
+        const auto result = reader.context_at_snapshot(options, question);
+        const auto& bodies = result.at("context").at("bodies");
+        expect(bodies.at(1).at("path") == "src/store.py" && bodies.at(1).at("start_line") == 3,
+               "the description, without its header, is the second selected excerpt");
+        std::vector<std::string> parts;
+        for (const auto& row : bodies) {
+            if (row.at("role") != "related" || row.at("range_origin") != "implementation-detail") continue;
+            const auto text = row.at("text").get<std::string>();
+            expect(row.at("path") == "src/store.py" && row.at("target_symbol") == "arrange_cartons" &&
+                   row.at("span_hash") == fnv1a64(text) && row.at("byte_start") == code.find(text) &&
+                   row.at("byte_end") == code.find(text) + text.size(), "independent ranges keep exact bindings");
+            parts.push_back(text);
+        }
+        expect(tie ? parts.empty() : parts == std::vector<std::string>{title, opening},
+               "only a unique description permits a second file to supply the header and first statements");
+        const auto selected = reader.selected_context_at_snapshot(options, question);
+        for (const auto& item : selected.at("context").at("bodies"))
+            expect(item.at("role") == "selected", "an additional description never expands selected-only reads");
+    }
+}
+
+void glossary_location_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".py");
+    f.write("src/parcel.py", "def route_item(item):\n    return item\n");
+    auto generated = generate_outputs(f.options.profile, f.options.root);
+    auto& terms = generated.files.at(std::string(kSourceGlossaryFile));
+    auto& manifest = generated.files.at((kGeneratedDir / "manifest.json").generic_string());
+    const auto publish = [&](const std::string& text) {
+        // Rebind the fixture so that the row parser, not the outer checksum,
+        // is what rejects an inconsistent location.
+        auto root = Json::parse(manifest);
+        terms = text;
+        for (auto& entry : root.at("generated_file_integrity").at("files")) {
+            if (entry.at("path").get_ref<const std::string&>() != kSourceGlossaryFile) continue;
+            entry["bytes"] = terms.size();
+            entry["content_hash"] = fnv1a64(terms);
+        }
+        for (auto& output : root.at("outputs"))
+            if (output.at("path").get_ref<const std::string&>() == kSourceGlossaryFile)
+                output["rows"] = std::count(terms.begin(), terms.end(), '\n');
+        manifest = root.dump() + "\n";
+        shin::generated_io::IndexLock lock(f.options.out_root, shin::generated_io::LockMode::exclusive,
+                                           shin::generated_io::LockTarget::writer);
+        shin::generated_io::publish_snapshot(f.options.out_root, kGeneratedDir, generated.files);
+    };
+    const std::string first = "@0\t1\t1\t2\t0000000000000000\troute_item\n";
+    const std::string second = "@0\t2\t2\t2\t0000000000000000\tother\n";
+    for (const auto& text : {second + first, first + "0\t1\t0\t0\t\tother\t\n",
+                             "@1" + first.substr(2), "@0\t0" + first.substr(4),
+                             first.substr(0, first.size() - 1), first + "@0\t1\t1\t2\twrong\titem\n"}) {
+        publish(text);
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+        rejected([&] { SourceDiscoveryIndex reader(binding); }, "index-corrupt");
+    }
+
+    GeneratedRows rows;
+    auto& file = rows.source_facts.sources.emplace_back();
+    rows.source_facts.scanned_file_count = 1;
+    file.path = "src/queue.py";
+    file.status = "scanned";
+    FactRow fact;
+    fact.path = file.path;
+    fact.record_type = "python-function";
+    fact.status = "active";
+    fact.verification_level = "source-observed";
+    fact.range_origin = "syntax";
+    fact.source = "source-fact:fixture";
+    fact.symbol_name = "ship_item";
+    fact.span_hash = fnv1a64("fixture");
+    rows.facts.reserve(kGlossaryNames / 2 + 1);
+    for (int i = 1; rows.facts.size() <= kGlossaryNames / 2; ++i) {
+        fact.line = fact.start_line = fact.end_line = i;
+        rows.facts.push_back(fact);
+    }
+    const auto dictionary = source_glossary(rows);
+    expect(dictionary.find('@') == dictionary.npos &&
+           static_cast<std::size_t>(std::count(dictionary.begin(), dictionary.end(), '\n')) == rows.facts.size(),
+           "location overflow drops the entire optional section and keeps the complete vocabulary");
+    rows.facts.pop_back();
+    const auto full = source_glossary(rows);
+    expect(static_cast<std::size_t>(std::count(full.begin(), full.end(), '\n')) == kGlossaryNames &&
+           full.find('@') != full.npos, "the exact record limit admits all locations");
+}
+
+void short_description_checks(const fs::path& parent) {
+    const auto linked = [](const Json& result) {
+        const auto& candidates = result.at("results").at(0).at("candidates");
+        return std::count_if(candidates.begin(), candidates.end(), [](const Json& row) {
+            return row.at("range_origin") == "referenced-definition";
+        });
+    };
+    for (const bool ambiguous : {false, true}) {
+        Fixture f(parent);
+        f.options.profile.source_fact_extensions.push_back(".py");
+        const std::string declaration = "def duplicate_manifest(payload: dict) -> dict:\n    return dict(payload)\n";
+        f.write("src/consignment.py", declaration);
+        if (ambiguous) f.write("src/gate.py", "def clone_manifest(payload):\n    return payload.copy()\n");
+        for (int n = 0; n < 11; ++n)
+            f.write("src/panel" + std::to_string(n) + ".py", "# Copy the manifest. Copy this manifest. Copy manifest.\n");
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+        for (int pass = 0; pass < 2; ++pass) {
+            SourceDiscoveryIndex reader(binding, f.base / "cache");
+            for (const auto* question : {"Where does the code copy the manifest?", "How do we copy manifest?",
+                                         "Where do we copy a manifest?", "How do we copy the manifest?"}) {
+                const auto response = reader.context_at_snapshot(binding, question);
+                expect(linked(response) == (ambiguous ? 0 : 1), "a unique short description requires one ordered name");
+                if (ambiguous) continue;
+                const auto& parts = response.at("context").at("bodies");
+                expect(std::any_of(parts.begin(), parts.end(), [&](const Json& body) {
+                    return body.at("path") == "src/consignment.py" && body.at("text") == declaration &&
+                           body.at("role") == "selected" && body.at("span_hash") == fnv1a64(declaration);
+                }), "the masked declaration, not the distractor, supplies the source evidence");
+                expect(linked(reader.selected_context_at_snapshot(binding, question)) == 0,
+                       "transitional reads cannot use terminology from an earlier publication");
+            }
+            for (const auto* question : {"Where is the manifest copy?", "Where do we copy a transaction?",
+                                         "How do we not copy a manifest?", "Who calls duplicate_manifest?"})
+                expect(linked(reader.context_at_snapshot(binding, question)) == 0,
+                       "a different object, order, exclusion or explicit graph request cannot use the short phrase");
+        }
+    }
+}
+
+void association_checks(const fs::path& parent) {
+    expect(source_question_intent({"why", "is", "input", "rejected"}) == QuestionIntent::implementation &&
+           source_question_intent({"why", "is", "input", "never", "rejected"}) == QuestionIntent::literal,
+           "causal questions still honor negation");
+    expect(source_question_intent({"when", "does", "delivery", "retry"}) == QuestionIntent::condition &&
+           source_question_intent({"please", "when", "is", "stock", "reserved"}) == QuestionIntent::condition &&
+           source_question_intent({"when", "does", "delivery", "not", "retry"}) == QuestionIntent::literal &&
+           source_question_intent({"when", "are", "callbacks", "registered"}) == QuestionIntent::callback &&
+           source_question_intent({"when", "is", "dispatch", "defined"}) == QuestionIntent::definition &&
+           source_question_intent({"when", "condition", "stock", "reserved"}) == QuestionIntent::lookup &&
+           source_question_intent({"when", "is", "ready"}) == QuestionIntent::lookup,
+           "conditional questions retain exclusions, explicit roles and keyword lookups");
+    Fixture f(parent);
+    for (int i = 0; i < 12; ++i)
+        f.write("src/help" + std::to_string(i) + ".cpp",
+                "const char* title = \"guard rejects too many questions for a tenant or marmots in a habitat\";\n"
+                "const char* info = \"guard rejects too many workers for a department\";\n"
+                "const char* hint = \"cancel a worker while running payroll\";\n"
+                "const char* docs = \"which guard checks the limit for each device expiry\";\n"
+                "const char* label = \"how does the library count the tickets sold at noon\";\n");
+    const auto check = [](std::string name) {
+        return "void inspect() {\n    if (" + name + ".size() > max) fail(\"" + name + "-limit\");\n}\n";
+    };
+    f.write("src/inbox.cpp", check("query"));
+    f.write("src/warren.cpp", check("marmot"));
+    f.write("src/first.cpp", check("thread"));
+    f.write("src/second.cpp", check("thread"));
+    f.write("src/labels.cpp", "void label() { print(\"query-limit\"); print(\"query-limit\"); }\n");
+    f.write("src/old.cpp", "// if (query.size() > max) fail(\"query-limit\");\nvoid stale() {}\n");
+    f.write("src/tests/limits.cpp", check("query"));
+    f.write("src/plain.rsx", check("query"));
+    f.write("src/used.cpp", "int package_sum() {\n    return sum;\n}\n");
+    f.write("src/unused.cpp", "int package_total() {\n    return total;\n}\n");
+    f.write("src/payment.cpp", "void charge() {\n    auto sum = package_sum();\n    send(sum);\n}\n");
+    const std::string policy =
+        "void admit() {\n"
+        "    require(ttl < max, \"ttl-limit\");\n"
+        "    require(ttl > min,\n"
+        "            \"ttl-limit\");\n"
+        "}\n";
+    f.write("src/clock.cpp", "void setup() {}\n" + policy + "void other() {}\n");
+    f.write("src/messages.cpp", "void fail() {\n    require(ttl < max, \"ttl-limit\");\n"
+                               "    print(\"ttl-limit\");\n}\n");
+    const std::string release =
+        "void finish() {\n"
+        "    auto thread = current();\n"
+        "    // Cancel the worker.\n"
+        "    abort_thread(thread);\n"
+        "}\n";
+    f.write("src/end.cpp", "void setup() {}\n" + release + "void other() {}\n");
+    f.write("src/unrelated.cpp", "void setup() {\n    // Cancel the worker.\n}\n"
+                                "void print() {\n    auto thread = current();\n    abort_thread(thread);\n}\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    Json initial;
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        const auto selected = [&](const char* q) {
+            const auto context = reader.context_at_snapshot(binding, q).at("context");
+            Json rows = Json::array();
+            for (const auto& row : context.at("bodies"))
+                if (row.at("role") == "selected") rows.push_back(row);
+            return rows;
+        };
+        const auto questions = selected("Which guard rejects too many questions for a tenant?");
+        if (!pass) initial = questions;
+        else expect(initial == questions, "association ranking is stable after cache restore");
+        expect(questions.size() == 8 && questions.at(3).at("path") == "src/inbox.cpp" &&
+               questions.at(3).at("text") == check("query"),
+               "query and limit corroborate a guard without literal terms");
+        const auto tickets = selected("How does the library count the tickets sold at noon?");
+        expect(tickets.at(3).at("path") == "src/used.cpp",
+               "a name used in a separate matching fragment can distinguish otherwise similar declarations");
+        const auto devices = selected("Which guard checks the limit for each device expiry?");
+        expect(devices.at(3).at("path") == "src/clock.cpp" && devices.at(3).at("text") == policy &&
+               devices.at(3).at("span_hash") == fnv1a64(policy),
+               "two checks with one diagnostic outweigh a repeated string");
+        const auto payroll = selected("How can we cancel a worker while running payroll?");
+        const auto& block = payroll.at(3);
+        expect(block.at("path") == "src/end.cpp" && block.at("range_origin") == "implementation-detail" &&
+               block.at("text") == release && block.at("span_hash") == fnv1a64(release) &&
+               block.at("start_line") == 2 && block.at("end_line") == 6,
+               "an explanation must travel with the block containing its implementation");
+        const auto wildlife = selected("Which guard rejects too many marmots in a habitat?");
+        expect(wildlife.size() == 8 && wildlife.at(3).at("path") == "src/warren.cpp",
+               "a project noun can anchor independently qualified code");
+        for (const auto* q : {"Which guard rejects too many workers for a department?",
+                              "Which guard never rejects too many questions for a tenant?",
+                              "Which guard rejects too many questions for a tenant in src/help.cpp?",
+                              "Which guard rejects too many questions for a \"tenant\"?"}) {
+            for (const auto& row : selected(q))
+                expect(row.at("path").get_ref<const std::string&>().starts_with("src/help"), q);
+        }
+        for (const auto& row : selected("Which test guard rejects too many questions for a tenant?"))
+            expect(row.at("path") != "src/inbox.cpp", "test requests may retrieve tests without a production hint");
+    }
+}
+
+constexpr auto terminology_question = "Where does the station delete overdue parcels?";
+
+void terminology_sources(Fixture& f) {
+    // Short distractors repeat the same nouns. The only passage describing
+    // the operation is much longer and uses a different verb.
+    for (int i = 0; i < 24; ++i)
+        f.write("src/notice" + std::to_string(i) + ".cpp", "// station overdue parcels station overdue parcels\n");
+    std::string padding;
+    for (int i = 0; i < 72; ++i) padding += "note" + std::to_string(i) + " ";
+    f.write("src/guide.md", padding + "\n\nOverdue parcels at the station are removed by `clearShelf`.\n");
+    f.write("src/rack.cpp", "void clearShelf() { discard(); }\n");
+}
+
+void check_terminology_route(SourceDiscoveryIndex& reader, const RuntimeOptions& binding, bool routed) {
+    const auto context = reader.context_at_snapshot(binding, terminology_question).at("context");
+    const auto& bodies = context.at("bodies");
+    expect(std::any_of(bodies.begin(), bodies.end(), [](const Json& row) {
+        return row.at("path") == "src/rack.cpp" && row.at("range_origin") == "referenced-definition";
+    }), "term coverage can select an explanation hidden by repeated literal terms");
+    if (routed)
+        expect(context.at("file_coverage").at("verified_files") == 16 &&
+               context.at("file_coverage").at("matching_files_complete") == false,
+               "a description and its owner share the original routing budget");
+}
+
+void native_hint_checks(const fs::path& parent) {
+    Fixture f(parent);
+    // A large function is split after its signature. The test checks the
+    // returned bytes as well as the declaration line.
+    for (int i = 0; i < 12; ++i)
+        f.write("src/log" + std::to_string(i) + ".cpp", "// compute totals wet parcels shelf classify stops\n");
+    std::string source = "/*" + std::string(954, 'x') + "*/\nint initial() { return 1; }\n\n"
+                         "int compute_totals(int count) {\n"
+                         "    int amount = count;\n";
+    for (int i = 0; i < 90; ++i) source += "    amount += initial();\n";
+    source += "    return amount;\n}\n\n"
+              "int process(const Cargo& warehouse) {\n"
+              "    return compute_totals(warehouse.crates);\n}\n";
+    const auto pieces = chunk_source_syntax(source, "src/delivery.cpp");
+    expect(pieces.chunks.size() > 1 && pieces.chunks[0].end == source.find(" {", source.find("compute_totals")),
+           "test places the brace in the next native partition");
+    f.write("src/delivery.cpp", source);
+    f.write("src/unused.cpp", "int compute_totals(int input) { return 0; }\n");
+    f.write("src/overloads.cpp",
+        "int classify_stops(int count) { return count; }\n"
+        "int classify_stops(float count) { return 0; }\n"
+        "/*" + std::string(919, 'y') + "*/\nint lookup() { return classify_stops(airport.transit); }\n");
+    f.write("src/tests/parcel_test.cpp",
+        "void verify() {\n"
+        "    expect(choose_bin(parcel), \"wet parcels require a covered shelf\");\n"
+        "    // expect(skip_scan(), \"spoiled produce requires a second inspection\");\n"
+        "}\n");
+    f.write("src/shed.cpp", "bool choose_bin(Parcel p) { return available(p); }\n"
+                            "bool skip_scan() { return false; }\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        const auto references = [&](const char* q) {
+            const auto ctx = reader.context_at_snapshot(binding, q).at("context");
+            Json matches = Json::array();
+            for (const auto& row : ctx.at("bodies"))
+                if (row.at("role") == "selected" && row.at("range_origin") == "referenced-definition")
+                    matches.push_back(row);
+            return matches;
+        };
+        const auto totals = references("How do we compute the warehouse totals for crates?");
+        expect(totals.size() == 1 && totals.at(0).at("path") == "src/delivery.cpp" &&
+               totals.at(0).at("start_line") == 4 &&
+               totals.at(0).at("text").get<std::string>().starts_with(
+                   "int compute_totals(int count) {\n    int amount = count;") &&
+               totals.at(0).at("text").get<std::string>().size() <= 1024,
+               "a local call recovers a complete header across contiguous native partitions");
+        expect(references("How do we classify airport stops for transit?").empty(),
+               "an overloaded name cannot select a native body by order");
+        const auto parcels = references("Why do wet parcels require a covered shelf?");
+        expect(parcels.size() == 1 && parcels.at(0).at("path") == "src/shed.cpp" &&
+               references("Why does spoiled produce require a second inspection?").empty(),
+               "a native test message requires a real unmasked assertion");
+    }
+}
+
+void call_hint_sources(Fixture& f) {
+    f.write("src/canopy.ts", "export const canopy = 'saffronneedle';\n");
+    f.write("src/pathway.ts", "import { canopy } from './canopy';\nexport const cover = canopy || 'saffronneedle';\n");
+    for (int i = 0; i < 22; ++i)
+        f.write("src/form" + std::to_string(i) + ".ts",
+            "export const form = 'approves late baggage refunds for overnight ferries';\n"
+            "export const text = 'reconcile overdue train coupons';\n");
+    f.write("src/tests/boarding.test.ts",
+        "import { applyCredit as allowClaim, resetPoint as reset } from '../desk';\n"
+        "import { storeMark as keepDraft } from '../missing';\n"
+        "test('approves late baggage refunds for overnight ferries', () => {\n"
+        "  expect(allowClaim()).toBe(true);\n"
+        "});\n"
+        "test('clears expired navigation anchors', () => {\n"
+        "  expect(reset()).toBe(true);\n"
+        "});\n"
+        "test('persists unseen runway adjustments', () => {\n"
+        "  expect(keepDraft()).toBe(reset());\n"
+        "});\n"
+        "test('removes discarded boarding passes', () => {\n"
+        "  const bin = storage();\n"
+        "  const desk = clearBin(bin);\n"
+        "  expect(desk.active()).toBe(false);\n"
+        "  expect(bin.length).toBe(0);\n"
+        "});\n");
+    f.write("src/clear.ts", "export function clearBin(bin) { return empty(bin); }\n");
+    f.write("src/desk.ts", "export function applyCredit() { return true; }\n"
+                           "export function resetPoint() { return true; }\n");
+    f.write("src/archive.ts", "export function keepDraft() { return false; }\n"
+                             "export function allowClaim() { return false; }\n"
+                             "export function applyCredit() { return false; }\n");
+    f.write("src/tickets.ts",
+        "import { closeTally, depositFunds } from './purse';\n"
+        "export function reconcileOverdueTrainCoupons() {\n"
+        "  return closeTally();\n"
+        "}\n"
+        "export function restoreDamagedCoachBookings() {\n"
+        "  closeTally();\n"
+        "  return depositFunds();\n"
+        "}\n");
+    f.write("src/purse.ts", "export function closeTally() { return true; }\n"
+                            "export function depositFunds() { return 12; }\n");
+    f.write("src/boardwalk.ts",
+        "import { foldBalance } from './sums';\n"
+        "export function monthlyHarborView() { return foldBalance(); }\n");
+    f.write("src/sums.ts", "export function foldBalance() { return 17; }\n");
+    f.write("src/warehouse.tsx",
+        "import { readStamp, placeCarton } from './loading';\n"
+        "export function restoreDamagedParcelLabels() {\n  return readStamp();\n}\n"
+        "export function unloadMorningCargoTrucks() {\n  return placeCarton({ size: 2 });\n}\n");
+    f.write("src/loading.ts",
+        "import { lookup } from './provider';\n"
+        "// export const readStamp = stale;\n"
+        "export const readStamp: Reader<Stamp> = lookup;\n"
+        "export function placeCarton(\n  { size, format = (n: number) => String(n) }: Options,\n"
+        "  seen: Set<string> = new Set(),\n) {\n  return format(size);\n}\n");
+}
+
+void check_call_hints(SourceDiscoveryIndex& reader, const RuntimeOptions& binding, bool routed) {
+    const auto definitions = [&](const char* question, bool restricted = false) {
+        const auto response = restricted ? reader.selected_context_at_snapshot(binding, question)
+                                         : reader.context_at_snapshot(binding, question);
+        const auto& ctx = response.at("context");
+        if (routed) expect(response.at("results").at(0).at("file_coverage").at("verified_files").get<int>() <= 16,
+                           "a resolved helper shares the existing file window");
+        std::vector<std::string> paths;
+        for (const auto& row : ctx.at("bodies"))
+            if (row.at("role") == "selected" && row.at("range_origin") == "referenced-definition") {
+                expect(row.at("span_hash") == fnv1a64(row.at("text").get<std::string>()), "bound declaration hash");
+                paths.push_back(row.at("path").get<std::string>());
+            }
+        return paths;
+    };
+    const auto overlap = reader.context_at_snapshot(binding, "saffronneedle").at("context").at("bodies");
+    expect(overlap.size() == 2 && std::count_if(overlap.begin(), overlap.end(), [](const Json& row) {
+        return row.at("path") == "src/canopy.ts" && row.at("role") == "selected" && row.value("also_related", false);
+    }) == 1, "keep the text priority of a deduplicated whole import");
+    const auto* test = "Which code approves late baggage refunds for overnight ferries?";
+    const auto* caller = "Which helper can reconcile overdue train coupons?";
+    expect(definitions(test) == std::vector<std::string>{"src/desk.ts"},
+           "an aliased test call must point to the imported owner, despite a namesake");
+    expect(definitions("What clears expired navigation anchors?") == std::vector<std::string>{"src/desk.ts"} &&
+           definitions("Which code persists unseen runway adjustments?").empty(),
+           "a second alias is distinct from an unresolved import and another call on the same line");
+    expect(definitions("What removes discarded boarding passes?") == std::vector<std::string>{"src/clear.ts"},
+           "a setup accessor does not displace the producer of the asserted object");
+    expect(definitions(caller) == std::vector<std::string>{"src/purse.ts"},
+           "the only resolved operation of a matching caller can locate the implementation");
+    const auto* spoken = "Which dependency supports the compact monthly harbor view workflow?";
+    expect(definitions(spoken) == std::vector<std::string>{"src/sums.ts"} &&
+           definitions(spoken, true).empty(),
+           "a contiguous name identifies a verified helper in a longer dependency question");
+    expect(definitions("Which dependency supports the compact view monthly harbor workflow?").empty(),
+           "reordered terms cannot use the complete-name exception");
+    for (const auto& [question, declaration] : {
+            std::pair{"Which helper can restore damaged parcel labels?", "export const readStamp:"},
+            std::pair{"Which helper can unload morning cargo trucks?", "export function placeCarton("}}) {
+        const auto answer = reader.context_at_snapshot(binding, question);
+        const auto& bodies = answer.at("context").at("bodies");
+        expect(std::any_of(bodies.begin(), bodies.end(), [&](const Json& body) {
+            return body.at("path") == "src/loading.ts" && body.at("role") == "selected" &&
+                   body.at("range_origin") == "referenced-definition" &&
+                   body.at("text").get_ref<const std::string&>().starts_with(declaration);
+        }), declaration);
+        expect(definitions(question, true).empty(), "a typed binding cannot widen selected-only retrieval");
+    }
+    expect(definitions("Which helper can restore damaged coach bookings?").empty(),
+           "two different operations in one caller cannot establish a unique helper");
+    expect(definitions(caller, true).empty(), "selected-only refresh cannot follow a call");
+    expect(definitions("Which helper never reconciles overdue train coupons?").empty(),
+           "negation does not imply a dependency");
+}
+
+void call_hint_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".ts");
+    f.options.profile.source_fact_extensions.push_back(".tsx");
+    call_hint_sources(f);
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        check_call_hints(reader, binding, false);
+    }
+    expect(reader_source_graph(binding)->unique_call_owner("reconcileOverdueTrainCoupons", "src/tickets.ts", 2),
+           "one caller owns the observed invocation");
+    f.write("src/annex.ts",
+        "import { depositFunds } from './purse';\n"
+        "export function reconcileOverdueTrainCoupons() { return depositFunds(); }\n");
+    f.publish();
+    const auto other = load_source_graph(f.options);
+    expect(!other.unique_call_owner("reconcileOverdueTrainCoupons", "src/tickets.ts", 2) &&
+           !other.unique_call_owner("reconcileOverdueTrainCoupons", "src/annex.ts", 2),
+           "a namesake outside a caller window makes the unqualified helper ambiguous");
+    f.write("src/annex.ts",
+        "import { depositFunds } from './missing';\n"
+        "export function reconcileOverdueTrainCoupons() { return depositFunds(); }\n");
+    f.publish();
+    // An import with no local target can have no call row at all. The
+    // declaration index must still veto an unqualified helper suggestion.
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    SourceDiscoveryIndex ambiguous(binding, f.base / "cache");
+    const auto answer = ambiguous.context_at_snapshot(binding, "Which helper can reconcile overdue train coupons?");
+    const auto& bodies = answer.at("context").at("bodies");
+    expect(std::none_of(bodies.begin(), bodies.end(), [](const Json& body) {
+        return body.at("path") == "src/purse.ts" && body.at("range_origin") == "referenced-definition";
+    }), "unresolved calls cannot make a competing owner disappear");
+}
+
+// These descriptions deliberately avoid the function names. A single
+// matching caller is useful only when the body corroborates the actions.
+void behavior_sources(Fixture& f) {
+    f.write("src/north.ts", "export function refineBlossom(value: string) {\n"
+            "  return value.trim().split(',').filter(Boolean);\n}\n"
+            "export function nextDoor() { return 0; }\n");
+    f.write("src/south.ts", "export function takeBlossom(value: string) {\n"
+            "  return value.trim().split(',').filter(Boolean);\n}\n");
+    f.write("src/board.ts", "import { refineBlossom } from './north';\n"
+            "export function cedarReport(input: string) { return refineBlossom(input); }\n");
+    f.write("src/mockup.ts", "export function sampleForm(value: string) {\n"
+            "  const note = \"value.trim().split(',').filter(Boolean)\";\n"
+            "  // value.trim().split(',').filter(Boolean)\n  return value;\n}\n");
+    for (int i = 0; i < 21; ++i)
+        f.write("src/card" + std::to_string(i) + ".ts",
+                "const caption = 'cedar strip whitespace omit empty entries after splitting trimmed filtering values';\n");
+}
+
+void check_behavior_route(SourceDiscoveryIndex& reader, const RuntimeOptions& binding, bool routed) {
+    const auto* question = "Where does cedar strip whitespace and omit empty entries after splitting?";
+    const auto result = reader.context_at_snapshot(binding, question);
+    const auto& context = result.at("context");
+    if (routed) expect(context.at("file_coverage").at("verified_files") == 16,
+                       "behavioral clues share the file window");
+    const auto references = [](const Json& value) {
+        std::vector<Json> found;
+        for (const auto& body : value.at("context").at("bodies"))
+            if (body.at("range_origin") == "referenced-definition") found.push_back(body);
+        return found;
+    };
+    const auto found = references(result);
+    expect(found.size() == 1 && found[0].at("path") == "src/north.ts" &&
+           found[0].at("start_line") == 1 && found[0].at("end_line") == 3 &&
+           found[0].at("text").get<std::string>().find("trim().split(") != std::string::npos &&
+           found[0].at("span_hash") == fnv1a64(found[0].at("text").get<std::string>()),
+           "the unique caller separates two matching bodies and the excerpt stops before the neighbor");
+    const auto literal = reader.context_at_snapshot(binding,
+        "Where is whitespace trimmed before splitting and filtering cedar values?");
+    const auto& selected = literal.at("results")[0].at("candidates");
+    const auto north = [](const Json& row) { return row.at("path") == "src/north.ts"; };
+    expect(std::count_if(selected.begin(), selected.end(), north) == 1 &&
+           std::find_if(selected.begin(), selected.end(), north) - selected.begin() < 4,
+           "an existing excerpt covering the verified subject keeps its bytes and gains priority only once");
+    expect(references(reader.selected_context_at_snapshot(binding, question)).empty(),
+           "a selected-only query cannot consult the behavior index");
+    expect(references(reader.context_at_snapshot(binding,
+        "Where does spruce strip whitespace and omit empty entries after splitting?")).empty(),
+        "equally supported bodies cancel a behavioral clue");
+}
+
+void behavior_subject_checks(const fs::path& parent) {
+    Fixture f(parent);
+    const auto guard = "bool acceptJsonIdentifier(Text value) {\n"
+                       "  if (value.empty() || value.size() > 80) return false;\n  return true;\n}\n";
+    const auto lookup = "bool lookupCell(const Row& row, Text key) {\n"
+                        "  return row.is_object() && row.contains(key);\n}\n";
+    // Force the lexical window to fill before either definition. A complete
+    // in-window declaration keeps its original range origin by design.
+    for (int i = 0; i < 12; ++i)
+        f.write("src/card" + std::to_string(i) + ".cpp",
+            "const char* help = \"rejects empty excessively long structured JSON browser label workspace look properties object\";\n");
+    f.write("src/policy.cpp", guard);
+    f.write("src/workspaces.cpp", lookup);
+    f.write("src/other.cpp", "bool checkId(Text value) { return value.empty() || value.size() > 80; }\n"
+            "bool saveJsonIdentifier(Text value) { return true; }\n");
+    f.write("src/projects.cpp", "bool inspectData(const Json& row) { return fs::exists(row.path()); }\n"
+            "bool workspaceStatus(Text path) { if (path.empty() || !fs::exists(path)) return false; return true; }\n");
+    const auto check = [&](bool unique) {
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(binding);
+        SourceDiscoveryIndex reader(binding, f.base / "role-cache");
+        const auto referenced = [&](std::string_view question, std::string_view path) {
+            const auto result = reader.context_at_snapshot(binding, std::string(question));
+            for (const auto& row : result.at("context").at("bodies")) {
+                if (row.at("range_origin") != "referenced-definition") continue;
+                expect(row.at("path").get_ref<const std::string&>() == path &&
+                       row.at("span_hash") == fnv1a64(row.at("text").get<std::string>()),
+                       "a subject must select the verified owner");
+                return true;
+            }
+            return false;
+        };
+        expect(referenced("What rejects an empty or excessively long structured label?", "src/policy.cpp") == unique,
+               "a compound subject must agree with the guard and have a unique owner");
+        expect(referenced("Where does the workspace look for properties in a JSON object?", "src/workspaces.cpp") == unique,
+               "a weak operation pair requires a distinct local subject and no competing declaration");
+        expect(!referenced("What rejects an empty or excessively long browser label?", ""),
+               "common guards cannot establish a missing subject");
+        expect(!referenced("Where is the JSON file for projects handled?", "") &&
+               !referenced("Where does a project reject an HTTP file?", ""),
+               "two nouns or two common checks cannot establish a behavior");
+    };
+    check(true);
+    f.write("src/backup.cpp", guard);
+    f.write("src/workspace.cpp", lookup);
+    check(false);
+}
+
+void behavior_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".ts");
+    behavior_sources(f);
+    f.publish();
+    const auto file = f.options.out_root / kSourceGlossaryFile;
+    expect(read_file(file).find("\tcedarReport\trefineBlossom\t") != std::string::npos,
+           "a resolved caller is bound to the declaration");
+    for (int i = 0; i < 2; ++i) {
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+        SourceDiscoveryIndex reader(binding, f.base / "behavior-cache");
+        check_behavior_route(reader, binding, false);
+    }
+    f.write("src/mirror.ts", "import { refineBlossom } from './north';\n"
+            "export function cedarReport(input: string) { return refineBlossom(input); }\n");
+    f.publish();
+    expect(read_file(file).find("\tcedarReport\trefineBlossom\t") == std::string::npos,
+           "different callers with identical names invalidate the unique context");
+    const auto prose = behavior_code("/* if (x.front() == '/') */\n"
+            "const char* s = \"x.front() == '0' or x.trim().split()\";\n");
+    expect(source_behavior(prose) == 0, "comments and quoted samples supply no body evidence");
+    expect(source_behavior(behavior_code("int trim() { return 1; }")) == 0,
+           "a declarator alone cannot prove an operation");
+    const auto predicate = source_behavior(behavior_code(
+        "bool check(string v) { return v.StartsWith('/') || v.Any(char.IsControl); }"));
+    expect(behavior_score(requested_behavior("Does this detect a leading slash?"), predicate) > 0 &&
+           behavior_score(requested_behavior("Does this reject a slash and control characters?"), predicate) > 0,
+           "character predicates and method groups provide operation evidence");
+    expect(behavior_score(requested_behavior("Which suffix ends in a slash?"),
+               source_behavior(behavior_code("bool check(Text v) { return v.ends_with(\"/\"); }"))) > 0,
+           "a one-character string passed to a suffix predicate supplies the separator class");
+    expect(behavior_score(requested_behavior("Does this detect a leading slash?"),
+               source_behavior(behavior_code("bool check(Text v) { return v.startsWith('/' + dir); }"))) == 0 &&
+           source_behavior(behavior_code("int x() { /* p.starts_with('/') */ display('/'); return 0; }")) == 0,
+           "unrelated calls, expressions and commented predicates do not label separators");
+    expect(requested_behavior("Which command prints the result?") == 0 &&
+           requested_behavior("Which command-line option prints the result?") != 0,
+           "a bare command does not imply argument processing");
+    const auto guard = source_behavior(behavior_code("bool check(Text v) { return v.front() >= '0' && v.front() <= '9'; }"));
+    expect(behavior_score(requested_behavior("How are leading digits rejected?"), guard) > 0,
+           "a comparison can contribute a character class");
+    expect(behavior_score(requested_behavior("Why is a leading slash rejected?"), guard) == 0,
+           "a numeric predicate cannot substantiate a path separator");
+}
+
+// No fixture source needs a special profile or a list of synonyms. The
+// expansion comes only from this publication's masked inputs.
+void python_implementation_checks(const fs::path& parent) {
+    const auto ordinary = python_lead("def make_box():\n    'Seal a crate.'\n    return 3\n", "make_box");
+    expect(ordinary.doc_end && ordinary.statement > ordinary.doc_end, "a short docstring is not executable code");
+    for (const auto* spelling : {"f\"show {count}\"", "b'bytes'", "value = 'sample'"}) {
+        const auto text = std::string("def make_box(count):\n    ") + spelling + "\n    return 3\n";
+        const auto lead = python_lead(text, "make_box");
+        expect(lead.name_end && !lead.doc_end && lead.statement == text.find(spelling),
+               "bytes, expressions and assigned strings do not qualify as documentation");
+    }
+    expect(!python_lead("def wrong_name():\n    pass\n", "make_box").name_end &&
+           !python_lead("def make_box(:\n    pass\n", "make_box").name_end &&
+           !python_lead(std::string(4097, 'x'), "make_box").name_end,
+           "a missing, malformed or oversized signature supplies no declaration");
+
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".py");
+    const std::string title = "@tracked\r\nasync def prepare_return_manifest(\r\n"
+        "    crate: tuple[int, int] = coordinates(0, 0),\r\n) -> dict[str, int]:\r\n";
+    const std::string note = "    r\"\"\"Organize fragile parcels into numbered bins.\r\n    " +
+        std::string(920, 'x') + "\r\n    \"\"\"\r\n";
+    const std::string body = "    # Loading begins here.\r\n    return arrange(crate)\r\n";
+    const auto code = title + note + body;
+    const auto lead = python_lead(code, "prepare_return_manifest");
+    expect(lead.header == code.find("async def") && lead.doc_begin == code.find("r\"\"\"") &&
+           lead.statement == code.find("return arrange"), "decorators, annotation, raw docs and comments retain byte positions");
+    f.write("src/packing.py", code);
+    f.write("src/ledger.py", "def inspect_cargo_ledger(n: int = capacity()) -> tuple[int, int]:\n    return n, n\n");
+    f.write("src/harbor.py", "def choose_lane(value: int) -> int:\n"
+            "    \"\"\"Separate refrigerated shipments from fragile consignments.\n"
+            "    " + std::string(1400, 'x') + "\n    \"\"\"\n    return value + 1\n\n"
+            "def next_lane():\n    return 1234\n");
+    for (int n = 0; n < 101; ++n) {
+        f.write("src/panel" + std::to_string(n) + ".py",
+                "# Where does the code open the cargo ledger? Cargo ledger open.\n"
+                "# prepare_return_manifest prepare_return_manifest\n");
+    }
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    const auto exact = "Where is prepare_return_manifest defined?";
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "python-cache");
+        const auto response = reader.context_at_snapshot(binding, exact);
+        const auto& bodies = response.at("context").at("bodies");
+        const auto& head = bodies.at(0);
+        const auto& step = bodies.at(1);
+        expect(head.at("path") == "src/packing.py" && head.at("range_origin") == "named-declaration-window" &&
+               head.at("text").get<std::string>().starts_with(title), "an uncalled function has its own verified declaration");
+        expect(step.at("path") == head.at("path") && step.at("range_origin") == "implementation-detail" &&
+               step.at("text") == "    return arrange(crate)\r\n" && step.at("start_line") == 9 &&
+               step.at("end_line") == 9 && step.at("byte_start") >= head.at("byte_end") &&
+               step.at("span_hash") == fnv1a64(step.at("text").get<std::string>()),
+               "long documentation leaves a separate exact first statement");
+        const auto natural = reader.context_at_snapshot(binding, "Where does the code open the cargo ledger?");
+        const auto& excerpts = natural.at("context").at("bodies");
+        expect(std::any_of(excerpts.begin(), excerpts.end(), [](const Json& item) {
+            return item.at("path") == "src/ledger.py" && item.at("text").get<std::string>().find("return n, n") != std::string::npos;
+        }), "a typed function with a nested default survives lexical saturation");
+        const auto prose = reader.context_at_snapshot(binding, "How does the code separate refrigerated shipments?");
+        const auto& details = prose.at("context").at("bodies");
+        expect(std::any_of(details.begin(), details.end(), [](const Json& item) {
+            return item.at("path") == "src/harbor.py" && item.at("range_origin") == "implementation-detail" &&
+                   item.at("role") == "related" && item.at("start_line") == 5 && item.at("end_line") == 5 &&
+                   item.at("text") == "    return value + 1\n";
+        }), "a matching docstring reaches only the first statement of its own function");
+        const auto partial = reader.selected_context_at_snapshot(binding, exact);
+        for (const auto& item : partial.at("context").at("bodies"))
+            expect(item.at("range_origin") != "named-declaration-window" && item.at("range_origin") != "implementation-detail",
+                   "selected-only refresh does not follow a glossary start");
+    }
+    f.write("src/mirror.py", code);
+    f.publish();
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    SourceDiscoveryIndex ambiguous(binding, f.base / "python-cache");
+    const auto response = ambiguous.context_at_snapshot(binding, exact);
+    for (const auto& item : response.at("context").at("bodies"))
+        expect(item.at("range_origin") != "named-declaration-window", "ambiguous Python names have no preferred owner");
+}
+
+void compound_subject_checks(const fs::path& parent) {
+    Fixture f(parent);
+    for (int i = 0; i < 100; ++i) {
+        f.write("src/panel" + std::to_string(i) + ".cpp",
+                "// Sort lunar crates. Sort lunar crates. Sort lunar crates.\n"
+                "// Move copper parcel labels. Move copper parcel labels.\n");
+    }
+    f.write("src/dock.cpp", "int inspectLunarCrates(int n) { return n + 1; }\n"
+                            "int copperParcelLabelsAsync(int n) { return n + 2; }\n");
+    const auto check = [&](bool unique) {
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+        SourceDiscoveryIndex reader(binding, f.base / "compound-cache");
+        const auto found = [&](const std::string& question) {
+            const auto result = reader.context_at_snapshot(binding, question);
+            const auto& rows = result.at("results").at(0).at("candidates");
+            expect(rows.size() == 8, "compound subjects share the lexical candidate budget");
+            return std::any_of(rows.begin(), rows.end(), [](const Json& row) {
+                return row.at("path") == "src/dock.cpp" || row.at("path") == "src/mirror.cpp";
+            });
+        };
+        expect(found("Where does the code sort lunar crates?") == unique, "a unique compound subject can recover a different verb");
+        expect(found("Where does the code move copper parcel labels?"), "an outer qualifier can follow the compound subject");
+        expect(!found("Where does the code sort crates lunar?") &&
+               !found("Where does the code move copper parcel or parcel labels?") &&
+               !found("Where does the code sort lunar and crates?") &&
+               !found("Where does the code sort \"lunar crates\"?"),
+               "reversed words, disjoint pairs and exact literals stay on their original route");
+    };
+    check(true);
+    f.write("src/mirror.cpp", "int weighLunarCrates(int n) { return n; }\n");
+    check(false);
+}
+
+void documented_boundary_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".ts");
+    const std::string prefix = "const padding = '" + std::string(295, 'x') + "';\n";
+    const std::string note = "/** Divides seasonal\n * merchandise into pallets. */";
+    const std::string header = "export function assembleLoad() {\n";
+    const std::string body = header + "  return '" + std::string(780, 'x') + "';\n}\n";
+    const auto check = [&](std::string comment, std::string gap, bool joined, bool separate = false) {
+        const auto source = prefix + comment + gap + body;
+        const auto parts = chunk_source_syntax(source, "src/pier.ts");
+        expect(parts.chunks.size() == 2 && parts.chunks[0].end <= source.find(header),
+               "fixture keeps the declaration outside the lexical hit");
+        f.write("src/pier.ts", source);
+        f.publish();
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+        for (int pass = 0; pass < 2; ++pass) {
+            SourceDiscoveryIndex reader(binding, f.base / "boundary-cache");
+            const auto answer = reader.context_at_snapshot(binding, "Where does the code divide seasonal merchandise?");
+            const auto& result = answer.at("context").at("bodies").at(0);
+            const auto& text = result.at("text").get_ref<const std::string&>();
+            expect(result.at("path") == "src/pier.ts" && result.at("span_hash") == fnv1a64(text) &&
+                   text.size() <= 1024 && text.starts_with(prefix + comment), "the entire verified lexical span survives");
+            if (separate) {
+                const auto& bodies = answer.at("context").at("bodies");
+                expect(std::count_if(bodies.begin(), bodies.end(), [&](const Json& entry) {
+                    return entry.at("text").get_ref<const std::string&>().find(header) != std::string::npos;
+                }) == 1, "a declaration already selected from the glossary is shown once");
+            }
+            expect(text.ends_with(header) == joined, "only a directly attached current description brings its declaration");
+            if (joined) expect(result.at("start_line") == 1 && result.at("end_line") == std::count(text.begin(), text.end(), '\n'),
+                               "a joined header has exact line coordinates");
+        }
+    };
+    check(note, "\n", true);
+    check("// Seasonal merchandise.", "\r\n", true);
+    check("// Divides seasonal merchandise into pallets.", "\r\n", false, true);
+    check(note, "\n\n", false);
+    check("/** Historical example of dividing seasonal merchandise. */", "\n", false);
+    check("/** Seasonal seasonal seasonal. */", "\n", false);
+}
+
+void glossary_sources(Fixture& f) {
+    f.write("README.md", "# Warehouse\n\nDeferred Boarding Permit (DBP)\n"
+            "| `placeTray` | Frozen consignments are diverted during weekend closures. |\n"
+            "Retired `oldSlot` logged stranded passengers.\n"
+            "> `skipSlot` logs separated shipments.\n"
+            "```text\n`fakeSlot` prints thermal envelopes.\n```\n"
+            "`pickDesk` issues visitor wristbands.\n`pickDesk` locks unattended vehicles.\n"
+            "Distant Area Supervisor (DAS)\nDelayed Animal Shipment (DAS)\n"
+            "Yellow Paper Card (XYZ)\n");
+    std::string warehouse = "// " + std::string(900, 'x') + "\nexport function issueDbp(\n"
+            "    desk: { code: string; access: number },\n"
+            "    count: number,\n"
+            "): { tag: number; valid: boolean } {\n"
+            "    const badge = mint(desk, count);\n";
+    for (int i = 0; i < 70; ++i) warehouse += "    badge.touch();\n";
+    warehouse += "    return badge;\n}\n";
+    const auto parts = chunk_source_syntax(warehouse, "src/warehouse.ts");
+    expect(parts.chunks.size() > 1 && parts.chunks[0].end == warehouse.find("): { tag") + 1,
+           "the return annotation starts in the next projection");
+    f.write("src/warehouse.ts", warehouse +
+            "export function placeTray() { return redirect(); }\n"
+            "export function oldSlot() {}\nexport function skipSlot() {}\n"
+            "export function fakeSlot() {}\nexport function pickDesk() {}\n"
+            "export function tryDas() {}\nexport function issueXyz() {}\n");
+    f.write("src/claims.ts",
+            "// Scans unclaimed parcels before closing.\n"
+            "export function flagItems() { return mark(); }\n"
+            "// Deprecated rule approves medical refunds.\nexport function approveItem() {}\n");
+    f.write("src/handbook.ts", "export function punchCard() { return punch(); }\n"
+            "export function tearCard() {}\nexport function issueCard() {}\n"
+            "export function prepareDesk() {}\n");
+    f.write("src/private.ts", "// Excludeddescription token = \"" + std::string("sk-") + std::string(64, 'Q') +
+            "\";\nexport function processOrder() {}\n");
+    f.write("src/tests/cards.test.ts", "import { punchCard, tearCard, issueCard, prepareDesk } from '../handbook';\n"
+            "it('issues weekend passenger discounts', () => {\n  prepareDesk();\n"
+            "  expect(pricing.discount()).toEqual(2);\n});\n"
+            "it('confirms evening commuter transfers', () => {\n  punchCard();\n});\n"
+            "it('validates return journey vouchers', () => {\n  const check = punchCard();\n"
+            "  expect(check.valid).toEqual(true);\n});\n"
+            "test('stores canceled passenger bookings', () => {\n  tearCard();\n  issueCard();\n});\n");
+    for (int i = 0; i < 25; ++i)
+        f.write("src/help" + std::to_string(i) + ".ts",
+                "const note = 'issue deferred boarding permit';\n");
+}
+
+void check_glossary_route(SourceDiscoveryIndex& reader, const RuntimeOptions& binding, bool routed) {
+    const auto context = reader.context_at_snapshot(binding,
+        "Where does the code issue the deferred boarding permit?").at("context");
+    if (routed)
+        expect(context.at("file_coverage").at("verified_files") == 16, "term evidence shares the file budget");
+    const auto& bodies = context.at("bodies");
+    expect(std::any_of(bodies.begin(), bodies.end(), [](const Json& body) {
+        const auto& text = body.at("text").get_ref<const std::string&>();
+        return body.at("path") == "src/warehouse.ts" && body.at("range_origin") == "referenced-definition" &&
+               text.starts_with("export function issueDbp(") && text.find("mint(desk, count)") != text.npos &&
+               text.size() <= 1024 && body.at("span_hash") == fnv1a64(text);
+    }), "spelled out initials recover a split typed declaration despite competing literal matches");
+}
+
+void glossary_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    glossary_sources(f);
+    f.publish();
+    const auto file = f.options.out_root / kSourceGlossaryFile;
+    const auto index = read_file(file);
+    expect(index.find("issueDbp\tdeferred boarding permit") != index.npos, "confirmed initials");
+    expect(index.find("placeTray\tfrozen consignments") != index.npos, "terms from a current guide");
+    expect(index.find("flagItems\tscans unclaimed") != index.npos, "comment on the definition");
+    expect(index.find("punchCard\tconfirms evening") != index.npos &&
+           index.find("punchCard\tvalidates return") != index.npos,
+           "two test subjects stay separate even when they point to one definition");
+    expect(index.find("excludeddescription") == index.npos && index.find("weekend passenger") == index.npos,
+           "masked text and setup calls do not contribute terms");
+    for (const auto name : {"pickDesk", "skipSlot", "fakeSlot", "oldSlot", "approveItem",
+                            "tearCard", "issueCard", "prepareDesk", "tryDas", "issueXyz"})
+        expect(index.find(std::string(name) + "\t\n") != index.npos, "ambiguous or obsolete hints are ignored");
+    for (int pass = 0; pass < 2; ++pass) {
+        auto binding = f.options;
+        binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        check_glossary_route(reader, binding, false);
+    }
+    {
+        std::ofstream corrupt(file, std::ios::binary | std::ios::app);
+        corrupt << "1\t3\tpretendMethod\tabandoned boarding pass\n";
+        corrupt.close();
+        rejected([&] { (void)GeneratedSnapshot::load(f.options); });
+    }
+    // The same names survive, but an obsolete expansion must not survive
+    // a publication change or a reader reconstructed from the disk cache.
+    f.write("README.md", "# Warehouse\n\nDeferred Boarding Permit (DBP) is obsolete.\n");
+    f.publish();
+    expect(read_file(file).find("deferred boarding") == std::string::npos, "removed expansion is not carried over");
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    SourceDiscoveryIndex reader(binding, f.base / "cache");
+    const auto result = reader.context_at_snapshot(binding,
+        "Where does the code issue the deferred boarding permit?").at("context");
+    for (const auto& body : result.at("bodies"))
+        expect(body.at("range_origin") != "referenced-definition", "no term survives a change in meaning");
+}
+
+void project_terminology_checks(const fs::path& parent) {
+    Fixture f(parent);
+    auto& extensions = f.options.profile.source_fact_extensions;
+    extensions.insert(extensions.end(), {".md", ".tsx", ".ts", ".py", ".cs"});
+    f.write("src/tests/depot.test.ts",
+        "it(\"keeps a passenger's reserved quiet seat\", () => {\n"
+        "    const item = arrangeInput();\n"
+        "    expect(attachTag(item)).toEqual(buildResult());\n"
+        "});\n"
+        "test('sorts orange crates before loading', async () => {\n"
+        "    const packet = await sealBox(prepareBox());\n"
+        "    expect(packet.label).toBeDefined();\n"
+        "});\n"
+        "it('reports missing locker combinations', () => { expect(recoverPin()).toEqual(1); expect(loadPin()).toEqual(2); });\n"
+        "it('prints abandoned boarding receipts', () => { show('copyStub()'); });\n"
+        "it('settles overdue fares without charging twice', () => { expect(clearBalance()).toBe(true); });\n"
+        "it('stores overnight coach reservations', () => { return assignRow(); });\n"
+        "it('groups delayed platform announcements', () => { return broadcastNews(); });\n");
+    f.write("src/tags.tsx",
+        "export function arrangeInput() { return 1; }\n"
+        "export function attachTag({token}: {token: (x: string) => void;}) { token('ok'); }\n");
+    f.write("src/order.ts", "export const sealBox = (box) => box;\n");
+    f.write("src/others.ts",
+        "export function buildResult() { return 1; }\n"
+        "export function prepareBox() { return 2; }\n"
+        "export function recoverPin() { return 3; }\n"
+        "export function loadPin() { return 4; }\n"
+        "export function copyStub() { return 5; }\n");
+    f.write("src/rows.ts", "export function assignRow() { allocate(); }\n");
+    f.write("src/cash.ts", "export function clearBalance() { return deposit(); }\n");
+    f.write("src/tests/return.test.ts",
+        "test('acknowledges returned library books', async () => { let seen;\n"
+        "  await recordItem(async (key, item) => { seen = { key, item }; }, args);\n"
+        "  assert.equal(seen.item, value); });\n"
+        "test('tracks missing library books', () => { let seen;\n"
+        "  recordItem((item) => { other = item; }); expect(seen.value).toBe(1); });\n"
+        "test('reports damaged library books', () => { let seen;\n"
+        "  recordItem((seen) => { seen = data; }); expect(seen.value).toBe(1); });\n"
+        "test('counts borrowed library books', () => { let seen;\n"
+        "  recordItem((item) => { seen = item; }); seen = data; expect(seen.value).toBe(1); });\n");
+    f.write("src/return.ts", "export async function recordItem(cb, arg) { await cb(arg); }\n");
+    f.write("src/north.ts", "export function broadcastNews() { send(); }\n");
+    f.write("src/south.ts", "export function broadcastNews() { send(); }\n");
+    // A popular helper is mentioned many more times than we can inspect.
+    for (int i = 0; i < 70; ++i)
+        f.write("src/uses" + std::to_string(i) + ".ts",
+                "function consume() { attachTag(data); broadcastNews(); }\n");
+    f.write("src/doc.md", "| `QueueDesk` | Returns luggage waiting near arrivals. |\n"
+                          "| Old collection | `FalseOwner` | Stores outstanding package deliveries. |\n");
+    f.write("src/desk.cs", "public sealed class QueueDesk\n{\n}\n");
+    f.write("src/spare.cs", "public sealed class FalseOwner\n{\n}\n");
+    f.write("src/tests/test_cabin.py",
+            "def test_pets_board_in_separate_carriers():\n"
+            "    assert check_ticket(data)\n\n"
+            "def test_seats_cannot_overlap():\n"
+            "    assert compare_zones(data)\n");
+    f.write("src/tests/test_guide.py",
+            "\"\"\"\ndef test_claims_held_until_sunset():\n    assert compare_zones(data)\n\"\"\"\n");
+    f.write("src/check.py", "def check_ticket(data):\n    return True\n");
+    f.write("src/other.py", "def compare_zones(data):\n    return False\n");
+    // Keep the sixth lexical description even when other documents contain
+    // more distinct query terms, scattered across unrelated sentences.
+    for (int i = 0; i < 5; ++i)
+        f.write("src/sign" + std::to_string(i) + ".md",
+                "Spare badges assigned to returning visitors. Spare badges assigned to returning visitors.\n");
+    f.write("src/visitor.md", "Returning visitors collect spare badges through `grantPass`.\n");
+    f.write("src/gate.cpp", "void grantPass() { print(); }\n");
+    for (int i = 0; i < 6; ++i) {
+        std::string text = "Assigned seats for visitors. Spare badges for staff. Returning luggage.\n";
+        while (text.size() < 860) text += "Daily train information.\n";
+        f.write("src/display" + std::to_string(i) + ".md", text);
+    }
+    terminology_sources(f);
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        check_terminology_route(reader, binding, false);
+        const auto references = [&](const char* q) {
+            const auto context = reader.context_at_snapshot(binding, q).at("context");
+            std::map<std::string, std::string> selected;
+            for (const auto& body : context.at("bodies"))
+                if (body.at("range_origin") == "referenced-definition" && body.at("role") == "selected")
+                    selected.emplace(body.at("path").get<std::string>(), body.at("text").get<std::string>());
+            return selected;
+        };
+        const auto tags = references("How is a passenger's reserved quiet seat kept?");
+        expect(tags.size() == 1 && tags.contains("src/tags.tsx") &&
+               tags.at("src/tags.tsx").find("attachTag(") != std::string::npos &&
+               tags.at("src/tags.tsx").find("arrangeInput(") != std::string::npos,
+               "a busy test helper retains its adjacent input producer and typed definition");
+        expect(references("How are orange crates sorted before loading?").contains("src/order.ts"),
+               "one producer of an asserted local value can supply a project term");
+        expect(references("Where are missing locker combinations reported?").empty() &&
+               references("Where are abandoned boarding receipts printed?").empty() &&
+               references("Which code groups delayed platform announcements?").empty(),
+               "ambiguous assertions, quoted calls and tied popular definitions do not pick an owner");
+        expect(references("Where are overnight coach reservations stored?").contains("src/rows.ts"),
+               "a test ends at its own closing brace");
+        expect(references("Which code acknowledges returned library books?").contains("src/return.ts") &&
+               references("Which code tracks missing library books?").empty() &&
+               references("Which code reports damaged library books?").empty() &&
+               references("Which code counts borrowed library books?").empty(),
+               "an assertion must observe a single callback write to its own local");
+        expect(references("How are overdue fares settled without charging twice?").contains("src/cash.ts") &&
+               references("How are overdue fares settled without charging once?").empty() &&
+               references("How do we settle overdue fares without using the deposit method?").empty(),
+               "a literal constraint requires the same ending and an independently matching subject");
+        expect(references("Which code returns luggage waiting near arrivals?").contains("src/desk.cs") &&
+               references("Which code stores outstanding package deliveries?").empty(),
+               "a simple name and description are distinct from a multi-column history table");
+        expect(references("Where are claims held until sunset?").empty(),
+               "a test in a Python multiline example cannot supply an asserted subject");
+        const auto carriers = references("How do pets board in separate carriers?");
+        expect(carriers.size() == 1 && carriers.contains("src/check.py"),
+               "a Python assertion stays inside its named test");
+        expect(references("Where are spare badges assigned to returning visitors?").contains("src/gate.cpp"),
+               "project terminology preserves a full window of lexical descriptions");
+    }
+}
+
+void vocabulary_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.insert(f.options.profile.source_fact_extensions.end(), {".md", ".ts"});
+    f.write("src/guide.md",
+        "The station sends departing travelers a paper voucher\nusing `issueStub`.\n"
+        "The apron signals an overdue transfer on the ramp with `ramp-late`.\n"
+        "The retired method to cancel a reserved seat is `discardLegacy`.\n"
+        "The agent hands out promotional samples using `choosePrize`.\n"
+        "Travelers arrange rides to distant hotels\n\nSee `callDriver`.\n"
+        "```text\nContainers arrive at southern gates using `moveGoods`.\n```\n");
+    f.write("src/lobby.cpp", "void callDriver() { signal(); }\nvoid moveGoods() { dispatch(); }\n");
+    f.write("src/run.cpp", "void issueStub();\nvoid run() { issueStub(); }\n");
+    f.write("src/example.cpp", "// void issueStub() { print(); }\n");
+    f.write("src/unrelated.cpp", "void issuestub() { print(); }\nvoid discardLegacy() { stop(); }\n");
+    f.write("src/printer.cpp", "void issueStub() { print(); }\n");
+    f.write("src/output.cpp", "void mark(Transfer& transfer) { transfer.flag(\"ramp-late\"); }\n");
+    f.write("src/vendor1.cpp", "void choosePrize() { dispatch(); }\n");
+    f.write("src/vendor2.cpp", "void choosePrize() { draw(); }\n");
+    f.write("src/tests/journey.ts",
+        "test('passengers recover a forgotten suitcase', () => { return restoreParcel(); });\n"
+        "test('contact families about missing coats', () => { log(\"sendWord()\"); });\n");
+    f.write("src/cloakroom.ts", "export const restoreParcel = () => inventory();\n");
+    f.write("src/phone.ts", "export function sendWord() { ring(); }\n");
+    f.write("src/desk.cpp", "// Parents reserve a carriage for infants\nvoid visit() { requestCart(); }\n");
+    f.write("src/booking.cpp", "void requestCart() { push(); }\n");
+    f.publish();
+    const auto cache = f.base / "cache";
+    const auto question = "Where are departing travelers sent a paper voucher?";
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass != 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, cache);
+        auto paths = [&](const std::string& q) {
+            const auto result = reader.context_at_snapshot(binding, q);
+            std::set<std::string> files;
+            for (const auto& row : result.at("context").at("bodies"))
+                if (row.at("role") == "selected") files.insert(row.at("path").get<std::string>());
+            return files;
+        };
+        const auto found = paths(question);
+        expect(found.contains("src/printer.cpp") && !found.contains("src/run.cpp") &&
+               !found.contains("src/example.cpp") && !found.contains("src/unrelated.cpp"),
+               "project prose finds an exact declaration, excluding comments, calls and different case");
+        expect(paths("How does the apron signal overdue transfers on the ramp?").contains("src/output.cpp"),
+               "a documented diagnostic requires the exact quoted key and a code anchor");
+        expect(paths("Where can passengers recover a forgotten suitcase?").contains("src/cloakroom.ts"),
+               "a test description leads to a separate arrow function");
+        expect(paths("Where do parents reserve a carriage for infants?").contains("src/booking.cpp"),
+               "a usage comment can identify the implementation behind a call");
+        expect(!paths("How does the station contact families about missing coats?").contains("src/phone.ts"),
+               "an example in a quoted string is not a call");
+        expect(!paths("How does the station cancel a reserved seat?").contains("src/unrelated.cpp"),
+               "retired documentation is not a vocabulary hint");
+        expect(!paths("Where can travelers arrange rides to distant hotels?").contains("src/lobby.cpp") &&
+               !paths("How do containers arrive at southern gates?").contains("src/lobby.cpp"),
+               "documentation clues do not cross paragraphs or escape code fences");
+        const auto ambiguous = paths("How does an agent hand out promotional samples?");
+        expect(!ambiguous.contains("src/vendor1.cpp") && !ambiguous.contains("src/vendor2.cpp"),
+               "do not guess between equally supported owners");
+        expect(!paths("Where are departing travelers never sent a paper voucher?").contains("src/printer.cpp") &&
+               !paths("Where are departing travelers sent a \"paper voucher\"?").contains("src/printer.cpp"),
+               "negative requests and quoted phrases retain lexical semantics");
+    }
+    // A new generation changes the explanation while leaving the old
+    // implementation in place. It must not inherit the earlier mapping.
+    binding.generated_snapshot.reset();
+    f.write("src/guide.md", "The station sends departing travelers a paper voucher using `stampCard`.\n");
+    f.write("src/booth.cpp", "void stampCard() { print(); }\n");
+    f.publish();
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass != 2; ++pass) {
+        SourceDiscoveryIndex next(binding, cache);
+        const auto response = next.context_at_snapshot(binding, question);
+        const auto& candidates = response.at("results").at(0).at("candidates");
+        expect(std::any_of(candidates.begin(), candidates.end(), [](const Json& row) {
+            return row.at("path") == "src/booth.cpp" && row.at("range_origin") == "referenced-definition";
+        }) && std::none_of(candidates.begin(), candidates.end(), [](const Json& row) {
+            return row.at("path") == "src/printer.cpp";
+        }), "a changed guide and a restored reader use only the current snapshot");
+        if (pass) expect(response.at("cache").at("status") == "restored", "new vocabulary is exercised on restore");
+    }
+    Fixture other(parent);
+    other.write("src/printer.cpp", "void issueStub() { print(); }\n");
+    other.publish();
+    const auto plain = discover_source_candidates(other.options, {question});
+    expect(plain.at("results")[0].at("candidates").empty(), "associations never cross project boundaries");
+}
+
+void automatic_freshness_checks(const fs::path& parent) {
+    Fixture f(parent);
+    auto& profile = f.options.profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    profile.source_fact_extensions.clear();
+    profile.source_fact_max_files = 360;
+    f.write(".gitignore", "excluded/\n");
+    f.write("excluded/not-selected.md", "# Parking\n");
+    f.write("docs/guide.md", "# Loading bay\n");
+    f.write("src/empty", "");
+    f.write("src/opaque", std::string("a\0b", 3));
+    // Cross both selection batch limits. A second pass mixes entries
+    // already classified on this thread with newly observed files.
+    for (int i = 0; i < 285; ++i)
+        f.write("src/part" + std::to_string(i), i == 279 ? std::string(530000, ' ') : "dock\n");
+    f.publish();
+    const auto verify = [&] { return assess_source_discovery_freshness(f.options); };
+    const auto cold = std::async(std::launch::async, verify).get();
+    expect(cold.current && cold.fully_verified && !cold.cache_hit && cold.source_count == 2,
+           "cold discovery checks both eligible documents and all source bytes");
+    prepare_freshness_cache(f.options);
+    f.write("excluded/not-selected.md", "# Changed\n");
+    expect(verify().current, "ignored changes are outside the selected inventory");
+    const auto resized = f.options.root / "src/part283";
+    const auto before = file_metadata(resized);
+    f.write("src/part283", "longer\n");
+    rejected([&] { (void)fingerprint_file(resized, before); }, "file-changed-during-verification");
+    rejected([&] { (void)source_fingerprint_file(resized, "read-source-content", &before); },
+             "file-changed-during-verification");
+    f.write("src/part283", "dock\n");
+    expect(verify().fully_verified, "an earlier size check cannot authorize a different file");
+    const auto stamp = fs::last_write_time(f.options.root / "src/part284");
+    f.write("src/part284", "deck\n");
+    fs::last_write_time(f.options.root / "src/part284", stamp);
+    expect(!verify().current, "same-size edit after a full batch cannot reuse the metadata cache");
+    f.write("src/part284", "dock\n");
+    f.write("docs/guide.md", "# Parking bay\n");
+    const auto edited = verify();
+    expect(!edited.current && edited.stale_sources >= 2, "a document is checked in both projections");
+    f.write("docs/guide.md", "# Loading bay\n");
+    f.write("src/opaque", "abc");
+    expect(!verify().current, "binary to text changes the selected inventory");
+    f.write("src/opaque", std::string("a\0b", 3));
+    expect(verify().current, "restored inputs verify again");
+    auto capped = profile;
+    capped.source_fact_max_files = 3;
+    f.write("a-new.md", "# Extra\n");
+    const auto limited = ProjectFiles::scan(capped, f.options.root);
+    expect(limited.sources.paths == std::vector<std::string>{"README.md", "a-new.md", "docs/guide.md"} &&
+           limited.documents == limited.sources.paths && limited.sources.candidate_file_count == 289 &&
+           limited.sources.capped_file_count == 286, "mixed cache hits and batched reads share the sorted cap");
+    fs::remove(f.options.root / "a-new.md");
+    f.write(".gitignore", "excluded/\nunused/\n");
+    expect(!verify().current, "unchanged members do not mask an exclusion rule edit");
+}
+
 void automatic_source_checks(const fs::path& parent) {
     Fixture f(parent);
     fs::remove(f.options.root / "README.md");
@@ -209,6 +2153,7 @@ void automatic_source_checks(const fs::path& parent) {
     profile.source_fact_extractors = {"language", "retool"};
     const std::string shell = "#!/bin/sh\nprintf 'Quillrotation\\n'\n";
     f.write("bin/rotate", shell);
+    f.write("bin/.gitignore", "absent\n");
     f.write("infra/deploy.tf", "variable \"Cedarvolumes\" { type = string }\n");
     f.write("data/lookup.sql", "SELECT Marbleledger FROM reports;\n");
     f.write("src/packed.js", "class A { run() {} } class B { run() {} }\n");
@@ -238,6 +2183,12 @@ void automatic_source_checks(const fs::path& parent) {
     binding.generated_snapshot = GeneratedSnapshot::load(f.options);
     RetrievalSession session(binding.generated_snapshot, false);
     SourceDiscoveryIndex reader(binding);
+    // The stored configuration hash alone is not a selection binding.
+    auto incompatible = binding;
+    incompatible.profile.automatic_project_files = false;
+    rejected([&] { reader.context_at_snapshot(incompatible, "Quillrotation"); },
+             "source-discovery-binding-mismatch");
+    rejected([&] { SourceDiscoveryIndex other(incompatible); }, "source-discovery-binding-mismatch");
     const auto found = reader.query_at_snapshot(binding, {"Quillrotation", "Cedarvolumes", "Marbleledger",
         "Ignoredpayload", "Unselectedquarantine", "Binarywitness", "Shellquarantine"});
     const auto& hits = found.at("results");
@@ -272,6 +2223,25 @@ void automatic_source_checks(const fs::path& parent) {
                               {"record_ids", Json::array({record.at("id")})}}.dump();
     const auto read = session.read_selected(request);
     expect(read.at("evidence").at("bodies")[0].at("text") == shell, "bounded snapshot read of extensionless source");
+    const auto before_rule_edit = reader.context_at_snapshot(binding, "Quillrotation");
+    const auto& info = before_rule_edit.at("index_freshness");
+    expect(info.at("status") == "not-assessed" && info.at("current") == false &&
+           info.at("fully_verified") == false && info.at("snapshot_id") == session.freshness().snapshot_id,
+           "selected evidence does not certify the rest of a snapshot");
+    const auto rule = f.options.root / "bin/.gitignore";
+    const auto modified = fs::last_write_time(rule);
+    f.write("bin/.gitignore", "rotate\n");
+    fs::last_write_time(rule, modified);
+    rejected([&] { (void)session.manifest(); }, "project-exclusions-changed");
+    rejected([&] { RetrievalSession reopened(binding.generated_snapshot, false); }, "project-exclusions-changed");
+    rejected([&] { reader.context_at_snapshot(binding, "Quillrotation"); }, "project-exclusions-changed");
+    rejected([&] { reader.selected_context_at_snapshot(binding, "Quillrotation"); }, "project-exclusions-changed");
+    f.write("bin/.gitignore", "absent\n");
+    expect(reader.context_at_snapshot(binding, "Quillrotation").at("context") == before_rule_edit.at("context"),
+           "restored rules are reobserved on the same bound reader");
+    f.write("config/.gitignore", "isolated.custom\n");
+    rejected([&] { reader.context_at_snapshot(binding, "EagerWitness"); }, "project-exclusions-changed");
+    fs::remove(f.options.root / "config/.gitignore");
     f.write(".shinignore", exclusions + "bin/rotate\n");
     rejected([&] { session.inspect("bin/rotate"); }, "project-exclusions-changed");
     rejected([&] { session.read_selected(request); }, "project-exclusions-changed");
@@ -393,7 +2363,7 @@ void operation_checks(const fs::path& parent) {
     binding.generated_snapshot = GeneratedSnapshot::load(binding);
     SourceDiscoveryIndex reader(binding);
     const auto approval = reader.context_at_snapshot(binding,
-        "Где BudgetEditor решает, как сохранить изменения бюджета, и что отправляется на согласование?");
+        "Where does BudgetEditor decide how to save a budget change and what is submitted for approval?");
     const auto dispatch = reader.context_at_snapshot(binding,
         "Where does the transport consume shipment batch events, and which handler dispatches them?");
     const auto selected_text = [](const Json& context, const std::string& path, const std::string& witness) {
@@ -409,6 +2379,70 @@ void operation_checks(const fs::path& parent) {
     expect(selected_text(dispatch, "src/ShipmentBatchRouter.java", "handler.onShipmentBatchOpened(") &&
            selected_text(dispatch, "src/ShipmentBatchListener.java", "service.onShipmentBatchOpened("),
            "event dispatch retrieval selects the route and the listener implementation");
+}
+
+void java_mapping_markers() {
+    const auto facts = inspect_source_syntax(R"java(
+        @RequestMapping class Unspecified {
+            @GetMapping public void list() {}
+        }
+        @RequestMapping("/books") class Books {
+            @GetMapping public void all() {}
+            @PostMapping() public void create() {}
+            @DeleteMapping({"/x", "/y"}) public void remove() {}
+            @GetMapping("/titles") public void titles() {}
+        }
+    )java", "Controller.java");
+    expect(facts.complete && facts.error_nodes == 0, "marker annotations are valid Java");
+    std::vector<std::string> routes;
+    for (const auto& decl : facts.declarations)
+        if (decl.kind == "http-handler") routes.push_back(decl.name);
+    expect(routes == std::vector<std::string>{"GET /books/titles"},
+           "only an explicit literal path establishes a route, even beside markers");
+    for (const auto* name : {"list", "all", "create", "remove", "titles"})
+        expect(std::any_of(facts.relations.begin(), facts.relations.end(), [name](const auto& edge) {
+            return edge.domain == SyntaxRelationDomain::typed_member && edge.definition && edge.name == name;
+        }), "an unknown route must preserve the Java member definition");
+}
+
+void graph_storage_checks(const fs::path& parent) {
+    Fixture f(parent);
+    const auto directory = f.options.out_root / kGeneratedDir;
+    fs::create_directories(directory);
+    {
+        std::ofstream out(directory / "links.jsonl", std::ios::binary);
+        for (int i = 0; i < 256; ++i) {
+            const auto key = std::to_string(i);
+            out << Json{{"path", "README.md"}, {"kind", "extension-" + key},
+                        {"status", "detail-" + key}, {"text", "link description " + key},
+                        {"target", "example"}, {"resolved_path", ""}, {"line", i + 1}}.dump() << '\n';
+        }
+        for (const auto* file : {"src/one.py", "src/two.py"}) {
+            out << Json{{"path", file}, {"kind", "source-call"}, {"line", 12}, {"text", "place()"},
+                        {"source_symbol", "dispatch"}, {"source_start_line", 10},
+                        {"target", "place"}, {"resolved_path", "src/tools.py"}, {"status", "resolved"},
+                        {"target_start_line", 1}, {"target_end_line", 2},
+                        {"target_range_origin", "syntax-declaration"}}.dump() << '\n';
+        }
+        expect(out.good(), "write graph storage fixture");
+    }
+    SourceGraph moved;
+    moved = load_source_graph(f.options);
+    expect(moved.links.size() == 258 && moved.relation_labels.size() <= 64,
+           "uncommon classifications cannot grow the shared dictionary indefinitely");
+    for (std::size_t i = 0; i < 256; ++i) {
+        const auto& row = moved.links[i];
+        const auto key = std::to_string(i);
+        expect(row.kind == "extension-" + key && row.status == "detail-" + key &&
+               row.text == "link description " + key, "extra labels and descriptions survive growth and move");
+        expect(row.source_symbol.empty() && &row.source_symbol == &moved.links.front().source_symbol,
+               "empty owner names use a single graph-owned value");
+    }
+    const auto& left = moved.links.at(256);
+    const auto& right = moved.links.at(257);
+    expect(left.source_symbol == "dispatch" && &left.source_symbol == &right.source_symbol &&
+           left.path != right.path && !moved.unique_call_owner("dispatch", left.path, 10) &&
+           moved.incoming.at("src/tools.py").size() == 2, "sharing a spelling must not merge call owners");
 }
 
 void mixed_impact(const fs::path& parent) {
@@ -453,8 +2487,41 @@ void mixed_impact(const fs::path& parent) {
     binding.generated_snapshot = GeneratedSnapshot::load(binding);
     const auto graph = reader_source_graph(binding);
     expect(reader_source_graph(binding) == graph, "immutable graph lifetime belongs to its snapshot");
+    // Exercise a graph move and its private path ownership after destroying
+    // the temporary graph. Neither direction may borrow the decoder's row.
+    SourceGraph moved;
+    moved = load_source_graph(f.options);
+    expect(!moved.links.empty() && moved.links.size() == graph->links.size() &&
+           moved.outgoing == graph->outgoing && moved.incoming == graph->incoming &&
+           moved.resolution_issues == graph->resolution_issues && moved.named_callers == graph->named_callers,
+           "resident and on-disk graph inventories must agree");
+    for (const auto& [path, edges] : moved.outgoing)
+        for (auto i : edges) expect(&moved.links.at(i).path == &path, "source path must share its adjacency key");
+    for (const auto& [path, edges] : moved.incoming)
+        for (auto i : edges) expect(&moved.links.at(i).resolved_path == &path, "target path must share its adjacency key");
+    for (std::size_t i = 0; i < moved.links.size(); ++i) {
+        const auto& disk = moved.links[i];
+        const auto& memory = graph->links[i];
+        for (const auto* label : {&disk.target_range_origin, &disk.resolution_reason, &disk.kind, &disk.status}) {
+            const auto found = moved.relation_labels.find(*label);
+            expect(found != moved.relation_labels.end() && &*found == label,
+                   "a moved graph must own and share every declaration label");
+        }
+        for (const auto* label : {&memory.target_range_origin, &memory.resolution_reason,
+                                  &memory.kind, &memory.status, &memory.text}) {
+            const auto found = graph->relation_labels.find(*label);
+            expect(found != graph->relation_labels.end() && &*found == label,
+                   "resident edges must reuse the decoded classification labels");
+        }
+        expect(memory.path == disk.path && memory.resolved_path == disk.resolved_path && memory.text.empty() &&
+               memory.kind == disk.kind && memory.line == disk.line && memory.status == disk.status &&
+               memory.target == disk.target && memory.target_start_line == disk.target_start_line &&
+               memory.target_end_line == disk.target_end_line && memory.target_range_origin == disk.target_range_origin &&
+               memory.source_symbol == disk.source_symbol && memory.source_start_line == disk.source_start_line &&
+               memory.resolution_reason == disk.resolution_reason, "resident graph lost a typed field");
+    }
     auto edge = [&](std::string_view from, int line, std::string_view kind, std::string_view to) {
-        return std::count_if(graph->links.begin(), graph->links.end(), [&](const LinkRow& row) {
+        return std::count_if(graph->links.begin(), graph->links.end(), [&](const GraphLink& row) {
             return row.path == from && (!line || row.line == line) && row.kind == kind &&
                    row.status == "resolved" && row.resolved_path == to;
         });
@@ -526,7 +2593,7 @@ void script_resolution_checks(const fs::path& parent) {
     f.publish();
     auto graph = load_source_graph(f.options);
     const auto count = [&](const std::string& path) {
-        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& row) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const GraphLink& row) {
             return row.path == path && row.kind == "source-call" && row.status == "resolved";
         });
     };
@@ -652,7 +2719,7 @@ void script_usage_checks(const fs::path& parent) {
            exact.at("distinct_owners_by_hop") == Json::array({1, 1, 1}),
            "unrelated symbols and callback arguments consume no caller traversal budget");
     SourceDiscoveryIndex index(binding);
-    for (auto question : {"Where is commitItem passed as a callback?", "Где передают commitItem как колбэк?"}) {
+    for (auto question : {"Where is commitItem passed as a callback?", "Which handlers receive commitItem as an argument?"}) {
         const auto context = index.context_at_snapshot(binding, question);
         const auto& bodies = context.at("context").at("bodies");
         expect(bodies.at(0).at("function_value_sites") == 3 && bodies.at(0).at("function_value_files") == 2 &&
@@ -665,6 +2732,21 @@ void script_usage_checks(const fs::path& parent) {
     expect(twin.at("context").at("bodies")[0].at("call_sites") == 1 &&
            session.inspect("twin.ts", "twice").at("relation_page").at("impact").at("chains")
                .at("distinct_owners_by_hop")[0] == 2, "same line retains both lexical owners");
+    for (const auto* question : {"How is the response sent twice to a caller?",
+                                 "Which callers can retry twice on failure?",
+                                 "What happens when commitItem reports a failure to the caller?"}) {
+        const auto reply = index.context_at_snapshot(binding, question);
+        const auto& context = reply.at("context");
+        expect(!context.at("bodies").empty() &&
+               std::none_of(context.at("bodies").begin(), context.at("bodies").end(),
+                            [](const Json& row) { return row.contains("call_sites"); }) &&
+               std::none_of(context.at("relations").begin(), context.at("relations").end(),
+                            [](const Json& row) { return row.at("direction") == "incoming"; }),
+               "a caller receiving a result cannot turn an ordinary word into a call target");
+    }
+    const auto explicit_owner = index.context_at_snapshot(binding, "Who is the caller of twice?");
+    expect(explicit_owner.at("context").at("bodies")[0].at("call_sites") == 1,
+           "an explicit lower-case call target still resolves");
     const auto shared = index.context_at_snapshot(binding, "Which shared UI button components are used?");
     const auto& bodies = shared.at("context").at("bodies");
     expect(bodies[0].at("jsx_reference_sites") == 1 &&
@@ -673,6 +2755,16 @@ void script_usage_checks(const fs::path& parent) {
            }), "broad component totals and examples exclude internal uses");
     expect(index.context_at_snapshot(binding, "Where is TileButton used?").at("context").at("bodies")[0]
                .at("jsx_reference_sites") == 2, "named JSX query includes internal uses");
+    for (const auto* question : {"Which views cannot render TileButton?",
+                                 "Which UI components cannot use TileButton?",
+                                 "Who calls commitItem and renders TileButton?"}) {
+        const auto answer = index.context_at_snapshot(binding, question).at("context");
+        expect(!answer.at("bodies").empty() && std::none_of(answer.at("bodies").begin(), answer.at("bodies").end(),
+               [](const Json& row) {
+                   return row.contains("jsx_reference_sites") || row.contains("call_sites") ||
+                          row.value("relation_kind", "") == "source-jsx";
+               }), question);
+    }
     const auto missing = index.context_at_snapshot(binding, "Where is TileButton passed as a callback?");
     expect(!missing.at("context").at("bodies").at(0).contains("jsx_reference_sites") &&
            !missing.at("context").at("bodies").at(0).contains("function_value_sites"),
@@ -704,7 +2796,7 @@ void script_reuse_checks(const fs::path& parent) {
         return load_source_graph(f.options);
     };
     auto count = [](const SourceGraph& graph) {
-        return std::count_if(graph.links.begin(), graph.links.end(), [](const LinkRow& edge) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [](const GraphLink& edge) {
             return edge.status == "resolved" && edge.target == "submit" && edge.path == "caller.ts";
         });
     };
@@ -786,7 +2878,7 @@ void module_impact(const fs::path& parent) {
     expect(session.inspect("README.md", "unknown").at("relation_page").at("impact").at("coverage") ==
            "symbol-analysis-unsupported", "unsupported symbol inspection is explicit");
     SourceDiscoveryIndex index(binding);
-    for (const auto* question : {"Which test helpers call runBatch from apps/a/src/runner.ts?", "Which test helpers call runBatch?", "Кто вызывает runBatch?"}) {
+    for (const auto* question : {"Which test helpers call runBatch from apps/a/src/runner.ts?", "Which test helpers call runBatch?", "Where is runBatch called?"}) {
         auto result = index.context_at_snapshot(binding, question);
         const auto& bodies = result.at("context").at("bodies");
         expect(bodies[0].at("target_symbol") == "runBatch" && bodies[0].at("caller_files") == 2 &&
@@ -849,7 +2941,7 @@ void jsx_controls(const fs::path& parent) {
            "shared component declarations must outrank styles, unused imports and repeated tags in one file");
     const auto graph = load_source_graph(f.options);
     const auto edges = [&](const std::string& path, int line, const std::string& name, const std::string& owner, int start) {
-        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& link) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const GraphLink& link) {
             return link.path == path && link.kind == "source-jsx" && link.status == "resolved" &&
                 link.line == line && link.target == name && link.resolved_path == owner &&
                 link.target_start_line == start && link.target_end_line >= start;
@@ -859,7 +2951,7 @@ void jsx_controls(const fs::path& parent) {
            edges("one.tsx", 5, "AddDialog", "kit/action.jsx", 1) == 1 &&
            edges("one.tsx", 6, "SearchFilter", "kit/fields/index.tsx", 1) == 1 &&
            edges("two.jsx", 3, "ListTable", "kit/rows.tsx", 2) == 1, "JSX aliases, generics, defaults and namespaces");
-    expect(std::count_if(graph.links.begin(), graph.links.end(), [](const LinkRow& link) {
+    expect(std::count_if(graph.links.begin(), graph.links.end(), [](const GraphLink& link) {
         return link.kind == "source-jsx" && link.status == "resolved";
     }) == 12, "no closing tags, type imports, shadowed or ambiguous names may count as uses");
     const auto masked = index.context(f.options, "NoticePanel");
@@ -897,9 +2989,9 @@ void jsx_controls(const fs::path& parent) {
         if (body.value("relation_kind", "") == "source-jsx" && body.value("target_symbol", "") == "ListTable")
             sites.insert(body.at("path"));
     expect(sites == std::set<std::string>{"one.tsx", "two.jsx"}, "deliver the JSX sites, including the alias");
-    const auto controls = index.query(f.options, {"Какие общие контролы таблиц и диалогов используются в разных разделах?",
+    const auto controls = index.query(f.options, {"Which common table and dialog controls are reused across sections?",
         "CSS styles for shared dialog controls and tables", "Documentation for shared UI components"});
-    expect(controls["results"][0]["candidates"][0]["path"].get<std::string>().starts_with("kit/"), "Russian shared UI query");
+    expect(controls["results"][0]["candidates"][0]["path"].get<std::string>().starts_with("kit/"), "shared controls paraphrase");
     expect(controls["results"][1]["candidates"][0]["path"].get<std::string>().ends_with(".css"), "style query stays on CSS");
     expect(controls["results"][2]["candidates"][0]["path"] == "docs/guide.md", "documentation query stays on docs");
     auto binding = f.options;
@@ -955,13 +3047,13 @@ void source_language_relation_checks(const fs::path& parent) {
     const auto graph = load_source_graph(f.options);
     const auto edge = [&](std::string_view from, std::string_view kind, std::string_view symbol,
                           std::string_view to, int source_line, int target_line) {
-        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& link) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const GraphLink& link) {
             return link.path == from && link.kind == kind && link.target == symbol && link.resolved_path == to &&
                 link.status == "resolved" && link.line == source_line && link.target_start_line == target_line;
         });
     };
     const auto links_from = [&](std::string_view from, std::string_view kind) {
-        return std::count_if(graph.links.begin(), graph.links.end(), [&](const LinkRow& link) {
+        return std::count_if(graph.links.begin(), graph.links.end(), [&](const GraphLink& link) {
             return link.path == from && link.kind == kind;
         });
     };
@@ -982,7 +3074,7 @@ void source_language_relation_checks(const fs::path& parent) {
            edge("sql/query.sql", "source-reference", "billing.jobs", "sql/schema.sql", 2, 1) == 1 &&
            edge("sql/query.sql", "source-reference", "Billing.Mixed", "sql/schema.sql", 4, 3) == 1,
            "SQL references bind view, table and quoted schema declarations");
-    expect(std::count_if(graph.links.begin(), graph.links.end(), [](const LinkRow& link) {
+    expect(std::count_if(graph.links.begin(), graph.links.end(), [](const GraphLink& link) {
         return link.path == "sql/query.sql" && link.target == "jobs" && link.line == 3 && link.status == "ambiguous";
     }) == 1 && links_from("sql/query.sql", "source-reference") == 4,
         "SQL CTEs and ambiguous unqualified names do not invent database links");
@@ -999,7 +3091,7 @@ void source_language_relation_checks(const fs::path& parent) {
     for (const auto* kind : {"kotlin-test-case", "c-function", "shell-function", "dockerfile-stage"})
         expect(facts.find(kind) != std::string::npos, "structured declarations missing from published facts");
     SourceDiscoveryIndex index(f.options);
-    for (const auto* query : {"Who calls reconcile_queue?", "Где вызывается reconcile_queue?"}) {
+    for (const auto* query : {"Who calls reconcile_queue?", "Where is reconcile_queue invoked?"}) {
         const auto context = index.context(f.options, query).at("context");
         const auto& bodies = context.at("bodies");
         expect(std::any_of(bodies.begin(), bodies.end(), [](const Json& body) {
@@ -1007,6 +3099,45 @@ void source_language_relation_checks(const fs::path& parent) {
                    body.at("start_line") == 4 && body.at("text") == "    return run()\n";
         }), "usage query returns the exact alias call body with its relation kind");
     }
+    const auto imports = index.context(f.options, "Which files import reconcile_queue?").at("context");
+    const auto& relations = imports.at("relations");
+    expect(relations.size() == 2 && std::all_of(relations.begin(), relations.end(), [](const Json& edge) {
+        return edge.at("direction") == "incoming" && edge.at("kind") == "source-import" &&
+               edge.at("target_path") == "pkg/worker.py" && edge.at("source_line") == 1;
+    }), "both importers count as evidence even though only one calls the function");
+}
+
+void bound_inventory_checks(const Fixture& f) {
+    // A bound snapshot supplies the admitted inventory, never proof of
+    // what is still on disk. Keep the file size and timestamp unchanged.
+    auto bound = f.options;
+    bound.generated_snapshot = GeneratedSnapshot::load(bound);
+    const auto replace = [](const fs::path& path, const std::string& bytes) {
+        const auto time = fs::last_write_time(path);
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+        fs::last_write_time(path, time);
+    };
+    const auto generated = bound.out_root / kGeneratedDir;
+    const auto manifest = generated / "manifest.json";
+    auto bytes = read_file(manifest);
+    const auto optional = bytes.find("\"source_routing\"");
+    expect(optional != std::string::npos, "automatic fixture includes routing inventory");
+    bytes[optional + 1] = 'x';
+    replace(manifest, bytes);
+    rejected([&] { (void)assess_source_discovery_freshness(bound); }, "stale-index");
+    bytes[optional + 1] = 's';
+    replace(manifest, bytes);
+    const auto routing = bound.out_root / kSourceRoutingFile;
+    const auto original = read_file(routing);
+    expect(!original.empty(), "fixture has routing data");
+    auto changed = original;
+    changed.front() ^= 1;
+    replace(routing, changed);
+    const auto stale = assess_source_discovery_freshness(bound);
+    expect(!stale.current && !stale.fully_verified && stale.stale_files > 0,
+           "same-size optional artifact edits are never served from a bound snapshot");
+    replace(routing, original);
+    expect(assess_source_discovery_freshness(bound).fully_verified, "restored publication verifies again");
 }
 
 void large_automatic_source_checks(const fs::path& parent) {
@@ -1030,15 +3161,30 @@ void large_automatic_source_checks(const fs::path& parent) {
         "\nThe Quillmarimba identifier crosses the final archive boundary. Лимонник cr\xc3\xa8me.\n";
     f.write("zz/final", last);
     f.write("src/owners.ts", "export class Grove {\n  harvest() {}\n  plant() {}\n}\n");
+    f.write("src/billing.cpp", billing_source());
     f.write("ui/rows.tsx", "export const FruitTable = () => <table />;\n");
     f.write("ui/front.tsx", "import { FruitTable as Rows } from './rows';\nconst view = <Rows />;\n");
     f.write("ui/back.jsx", "import { FruitTable } from './rows';\nconst view = <FruitTable />;\n");
     for (int i = 0; i < 20; ++i)
         f.write("theme/part" + std::to_string(i) + ".css", ".shared-ui-controls .tables { padding: 0; }\n");
+    depot_sources(f, 20);
+    terminology_sources(f);
+    glossary_sources(f);
+    behavior_sources(f);
+    scoped_operation_sources(f);
+    call_hint_sources(f);
+    f.write("manual/receipts.md", "A customer requesting duplicate luggage receipts uses `make_copy_slip`.\n");
+    for (int i = 0; i < 20; ++i)
+        f.write("manual/part" + std::to_string(i) + ".md", "Luggage receipts and luggage tags.\n");
+    f.write("src/store.cpp", sharing_code);
+    for (int i = 0; i < 22; ++i)
+        f.write("manual/resource" + std::to_string(i) + ".md", "Multiple threads share a lazy resource.\n");
+    f.write("desk/desk.cpp", "void make_copy_slip() { print(); }\n");
     f.write("manual/guide.md", "# Documentation\n\nShared controls for entries in the orchard.\n");
     const auto secret = "sk-" + std::string(64, 'Q');
     f.write("private.custom", "RoutedWitness\nRoutedquarantine " + secret + "\nRoutedConclusion\n");
     f.publish();
+    bound_inventory_checks(f);
     const auto routing = f.options.out_root / kSourceRoutingFile;
     expect(fs::exists(routing), "large automatic publication has a file vocabulary");
     const auto terms = read_file(routing);
@@ -1049,6 +3195,23 @@ void large_automatic_source_checks(const fs::path& parent) {
         binding.generated_snapshot = GeneratedSnapshot::load(f.options);
         const auto cache = f.base / "route-cache";
         auto reader = std::make_unique<SourceDiscoveryIndex>(binding, cache);
+        const auto metrics = reader->preparation_metrics();
+        expect(metrics.at("freshness_ms").get<double>() >= 0 && metrics.at("routing_ms").get<double>() >= 0 &&
+               metrics.at("terminology_ms").get<double>() >= 0 &&
+               metrics.at("freshness_ms").get<double>() + metrics.at("routing_ms").get<double>() +
+               metrics.at("terminology_ms").get<double>() <= metrics.at("preparation_ms").get<double>(),
+               "preparation reports distinct validation, routing and terminology phases");
+        check_terminology_route(*reader, binding, true);
+        check_glossary_route(*reader, binding, true);
+        check_behavior_route(*reader, binding, true);
+        check_scoped_operations(*reader, binding, true);
+        check_call_hints(*reader, binding, true);
+        const auto sharing = reader->context_at_snapshot(binding, sharing_question).at("context");
+        expect(sharing.at("file_coverage").at("verified_files") == 16 &&
+               sharing.at("file_coverage").at("more_matching_files") == true &&
+               sharing.at("bodies").at(3).at("path") == "src/store.cpp" &&
+               sharing.at("bodies").at(3).at("text") == sharing_code,
+               "an operation outside the leading lexical files shares the original verification budget");
         const auto result = reader->context_at_snapshot(binding, "Quillmarimba");
         expect(result.at("selected_source_bytes").get<std::size_t>() > kSourceIndexBytes &&
                result.at("source_bytes").get<std::size_t>() < kSourceIndexBytes &&
@@ -1086,7 +3249,7 @@ void large_automatic_source_checks(const fs::path& parent) {
                guide.at("bodies")[0].at("path") == "manual/guide.md",
                "documentation is a routing hint before subject matching in the verified fragments");
         for (const auto* query : {"Where are workspace packages declared and built from the root?",
-                                  "Где объявлены пакеты workspace и как запускается сборка монорепозитория?"}) {
+                                  "Which root manifests define monorepo packages and build tasks?"}) {
             const auto context = reader->context_at_snapshot(binding, query).at("context");
             const auto& returned = context.at("bodies");
             expect(context.at("file_coverage").at("verified_files") == 16 &&
@@ -1101,6 +3264,29 @@ void large_automatic_source_checks(const fs::path& parent) {
         expect(!vitest.at("file_coverage").contains("workspace_configuration_files") &&
                vitest.at("bodies")[0].at("path").get<std::string>().ends_with("/vitest.config.ts"),
                "a specific test configuration question keeps its source route");
+        const auto invoice = reader->context_at_snapshot(binding, "Where are invoice rows compared between ledgers?");
+        const auto same_terms = reader->query_at_snapshot(binding, {"invoice rows compared between ledgers"});
+        const auto& selected = invoice.at("context").at("bodies")[0];
+        // The three UI files mention "rows" in their path or import.
+        expect(selected.at("path") == "src/billing.cpp" && selected.at("start_line") == 2 &&
+               invoice.at("refinement_source_bytes") == same_terms.at("refinement_source_bytes") &&
+               invoice.at("context").at("file_coverage").at("verified_files") == 4,
+               "file routing aligns a passage without opening more files");
+        const auto routed = reader->context_at_snapshot(binding, "Where does the depot delete duplicate parcels during shutdown?");
+        const auto& file_status = routed.at("context").at("file_coverage");
+        const auto& found = routed.at("results")[0].at("candidates");
+        expect(file_status.at("verified_files") == 16 && file_status.at("more_matching_files") == true &&
+               file_status.at("matching_files_complete") == false &&
+               std::any_of(found.begin(), found.end(), [](const Json& c) { return c.at("path") == "src/zz_owner.cpp"; }),
+               "concepts share a saturated file window without claiming complete coverage");
+        const auto mapped = reader->context_at_snapshot(binding, "Where can customers request duplicate luggage receipts?");
+        const auto& evidence = mapped.at("context").at("bodies");
+        expect(std::any_of(evidence.begin(), evidence.end(), [](const Json& body) {
+                   return body.at("path") == "desk/desk.cpp" && body.at("role") == "selected";
+               }) && mapped.at("context").at("file_coverage").at("verified_files") == 16 &&
+               mapped.at("context").at("file_coverage").at("more_matching_files") == true &&
+               mapped.at("context").at("file_coverage").at("matching_files_complete") == false,
+               "a verified guide can route to a file without a literal query term inside a saturated file limit");
         const auto projected = reader->context_at_snapshot(binding, "RoutedWitness").at("context");
         expect(projected.at("bodies")[0].at("path") == "private.custom" &&
                projected.at("bodies")[0].at("redacted_line_ranges") == Json::array({
@@ -1163,7 +3349,7 @@ bool retry(const Entry& entry, const Entry& expected) {
     SourceDiscoveryIndex index(f.options);
     for (const auto* query : {
         "Where does the shipment retry check worker_epoch, owner_id, and parcel_id?",
-        "Где проверяются worker_epoch, owner_id и parcel_id перед повторной отправкой?"
+        "Which predicate compares worker_epoch, owner_id and parcel_id before a retry?"
     }) {
         const auto result = index.context(f.options, query);
         const auto& first = result.at("context").at("bodies").at(0);
@@ -1174,21 +3360,232 @@ bool retry(const Entry& entry, const Entry& expected) {
     }
 }
 
+void scoped_relation_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    for (const auto* path : {"shared.ts", "src/east/shared.ts", "src/west/shared.ts"})
+        f.write(path, "export function read(){return 1}\nexport function sendParcel(){return 2}\n");
+    f.write("client.ts", "import {read, sendParcel} from './src/east/shared'\n"
+                         "export function load(){return read()}\n"
+                         "export function send(){return sendParcel()}\n"
+                         "export function wire(){listen(sendParcel)}\n");
+    f.write("root.ts", "import {read} from './shared'\nexport function run(){return read()}\n");
+    f.publish();
+    auto bound = f.options;
+    bound.generated_snapshot = GeneratedSnapshot::load(bound);
+    SourceDiscoveryIndex index(bound);
+    const auto ask = [&](const char* question) {
+        return index.context_at_snapshot(bound, question).at("context");
+    };
+    for (const auto* question : {"Who calls read in src/east/shared.ts?",
+                                 "Show callers for read in `src/east/shared.ts`",
+                                 "Who calls read from ./src/east/shared.ts?"}) {
+        const auto context = ask(question);
+        const auto& sites = context.at("relations");
+        expect(sites.size() == 1 && sites[0].at("target_path") == "src/east/shared.ts" &&
+               sites[0].at("source_path") == "client.ts" && sites[0].at("source_line") == 2, question);
+    }
+    for (const auto* question : {"Who calls read?", "Who calls sendParcel in src/west/shared.ts?",
+                                 "Show callers for sendParcel in src/west/shared.ts",
+                                 "Who calls sendParcel in missing.ts?",
+                                 "Where is sendParcel in src/west/shared.ts passed as a callback?",
+                                 "Who calls sendParcel outside client.ts?",
+                                 "Show indirect callers for sendParcel",
+                                 "Show callers of sendParcel and read",
+                                 "Who cannot call sendParcel?"}) {
+        const auto context = ask(question);
+        const auto& bodies = context.at("bodies");
+        expect(!bodies.empty() && std::none_of(bodies.begin(), bodies.end(), [](const Json& row) {
+            return row.contains("call_sites") || row.contains("function_value_sites") ||
+                   row.value("range_origin", "") == "declared-reference-site";
+        }), question);
+    }
+}
+
+void english_question_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("dep.ts", "export function persistItem() {}\nexport function otherItem() {}\n");
+    f.write("edit.ts",
+        "import {persistItem, otherItem} from './dep';\n"
+        "function logItem() {}\n"
+        "export function saveItem(){logItem(); persistItem(); onDone(otherItem)}\n"
+        "export function saveOther(){otherItem()}\n"
+        "export function invokeSave(){saveItem()}\n");
+    f.write("view.tsx", "import {saveItem} from './edit';\n"
+        "export function View(){return <Button action={saveItem}/>}\n");
+    f.write("src/request.ts", "export function registerRoute(){\n  router.get('/about');\n" +
+        std::string(880, ' ') + "\n  router.get('/items');\n}\n");
+    f.write("src/start.ts", "import {registerRoute} from './request'; registerRoute();\n");
+    f.write("one.ts", "function dispatch(){writeOne()}\nfunction writeOne(){}\n");
+    f.write("two.ts", "function dispatch(){writeTwo()}\nfunction writeTwo(){}\n");
+    f.write("ledger-a.ts",
+        "function sortDailyOrders() { return orderItems(); }\nfunction orderItems() {}\n"
+        "function compactDailyLedger() { return sortDailyOrders(); }\n");
+    f.write("ledger-b.ts", "function sortDailyOrders() { return []; }\n");
+    f.write("sink.ts", "export function storeFinalSlip() { return 17; }\n");
+    f.write("typed.ts",
+        "import { storeFinalSlip } from './sink';\n"
+        "type Issue = () => number;\n"
+        "export const sealCargoVoucher: Issue = () => storeFinalSlip();\n"
+        "export const packCargoVoucher: Issue = () => storeFinalSlip();\n");
+    f.write("typed-caller.ts",
+        "import { sealCargoVoucher } from './typed';\n"
+        "export function submitContainer() { return sealCargoVoucher(); }\n");
+    f.write("adapter.ts",
+        "import { storeFinalSlip } from './sink';\n"
+        "export function useMonthlyReceipt() { return storeFinalSlip(); }\n"
+        "export function useMonthlyLabel() { return storeFinalSlip(); }\n");
+    f.write("origin.ts",
+        "import { useMonthlyReceipt, useMonthlyLabel } from './adapter';\n"
+        "export function tallyStock() { return useMonthlyReceipt(); }\n"
+        "export function printLabel() { return useMonthlyLabel(); }\n");
+    f.write("archive.cpp", "int sha256() {return 1;}\n");
+    f.write("control.cpp", "int verifyArchive() {return 1;}\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    SourceDiscoveryIndex reader(binding);
+    const auto ask = [&](const std::string& question) {
+        return reader.context_at_snapshot(binding, question).at("context");
+    };
+    const auto typed = ask("What is invoked from seal cargo voucher?");
+    expect(typed.at("relations").size() == 1 && typed.at("relations")[0].at("source_symbol") == "sealCargoVoucher" &&
+           typed.at("relations")[0].at("source_line") == 3 && typed.at("relations")[0].at("target_symbol") == "storeFinalSlip",
+           "a typed binding with matching call sites can supply a compound name");
+    const auto consumer = ask("Where is seal cargo voucher invoked from?");
+    expect(consumer.at("relations").size() == 1 && consumer.at("relations")[0].at("source_symbol") == "submitContainer" &&
+           consumer.at("relations")[0].at("target_start_line") == 3, "typed binding incoming site uses the same line");
+    for (const auto* question : {"What does sortDailyOrders call?", "What does sortDailyOrders rely on?"}) {
+        const auto answer = ask(question);
+        expect(answer.at("bodies")[0].at("range_origin") == "path-scoped-call-owner" &&
+               answer.at("relations").size() == 1 && answer.at("relations")[0].at("source_path") == "ledger-a.ts" &&
+               answer.at("relations")[0].at("target_symbol") == "orderItems",
+               "the only proven site of a homonym is scoped to its owning path");
+    }
+    for (const auto* question : {"Who calls sort daily orders?", "Which helpers does sort daily orders invoke?"}) {
+        const auto answer = ask(question);
+        expect(answer.at("relations").empty() && answer.dump().find("call_sites") == std::string::npos &&
+               answer.dump().find("named-declaration-window") == std::string::npos,
+               question);
+    }
+    const auto targeted = ask("What depends on sortDailyOrders?");
+    expect(targeted.at("relations").size() == 1 && targeted.at("relations")[0].at("target_path") == "ledger-a.ts" &&
+           targeted.at("relations")[0].at("source_symbol") == "compactDailyLedger",
+           "incoming sites remain bound to their exact target even when an unused homonym exists");
+    for (const auto* question : {"What does useMonthlyReceipt depend on?", "What is invoked by use monthly receipt?",
+                                 "What does use monthly receipt call into?",
+                                 "Which calls are made by useMonthlyReceipt?", "What calls does use monthly receipt issue?",
+                                 "Show the invocations initiated within use monthly receipt.",
+                                 "Which helpers does the use monthly receipt rely on?",
+                                 "List the dependencies of useMonthlyReceipt.", "What does use monthly receipt call?"}) {
+        const auto answer = ask(question);
+        const auto& links = answer.at("relations");
+        expect(links.size() == 1 && links[0].at("direction") == "outgoing" &&
+               links[0].at("source_symbol") == "useMonthlyReceipt" &&
+               links[0].at("target_symbol") == "storeFinalSlip", question);
+        const auto& bodies = answer.at("bodies");
+        expect(std::count_if(bodies.begin(), bodies.end(), [](const Json& b) {
+            return b.at("path") == "sink.ts";
+        }) == 1 && std::any_of(bodies.begin(), bodies.end(), [](const Json& b) {
+            return b.at("path") == "sink.ts" && b.value("also_related", false) &&
+                   b.at("role") == "selected" && b.at("relation_kind") == "source-call" &&
+                   b.at("source_path") == "adapter.ts" && b.at("source_line") == 2 &&
+                   b.at("target_symbol") == "storeFinalSlip";
+        }), "one verified dependency body carries its call site");
+    }
+    for (const auto* question : {"Who depends on use monthly receipt?", "Which functions use use monthly receipt?",
+                                 "Which functions call into useMonthlyReceipt?", "Who calls into use monthly receipt?",
+                                 "Which helpers make calls to use monthly receipt?", "Who issues a call to useMonthlyReceipt?",
+                                 "Who depends on useMonthlyReceipt directly?", "What calls use monthly receipt directly?",
+                                 "Where is useMonthlyReceipt called from?", "What is use monthly receipt invoked by?",
+                                 "Show the dependents of useMonthlyReceipt."}) {
+        const auto answer = ask(question);
+        const auto& links = answer.at("relations");
+        expect(links.size() == 1 && links[0].at("direction") == "incoming" &&
+               links[0].at("source_symbol") == "tallyStock" && links[0].at("source_line") == 2 &&
+               links[0].at("target_symbol") == "useMonthlyReceipt", question);
+    }
+    for (const auto* question : {"What does use monthly receipt depend on?",
+                                 "What relies on use monthly receipt?"}) {
+        const auto limited = reader.selected_context_at_snapshot(binding, question);
+        expect(limited.at("context").at("relations").empty() &&
+               limited.dump().find("call_sites") == std::string::npos &&
+               limited.dump().find("named-declaration-window") == std::string::npos,
+               "dependency questions cannot widen selected-only access");
+    }
+    for (const auto* question : {"What does use receipt monthly rely on?",
+                                 "Which calls are not made by useMonthlyReceipt?",
+                                 "Which helpers does use monthly receipt never call?",
+                                 "What are the callers and callees of use monthly receipt?"})
+        expect(ask(question).dump().find("named-declaration-window") == std::string::npos, question);
+    for (const auto* question : {"Who calls saveItem?", "Where is saveItem invoked?", "Which functions call saveItem?"}) {
+        const auto answer = ask(question);
+        expect(answer.at("bodies")[0].at("call_sites") == 1, "incoming call paraphrase");
+    }
+    for (const auto* question : {"What does saveItem call?", "Which functions are called by saveItem?",
+                                 "What functions does saveItem invoke?"}) {
+        const auto answer = ask(question);
+        std::set<std::string> names;
+        for (const auto& link : answer.at("relations")) {
+            expect(link.at("direction") == "outgoing" && link.at("source_symbol") == "saveItem" &&
+                   link.at("kind") == "source-call", "callee direction and binding");
+            names.insert(link.at("target_symbol").get<std::string>());
+        }
+        expect(names == std::set<std::string>{"logItem", "persistItem"} &&
+               !answer.at("bodies")[0].contains("call_sites"), "local and imported callees exclude peers and values");
+    }
+    for (const auto* question : {"Which components receive saveItem as a prop?", "Where is saveItem passed as a callback?"}) {
+        const auto answer = ask(question);
+        expect(answer.at("bodies")[0].at("function_value_sites") == 1, "callback paraphrase");
+    }
+    const auto definition = ask("Where is saveItem defined?");
+    expect(definition.at("bodies")[0].at("start_line") == 3 &&
+           definition.at("bodies")[0].at("range_origin") == "named-declaration-window", "definition before consumers");
+    const auto nested = ask("How does registerRoute use router.get to handle /items?");
+    expect(nested.at("bodies")[1].at("range_origin") == "named-operation-window" &&
+           nested.at("bodies")[1].at("text").get<std::string>().starts_with("  router.get('/items')"),
+           "select the exact operation inside the declared function");
+    const auto negative = ask("Which functions do not call saveItem?");
+    expect(negative.dump().find("call_sites") == std::string::npos, "no positive counts for a negative question");
+    expect(ask("Which functions don't call saveItem?").dump().find("call_sites") == std::string::npos,
+           "contracted negation does not request callers");
+    expect(ask("What does dispatch call?").at("relations").empty(),
+           "two owners with the same name cannot supply a combined answer");
+    const auto qualified = ask("What does dispatch call in two.ts?");
+    expect(qualified.at("relations").size() == 1 && qualified.at("relations")[0].at("target_symbol") == "writeTwo",
+           "exact path disambiguates lowercase owner");
+    expect(ask("What does sortDailyOrders in ledger-b.ts call?").at("relations").empty(),
+           "a file with no outgoing calls cannot borrow another declaration's callees");
+    const auto selected = reader.selected_context_at_snapshot(binding, "What does saveItem call?");
+    expect(selected.at("context").at("relations").empty() && selected.dump().find("named-declaration-window") == std::string::npos,
+           "callee inference requires the current graph");
+    const auto hashes = ask("How is SHA-256 computed?");
+    expect(hashes.at("bodies")[0].at("path") == "archive.cpp", "hyphenated technical name");
+    const auto separate = ask("How are 256 different SHA variants computed?");
+    expect(separate.at("bodies").empty(), "distant words must not synthesize an adjacent name");
+    expect(ask("проверка архива").at("bodies").empty(), "no language-specific keyword translation");
+}
+
 void natural_language_checks(const fs::path& parent) {
     Fixture f(parent);
     f.write("src/retry.cpp", "// Retry failed requests after a network timeout.\nint retryRequest() { return 1; }\n");
     f.write("src/permissions.cpp", "// Validate user permissions before access to the database.\nint validatePermission() { return 2; }\n");
-    f.write("src/russian.cpp", "// Проверка целостности архива\nint inspectArchive() { return 3; }\n");
+    f.write("src/unicode.cpp", "// Проверка целостности архива\nint inspectArchive() { return 3; }\n");
     f.write("src/noise.sql", "SELECT whereClause, howValue, doesFlag, theValue, whenValue FROM words;\n");
     f.publish();
     const auto result = discover_source_candidates(f.options, {
         "Where does retrying a failed network request happen?",
-        "Где повторяется запрос после таймаута сети?",
-        "Где проверяются права пользователя перед доступом к базе?",
+        "Which function retries the request after a network timeout?",
+        "What validates user permissions before database access?",
         "ПРОВЕРКА ЦЕЛОСТНОСТИ АРХИВА", "validatePermission",
         "секретарьквазипанголин", "Where does quuxPangolinNonexistent happen?"});
     const std::vector<std::string> expected = {"src/retry.cpp", "src/retry.cpp", "src/permissions.cpp",
-                                              "src/russian.cpp", "src/permissions.cpp"};
+                                              "src/unicode.cpp", "src/permissions.cpp"};
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto& candidates = result.at("results")[i].at("candidates");
         expect(!candidates.empty() && candidates[0].at("path") == expected[i],
@@ -1205,7 +3602,7 @@ void natural_language_checks(const fs::path& parent) {
     for (int i = 0; i < 200; ++i) repeated += "SELECT retry, request, network, timeout FROM values_table;\n";
     for (int i = 0; i < 8; ++i) breadth.write("src/part" + std::to_string(i) + ".sql", repeated);
     breadth.publish();
-    auto diverse = discover_source_candidates(breadth.options, {"retry request network timeout", "retry", "состояние"});
+    auto diverse = discover_source_candidates(breadth.options, {"retry request network timeout", "retry", "search"});
     const auto& broad = diverse.at("results")[0];
     expect(broad.at("distinct_paths_first") == true && broad.at("candidates").size() == 8, "broad query keeps the span cap");
     std::set<std::string> paths;
@@ -1214,7 +3611,7 @@ void natural_language_checks(const fs::path& parent) {
     expect(diverse.at("results")[1].at("distinct_paths_first") == false &&
            diverse.at("results")[1].at("candidates")[0].at("path") == diverse.at("results")[1].at("candidates")[1].at("path"),
            "short symbol queries preserve BM25 span order");
-    expect(diverse.at("results")[2].at("distinct_paths_first") == false, "translation hints cannot trigger broad-query diversity");
+    expect(diverse.at("results")[2].at("distinct_paths_first") == false, "single terms cannot trigger broad-query diversity");
     for (int i = 2; i < 8; ++i) fs::remove(breadth.options.root / ("src/part" + std::to_string(i) + ".sql"));
     breadth.publish();
     diverse = discover_source_candidates(breadth.options, {"retry request network timeout"});
@@ -1382,6 +3779,60 @@ void snapshot_checks(const fs::path& parent) {
     rejected([&] { warm.context(binding, "selectedSnapshotNeedle"); }, "source-discovery-invalidated");
 }
 
+void asserted_example_checks(const fs::path& parent) {
+    Fixture fixture(parent);
+    fixture.options.profile.source_fact_extensions = {".ts"};
+    const std::string yes = "export function applyRate() { return 2; }\n";
+    const std::string code = yes + "export function prepareBatch() { return 1; }\n";
+    const std::string title = "keeps the cold parcel without an extra fee";
+    const std::string question = "Where is the rule that " + title + "?";
+    const std::string label = "it('" + title + "', () => {\n";
+    const std::string example = label + "  prepareBatch();\n  expect(applyRate()).toBe(2);\n});\n";
+    const std::string ambiguous = label + "  expect(prepareBatch()).toBe(1);\n  expect(applyRate()).toBe(2);\n});\n";
+    const std::string setup = label + "  applyRate();\n});\n";
+    const std::string quoted = "/*\n" + label + "*/\n  expect(applyRate()).toBe(2);\n";
+    const std::string imports = "import { applyRate, prepareBatch } from './rate';\n";
+    const std::string tests = imports + example + ambiguous + setup + quoted;
+    const std::string summary = "// Dispatch notes\n";
+    fixture.write("src/rate.ts", code);
+    fixture.write("src/fee.test.ts", tests);
+    fixture.write("src/notes.ts", summary);
+    fixture.publish();
+    auto options = fixture.options;
+    options.generated_snapshot = GeneratedSnapshot::load(fixture.options);
+    const SourcePreference preference;
+    const auto ask = [&](const std::string& query, const std::string& span,
+                         SourceContextScope scope = SourceContextScope::with_relations) {
+        const auto start = tests.find(span);
+        const auto first = 1 + std::count(tests.begin(), tests.begin() + static_cast<std::ptrdiff_t>(start), '\n');
+        const auto last = first + std::count(span.begin(), span.end() - 1, '\n');
+        const auto candidates = Json::array({
+            {{"path", "src/notes.ts"}, {"source_content_hash", fnv1a64(summary)}, {"span_hash", fnv1a64(summary)},
+             {"start_line", 1}, {"end_line", 1}, {"byte_start", 0}, {"byte_end", summary.size()}},
+            {{"path", "src/fee.test.ts"}, {"source_content_hash", fnv1a64(tests)}, {"span_hash", fnv1a64(span)},
+             {"start_line", first}, {"end_line", last}, {"byte_start", start}, {"byte_end", start + span.size()}}});
+        return collect_source_context(options, options.generated_snapshot->id(), candidates,
+            {{"src/notes.ts", fnv1a64(summary)}, {"src/fee.test.ts", fnv1a64(tests)}, {"src/rate.ts", fnv1a64(code)}},
+            std::nullopt, query, scope, nullptr, QuestionIntent::literal, &preference);
+    };
+    const auto answer = ask(question, example);
+    const auto& body = answer.at("bodies").back();
+    expect(answer.at("bodies").size() == 3 && body.at("text") == yes && body.at("source_line") == 4 &&
+           body.at("role") == "related" && body.at("source_path") == "src/fee.test.ts" &&
+           answer.at("eligible_relations") == 1 && answer.at("relations").size() == 1 &&
+           answer.at("relation_inventories").back().at("path") == "src/fee.test.ts" &&
+           answer.at("relation_inventories").back().at("returned") == 1,
+           "a later example identifies the asserted call, never setup or an unrelated seed");
+    for (const auto& part : {ambiguous, example + ambiguous, setup, quoted, example.substr(0, example.size() - 4)})
+        expect(ask(question, part).at("bodies").size() == 2, "require one complete, unambiguous assertion");
+    expect(ask("Find the test that " + title, example).at("bodies").size() == 2 &&
+           ask("Where is the rule that " + title + "s?", example).at("bodies").size() == 2 &&
+           ask(question, example, SourceContextScope::selected).at("bodies").size() == 2,
+           "explicit test, partial phrase and selected-only requests do not expand the example");
+    fixture.write("src/rate.ts", code + "// new version\n");
+    rejected([&] { ask(question, example); }, "source-read-hash-mismatch");
+}
+
 void context_checks(const fs::path& parent) {
     Fixture f(parent);
     f.options.profile.source_fact_extensions = {".ts", ".tsx"};
@@ -1446,6 +3897,32 @@ void context_checks(const fs::path& parent) {
             {"start_line", 1 + std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(first), '\n')},
             {"end_line", 1 + std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(last - 1), '\n')}};
     };
+    {
+        Fixture sparse(parent);
+        sparse.options.profile.source_fact_extensions = {".ts"};
+        const std::string path = "src/empty-lines.ts";
+        const std::string prefix = std::string(8192, '\n') + "// scope\r\n";
+        const auto text = prefix + "const rows = 2;\r\nexport const count = rows;";
+        sparse.write(path, text);
+        sparse.publish();
+        RetrievalSession bound(sparse.options, RetrievalSessionOpenMode::verified_snapshot);
+        const auto read = [&](Json row, SourceContextScope scope) {
+            return collect_source_context(sparse.options, bound.freshness().snapshot_id, Json::array({row}),
+                {{path, fnv1a64(text)}}, std::nullopt, {}, scope, nullptr, QuestionIntent::implementation);
+        };
+        const auto tail = text.find("export");
+        const auto cut = candidate(path, text, prefix.size() + 6, tail);
+        const auto full = read(cut, SourceContextScope::with_relations).at("bodies").front();
+        expect(full.at("start_line") == 8194 && full.at("end_line") == 8194 &&
+               full.at("text") == "const rows = 2;\r\n" && full.at("byte_end") == tail,
+               "a trailing CRLF cannot absorb the next line when completing a clipped selection");
+        const auto last = read(candidate(path, text, tail, text.size()), SourceContextScope::selected);
+        expect(last.at("bodies").front().at("end_line") == 8195,
+               "a final unterminated line retains its physical position");
+        auto wrong = cut;
+        wrong["end_line"] = 8195;
+        rejected([&] { (void)read(wrong, SourceContextScope::selected); }, "source-context-binding");
+    }
     RetrievalSession session(late.options, RetrievalSessionOpenMode::verified_snapshot);
     const auto late_context = collect_source_context(late.options, session.freshness().snapshot_id,
         Json::array({candidate("src/owner.ts", owner, begin, owner.size()),
@@ -1481,6 +3958,32 @@ void context_checks(const fs::path& parent) {
             {{"src/start.ts", fnv1a64(caller)}, {"src/setup.ts", fnv1a64(setup)}, {"src/channels.ts", fnv1a64(channels)}},
             std::nullopt, question, scope);
     };
+    // Descriptions name a behavior, not the called symbol. The import
+    // supplies only a file. A resolved call supplies its own precise range.
+    const auto by_behavior = [&](SourceContextScope scope) {
+        return collect_source_context(imports.options, import_session.freshness().snapshot_id,
+            Json::array({candidate("src/start.ts", caller, 0, caller.size())}),
+            {{"src/start.ts", fnv1a64(caller)}, {"src/setup.ts", fnv1a64(setup)}, {"src/channels.ts", fnv1a64(channels)}},
+            std::nullopt, "How does startup establish transport?", scope, nullptr, QuestionIntent::implementation);
+    };
+    const auto linked = by_behavior(SourceContextScope::with_relations);
+    const auto& target = linked.at("bodies").back();
+    expect(target.at("path") == "src/channels.ts" && target.at("role") == "related" &&
+           target.at("range_origin") == "syntax-declaration" && target.at("relation_kind") == "source-call" &&
+           target.at("source_line") == 3 && target.at("start_line") == 2 && target.at("end_line") == 4 &&
+           target.at("text") == open && target.at("span_hash") == fnv1a64(open) &&
+           linked.at("materialization_source_bytes") == caller.size() + setup.size() + channels.size(),
+           "a graph candidate reuses a verified file and keeps its actual call site");
+    expect(linked.at("eligible_relations") == 3 && linked.at("relations").size() == 3 &&
+           linked.at("relation_inventories").at(0).at("returned") == 3 &&
+           linked.at("relations").back().at("target_symbol") == "openChannel" &&
+           !linked.at("relations").at(1).contains("target_symbol"),
+           "an inferred search candidate does not turn a file import into a call");
+    const auto partial = by_behavior(SourceContextScope::selected);
+    expect(partial.at("bodies").size() == 1 && partial.at("relations").empty() &&
+           partial.at("materialization_source_bytes") == caller.size(),
+           "partial refresh cannot follow an unnamed callee");
+
     const auto verified = collect_import("How does openChannel connect?", SourceContextScope::selected);
     const auto& definition = verified.at("bodies").at(0);
     expect(verified.at("bodies").size() == 2 && definition.at("text") == open && definition.at("role") == "selected" &&
@@ -1522,6 +4025,42 @@ void context_checks(const fs::path& parent) {
     imports.write("src/channels.ts", channels + "// changed outside the declaration\n");
     rejected([&] { collect_import("openChannel"); }, "source-read-hash-mismatch");
 
+    rejected([&] { by_behavior(SourceContextScope::with_relations); }, "source-read-hash-mismatch");
+
+    Fixture uses(parent);
+    uses.options.profile.source_fact_extensions = {".ts"};
+    const std::string call_prefix = "import { openChannel, closeChannel, readChannel } from './channels';\n";
+    const std::string repeated = "export function run() { openChannel(); openChannel(); }\n";
+    const std::string ambiguous = "export function stop() { openChannel(); closeChannel(); }\n";
+    const std::string sensitive = "export function inspect() { readChannel(); }\n";
+    const std::string client = call_prefix + repeated + ambiguous + sensitive;
+    uses.write("src/client.ts", client);
+    uses.write("src/channels.ts", channels);
+    uses.publish();
+    RetrievalSession use_session(uses.options, RetrievalSessionOpenMode::verified_snapshot);
+    const auto collect_use = [&](const std::string& excerpt) {
+        const auto at = client.find(excerpt);
+        return collect_source_context(uses.options, use_session.freshness().snapshot_id,
+            Json::array({candidate("src/client.ts", client, at, at + excerpt.size())}),
+            {{"src/client.ts", fnv1a64(client)}, {"src/channels.ts", fnv1a64(channels)}},
+            std::nullopt, "Which operation runs here?", SourceContextScope::with_relations, nullptr,
+            QuestionIntent::implementation);
+    };
+    const auto one = collect_use(repeated);
+    expect(one.at("bodies").size() == 2 && one.at("bodies").back().at("text") == open &&
+           one.at("relations").size() == 1 && one.at("relations").at(0).at("source_line") == 2,
+           "only calls in the leading range can nominate one distinct declaration");
+    const auto many = collect_use(ambiguous);
+    expect(many.at("bodies").size() == 1 && many.at("relations").empty() &&
+           many.at("materialization_source_bytes") == client.size(),
+           "distinct callees in one excerpt cannot win by source order");
+    const auto linked_masked = collect_use(sensitive);
+    expect(linked_masked.at("bodies").size() == 2 && linked_masked.at("bodies").back().at("state") == "redacted" &&
+           linked_masked.at("bodies").back().at("redacted_line_ranges").at(0).at("start_line") == 9 &&
+           linked_masked.dump().find(secret) == std::string::npos, "related candidates keep line redaction");
+    uses.write("src/channels.ts", channels + "// later edit\n");
+    rejected([&] { collect_use(repeated); }, "source-read-hash-mismatch");
+
     Fixture budget(parent);
     budget.options.profile.source_fact_extensions = {".ts"};
     Json crowded = Json::array();
@@ -1539,6 +4078,19 @@ void context_checks(const fs::path& parent) {
     budget.publish();
     RetrievalSession budget_session(budget.options, RetrievalSessionOpenMode::verified_snapshot);
     const auto limited = collect_source_context(budget.options, budget_session.freshness().snapshot_id, crowded, budget_sources);
+    // Even the final candidate must pass each proof before budget selection.
+    for (auto scope : {SourceContextScope::selected, SourceContextScope::with_relations}) {
+        for (const auto& change : {Json{{"span_hash", "wrong"}}, Json{{"source_content_hash", "wrong"}},
+                                   Json{{"start_line", 42}}, Json{{"end_line", 101}},
+                                   Json{{"byte_start", 1}}, Json{{"byte_end", 0}}}) {
+            auto damaged = crowded;
+            damaged.back().update(change);
+            rejected([&] {
+                (void)collect_source_context(budget.options, budget_session.freshness().snapshot_id,
+                                             damaged, budget_sources, std::nullopt, {}, scope);
+            }, "source-context-binding");
+        }
+    }
     const auto missing = std::find_if(limited.at("omissions").begin(), limited.at("omissions").end(), [](const Json& row) {
         return row.at("path") == "src/dependency.ts";
     });
@@ -1599,7 +4151,7 @@ void context_checks(const fs::path& parent) {
     expect(java_context.at("bodies").size() == 2 && java_context.at("bodies")[1].at("text") == needed &&
            java_context.at("bodies")[1].at("range_origin") == "syntax-declaration", "same collector reads Java AST declaration ranges");
     SourceDiscoveryIndex usage_index(java.options);
-    for (const auto* query : {"Who uses the Needed type?", "Кто использует класс Needed?"}) {
+    for (const auto* query : {"Who uses the Needed type?", "Where is the Needed class used?"}) {
         const auto result = usage_index.context(java.options, query);
         const auto& links = result.at("context").at("relations");
         expect(std::any_of(links.begin(), links.end(), [](const Json& edge) {
@@ -1945,10 +4497,42 @@ int main(int argc, char** argv) {
         shin::context::check(argv[1]);
         shin::context::compound_identifier_checks(argv[1]);
         shin::context::natural_language_checks(argv[1]);
+        shin::context::english_question_checks(argv[1]);
+        shin::context::scoped_relation_checks(argv[1]);
+        shin::context::passage_checks(argv[1]);
+        shin::context::script_passage_checks(argv[1]);
+        shin::context::terminology_checks(argv[1]);
+        shin::context::local_terminology_checks(argv[1]);
+        shin::context::vocabulary_checks(argv[1]);
+        shin::context::project_terminology_checks(argv[1]);
+        shin::context::python_implementation_checks(argv[1]);
+        shin::context::compound_subject_checks(argv[1]);
+        shin::context::documented_boundary_checks(argv[1]);
+        shin::context::glossary_checks(argv[1]);
+        shin::context::behavior_checks(argv[1]);
+        shin::context::behavior_subject_checks(argv[1]);
+        shin::context::call_hint_checks(argv[1]);
+        shin::context::native_hint_checks(argv[1]);
+        shin::context::operation_hint_checks(argv[1]);
+        shin::context::scoped_operation_checks(argv[1]);
+        shin::context::compound_operation_checks(argv[1]);
+        shin::context::property_window_checks(argv[1]);
+        shin::context::association_checks(argv[1]);
+        shin::context::short_description_checks(argv[1]);
+        shin::context::implementation_evidence_checks(argv[1]);
+        shin::context::description_selection_checks(argv[1]);
+        shin::context::glossary_location_checks(argv[1]);
+        shin::context::repeated_partition_checks(argv[1]);
+        shin::context::adjacent_declaration_checks(argv[1]);
+        shin::context::statement_search_checks(argv[1]);
+        shin::context::implementation_detail_checks(argv[1]);
         shin::context::web_source_checks(argv[1]);
+        shin::context::automatic_freshness_checks(argv[1]);
         shin::context::automatic_source_checks(argv[1]);
         shin::context::structure_source_checks(argv[1]);
         shin::context::operation_checks(argv[1]);
+        shin::context::java_mapping_markers();
+        shin::context::graph_storage_checks(argv[1]);
         shin::context::mixed_impact(argv[1]);
         shin::context::script_resolution_checks(argv[1]);
         shin::context::script_partial_checks(argv[1]);
@@ -1959,6 +4543,7 @@ int main(int argc, char** argv) {
         shin::context::source_language_relation_checks(argv[1]);
         shin::context::resident_checks(argv[1]);
         shin::context::snapshot_checks(argv[1]);
+        shin::context::asserted_example_checks(argv[1]);
         shin::context::context_checks(argv[1]);
         shin::context::disk_checks(argv[1]);
         shin::context::prepared_cache_checks(argv[1]);

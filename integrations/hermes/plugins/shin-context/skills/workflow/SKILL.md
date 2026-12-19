@@ -23,7 +23,8 @@ a Python plugin does not replace it.
 2. If `shin_projects` exists, choose the exact host-allowed workspace and pass
    its `project` handle in project calls. Otherwise the adapter pins one root.
    Call `shin_status` and verify the returned root. Hosts may prefix tool names.
-3. Use `shin_query` for a focused question. Follow with `shin_inspect`/`shin_read`
+3. Use `shin_query` for a focused question in English. Preserve exact identifiers,
+   paths, errors and quoted text. Reply in the user’s language. Follow with `shin_inspect`/`shin_read`
    using the same `project`, returned `mcp_snapshot` and project-relative path
    in multi-project mode; single-root mode uses the native `snapshot_id`.
 4. Verify consequential claims in current source. Scope and omissions matter;

@@ -1,5 +1,6 @@
 #pragma once
 #include "context_types.h"
+#include "source_query_terms.h"
 
 namespace shin::context {
 struct SourceGraph;
@@ -10,5 +11,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                             const std::optional<std::vector<std::string>>& incoming_terms = std::nullopt,
                             std::string_view query = {},
                             SourceContextScope scope = SourceContextScope::with_relations,
-                            const SourceGraph* ranked_graph = nullptr);
+                            const SourceGraph* ranked_graph = nullptr,
+                            QuestionIntent intent = QuestionIntent::lookup,
+                            const SourcePreference* preference = nullptr);
 }

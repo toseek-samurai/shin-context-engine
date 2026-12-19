@@ -79,7 +79,7 @@ std::string inventory_view(const Json& result, std::size_t maximum_bytes) {
     return output;
 }
 
-std::string lines(const Json& body) {
+std::string lines(const Json& body, bool group_lines = false) {
     const auto& text = body.at("text").get_ref<const std::string&>();
     const auto hidden = body.value("redacted_line_ranges", Json::array());
     require_view(hidden.is_array() && (body.at("state") == "redacted") == !hidden.empty());
@@ -109,11 +109,25 @@ std::string lines(const Json& body) {
         markers.push_back({first, last, Json{{"rules", rules}, {"copied_rules", copied}}.dump()});
         previous_end = last;
     }
+    require_view(!group_lines || markers.empty());
     auto range = markers.begin();
     bool first_segment = true;
     while (begin < text.size()) {
-        const auto newline = text.find('\n', begin);
-        const auto line_end = newline == std::string::npos ? text.size() : newline + 1;
+        auto newline = text.find('\n', begin);
+        auto line_end = newline == std::string::npos ? text.size() : newline + 1;
+        // The label gives the start of a JSON segment. Combine only complete
+        // following lines. Keep the original byte and UTF-8 segment limits.
+        std::size_t advance = 1;
+        if (group_lines && first_segment) {
+            while (advance < 8 && line_end < text.size() && line_end < begin + 256) {
+                const auto next = text.find('\n', line_end);
+                const auto stop = next == std::string::npos ? text.size() : next + 1;
+                if (stop > begin + 256) break;
+                ++advance;
+                newline = next;
+                line_end = stop;
+            }
+        }
         auto end = std::min(begin + 256, line_end);
         // Segment long physical lines at UTF8 boundaries; quoted segments retain
         // original line endings, tabs and byte offsets without terminal controls.
@@ -134,7 +148,7 @@ std::string lines(const Json& body) {
                   Json(text.substr(begin, end - begin)).dump() + "\n";
         begin = end;
         first_segment = begin == line_end;
-        if (begin == line_end && newline != std::string::npos) ++line;
+        if (begin == line_end && newline != std::string::npos) line += advance;
     }
     require_view(range == markers.end());
     return result;
@@ -159,10 +173,33 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         {"snapshot_id", native.at("snapshot_id")}, {"source_observed", true}, {"answer_complete", false},
         {"native_collection_complete", complete}, {"upstream_omissions", upstream},
         {"bodies", bodies.size()}, {"max_bytes", maximum_bytes}};
+    // Plan once with the full locator schema. Spend any space saved by a
+    // sparse header only on additional bodies, never at the expense of an
+    // already fitting (possibly shorter) lower-ranked example.
+    constexpr std::string_view paths =
+        "Paths belong to this Observer binding. SOURCE gives locators; TEXT gives JSON-quoted source segments.\n";
+    constexpr std::string_view coordinates =
+        "L<number>+<body-byte-offset> labels physical source lines. Join decoded JSON segments for exact bytes; fragments may start/end inside a line.\n";
+    constexpr std::string_view columns =
+        "Locator arrays follow locator_columns; null means an absent field.\n";
+    constexpr std::string_view short_guide =
+        "Read SOURCE paths within this binding. Arrays follow locator_columns (null = absent).\n"
+        "Join JSON segments in TEXT by L<line>+<body-byte-offset>. Fragments may start or end mid-line.\n";
+    constexpr std::string_view grouped_guide =
+        "Use SOURCE within this binding, locator_columns (null = absent).\n"
+        "Join TEXT JSON segments. L<line>+<body-byte> marks the start. Count decoded newlines. Ends may be mid-line.\n";
+    static_assert(grouped_guide.size() <= short_guide.size());
+    static_assert(paths.size() + columns.size() + coordinates.size() >= short_guide.size());
+    std::size_t saved = 0;
     std::vector<std::string> locator_columns = {"path", "start_line", "end_line", "byte_start", "byte_end",
-        "range_origin", "source_content_hash", "span_hash", "state", "role", "reason", "source_path", "source_line",
-        "target_symbol", "relation_kind"};
+        "range_origin", "source_content_hash", "span_hash", "state", "role"};
+    for (const auto* key : {"reason", "source_path", "source_line", "target_symbol", "relation_kind"}) {
+        if (context && std::none_of(bodies.begin(), bodies.end(), [key](const Json& row) { return row.contains(key); })) {
+            saved += std::string_view(key).size() + 3 + 5 * bodies.size(); // ,"column" and ,null
+        } else locator_columns.emplace_back(key);
+    }
     if (context) {
+        saved += paths.size() + coordinates.size() + columns.size() - short_guide.size();
         if (std::any_of(bodies.begin(), bodies.end(), [](const Json& row) { return row.contains("jsx_consumer_files"); }))
             locator_columns.emplace_back("jsx_consumer_files");
         if (evidence.contains("file_coverage")) header["file_coverage"] = evidence.at("file_coverage");
@@ -172,9 +209,9 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         header["locator_columns"] = locator_columns;
     }
     std::string output = "SHIN " + header.dump() + "\n";
-    output += "Paths belong to this Observer binding. SOURCE gives locators; TEXT gives JSON-quoted source segments.\n";
-    if (context) output += "Locator arrays follow locator_columns; null means an absent field.\n";
-    output += "L<number>+<body-byte-offset> labels physical source lines. Join decoded JSON segments for exact bytes; fragments may start/end inside a line.\n";
+    const auto guide_at = output.size();
+    if (context) output += short_guide;
+    else { output += paths; output += coordinates; }
     Json redacted = Json::array();
     for (std::size_t i = 0; i < bodies.size(); ++i)
         if (bodies[i].at("state") != "complete" || !bodies[i].at("text").is_string()) redacted.push_back(i + 1);
@@ -214,23 +251,80 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
             const auto origin = body.value("range_origin", "");
             if (body.value("role", "") == "related") {
                 if (incoming)
-                    return origin == "declared-reference-site" ? 0 : 4;
+                    return origin == "declared-reference-site" ? 0 : 5;
                 if (origin == "query-matched-declaration") return 0;
-                return body.at("state") == "complete" ? 2 : 4;
+                return body.at("state") == "complete" ? 3 : 5;
             }
-            return i == 0 ? 1 : 3;
+            // A verified definition competes ahead of additional lexical
+            // windows. Keep the leading excerpt and exact audit order.
+            if (i == 0 || (!incoming && origin == "referenced-definition")) return 1;
+            if (origin == "named-operation-window" || origin == "implementation-window" ||
+                origin == "implementation-detail" || origin == "referenced-definition" ||
+                origin == "documented-key") return 2;
+            return !incoming && body.value("also_related", false) ? 3 : 4;
         };
         std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return rank(a) < rank(b); });
     }
+    const auto space = maximum_bytes - output.size() - receipt_reserve;
+    auto available = space - std::min(saved, space);
+    std::vector<std::string> blocks(bodies.size());
+    std::vector<bool> include(bodies.size());
     for (const auto i : order) {
         const auto& body = bodies[i];
         if (!body.at("text").is_string() || (body.at("state") != "complete" && body.at("state") != "redacted")) continue;
-        const auto block = "TEXT " + std::to_string(i + 1) + "\n" + lines(body);
-        if (output.size() + block.size() + receipt_reserve > maximum_bytes) {
+        auto block = "TEXT " + std::to_string(i + 1) + "\n" + lines(body);
+        if (block.size() <= available) {
+            include[i] = true;
+            available -= block.size();
+        }
+        blocks[i] = std::move(block);
+    }
+    available += std::min(saved, space);
+    const auto admit = [&](std::size_t i) {
+        if (include[i] || blocks[i].empty() || blocks[i].size() > available) return false;
+        include[i] = true;
+        available -= blocks[i].size();
+        return true;
+    };
+    for (const auto i : order) admit(i);
+
+    // Preserve every whole body already admitted by the ordinary view.
+    // Shorten repeated coordinate labels only if another whole body fits.
+    if (context && std::any_of(order.begin(), order.end(), [&](auto i) {
+            return !include[i] && !blocks[i].empty();
+        })) {
+        std::vector<std::string> individual(bodies.size());
+        available += short_guide.size() - grouped_guide.size();
+        for (const auto i : order) {
+            const auto& body = bodies[i];
+            if (blocks[i].empty() || body.at("state") != "complete" ||
+                body.at("text").get_ref<const std::string&>().find('\n') == std::string::npos) continue;
+            auto packed = "TEXT " + std::to_string(i + 1) + "\n" + lines(body, true);
+            if (packed.size() >= blocks[i].size()) continue;
+            if (include[i]) available += blocks[i].size() - packed.size();
+            individual[i] = std::move(blocks[i]);
+            blocks[i] = std::move(packed);
+        }
+        bool added = false;
+        for (const auto i : order) if (admit(i)) added = true;
+        if (added) output.replace(guide_at, short_guide.size(), grouped_guide);
+        // Prefer individual line labels for higher priority fragments when
+        // there is room. If nothing was gained, restore the original view.
+        for (const auto i : order) {
+            if (!include[i] || individual[i].empty()) continue;
+            const auto cost = individual[i].size() - blocks[i].size();
+            if (added && cost > available) continue;
+            if (added) available -= cost;
+            blocks[i] = std::move(individual[i]);
+        }
+    }
+    for (const auto i : order) {
+        if (blocks[i].empty()) continue;
+        if (!include[i]) {
             omitted.push_back(i + 1);
             continue;
         }
-        output += block;
+        output += blocks[i];
         shown.push_back(i + 1);
     }
     std::sort(shown.begin(), shown.end());

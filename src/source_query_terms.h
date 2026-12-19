@@ -1,6 +1,8 @@
 #pragma once
 
+#include "source_vocabulary.h"
 #include "source_evidence.h"
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -8,8 +10,11 @@
 
 namespace shin::context {
 struct SourceGraph;
+class SourcePassageQuery;
+class SourceTerminology;
 enum class SourceFocus { lexical, styles, documentation, components, named };
-enum class UsageKind { jsx, shared_jsx, call, function_value };
+enum class UsageKind { jsx, shared_jsx, call, function_value, definition, callee, dependency, python_start };
+enum class QuestionIntent { literal, lookup, definition, callers, callees, callback, implementation, direct_callers, imports, condition };
 struct DeclarationTarget {
     std::string path;
     std::string symbol;
@@ -18,20 +23,31 @@ struct DeclarationTarget {
     std::size_t consumers;
     std::size_t sites;
     UsageKind usage = UsageKind::jsx;
+    bool path_scoped = false;
 };
+inline bool call_owner_window(std::string_view origin) {
+    return origin == "named-declaration-window" || origin == "path-scoped-call-owner";
+}
+bool source_implementation_candidate(const std::string& path);
+bool source_documentation_path(std::string_view path);
 struct SourcePreference {
     SourceFocus focus = SourceFocus::lexical;
     std::vector<DeclarationTarget> declarations;
+    std::vector<std::string> anchors{};
+    std::string target_file{};
+    const SourcePassageQuery* passages = nullptr;
+    // Empty during selected-only refresh reads. Loading stays lazy.
+    std::function<const SourceGraph&()> graph{};
+    std::optional<SourceVocabulary::Target> terminology{};
+    const SourceTerminology* owner_index = nullptr;
     bool prefers_files() const { return focus == SourceFocus::styles || focus == SourceFocus::documentation; }
     bool prefers_path(std::string_view path) const;
 };
 SourceFocus source_query_focus(std::string_view query, const std::vector<std::string>& terms, bool incoming);
 std::vector<DeclarationTarget> component_targets(const SourceGraph& graph, SourceFocus focus, std::string_view query,
-                                               const std::vector<std::string>& terms);
-std::vector<DeclarationTarget> call_targets(const SourceGraph& graph, std::string_view query,
-                                            UsageKind usage = UsageKind::call);
-bool source_query_function_values(const std::vector<std::string>& tokens);
-
+                                               const std::vector<std::string>& terms, std::string_view file);
+bool source_question_constraint(std::string_view question);
+QuestionIntent source_question_intent(const std::vector<std::string>& words);
 struct SourceOperationQuery {
     enum class Kind { approval, event_dispatch };
     Kind kind;
@@ -40,11 +56,12 @@ struct SourceOperationQuery {
 
 // Input is the bounded unicode61 vocabulary, not SQL or caller-provided FTS syntax.
 // These are query hints, never authority, document coverage or evidence claims.
-std::vector<std::string> source_query_terms(const std::vector<std::string>& tokens);
+std::vector<std::string> source_query_terms(const std::vector<std::string>& distinct,
+                                            const std::vector<std::string>& ordered);
+std::vector<std::string> source_query_anchors(std::string_view query);
 std::vector<std::string> source_query_compound_identifiers(std::string_view query);
 // Descriptive queries prioritize file discovery within the existing span budget.
 bool source_query_distinct_paths_first(const std::vector<std::string>& tokens);
-bool source_query_incoming_references(const std::vector<std::string>& tokens);
 bool source_query_workspace_configuration(const std::vector<std::string>& tokens);
 std::optional<SourceOperationQuery> source_operation_query(const std::vector<std::string>& tokens);
 bool source_fragment_matches_operation(const SourceOperationQuery& query, std::string_view text);

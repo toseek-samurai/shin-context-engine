@@ -9,19 +9,7 @@ from pathlib import Path
 from check_semantic_artifact_parity import CONTROL_SHA, FREEZE_SHA, ROOT
 from run_local_semantic_pilot import fingerprint, load_completed_run
 from shin_semantic.artifact import encode, relative, sha
-
-
-def covered(spans, start, end):
-    cursor = start
-    for left, right in sorted(spans):
-        if right < cursor:
-            continue
-        if left > cursor:
-            return False
-        cursor = right + 1
-        if cursor > end:
-            return True
-    return False
+from source_ranges import covered
 
 
 def inspect(candidates, review, limit):

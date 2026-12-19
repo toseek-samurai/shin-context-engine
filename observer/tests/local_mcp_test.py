@@ -629,6 +629,40 @@ class McpTests(unittest.TestCase):
         self.assertEqual(document['error']['code'], 'source-read-document-only')
         self.assertEqual(document['recovery']['next_action'], 'read-authorized-document-directly')
 
+    def test_query_shows_implementation_and_rereads_the_verified_continuation(self):
+        from source_query_test import decode_source_view
+
+        code = ('// ' + 'ordinary padding ' * 40 + '\n'
+                'bool match_parcel_ids(int a, int b) {\n' +
+                '    if (a < 0) return false;\n' * 42 +
+                '    return a == b;\n}\nint anotherOwner() { return 2; }\n').encode()
+        (self.root / 'packing.cpp').write_bytes(code)
+        for i in range(10):
+            (self.root / f'note{i}.cpp').write_text('// Where are parcel IDs matched during checkout?\n' * 15)
+        self.init()
+        self.start()
+        child = self.adapter()
+        answer = self.tool(child, 'shin_query', {'query': 'Where are parcel IDs matched during checkout?'})
+        self.assertTrue(answer['ok'], answer)
+        header, sources, bodies, receipt = decode_source_view(answer['source_context'].encode())
+        self.assertEqual(header['max_bytes'], 8192)
+        self.assertEqual(sources[1]['range_origin'], 'implementation-window')
+        self.assertTrue(bodies[1].startswith(b'bool match_parcel_ids('))
+        continuation, = [i for i in receipt['shown'] if sources[i]['range_origin'] == 'implementation-continuation']
+        self.assertEqual(sources[1]['byte_end'], sources[continuation]['byte_start'])
+        self.assertIn(b'return a == b;', bodies[continuation])
+        self.assertNotIn(b'anotherOwner', bodies[continuation])
+        for i in (1, continuation):
+            locator = sources[i]
+            self.assertEqual(locator['path'], 'packing.cpp')
+            selection = {key: locator[key] for key in ('byte_start', 'byte_end')}
+            expected = code[selection['byte_start']:selection['byte_end']]
+            self.assertEqual(bodies[i], expected)
+            read = self.tool(child, 'shin_read', {'path': locator['path'], 'snapshot': answer['snapshot_id'],
+                                                  'range': selection})
+            self.assertTrue(read['ok'], read)
+            self.assertEqual(decode_source_view(read['source_context'].encode())[2], {1: expected})
+
     def test_query_distinguishes_jsx_usage_totals_from_displayed_examples(self):
         from source_query_test import decode_source_view
 
@@ -645,7 +679,7 @@ class McpTests(unittest.TestCase):
         self.init()
         self.start()
         child = self.adapter()
-        for question in ('Where is ItemGrid used?', 'Где используется ItemGrid?'):
+        for question in ('Where is ItemGrid used?', 'Which components render ItemGrid?'):
             with self.subTest(question=question):
                 answer = self.tool(child, 'shin_query', {'query': question})
                 self.assertTrue(answer['ok'], answer)
@@ -1117,6 +1151,12 @@ class McpTests(unittest.TestCase):
         session = {'session_id': 'a' * 64, 'session': {'task_id': 'b' * 64, 'task': 'Review current limits'}}
         first = self.connect(); second = self.connect()
         self.addCleanup(first.close); self.addCleanup(second.close)
+        # Observe admission in the second slot independently of cold query
+        # time. The queued session must still fit the real execution deadline.
+        other_reader = self.hold_reader(other)
+        parallel = self.connect()
+        self.addCleanup(parallel.close)
+        query = self.frame('query', root=other, query='readLimit', request_id='independent-project')
         with (workspace / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             first.sendall((json.dumps(self.frame('resume', request_id='cancelled-session', **session)) + '\n').encode())
@@ -1126,9 +1166,15 @@ class McpTests(unittest.TestCase):
             self.assertEqual(state['query_workers'], 1)
             self.assertEqual(state['max_query_workers'], 2)
             self.assertEqual(state['max_waiting_requests'], 4)
-            independent = self.raw('query', root=other, query='readLimit')
+            try:
+                parallel.sendall((json.dumps(query) + '\n').encode())
+                self.wait_service_state(lambda s: s['waiting_requests'] == 1 and s['query_workers'] == 2)
+                first.close()
+                self.wait_service_state(lambda s: s['waiting_requests'] == 0 and s['query_workers'] == 2)
+            finally:
+                os.kill(other_reader, signal.SIGCONT)
+            independent = self.receive(parallel)
             self.assertTrue(independent['ok'], independent)
-            first.close()
             self.wait_service_state(lambda s: s['waiting_requests'] == 0 and s['query_workers'] == 1)
         result = self.receive(second)
         self.assertEqual(result['error']['code'], 'session-checkpoint-not-found', result)
@@ -1280,8 +1326,11 @@ class McpTests(unittest.TestCase):
             names=set(re.findall(r'\bshin_[a-z]+\b',instructions))
             self.assertLessEqual(names,set(catalog))
             self.assertTrue({'shin_checkpoint','shin_resume'} <= names)
+            query_hint = catalog['shin_query']['inputSchema']['properties']['query']['description']
+            self.assertIn('English', query_hint)
+            self.assertIn('exact identifiers', query_hint)
             for text in (instructions, catalog['shin_query']['description']):
-                for field in ('retrieval_ready', 'local_ready=true', 'selected folder', '.shinignore',
+                for field in ('question in English', 'quoted literals', 'retrieval_ready', 'local_ready=true', 'selected folder', '.shinignore',
                               'source_scope', 'redaction', 'MCP cannot approve changes to access'):
                     self.assertIn(field, text)
             for name in ('shin_checkpoint','shin_resume'):
@@ -1526,6 +1575,78 @@ class McpTests(unittest.TestCase):
         self.assertEqual(json.loads(response['content'][0]['text'])['error']['code'],'mcp-project-denied')
         self.assertNotIn('must-not-escape',json.dumps(response))
 
+    def test_managed_call_target_is_not_chosen_by_popularity(self):
+        for name in ('east', 'west'):
+            (self.root / f'{name}.ts').write_text('export function shipParcel() { return 1 }\n')
+        for i, name in enumerate(('east', 'east', 'west')):
+            (self.root / f'client{i}.ts').write_text(
+                f"import {{shipParcel}} from './{name}'\nexport function run() {{ return shipParcel() }}\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+        both = self.tool(child, 'shin_query', {'query': 'Show callers for shipParcel'})
+        self.assertNotIn('call_usage', both['context_result'])
+        self.assertNotIn('declared-reference-site', both['source_context'])
+        for name, expected in (('east', 2), ('west', 1)):
+            scoped = self.tool(child, 'shin_query', {'query': f'Show callers for shipParcel in {name}.ts'})
+            summary = scoped['context_result']
+            self.assertEqual(summary['source_basis'], 'static-reference-examples')
+            self.assertEqual([v['sites_found'] for v in summary['call_usage']], [expected])
+
+    def test_managed_reference_scope_and_intent(self):
+        from source_query_test import decode_source_view
+        for name in ('east', 'west'):
+            (self.root / f'{name}.ts').write_text(f'export function shipParcel() {{ return "{name}" }}\n')
+        (self.root / 'tools.ts').write_text('export function read() { return 7 }\n')
+        (self.root / 'run.ts').write_text(
+            "import {shipParcel} from './east'\nimport {read} from './tools'\n"
+            "export function run(){ read(); return shipParcel() }\n")
+        (self.root / 'callback.ts').write_text(
+            "import {shipParcel} from './east'\nexport function cb(){ subscribe(shipParcel) }\n")
+        (self.root / 'importOnly.ts').write_text("import {shipParcel} from './east'\n")
+        (self.root / 'indirect.ts').write_text("import {run} from './run'\nexport function relay(){return run()}\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+
+        def query(question):
+            reply = self.tool(child, 'shin_query', {'query': question})
+            self.assertTrue(reply['ok'], reply.get('error'))
+            _, locators, _, receipt = decode_source_view(reply['source_context'].encode())
+            self.assertTrue(receipt['shown'])
+            sites = [locators[i] for i in receipt['shown']
+                     if locators[i]['range_origin'] == 'declared-reference-site']
+            return reply['context_result'], locators, sites
+
+        for question, symbol, owner, kind, site in (
+            ('Who calls shipParcel in east.ts?', 'shipParcel', 'east.ts', 'source-call', 'run.ts'),
+            ('Who calls read in tools.ts?', 'read', 'tools.ts', 'source-call', 'run.ts'),
+            ('Where is shipParcel used as an argument?', 'shipParcel', 'east.ts', 'source-callback', 'callback.ts'),
+            ('Where is shipParcel in east.ts passed as a callback?', 'shipParcel', 'east.ts', 'source-callback', 'callback.ts'),
+        ):
+            with self.subTest(question=question):
+                summary, locators, sites = query(question)
+                self.assertEqual(summary['source_basis'], 'static-reference-examples')
+                key = 'call_usage' if kind == 'source-call' else 'function_value_usage'
+                self.assertEqual([k for k in summary if k.endswith('_usage')], [key])
+                usage, = summary[key]
+                self.assertEqual((usage['symbol'], locators[usage['declaration_source']]['path'],
+                                  usage['sites_found'], usage['sites_shown']), (symbol, owner, 1, 1))
+                self.assertEqual([(s['relation_kind'], s['path']) for s in sites], [(kind, site)])
+
+        for question in (
+            'Show callers for shipParcel in west.ts', 'Who calls shipParcel in missing.ts?',
+            'Where is shipParcel in west.ts passed as a callback?', 'Who cannot call shipParcel?',
+            'Show indirect callers for shipParcel', 'Who calls shipParcel outside run.ts?',
+            'Show callers of shipParcel and read', 'Show callers for `shipParcel` or `read`',
+            'Which files import shipParcel?', 'Which files import shipParcel from east.ts?',
+        ):
+            with self.subTest(question=question):
+                summary, _, sites = query(question)
+                self.assertEqual(summary['source_basis'], 'search-candidates')
+                self.assertFalse(any(k.endswith('_usage') for k in summary))
+                self.assertFalse(any(s['relation_kind'] in ('source-call', 'source-callback') for s in sites))
+
     def test_managed_local_callers_and_function_values(self):
         (self.root / 'actions.tsx').write_text(
             "export const saveEntry = () => 1;\n"
@@ -1550,6 +1671,23 @@ class McpTests(unittest.TestCase):
         self.assertNotIn('call_usage', values['context_result'])
         calls = self.tool(child, 'shin_query', {'query': 'Who calls saveEntry?'})
         self.assertEqual(calls['context_result']['call_usage'][0]['sites_found'], 1)
+        self.assertEqual(calls['context_result']['source_basis'], 'static-reference-examples')
+        general = self.tool(child, 'shin_query', {'query': 'What does saveEntry return to the caller?'})
+        summary = general['context_result']
+        self.assertNotIn('call_usage', summary)
+        self.assertEqual(summary['source_basis'], 'search-candidates')
+        self.assertFalse(summary['answer_assessed'])
+        self.assertIn('TEXT', summary['guidance'])
+        from source_query_test import decode_source_view
+        for question in ('What does apply call?', 'Which functions are invoked by apply?'):
+            callees = self.tool(child, 'shin_query', {'query': question})
+            self.assertNotIn('call_usage', callees['context_result'])
+            _, locators, bodies, receipt = decode_source_view(callees['source_context'].encode())
+            targets = [i for i in receipt['shown'] if locators[i].get('relation_kind') == 'source-call']
+            self.assertEqual([locators[i]['target_symbol'] for i in targets], ['saveEntry'])
+            self.assertIn(b'const saveEntry', bodies[targets[0]])
+        negative = self.tool(child, 'shin_query', {'query': 'Which functions do not call saveEntry?'})
+        self.assertNotIn('call_usage', negative['context_result'])
         args = {'snapshot': calls['snapshot_id'], 'path': 'actions.tsx'}
         view = self.tool(child, 'shin_inspect', dict(args, symbol='saveEntry'))['source_inventory']
         impact = view['relation_page']['impact']

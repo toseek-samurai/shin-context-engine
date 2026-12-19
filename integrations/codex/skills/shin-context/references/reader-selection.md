@@ -68,9 +68,12 @@ readiness proof. Real blockers keep their typed error and recovery guidance.
 When the advertised schema permits it, omit a follow-up snapshot only after a
 successful query with the same real session_id and project on this connection.
 The adapter pins it; explicit snapshots stay strict. Concurrent queries or a new
-connection require the exact returned snapshot. Inspect context_result when
-available: found evidence is not an assessed answer. Engine misses do not require
-restructuring project documentation.
+connection require the exact returned snapshot. Check `context_result.source_basis`
+and `guidance` when available. `found` only confirms evidence delivery.
+For `search-candidates`, verify the relevant statement in shown TEXT. A static
+reference cannot prove execution. If a statement is missing, use a narrow
+snapshot-bound read or an authorized source. Respect hidden ranges and report
+unresolved gaps. Engine misses do not require restructuring project documentation.
 
 For a JSX refactor, compare `sites_shown` and `sites_found` in
 `context_result.jsx_usage`. To list direct sites, pass the entry's `symbol`

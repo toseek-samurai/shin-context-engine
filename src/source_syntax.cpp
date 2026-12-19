@@ -547,6 +547,75 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
 
 }  // namespace
 
+PythonLead python_lead(std::string_view prefix, std::string_view name, std::size_t following_bytes) {
+    if (name.empty() || prefix.empty() || prefix.size() > 4096) return {};
+    ParseInput input{prefix};
+    const auto tree = parse_syntax_tree(input, structure_grammar("python"));
+    if (!tree || input.cancelled) return {};
+    const auto is = [](TSNode n, std::string_view type) {
+        return !ts_node_is_null(n) && ts_node_type(n) == type;
+    };
+    const auto field = [](TSNode n, std::string_view key) {
+        return ts_node_child_by_field_name(n, key.data(), static_cast<uint32_t>(key.size()));
+    };
+    auto fn = ts_node_named_child(ts_tree_root_node(tree.get()), 0);
+    if (ts_node_is_null(fn) || ts_node_start_point(fn).row != 0) return {};
+    if (is(fn, "decorated_definition")) fn = field(fn, "definition");
+    if (!is(fn, "function_definition")) return {};
+    const auto id = field(fn, "name");
+    const auto parameters = field(fn, "parameters");
+    const auto body = field(fn, "body");
+    if (!is(id, "identifier") || node_text(id, prefix) != name || !is(body, "block") ||
+        !is(parameters, "parameters") || ts_node_has_error(parameters)) return {};
+    // A bounded prefix may end in the middle of a later statement. Never
+    // accept parser recovery within the signature itself.
+    bool colon = false;
+    for (uint32_t i = 0; i < ts_node_child_count(fn); ++i) {
+        const auto child = ts_node_child(fn, i);
+        if (ts_node_eq(child, body)) break;
+        if (ts_node_is_missing(child) || ts_node_has_error(child)) return {};
+        if (is(child, ":")) colon = true;
+    }
+    if (!colon) return {};
+    PythonLead lead{ts_node_start_byte(fn), ts_node_end_byte(id)};
+    auto statement = ts_node_named_child(body, 0);
+    while (is(statement, "comment")) statement = ts_node_next_named_sibling(statement);
+    if (is(statement, "expression_statement") && ts_node_named_child_count(statement) == 1) {
+        const auto value = ts_node_named_child(statement, 0);
+        if (is(value, "string") && !ts_node_has_error(value)) {
+            // Only a literal text expression is documentation. In particular,
+            // a byte string or an interpolated expression is not a docstring.
+            auto literal = prefix.substr(ts_node_start_byte(value));
+            if (literal.find_first_of("uUrR") == 0) literal.remove_prefix(1);
+            if (literal.starts_with('"') || literal.starts_with('\'')) {
+                lead.doc_begin = ts_node_start_byte(value);
+                lead.doc_end = ts_node_end_byte(value);
+                statement = ts_node_next_named_sibling(statement);
+                while (is(statement, "comment")) statement = ts_node_next_named_sibling(statement);
+            }
+        }
+    }
+    if (!ts_node_is_null(statement) && !ts_node_is_missing(statement) && !ts_node_has_error(statement) &&
+        !is(statement, "pass_statement") && ts_node_end_byte(statement) > ts_node_start_byte(statement)) {
+        lead.statement = ts_node_start_byte(statement);
+        lead.statement_end = ts_node_end_byte(statement);
+        // A conditional question may refer to another early branch. Stay in
+        // this block and never let a recovered or nested declaration extend it.
+        if (following_bytes) {
+            const auto row = ts_node_start_point(statement).row;
+            for (auto next = ts_node_next_named_sibling(statement); !ts_node_is_null(next);
+                 next = ts_node_next_named_sibling(next)) {
+                if (ts_node_end_byte(next) - lead.statement > following_bytes ||
+                    ts_node_end_point(next).row - row >= 24 || ts_node_is_missing(next) ||
+                    ts_node_has_error(next) || is(next, "function_definition") ||
+                    is(next, "decorated_definition") || is(next, "class_definition")) break;
+                if (!is(next, "comment")) lead.statement_end = ts_node_end_byte(next);
+            }
+        }
+    }
+    return lead;
+}
+
 structure::ShellScript structure::parse_shell_script(std::string_view content) {
     if (content.empty() || content.size() > 4096) return {};
     ParseInput input{content};
@@ -562,6 +631,18 @@ static std::string syntax_extension(std::string_view path) {
     std::string extension(dot == std::string_view::npos ? std::string_view{} : name.substr(dot));
     for (char& c : extension) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     return extension;
+}
+
+bool source_native_path(std::string_view path) {
+    const auto language = syntax_language(syntax_extension(path));
+    return language == SyntaxLanguage::Cpp || language == SyntaxLanguage::C ||
+           language == SyntaxLanguage::ObjCpp || language == SyntaxLanguage::ObjC;
+}
+
+bool source_program_path(std::string_view path) {
+    if (syntax_language(syntax_extension(path)) != SyntaxLanguage::Unsupported) return true;
+    const auto language = structure_language(path, {});
+    return language == "python" || language == "kotlin" || language == "groovy" || language == "csharp";
 }
 
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path) {

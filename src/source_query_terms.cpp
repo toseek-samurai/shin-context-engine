@@ -8,77 +8,9 @@ namespace {
 bool stop_word(const std::string& term) {
     if (is_query_stop_word(term)) return true;
     static constexpr auto words = std::to_array<std::string_view>({
-        "happen", "happens", "happening", "в", "во", "где", "да", "для", "до", "его", "ее", "её",
-        "если", "же", "за", "зачем", "и", "из", "или", "их", "к", "как", "какая", "какие", "какой",
-        "когда", "который", "ли", "между", "может", "на", "над", "наш", "не", "но", "о", "об",
-        "от", "перед", "по", "под", "после", "почему", "при", "про", "с", "со", "так", "то",
-        "у", "уже", "что", "чтобы", "это", "этот"
+        "happen", "happens", "happening"
     });
     return std::find(words.begin(), words.end(), term) != words.end();
-}
-
-struct Concept { std::string_view stem, english; };
-// General software vocabulary only: no repository names, paths, symbols or
-// evaluation questions. A finite hint lexicon is not a sentence translator.
-// Match a whole word or a reviewed inflection, never an arbitrary prefix.
-constexpr auto concepts = std::to_array<Concept>({
-    {"общ", "shared"}, {"переиспользуем", "reusable"}, {"компонент", "component"},
-    {"контрол", "control"}, {"виджет", "widget"}, {"диалог", "dialog"},
-    {"кнопк", "button"}, {"форм", "form"}, {"документаци", "documentation"},
-    {"абсолютн", "absolute"}, {"актуальн", "current freshness"}, {"архив", "archive"},
-    {"асинхронн", "asynchronous"}, {"атрибут", "attribute"}, {"баз", "database"},
-    {"байт", "byte"}, {"блокиров", "lock block"}, {"буфер", "buffer"},
-    {"верси", "version"}, {"ветк", "branch"}, {"восстанов", "restore resume recover"},
-    {"вход", "input"}, {"выход", "output"}, {"вызов", "call invoke"},
-    {"готов", "ready"}, {"границ", "boundary"}, {"данн", "data"},
-    {"добав", "add append"}, {"документ", "document"}, {"доступ", "access"},
-    {"зависим", "dependency"}, {"загруз", "load"}, {"задач", "task"},
-    {"запис", "record write"}, {"запрос", "query request"}, {"измен", "change"},
-    {"идентификатор", "identifier identity"}, {"индекс", "index"}, {"исключ", "exception exclude"},
-    {"исходник", "source"}, {"кандидат", "candidate"}, {"клиент", "client"},
-    {"ключ", "key"}, {"код", "code"}, {"количеств", "count"}, {"команд", "command"},
-    {"конфигурац", "configuration config"}, {"контур", "outline border"}, {"кэш", "cache"}, {"кеш", "cache"},
-    {"лимит", "limit budget"}, {"лог", "log"}, {"маршрут", "route"},
-    {"метод", "method"}, {"модел", "model"}, {"нормализ", "normalize"},
-    {"обнов", "update refresh"}, {"объект", "object"}, {"огранич", "limit bound"},
-    {"отдельн", "independent separate"}, {"отмен", "cancel"}, {"очеред", "queue"},
-    {"ошиб", "error failure"}, {"памят", "memory"}, {"параметр", "parameter"},
-    {"парол", "password"}, {"повтор", "repeat reuse retry"}, {"поиск", "search query retrieval"},
-    {"поисков", "search query retrieval"}, {"полн", "full complete"}, {"пользовател", "user"},
-    {"поток", "thread stream"}, {"прав", "permission"}, {"провер", "check verify validate"},
-    {"процесс", "process"}, {"пут", "path"}, {"раздел", "separate"},
-    {"размер", "size"}, {"разметк", "markup html"}, {"разреш", "allow permit"},
-    {"рамк", "border outline frame"}, {"результат", "result"},
-    {"секрет", "secret"}, {"селектор", "selector"}, {"сесси", "session"}, {"сет", "network"},
-    {"служб", "service"}, {"сним", "snapshot"}, {"событ", "event"},
-    {"соедин", "connect"}, {"сохран", "save retain persist"}, {"состояни", "state"},
-    {"стил", "style css"}, {"строк", "line row string"}, {"структур", "structure"}, {"схем", "schema"},
-    {"счетчик", "count counter"}, {"счётчик", "count counter"}, {"таблиц", "table"},
-    {"таймаут", "timeout"}, {"текст", "text"}, {"тест", "test"}, {"токен", "token"},
-    {"удал", "remove delete"}, {"управ", "control manage"}, {"услов", "condition"},
-    {"файл", "file"}, {"фильтр", "filter"}, {"фрагмент", "fragment chunk span"},
-    {"фокус", "focus"}, {"функци", "function"}, {"целостност", "integrity"}, {"чита", "read"},
-    {"читател", "reader"}, {"чтени", "read"}, {"шаблон", "template"}, {"шифр", "encrypt"},
-    {"экспорт", "export"}, {"язык", "language"}
-});
-
-bool inflection(std::string_view suffix) {
-    static constexpr auto endings = std::to_array<std::string_view>({
-        "", "а", "я", "е", "ё", "и", "й", "о", "у", "ю", "ы", "ь", "ей", "ой", "ий",
-        "ый", "ая", "яя", "ое", "ые", "ие", "ого", "его", "ому", "ему", "ом", "ем", "им",
-        "ым", "ую", "юю", "ых", "их", "ыми", "ими", "ов", "ев", "ам", "ям", "ах", "ях",
-        "ами", "ями", "ость", "ости", "остью", "ность", "ности", "нию", "ние", "ния", "ний",
-        "нием", "нный", "нная", "нное", "нные", "нного", "нных", "нному", "нным", "нными",
-        "ть", "т", "ет", "ют", "ит", "ят", "ется", "ются", "ится", "ятся", "ка", "ки", "ку",
-        "кой", "ок", "ков", "кам", "ками", "ках", "ение", "ения", "ений", "ении", "ению",
-        "ением", "енный", "енного", "енной", "енные", "енных", "енному", "енным", "енными",
-        "ённый", "ённого", "ённой", "ённые", "ённых", "ённому", "ённым", "ёнными",
-        "ляет", "ляют", "ляется", "ляются", "ление", "ления", "лении", "лениях", "лять",
-        "яет", "яют", "яется", "яются", "ять", "ение", "ений", "енный",
-        "ованный", "ованные", "ованных", "ованного", "ует", "уются", "овать", "ования",
-        "ивает", "иваются", "ивание", "ивания"
-    });
-    return std::find(endings.begin(), endings.end(), suffix) != endings.end();
 }
 
 bool identifier_contains_word(std::string_view name, std::string_view word) {
@@ -95,22 +27,27 @@ bool identifier_contains_word(std::string_view name, std::string_view word) {
 }
 }
 
-std::vector<std::string> source_query_terms(const std::vector<std::string>& tokens) {
+std::vector<std::string> source_query_terms(const std::vector<std::string>& distinct,
+                                            const std::vector<std::string>& ordered) {
     std::vector<std::string> result;
-    for (const auto& token : tokens) {
-        // A single token can name a code symbol even when it is an English stop word.
-        if (tokens.size() > 1 && stop_word(token)) continue;
-        append_unique_string(result, token);
-        for (const auto& entry : concepts) {
-            if (!token.starts_with(entry.stem) || !inflection(std::string_view(token).substr(entry.stem.size()))) continue;
-            std::istringstream words{std::string(entry.english)};
-            for (std::string word; words >> word;) append_unique_string(result, word);
-            break;
-        }
-    }
-    const auto has = [&](const char* term) { return std::find(tokens.begin(), tokens.end(), term) != tokens.end(); };
-    if (has("ant") && has("design")) append_unique_string(result, "antd");
-    if (has("material") && has("ui")) append_unique_string(result, "mui");
+    for (const auto& word : distinct)
+        if (distinct.size() == 1 || !stop_word(word)) result.push_back(word);
+
+    // Match adjacent words before stop-word removal. Retain every original
+    // search term and keep expansion independent of the file-diversity gate.
+    struct Pair { std::string_view first, second, hint; };
+    static constexpr auto pairs = std::to_array<Pair>({
+        {"ant", "design", "antd"}, {"material", "ui", "mui"},
+        {"sha", "256", "sha256"}, {"sha", "512", "sha512"},
+        {"check", "sum", "checksum"}, {"time", "out", "timeout"},
+        {"file", "name", "filename"}, {"web", "hook", "webhook"},
+        {"call", "back", "callback"}, {"sign", "in", "login"},
+        {"sign", "out", "logout"}, {"log", "in", "login"}, {"log", "out", "logout"}
+    });
+    for (std::size_t i = 1; i < ordered.size(); ++i)
+        for (const auto& pair : pairs)
+            if (ordered[i - 1] == pair.first && ordered[i] == pair.second)
+                append_unique_string(result, std::string(pair.hint));
     return result;
 }
 
@@ -120,7 +57,17 @@ SourceFocus source_query_focus(std::string_view query, const std::vector<std::st
             return std::find(terms.begin(), terms.end(), word) != terms.end();
         });
     };
-    if (any({"docs", "documentation", "readme", "handbook"})) return SourceFocus::documentation;
+    if (any({"docs", "readme", "handbook"})) return SourceFocus::documentation;
+    if (any({"documentation"})) {
+        // A transformation can consume or produce documentation. A request
+        // to read documentation about the same operation keeps file focus.
+        static const re2::RE2 data(
+            R"((?i:\b(?:source|code)\s+(?:and|or)\s+documentation\b|\bdocumentation\s+(?:and|or)\s+(?:source|code)\b|\binto\s+(?:\w+\s+){0,4}documentation\b))");
+        static const re2::RE2 processing(
+            R"((?i:\b(?:decode|deserialize|convert|transform|parse|scan|index|search|look\s+up)\w*\b))");
+        if (incoming || !re2::RE2::PartialMatch(query, data) || !re2::RE2::PartialMatch(query, processing))
+            return SourceFocus::documentation;
+    }
     if (any({"css", "scss", "sass", "stylesheet", "stylesheets", "styles"})) return SourceFocus::styles;
     const bool ui = any({"ui", "tsx", "jsx", "react", "antd", "mui"});
     const bool shared = any({"shared", "common", "reusable", "reuse", "reused"});
@@ -140,12 +87,23 @@ SourceFocus source_query_focus(std::string_view query, const std::vector<std::st
     return SourceFocus::lexical;
 }
 
+bool source_documentation_path(std::string_view path) {
+    return path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".mdc") || path.ends_with(".markdown") ||
+           path.ends_with(".adoc") || path.ends_with(".rst");
+}
+
+bool source_implementation_candidate(const std::string& path) {
+    // This affects only the additional implementation candidates. The exact
+    // lexical list keeps examples, test cases and unrecognized file types.
+    const std::string_view filename = std::string_view(path).substr(path.rfind('/') + 1);
+    return !source_documentation_path(path) && !test_source_path(path) && !filename.starts_with("test_") &&
+           filename != "LICENSE" && filename != "NOTICE";
+}
+
 bool SourcePreference::prefers_path(std::string_view path) const {
     if (focus == SourceFocus::styles)
         return path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".sass") || path.ends_with(".less");
-    if (focus == SourceFocus::documentation)
-        return path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".mdc") || path.ends_with(".markdown") ||
-               path.ends_with(".adoc") || path.ends_with(".rst");
+    if (focus == SourceFocus::documentation) return source_documentation_path(path);
     return false;
 }
 
@@ -153,20 +111,19 @@ namespace {
 // Prefer a named application or module over a more frequently used
 // declaration with the same name in a sibling package.
 int path_hint(std::string_view query, std::string_view path) {
-    if (mentions_identifier(query, path)) return 2;
     const auto first = path.find('/');
     if (first == path.npos) return 0;
     const auto second = path.find('/', first + 1);
     return second != path.npos && mentions_identifier(query, path.substr(0, second));
 }
-}
+} // namespace
 
 std::vector<DeclarationTarget> component_targets(const SourceGraph& graph, SourceFocus focus, std::string_view query,
-                                               const std::vector<std::string>& terms) {
+                                               const std::vector<std::string>& terms, std::string_view file) {
     // A single line can have more than one named owner. The compact
     // query still counts lines, while inspection preserves each owner.
     struct Usage {
-        const LinkRow* declaration = nullptr;
+        const GraphLink* declaration = nullptr;
         std::string_view last_file;
         int last_line = 0;
         std::size_t count = 0;
@@ -190,6 +147,7 @@ std::vector<DeclarationTarget> component_targets(const SourceGraph& graph, Sourc
     std::vector<DeclarationTarget> result;
     bool named = false;
     for (const auto& [path, incoming] : graph.incoming) {
+        if (!file.empty() && path != file) continue;
         std::map<std::string_view, Usage> uses;
         for (const auto index : incoming) {
             const auto& link = graph.links.at(index);
@@ -236,53 +194,6 @@ std::vector<DeclarationTarget> component_targets(const SourceGraph& graph, Sourc
     return result;
 }
 
-std::vector<DeclarationTarget> call_targets(const SourceGraph& graph, std::string_view query, UsageKind usage) {
-    std::vector<DeclarationTarget> result;
-    // A generic word in a question can also be the name of a very
-    // popular function. Prefer an explicit owner path and code spelling
-    // before ranking equally plausible targets by distinct consumers.
-    const auto specificity = [](std::string_view s) {
-        return s.find_first_of("_$") != s.npos || std::any_of(s.begin(), s.end(), is_ascii_upper);
-    };
-    std::pair<int, bool> best{-1, false};
-    for (const auto& [path, incoming] : graph.incoming) {
-        const LinkRow* first = nullptr;
-        std::size_t consumers = 0, sites = 0;
-        std::string_view previous;
-        int previous_line = 0;
-        for (auto i : incoming) {
-            const auto& edge = graph.links[i];
-            const bool matches = usage == UsageKind::function_value ? function_reference_kind(edge.kind)
-                                                                     : edge.kind == "source-call";
-            if (!matches || !edge.target_start_line || !mentions_identifier(query, edge.target)) continue;
-            const auto rank = std::pair{path_hint(query, path), specificity(edge.target)};
-            if (rank < best) continue;
-            if (rank > best) {
-                result.clear();
-                best = rank;
-                first = nullptr;
-                consumers = sites = 0;
-                previous = {};
-            }
-            if (!first) first = &edge;
-            if (edge.target != first->target || edge.target_start_line != first->target_start_line) continue;
-            if (previous != edge.path || previous_line != edge.line) ++sites;
-            if (previous != edge.path) ++consumers;
-            previous = edge.path;
-            previous_line = edge.line;
-        }
-        if (!first) continue;
-        const auto pos = std::find_if(result.begin(), result.end(), [&](const auto& other) {
-            return consumers > other.consumers;
-        });
-        if (pos == result.end() && result.size() == 4) continue;
-        result.insert(pos, {path, first->target, first->target_start_line, first->target_end_line,
-                            consumers, sites, usage});
-        if (result.size() > 4) result.pop_back();
-    }
-    return result;
-}
-
 std::vector<std::string> source_query_compound_identifiers(std::string_view query) {
     // unicode61 splits both the query and the indexed source on underscores.
     // A quoted compound preserves adjacent components as one ranking signal.
@@ -311,7 +222,7 @@ std::vector<std::string> source_query_compound_identifiers(std::string_view quer
 }
 
 bool source_query_distinct_paths_first(const std::vector<std::string>& tokens) {
-    // Count the original vocabulary, before translation hints expand one word.
+    // Count the original vocabulary, before compound hints expand the search terms.
     return std::count_if(tokens.begin(), tokens.end(), [](const auto& token) { return !stop_word(token); }) >= 4;
 }
 
@@ -322,14 +233,13 @@ bool source_query_workspace_configuration(const std::vector<std::string>& tokens
         });
     };
     constexpr auto workspace = std::to_array<std::string_view>({
-        "workspace", "workspaces", "monorepo", "монорепо", "монорепозиторий", "монорепозитория", "монорепозитории"
+        "workspace", "workspaces", "monorepo"
     });
     constexpr auto configuration = std::to_array<std::string_view>({
-        "build", "package", "packages", "manifest", "configuration", "config", "root",
-        "пакет", "пакеты", "пакетов", "пакетах", "сборка", "сборки", "сборку", "корень", "корня", "корне"
+        "build", "package", "packages", "manifest", "configuration", "config", "root"
     });
     constexpr auto tests = std::to_array<std::string_view>({
-        "vitest", "jest", "playwright", "pytest", "ctest", "test", "tests", "testing", "тест", "тестов", "тесты"
+        "vitest", "jest", "playwright", "pytest", "ctest", "test", "tests", "testing"
     });
     return contains_any(workspace) && contains_any(configuration) && !contains_any(tests);
 }
@@ -339,8 +249,8 @@ std::optional<SourceOperationQuery> source_operation_query(const std::vector<std
         return std::find(tokens.begin(), tokens.end(), word) != tokens.end();
     };
     const auto has_any = [&](const auto& words) { return std::any_of(words.begin(), words.end(), has); };
-    constexpr auto edit = std::to_array<std::string_view>({"save", "update", "persist", "сохранить", "сохраняет"});
-    constexpr auto approval = std::to_array<std::string_view>({"approve", "approval", "согласование", "согласования"});
+    constexpr auto edit = std::to_array<std::string_view>({"save", "update", "persist"});
+    constexpr auto approval = std::to_array<std::string_view>({"approve", "approval"});
     if (has_any(edit) && has_any(approval)) return SourceOperationQuery{SourceOperationQuery::Kind::approval, {}};
     constexpr auto dispatch = std::to_array<std::string_view>({"consume", "consumes", "dispatch", "dispatches", "handle", "handles"});
     if ((!has("event") && !has("events")) || !has_any(dispatch)) return std::nullopt;
@@ -388,30 +298,113 @@ bool source_fragment_matches_operation(const SourceOperationQuery& query, std::s
     return false;
 }
 
-bool source_query_function_values(const std::vector<std::string>& tokens) {
-    static constexpr auto words = std::to_array<std::string_view>({
-        "callback", "callbacks", "колбэк", "колбек", "коллбэк", "коллбек", "обработчиком"
-    });
-    const auto has = [&](std::string_view t) { return std::find(tokens.begin(), tokens.end(), t) != tokens.end(); };
-    return std::any_of(words.begin(), words.end(), has) ||
-        ((has("passed") || has("pass") || has("передают") || has("передается")) &&
-         (has("prop") || has("props") || has("argument") || has("аргумент") || has("обработчик")));
+// "How ... without ..." can describe an implementation constraint.
+// Keep the literal route for negation and never infer callers or usages.
+bool source_question_constraint(std::string_view question) {
+    static const re2::RE2 form(R"((?i:^\s*(?:how|where)\s+[^?]+\s+without\s+[a-z]))");
+    static const re2::RE2 exclusion(R"((?i:\b(?:not|never|except|excluding|no|avoid|call(?:s|ing|ed)?|invok(?:e[sd]?|ing)|us(?:e[sd]?|ing)|referenc(?:e[sd]?|ing)|import(?:s|ed|ing)?)\b|n't))");
+    return re2::RE2::PartialMatch(question, form) && !re2::RE2::PartialMatch(question, exclusion);
 }
 
-bool source_query_incoming_references(const std::vector<std::string>& tokens) {
-    const auto has = [&](std::string_view token) {
-        return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
+QuestionIntent source_question_intent(const std::vector<std::string>& words) {
+    using Intent = QuestionIntent;
+    if (words.size() < 2) return Intent::lookup;
+    const auto has = [&](std::initializer_list<std::string_view> choices) {
+        return std::any_of(words.begin(), words.end(), [&](std::string_view word) {
+            return std::find(choices.begin(), choices.end(), word) != choices.end();
+        });
     };
-    static constexpr auto requests = std::to_array<std::string_view>({
-        "caller", "callers", "callsites", "dependents", "usages", "затрагивает", "использования", "рендерится",
-        "вызывает", "вызывают", "вызывается", "вызываются", "вызовы", "вызовов",
-        "использует", "используют", "используется", "используются", "ссылается", "ссылаются", "затронет"
-    });
-    return source_query_function_values(tokens) || std::any_of(requests.begin(), requests.end(), has) ||
-        (has("call") && (has("site") || has("sites"))) ||
-        ((has("who") || has("what") || has("which")) &&
-            (has("calls") || has("uses") || has("imports") || has("references") ||
-             (!has("does") && !has("do") && (has("call") || has("use") || has("import") || has("reference"))))) ||
-        (has("where") && (has("used") || has("called") || has("render") || has("rendered")));
+    const auto adjacent = [&](std::string_view a, std::string_view b) {
+        return std::adjacent_find(words.begin(), words.end(), [&](const auto& l, const auto& r) {
+            return l == a && r == b;
+        }) != words.end();
+    };
+    // Negation is not proof of non-use. Leave exclusions and mixed requests
+    // to ordinary lexical retrieval rather than returning positive counts.
+    const bool negated = std::adjacent_find(words.begin(), words.end(), [](const auto& word, const auto& next) {
+        static constexpr auto contractions = std::to_array<std::string_view>({
+            "doesn", "don", "isn", "can", "couldn", "wouldn", "shouldn", "won",
+            "aren", "didn", "hasn", "haven", "wasn", "weren"
+        });
+        return next == "t" && std::find(contractions.begin(), contractions.end(), word) != contractions.end();
+    }) != words.end();
+    if (has({"not", "never", "without", "except", "excluding"}) || negated) return Intent::literal;
+    if (has({"definition", "defined", "declared", "declaration", "implemented", "implements"}))
+        return Intent::definition;
+    if (has({"callback", "callbacks"}) || adjacent("call", "back") ||
+        (has({"passed", "pass", "passes", "supplied", "provided", "receive", "receives", "takes"}) &&
+         has({"prop", "props", "argument", "arguments", "handler", "parameter", "listener"})))
+        return Intent::callback;
+
+    // Who calls X? vs What does X call? In passive forms the agent
+    // follows "by". Keep the two directions separate even for local calls.
+    const bool ends_by = words.back() == "by";
+    const bool passive = adjacent("called", "by") || adjacent("invoked", "by");
+    const bool outgoing = has({"callee", "callees"}) || (passive && !ends_by) ||
+        (has({"does", "do"}) && has({"what", "which"}) && has({"call", "invoke"}));
+    // Singular "reference" can name a value within a noun phrase.
+    // A plural subject in "which functions reference ..." remains a verb.
+    const bool reference_verb = has({"reference"}) && !adjacent("a", "reference") &&
+        !adjacent("the", "reference") && !adjacent("reference", "from") &&
+        !adjacent("reference", "to") && !adjacent("reference", "for") && words.back() != "reference";
+    // In "what happens to the caller?" the caller is a participant in
+    // the operation. An explicit subject ("the caller of X") still asks
+    // for an incoming edge.
+    const auto before_article = words.size() < 3 ? std::string_view{} : std::string_view(words[words.size() - 3]);
+    const bool recipient = before_article == "to" || before_article == "for" ||
+                           before_article == "from" || before_article == "by";
+    const bool participant = (words.back() != "caller" || recipient) &&
+        (adjacent("the", "caller") || adjacent("a", "caller")) &&
+        !adjacent("caller", "of") && !adjacent("caller", "for");
+    // A trailing capability clause ("a value the reader can use") names
+    // no call target. A named object after the verb retains its direction.
+    const bool capability = words.back() == "use" &&
+        (adjacent("can", "use") || adjacent("could", "use") || adjacent("may", "use"));
+    // An import can be the object being processed. In particular, in
+    // "what stops imports from ..." the main verb is not "imports".
+    const bool import_verb = (has({"import"}) && !adjacent("an", "import") && !adjacent("the", "import")) ||
+        (has({"imports"}) && !(adjacent("imports", "from") &&
+          has({"stop", "stops", "prevent", "prevents", "keep", "keeps", "block", "blocks"})));
+    const bool incoming = (!participant && has({"caller"})) || has({"callers", "callsites", "dependents", "usages"}) ||
+        adjacent("call", "site") || adjacent("call", "sites") ||
+        (has({"who", "what", "which"}) && (reference_verb || import_verb || has({"calls", "uses", "references", "invokes",
+             "call", "invoke", "render", "renders"}) || (has({"use"}) && !passive && !capability)) && !has({"does", "do"})) ||
+        (has({"where", "who", "how"}) && has({"used", "called", "render", "rendered", "invoked", "referenced"}));
+    if (incoming && outgoing) return Intent::literal;
+    if (outgoing) return Intent::callees;
+    if (incoming) return Intent::callers;
+    if (has({"where", "how", "which", "what"}) || words.front() == "why") return Intent::implementation;
+    const auto first = words.front() == "please" ? 1U : 0U;
+    // "When does ..." asks for a condition in the implementation. A bare
+    // keyword such as "when" in a search expression needs no extra route.
+    const bool when = words[first] == "when";
+    if (words.size() >= first + (when ? 4 : 5) && !has({"cannot"})) {
+        static constexpr auto openings = std::to_array<std::string_view>({
+            "can", "could", "would", "will", "might", "may", "should", "do", "does", "did",
+            "is", "are", "was", "were", "has", "have"
+        });
+        if (words[first] == "who" ||
+            std::find(openings.begin(), openings.end(), words[first + when]) != openings.end())
+            return when ? Intent::condition : Intent::implementation;
+    }
+    // An imperative can ask for an implementation without a question word.
+    // Keep unstructured keyword searches on their existing lookup route.
+    if (words.size() >= first + 4 && (words[first] == "locate" || words[first] == "explain" ||
+        words[first] == "find" || words[first] == "show" || words[first] == "describe") &&
+        has({"a", "an", "the", "me", "that", "when"})) return Intent::implementation;
+    return Intent::lookup;
 }
+
+// A member or literal route can distinguish the requested operation from
+// the signature and other operations in a large definition.
+std::vector<std::string> source_query_anchors(std::string_view query) {
+    static const re2::RE2 marker(R"(([a-zA-Z_][a-zA-Z_0-9]*(?:\.[a-zA-Z_][a-zA-Z_0-9]*)+|/[a-zA-Z0-9_/-]+))");
+    re2::StringPiece input(query.data(), query.size()), match;
+    std::vector<std::string> result;
+    while (result.size() < 8 && re2::RE2::FindAndConsume(&input, marker, &match)) {
+        if (match.size() > 128) continue;
+        append_unique_string(result, std::string(match));
+    }
+    return result;
 }
+} // namespace shin::context

@@ -354,7 +354,9 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
         set(SHIN_SOURCE_CACHE src/source_cache.cpp)
     endif()
     add_library(shin-source-discovery-provider STATIC
-        src/source_discovery.cpp src/source_query_terms.cpp src/source_context.cpp
+        src/source_discovery.cpp src/source_query_terms.cpp src/source_query_plan.cpp src/source_passage.cpp src/source_concepts.cpp
+        src/source_vocabulary.cpp src/source_terminology.cpp src/source_operation_hints.cpp src/source_associations.cpp
+        src/source_context.cpp src/source_implementation.cpp
         src/source_cache_sqlite.cpp src/incremental_index.cpp ${SHIN_SOURCE_CACHE})
     target_link_libraries(shin-source-discovery-provider PRIVATE re2::re2)
     FetchContent_GetProperties(shin_re2 SOURCE_DIR shin_re2_headers)
@@ -548,6 +550,9 @@ if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)
     add_test(NAME shin-context-semantic-miss-review
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/research/test_semantic_miss_review.py)
     set_tests_properties(shin-context-semantic-miss-review PROPERTIES TIMEOUT 30)
+    add_test(NAME shin-context-source-retrieval-replay
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/research/test_source_retrieval.py)
+    set_tests_properties(shin-context-source-retrieval-replay PROPERTIES TIMEOUT 30)
     add_test(NAME shin-context-release-contract-gate
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_release_contract_gate.py)
     set_tests_properties(shin-context-release-contract-gate PROPERTIES TIMEOUT 120)

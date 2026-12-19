@@ -44,16 +44,16 @@ class LexicalRetrievalTests(unittest.TestCase):
     def document(self, name, text):
         (self.root / "docs" / name).write_text(text, encoding="utf-8")
 
-    def test_russian_description_and_unrelated_match_use_same_route_in_each_command(self):
-        query = "как оператор меняет порог уведомлений после проверки вручную"
+    def test_english_description_and_unrelated_match_use_same_route_in_each_command(self):
+        query = "how an operator changes the alert threshold after review manually"
         owner = "docs/alert-threshold.md"
         decoy = "docs/other-operator.md"
-        self.document("alert-threshold.md", "# Порог уведомлений\n\nОператор меняет порог уведомлений после проверки.\n")
-        self.document("other-operator.md", "# Оператор\n\nРуководство по настройке рабочего места.\n")
+        self.document("alert-threshold.md", "# Alert threshold\n\nAn operator changes the alert threshold after review.\n")
+        self.document("other-operator.md", "# Operator\n\nWorkstation setup guide.\n")
         profile_path = self.profiles / "lexical.json"
         profile = json.loads(profile_path.read_text())
         profile["evalCases"] = [{
-            "id": "russian-alert-threshold", "query": query, "mustTopPaths": [owner],
+            "id": "english-alert-threshold", "query": query, "mustTopPaths": [owner],
             "mustTopN": 1, "mustNotPaths": [decoy], "limit": 4, "perDocLimit": 1,
         }]
         profile_path.write_text(json.dumps(profile))
@@ -65,7 +65,7 @@ class LexicalRetrievalTests(unittest.TestCase):
         evaluated = self.invoke("eval", "--require-current", "--strict")["cases"][0]
         request = self.base / "task.json"
         request.write_text(json.dumps({
-            "schema_version": "shin.task-request.v1", "request_id": "russian-route-parity",
+            "schema_version": "shin.task-request.v1", "request_id": "english-route-parity",
             "task": {"objective": "Find the alert threshold policy", "must": [{"id": "policy", "query": query}]},
             "budget": {"max_evidence_bytes": 6000, "max_records": 4,
                        "per_query_records": 4, "per_document_records": 1},

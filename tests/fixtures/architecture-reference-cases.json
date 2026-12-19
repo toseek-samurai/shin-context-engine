@@ -8,12 +8,12 @@
     "query": "Where is a cached immutable generation reused while still checking whether source files have changed, without rebuilding during a read?"
   },
   {
-    "id": "admission-ru",
+    "id": "admission-paraphrase",
     "expected_paths": [
       "src/retrieval_session.cpp",
       "src/snapshot_verification.cpp"
     ],
-    "query": "Где повторно используется сохранённый снимок, но проверяется изменение исходников, без пересборки во время чтения?"
+    "query": "Which checks let a reader reuse a snapshot without rebuilding it and catch edits to the original files?"
   },
   {
     "id": "receipt-trust-en",
@@ -23,11 +23,11 @@
     "query": "Where does Shin distinguish a claimed passing test from trusted current execution evidence, accounting for producer policy and expiration?"
   },
   {
-    "id": "receipt-trust-ru",
+    "id": "receipt-trust-paraphrase",
     "expected_paths": [
       "src/execution_receipts.cpp"
     ],
-    "query": "Где Shin отличает заявление об успешном тесте от доверенного актуального результата с проверкой исполнителя и срока годности?"
+    "query": "When is a test result still trustworthy? Show the checks on its issuer and expiration."
   },
   {
     "id": "publication-cas-en",
@@ -37,11 +37,11 @@
     "query": "How does a session reuse a loaded generation and refuse it if a newer publication becomes current?"
   },
   {
-    "id": "publication-cas-ru",
+    "id": "publication-cas-paraphrase",
     "expected_paths": [
       "src/retrieval_session.cpp"
     ],
-    "query": "Как сессия повторно использует загруженное поколение и отказывает, если текущая публикация уже изменилась?"
+    "query": "Can an open reader keep using its old snapshot after another writer publishes a replacement?"
   },
   {
     "id": "offline-observer-en",
@@ -53,13 +53,13 @@
     "query": "Which implementation samples and persists local project observations without network connectivity?"
   },
   {
-    "id": "offline-observer-ru",
+    "id": "offline-observer-paraphrase",
     "expected_paths": [
       "observer/src/observer.cpp",
       "observer/src/observation.cpp",
       "observer/src/io.cpp"
     ],
-    "query": "Какая реализация наблюдает за локальным проектом и сохраняет наблюдения без сетевого подключения?"
+    "query": "What watches the working directory and records its changes when there is no network?"
   },
   {
     "id": "cache-identifier",

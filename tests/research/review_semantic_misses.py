@@ -76,7 +76,7 @@ def run(freeze, control, model_dir, output):
             selected = rank(row["hybrid"]["candidates"], expected)
             if selected != row["hybrid_rank"]:
                 raise ValueError("Recorded selected rank differs")
-            if case["kind"] not in ("english", "russian") or selected is not None and selected <= 5:
+            if case["kind"] not in ("english", "paraphrase") or selected is not None and selected <= 5:
                 continue
             wanted.update((row["project"], path) for path in expected)
             cases.append({"id": row["id"], "cohort": cohort, "project": row["project"], "query": case["query"],

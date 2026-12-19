@@ -9,7 +9,7 @@ constexpr unsigned kMaxHops = 3;
 using Identity = std::tuple<std::string_view, std::string_view, int>;
 
 struct Chain {
-    std::array<const LinkRow*, kMaxHops> steps{};
+    std::array<const GraphLink*, kMaxHops> steps{};
     unsigned depth = 0;
 };
 

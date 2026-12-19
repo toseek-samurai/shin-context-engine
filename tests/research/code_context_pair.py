@@ -19,6 +19,8 @@ CONTEXT_LENGTH = 128000
 POLICY_SHA = "cb1bf16e885478a71d5ff296129f7a7fa9488f8a8f398c019db7d06925702388"
 FILE_FIRST_POLICY_SHA = "7dcbf9ddae4905d21c4afb36d946f22a240bb6dfca9a3d61f100d63068233316"
 
+ENGLISH_PARAPHRASES_SHA = "11226c92c5ff6d2a62c9cdb7587904484e3b8650847c34abf38ef8ee86831ea3"
+
 
 def cohort_policy(cohort):
     directory = Path(__file__).resolve().parents[1] / "fixtures"
@@ -26,17 +28,30 @@ def cohort_policy(cohort):
     require(sha(original) == POLICY_SHA, "paired-policy-changed")
     policy = decode(original)
     require(cohort in ("p4-regression", "file-first"), "invalid-paired-cohort")
-    if cohort == "p4-regression":
-        return policy, POLICY_SHA
-    fresh = (directory / "file-first-pilot-policy.json").read_bytes()
-    require(sha(fresh) == FILE_FIRST_POLICY_SHA, "file-first-policy-changed")
-    policy["topics"] = decode(fresh)["topics"]
-    return policy, FILE_FIRST_POLICY_SHA
+    if cohort == "file-first":
+        fresh = (directory / "file-first-pilot-policy.json").read_bytes()
+        require(sha(fresh) == FILE_FIRST_POLICY_SHA, "file-first-policy-changed")
+        policy["topics"] = decode(fresh)["topics"]
+
+    # Leave both frozen inputs byte-identical. New runs bind the effective
+    # English prompts and their rubric, never a historical bilingual result.
+    overlay = (directory / "english-query-paraphrases.json").read_bytes()
+    require(sha(overlay) == ENGLISH_PARAPHRASES_SHA, "english-paraphrases-changed")
+    alternatives = decode(overlay)
+    for topic in [*policy["topics"], policy["writerControl"]]:
+        topic.pop("russian")
+        topic["paraphrase"] = alternatives[topic.get("id", "writer")]
+    policy["scope"] = "Four local Core behaviors, each with two English formulations."
+    limits = policy["acceptance"]
+    for key in ("minimum", "writer_clauses"):
+        limits[key + "_per_formulation"] = limits.pop(key + "_per_language")
+    return policy, sha(encode(policy))
+
 
 CONTEXT_GUIDE = """Answer the supplied code question using only the shin_context tool.
 You are evaluating the source provided by the tool, not your prior knowledge.
 Start with the question as given. If needed, reformulate using its concepts or
-observed evidence, including translating into English. Query discovers paths;
+observed evidence. Keep questions in English and preserve code spelling. Query discovers paths;
 inspect lists their published declarations. Read the implementation before
 claiming its behavior. Pack is optional, with caller-owned requirements.
 Once a useful file is found, read it before spending more on discovery.

@@ -1,0 +1,127 @@
+#pragma once
+
+#include "source_concepts.h"
+#include "source_behavior.h"
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace shin::context {
+
+// Ranking evidence only. A lexical match cannot establish a graph edge.
+struct SourcePassageMatch {
+    unsigned strength = 0;
+    std::optional<std::size_t> header;
+    std::size_t matched_words = 0;
+};
+
+// Names observed in the masked lexical window of a single file, never
+// shared between readers or treated as resolved symbol relationships.
+class PassageAliases {
+public:
+    void observe(std::string_view text);
+    bool empty() const { return bindings.empty(); }
+private:
+    friend class SourcePassageQuery;
+    std::map<std::string, std::string, std::less<>> bindings;
+    bool overflow = false;
+};
+
+class SourcePassageQuery {
+    friend class SourceTerminology;
+public:
+    SourcePassageQuery(sqlite3* database, std::string_view query, bool descriptive, bool conditional);
+    bool active() const { return !phrases.empty(); }
+    const SourceConcepts& concepts() const { return plan; }
+    SourceConcepts::Support terms(std::string_view text) const;
+    struct Evidence {
+        int score = 0;
+        std::optional<std::size_t> header;
+    };
+    Evidence support(std::string_view text, std::string_view path, const SourceConcepts::Ranking& ranking,
+                     const PassageAliases* aliases, bool require_name) const;
+    struct Detail { int strength = 0; std::size_t offset = 0; };
+    Detail detail(std::string_view text, std::string_view neighbor, SourceConcepts::Support shown) const;
+    SourcePassageMatch match(std::string_view text) const;
+    SourcePassageMatch reference(std::string_view text, std::string_view name, unsigned support,
+                                 bool documented, std::string_view setup) const;
+    bool scoped_operation() const;
+    bool accepts_declaration_starts() const;
+    bool requests_properties() const { return properties != 0; }
+    bool eligible_owner(std::string_view name, BehaviorMask traits = 0) const;
+    unsigned operation_owner(std::string_view name) const;
+    const std::string& operation_expression() const;
+    struct OperationHit {
+        unsigned strength = 0;
+        std::size_t begin = 0, end = 0;
+    };
+    OperationHit operation_match(std::string_view text, std::string_view path,
+                                 std::string_view declaration = {}, bool start_only = false) const;
+    bool describes_next_line(std::string_view text) const;
+    bool matches_description(std::string_view text) const;
+    unsigned explanation_score(std::string_view text) const;
+    const std::string& caller_expression() const { return caller_names; }
+    bool spells_caller(std::string_view name) const;
+    bool has_constraint() const { return !constraint.empty(); }
+    unsigned constraint_support(std::string_view title) const;
+    // Contextual terminology is isolated from the primary query and graph.
+    std::string association_expression(std::vector<unsigned char>& labels) const;
+    struct AssociationHit {
+        unsigned strength = 0;
+        std::uint32_t topics = 0;
+        bool supported = false;
+        bool head_evidence = false;
+        std::size_t tail = 0;
+        std::size_t begin = 0, end = 0;
+        std::string declaration;
+        std::string diagnostic;
+        std::vector<std::string> calls;
+    };
+    AssociationHit association_match(std::string_view text, bool fallback) const;
+    bool has_operation() const { return operation != nullptr; }
+private:
+    struct Token { std::string stem; std::size_t begin, end; };
+    std::vector<Token> tokenize(std::string_view text) const;
+    std::uint32_t alias_groups(const PassageAliases& aliases, std::string_view code,
+                               SourceConcepts::Support original) const;
+    static std::string split_case(std::string_view text);
+    struct OperationWords;
+    void prepare_operations(const std::vector<SourceConcepts::Word>& vocabulary, std::string_view question);
+    const OperationWords* operation = nullptr;
+    unsigned properties = 0;
+    std::set<std::string, std::less<>> owner_stems;
+    std::string focused_operation;
+    std::vector<std::string> constraint;
+    void prepare_associations(const std::vector<SourceConcepts::Word>& vocabulary);
+    struct Association {
+        std::uint32_t group;
+        std::string spelling;
+    };
+    std::map<std::string, Association, std::less<>> related;
+    std::string caller_names;
+    std::string caller_question;
+    std::uint32_t subjects = 0, modifiers = 0;
+    bool guard_question = false;
+    bool project_subject = false;
+    SourceConcepts plan;
+    std::span<const SourceConcepts::Word> leading_family;
+    std::string object_stem;
+    BehaviorMask behavior = 0;
+    fts5_tokenizer_v2* tokenizer = nullptr;
+    std::unique_ptr<Fts5Tokenizer, void (*)(Fts5Tokenizer*)> instance{nullptr, nullptr};
+    std::map<std::string, std::size_t, std::less<>> words;
+    // IDs 0..63 are query stems. Separate uninterrupted runs so overlapping
+    // pairs in different parts of a question cannot form a longer phrase.
+    static constexpr std::uint8_t phrase_break = 64;
+    std::vector<std::uint8_t> phrases;
+    bool adjacent_words(std::size_t left, std::size_t right) const;
+    bool descriptive_question = false;
+    bool spells_compound(std::string_view name, std::size_t count) const;
+};
+
+}

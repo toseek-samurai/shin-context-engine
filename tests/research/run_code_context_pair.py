@@ -108,10 +108,10 @@ def prepare(args):
             "exporter_sha256": sha(exporter.read_bytes()), "snapshot_id": result["response"]["snapshot_id"],
             "artifact_sha256": result["response"]["artifact_sha256"]}
     policy, case_policy_sha = cohort_policy(args.cohort)
-    cases = [{"id": topic["id"] + "-" + language, "question": topic[language], "group": "new", "language": language}
-             for topic in policy["topics"] for language in ("english", "russian")]
-    cases += [{"id": "writer-" + language, "question": policy["writerControl"][language],
-               "group": "writer", "language": language} for language in ("english", "russian")]
+    cases = [{"id": topic["id"] + "-" + formulation, "question": topic[formulation], "group": "new", "formulation": formulation}
+             for topic in policy["topics"] for formulation in ("english", "paraphrase")]
+    cases += [{"id": "writer-" + formulation, "question": policy["writerControl"][formulation],
+               "group": "writer", "formulation": formulation} for formulation in ("english", "paraphrase")]
     require(len(cases) == 10, "paired-case-count")
     binding = {"schema_version": "shin.code-context-pair.v1", "freeze_sha256": args.freeze_sha256,
         "policy_sha256": freeze["policy_sha256"], "cohort": args.cohort, "case_policy_sha256": case_policy_sha,

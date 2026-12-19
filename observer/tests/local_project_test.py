@@ -136,7 +136,7 @@ class LocalProjectTests(unittest.TestCase):
                 ".shared-ui .react-components .filters .dialogs .tables { color: red; }\n" * 15)
         self.init()
         for query in ("Which shared UI components implement filters, dialogs and tables?",
-                      "Где общие React-компоненты для таблиц, фильтров и диалогов?"):
+                      "Which React components provide reusable tables, filters and dialogs?"):
             with self.subTest(query=query):
                 result = self.run_ce("query", query)
                 header, locators, bodies, receipt = decode_source_view(result["source_context"].encode())
@@ -198,7 +198,7 @@ class LocalProjectTests(unittest.TestCase):
         self.init()
         for query, path, clause in (
             ('Where is the search field focus outline?', 'web/theme.css', 'border-color'),
-            ('Где рамка фокуса поля поиска?', 'web/theme.css', 'border-color'),
+            ('Which rule draws the outline on a focused search field?', 'web/theme.css', 'border-color'),
             ('lookup focus-within', 'web/theme.css', 'border-color'),
             ('scssLookup', 'web/theme.scss', 'color: $accent'),
             ('tailMarker', 'web/minified.css', 'tailMarker:focus-visible'),

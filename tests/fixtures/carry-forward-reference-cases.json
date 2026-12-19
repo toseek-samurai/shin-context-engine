@@ -7,11 +7,11 @@
     "query": "Where does the Brief planner decide to supplement document candidates when the ordinary result has spare output slots?"
   },
   {
-    "id": "planner-ru",
+    "id": "planner-paraphrase",
     "expected_paths": [
       "src/commands.cpp"
     ],
-    "query": "Где поиск добавляет документы, если в обычной выдаче остаются свободные места?"
+    "query": "When the initial search leaves room for more records, how are additional documents chosen?"
   },
   {
     "id": "freshness-en",
@@ -22,12 +22,12 @@
     "query": "How is source currentness verified when a retained immutable snapshot is reused?"
   },
   {
-    "id": "freshness-ru",
+    "id": "freshness-paraphrase",
     "expected_paths": [
       "src/snapshot_verification.cpp",
       "src/retrieval_session.cpp"
     ],
-    "query": "Где проверяется актуальность исходников при повторном использовании сохранённого снимка?"
+    "query": "Which checks detect changes to source files before a saved snapshot is reused?"
   },
   {
     "id": "checkpoint-en",
@@ -38,12 +38,12 @@
     "query": "Where is a saved checkpoint rejected when its task or thread binding differs from the current request?"
   },
   {
-    "id": "checkpoint-ru",
+    "id": "checkpoint-paraphrase",
     "expected_paths": [
       "src/session_resume.cpp",
       "src/session_input.cpp"
     ],
-    "query": "Где запрещается восстановить сохранённое состояние в другую задачу или сессию?"
+    "query": "What stops a saved state from being restored under the wrong task or session?"
   },
   {
     "id": "redaction-en",
@@ -53,11 +53,11 @@
     "query": "Where is the complete source text redacted before searchable section bodies are clipped to byte limits?"
   },
   {
-    "id": "redaction-ru",
+    "id": "redaction-paraphrase",
     "expected_paths": [
       "src/extraction.cpp"
     ],
-    "query": "Где секреты удаляются из полного текста до обрезания поискового фрагмента?"
+    "query": "Does masking cover the entire source before a shorter excerpt is selected?"
   },
   {
     "id": "units-en",
@@ -68,12 +68,12 @@
     "query": "How are independent source records kept from borrowing query coverage from unrelated records in the same file?"
   },
   {
-    "id": "units-ru",
+    "id": "units-paraphrase",
     "expected_paths": [
       "src/document_candidates.cpp",
       "src/planned_retrieval.cpp"
     ],
-    "query": "Где отдельным функциям запрещено заимствовать совпадения слов из соседних функций файла?"
+    "query": "How is a function prevented from matching a query through a neighboring function in the same file?"
   },
   {
     "id": "config-en",
@@ -83,11 +83,11 @@
     "query": "Where are absolute normalized paths and separation of source from Observer state checked?"
   },
   {
-    "id": "config-ru",
+    "id": "config-paraphrase",
     "expected_paths": [
       "observer/src/config.cpp"
     ],
-    "query": "Где проверяются абсолютные нормализованные пути и разделение исходников и состояния Observer?"
+    "query": "Where must paths be absolute and normalized, and what keeps observation data separate from project files?"
   },
   {
     "id": "identity-en",
@@ -97,10 +97,10 @@
     "query": "Can a checkpoint from another task open a retrieval session or become continuation-ready?"
   },
   {
-    "id": "identity-ru",
+    "id": "identity-paraphrase",
     "expected_paths": [
       "src/session_resume.cpp"
     ],
-    "query": "Может ли checkpoint другой задачи открыть сессию поиска или получить готовность к продолжению?"
+    "query": "Does a checkpoint belonging to another task let this session read the index or resume work?"
   }
 ]

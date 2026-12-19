@@ -7,6 +7,11 @@ skill. Avoid duplicating those procedures into this document.
 
 ## Source and state
 
+Write maintained documentation, agent instructions and retrieval questions in
+English. Keep identifiers, quoted literals, paths and diagnostics verbatim.
+Monitor and terminal UI strings use the shared English and Russian catalog.
+Search and source reads must preserve Unicode in any project.
+
 New kit installations rebuild managed indexes, reader caches and qualification
 state from current project sources using that kit's rules. Preserve enrolled roots, agent settings, grants and history. Derived data
 from an earlier kit is disposable, even when its source files did not change.

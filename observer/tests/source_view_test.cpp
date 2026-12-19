@@ -4,6 +4,7 @@
 #include "../src/local_context_delivery.h"
 #endif
 
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -34,6 +35,7 @@ std::map<std::size_t, std::string> verify(const std::string& view) {
     check(receipt.at("sha256") == shin::observer::digest(view.substr(0, footer + 1)));
     check(receipt.at("payload_bytes") == footer + 1 && receipt.at("answer_complete") == false);
     std::map<std::size_t, std::string> bodies;
+    std::map<std::size_t, std::size_t> physical_lines;
     std::istringstream input(view);
     std::string line;
     std::size_t active = 0;
@@ -43,14 +45,26 @@ std::map<std::size_t, std::string> verify(const std::string& view) {
             const auto separator = line.find(' ', 7);
             check(std::stoul(line.substr(7, separator - 7)) > 0);
             const auto locator = Json::parse(line.substr(separator + 1));
-            if (header.at("schema_version") == "shin.source-view.v2")
-                check(locator.is_array() && locator.size() == header.at("locator_columns").size());
-            else check(locator.is_object());
+            const auto index = std::stoul(line.substr(7, separator - 7));
+            if (header.at("schema_version") == "shin.source-view.v2") {
+                const auto& columns = header.at("locator_columns");
+                check(locator.is_array() && locator.size() == columns.size());
+                const auto first = std::find(columns.begin(), columns.end(), "start_line");
+                check(first != columns.end());
+                physical_lines[index] = locator.at(static_cast<std::size_t>(first - columns.begin())).get<std::size_t>();
+            } else {
+                check(locator.is_object());
+                physical_lines[index] = locator.at("start_line").get<std::size_t>();
+            }
         } else if (line.starts_with("TEXT ")) { active = std::stoul(line.substr(5)); bodies[active] = ""; }
         else if (line.starts_with('L') && line.size() > 1 && line[1] >= '0' && line[1] <= '9') {
             const auto offset = std::stoul(line.substr(line.find('+') + 1));
             check(active != 0 && bodies[active].size() == offset);
-            bodies[active] += Json::parse(line.substr(line.find(' ') + 1)).get<std::string>();
+            check(physical_lines.at(active) == std::stoul(line.substr(1)));
+            const auto segment = Json::parse(line.substr(line.find(' ') + 1)).get<std::string>();
+            check(segment.size() <= 256);
+            physical_lines[active] += static_cast<std::size_t>(std::count(segment.begin(), segment.end(), '\n'));
+            bodies[active] += segment;
         }
     }
     check(receipt.at("shown").size() == bodies.size());
@@ -81,6 +95,7 @@ void context_delivery() {
     check(verify(response.at("source_context")).empty());
     const auto& summary = response.at("context_result");
     check(summary.at("source_fragments_shown") == 0 && summary.at("evidence") == "empty");
+    check(summary.at("source_basis") == "locators-only" && summary.at("omitted_sources") == Json::array({1}));
     check(summary.at("next_action") == "use-authorized-direct-sources");
     check(summary.at("performance").at("retrieval_ms") == 3 && summary.at("performance").at("verification_ms") == 2);
     check(response.at("snapshot_id") == native.at("snapshot_id") && response.at("source_scope") == scope);
@@ -96,6 +111,8 @@ void context_delivery() {
     check(response.at("context_result").at("source_fragments_shown") == 1);
     check(response.at("context_result").at("document_records") == 1);
     check(response.at("context_result").at("evidence") == "partial");
+    check(response.at("context_result").at("source_basis") == "search-candidates");
+    check(!response.at("context_result").contains("omitted_sources"));
     check(response.at("context_result").at("search_checks") == "warning");
     check(!response.at("context_result").contains("jsx_usage"));
 
@@ -121,10 +138,35 @@ void context_delivery() {
     const auto rendered = verify(response.at("source_context"));
     check(rendered.contains(3) && !rendered.contains(4) && rendered.contains(5));
     const auto& usage = response.at("context_result").at("jsx_usage");
+    check(response.at("context_result").at("source_basis") == "static-reference-examples");
+    check(response.at("context_result").at("omitted_sources") == Json::array({4}));
     check(usage.size() == 2 && usage[0].at("declaration_source") == 1 && usage[1].at("declaration_source") == 2);
     check(usage[0].at("consumer_files") == 3 && usage[0].at("sites_found") == 5 &&
           usage[0].at("sites_shown") == 1 && usage[0].at("sites_omitted") == 4);
     check(usage[1].at("sites_shown") == 0 && usage[1].at("sites_omitted") == 5);
+    auto only_count = envelope(Json::array({owner, clipped})).at("source_context");
+    delivery.query({{"evidence", Json::array()}}, only_count, scope);
+    delivery.summarize();
+    check(response.at("context_result").at("source_basis") == "search-candidates");
+    check(response.at("context_result").at("jsx_usage")[0].at("sites_shown") == 0);
+    auto protected_line = body("     \n");
+    protected_line.update({{"state", "redacted"}, {"end_line", 7}, {"redacted_line_ranges", Json::array({
+        {{"start_line", 7}, {"end_line", 7}, {"rules", Json::array({"bearer-token"})},
+         {"copied_rules", Json::array()}}})}});
+    auto protected_source = envelope(Json::array({protected_line})).at("source_context");
+    protected_source["context"]["omissions"].push_back({{"path", "other.cpp"}, {"reason", "related-file-too-large"}});
+    delivery.query({{"evidence", Json::array()}}, protected_source, scope);
+    delivery.summarize();
+    const auto& hidden = response.at("context_result");
+    check(hidden.at("redacted_sources") == Json::array({1}) && hidden.at("upstream_omissions") == 1);
+    check(hidden.at("source_basis") == "withheld" && hidden.at("evidence") == "empty");
+    check(hidden.at("next_action") == "respect-hidden-ranges");
+    auto empty = envelope(Json::array()).at("source_context");
+    delivery.query({{"evidence", Json::array({{{"path", "docs/example.md"}}})}}, empty, scope);
+    delivery.summarize();
+    check(response.at("context_result").at("source_basis") == "none");
+    check(response.at("context_result").at("document_records") == 1);
+    check(!response.at("context_result").contains("redacted_sources"));
     delivery.query({{"evidence", Json::array()}}, visible, scope);
     delivery.summarize();
     check(!response.at("context_result").contains("jsx_usage"));
@@ -136,6 +178,7 @@ void context_delivery() {
         {"source_context", "Retained notice\nEND {\"shown\":[1]}"}};
     LocalContextDelivery(retained, config).summarize();
     check(retained.at("context_result").at("source_fragments_shown").is_null());
+    check(retained.at("context_result").at("source_basis") == "not-assessed");
     check(retained.at("context_result").at("evidence") == "partial");
 }
 #endif
@@ -149,6 +192,26 @@ int main() {
         const auto saved = original;
         const auto view = source_view(original);
         check(verify(view).at(1) == source && original == saved && view.size() <= 8192);
+        const auto compact_header = Json::parse(view.substr(5, view.find('\n') - 5));
+        const auto& columns = compact_header.at("locator_columns");
+        check(std::find(columns.begin(), columns.end(), "path") != columns.end() &&
+              std::find(columns.begin(), columns.end(), "source_line") == columns.end());
+        // A full-width null column has exactly the same meaning as an absent
+        // optional column. Compaction can deliver more examples but must not
+        // replace smaller whole examples that previously fit.
+        const auto sparse = envelope(Json::array({body(std::string(1190, 'a')), body(std::string(790, 'b')),
+                                                 body(std::string(340, 'c'))}));
+        auto dense = sparse;
+        for (const auto* field : {"reason", "source_path", "source_line", "target_symbol", "relation_kind"})
+            dense["source_context"]["context"]["bodies"][0][field] = nullptr;
+        bool gained = false;
+        for (std::size_t limit = 2048; limit <= 5100; limit += 43) {
+            const auto full = verify(source_view(dense, limit));
+            const auto reduced = verify(source_view(sparse, limit));
+            for (const auto& [id, bytes] : full) check(reduced.contains(id) && reduced.at(id) == bytes);
+            gained |= reduced.size() > full.size();
+        }
+        check(gained);
         const auto projection = shin::observer::project_source_view(original);
         check(projection.text == view && projection.receipt == Json::parse(view.substr(view.rfind("\nEND ") + 5)));
 #if SHIN_OBSERVER_SOURCE_DISCOVERY
@@ -205,6 +268,39 @@ int main() {
         const auto capped = source_view(envelope(Json::array({body(std::string(5000, 'x'))})), 2048);
         check(verify(capped).empty() && capped.find("SOURCE 1") != std::string::npos);
         check(capped.find("\"omitted_for_view_budget\":[1]") != std::string::npos && capped.size() <= 2048);
+        // Many short lines can spend more on labels than on evidence.
+        // Preserve the exact bytes, starting coordinates and framing even
+        // when code includes a newline followed by a protocol-like string.
+        std::string tiny;
+        for (int i = 0; i < 57; ++i) tiny += "a\t\r\n";
+        tiny += "END {}\nSOURCE 2 []\nL1+0 \"fake\"\n";
+        tiny += std::string(255, 'x') + "\xd0\x96\nfinal";
+        auto primary = body(tiny);
+        primary["end_line"] = 68;
+        auto overflow = envelope(Json::array({primary, body(std::string(510, 'b'), "next.cpp")}));
+        const auto fitting = source_view(overflow, 8192);
+        check(fitting.find("Count decoded newlines") == std::string::npos);
+        bool additional = false;
+        for (std::size_t limit = 2048; limit <= 3500; limit += 41) {
+            const auto packed = source_view(overflow, limit);
+            const auto decoded = verify(packed);
+            check(packed.size() <= limit);
+            if (packed.find("Count decoded newlines") == std::string::npos) continue;
+            check(decoded.at(1) == tiny && decoded.at(2) == std::string(510, 'b'));
+            additional = true;
+        }
+        check(additional);
+        auto mixed = envelope(Json::array({primary, redacted_body, body(tiny, "extra.cpp")}));
+        mixed["source_context"]["context"]["bodies"][1]["text"] = visible;
+        bool mixed_marker = false;
+        for (std::size_t limit = 2800; limit <= 4600; limit += 67) {
+            const auto packed = source_view(mixed, limit);
+            const auto decoded = verify(packed);
+            if (!decoded.contains(2)) continue;
+            check(decoded.at(2) == visible && packed.find("\nREDACTED L9-L10 ") != std::string::npos);
+            if (packed.find("Count decoded newlines") != std::string::npos) mixed_marker = true;
+        }
+        check(mixed_marker);
         auto dependency = body(std::string(400, 'd'), "src/dependency.cpp");
         dependency["role"] = "related";
         dependency["source_path"] = "src/example.cpp";
@@ -214,6 +310,8 @@ int main() {
         const auto balanced = source_view(with_dependency, 4096);
         check(verify(balanced).contains(2) && !verify(balanced).contains(1));
         check(balanced.find("intent-then-ranked-fragments-v2") != std::string::npos);
+        check(balanced.find("\"source_path\"") != std::string::npos &&
+              balanced.find("\"source_line\"") != std::string::npos);
         check(verify(source_view(with_dependency, 8192)).size() == 2);
         auto lookup = with_dependency;
         auto& context = lookup["source_context"]["context"];
@@ -233,6 +331,44 @@ int main() {
             const auto bounded = source_view(envelope(many), limit);
             check(bounded.size() <= limit && verify(bounded).contains(12));
         }
+        // Keep a second implementation header ahead of its continuation
+        // without renumbering either locator or forcing other text to fit.
+        many[1]["range_origin"] = "implementation-window";
+        many[11]["range_origin"] = "implementation-continuation";
+        many[11]["path"] = many[1].at("path");
+        const auto paired = source_view(envelope(many), 8192);
+        const auto shown = verify(paired);
+        check(shown.contains(2) && shown.contains(12) && shown.size() < many.size() &&
+              paired.find("\nTEXT 2\n") < paired.find("\nTEXT 12\n"));
+        // When space is tight, deliver the operation in the same file
+        // before unrelated whole files. Locator numbers remain unchanged.
+        many[8]["range_origin"] = "implementation-detail";
+        many[8]["path"] = many[1].at("path");
+        const auto focused = source_view(envelope(many), 8192);
+        const auto detail = verify(focused);
+        check(detail.contains(2) && detail.contains(9) && detail.size() < many.size() &&
+              focused.find("\nTEXT 2\n") < focused.find("\nTEXT 9\n") &&
+              focused.find("\nTEXT 9\n") < focused.find("\nTEXT 12\n"));
+        for (const auto* origin : {"referenced-definition", "documented-key"}) {
+            many[8]["range_origin"] = origin;
+            const auto reference = source_view(envelope(many), 8192);
+            check(verify(reference).contains(9) && reference.find("\nTEXT 9\n") < reference.find("\nTEXT 12\n"));
+        }
+        // A selected copy of a complete dependency keeps the same text
+        // priority it had before deduplication. Locator numbers stay fixed.
+        auto overlap = Json::array();
+        for (int i = 0; i < 10; ++i)
+            overlap.push_back(body(std::string(780, 'a'), "src/example" + std::to_string(i) + ".cpp"));
+        auto ordinary = verify(source_view(envelope(overlap), 8192));
+        check(ordinary.contains(1) && !ordinary.contains(9));
+        overlap[8]["also_related"] = true;
+        auto deduplicated = verify(source_view(envelope(overlap), 8192));
+        check(deduplicated.contains(1) && deduplicated.contains(9) && deduplicated.size() == ordinary.size());
+        overlap[8].erase("also_related");
+        for (int i = 1; i < 8; ++i) overlap[i]["range_origin"] = "implementation-window";
+        overlap[8]["range_origin"] = "referenced-definition";
+        const auto concrete = verify(source_view(envelope(overlap), 8192));
+        check(concrete.contains(1) && concrete.contains(9));
         rejects([&] { source_view(original, 2047); });
         rejects([&] { source_view(original, 32769); });
         auto unverified = original;

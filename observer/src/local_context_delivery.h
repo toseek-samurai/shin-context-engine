@@ -17,7 +17,9 @@ private:
     Json wrap(const Json& source, const char* schema, const char* key) const;
     Json& response_;
     const Config& config_;
-    std::optional<std::size_t> shown_;
+    Json receipt_;
+    std::size_t upstream_ = 0;
+    bool readable_ = false;
     Json jsx_usage_, call_usage_, function_usage_;
 };
 } // namespace shin::observer

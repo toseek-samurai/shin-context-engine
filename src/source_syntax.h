@@ -68,7 +68,20 @@ struct SyntaxFacts {
 
 // Use the project-relative path when a name or directory selects the grammar.
 std::string_view structure_language(std::string_view path, std::string_view content) noexcept;
+// True for paths with a programming grammar, including text fallback
+// fragments. No parsing or source read is needed for this classification.
+bool source_program_path(std::string_view path);
+bool source_native_path(std::string_view path);
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path);
+
+// Relative byte offsets into a bounded, masked prefix at a known Python
+// declaration. The docstring and the first statement are separate evidence.
+struct PythonLead {
+    std::size_t header = 0, name_end = 0;
+    std::size_t doc_begin = 0, doc_end = 0;
+    std::size_t statement = 0, statement_end = 0;
+};
+PythonLead python_lead(std::string_view prefix, std::string_view name, std::size_t following_bytes = 0);
 
 struct SyntaxChunk {
     std::size_t begin = 0;

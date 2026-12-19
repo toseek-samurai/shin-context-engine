@@ -21,8 +21,8 @@
   "report_limit": 5,
   "quality": {
     "english_min_expected_paths_at_20": 3,
-    "russian_min_expected_paths_at_20": 3,
-    "cohort_size_per_language": 5,
+    "paraphrase_min_expected_paths_at_20": 3,
+    "cohort_size_per_formulation": 5,
     "selection": "Report top-five separately; do not reinterpret candidate recall as final Brief selection or answer quality.",
     "controls": "Report exact and absent identifiers without using case.kind to choose a retrieval policy. Existing lexical retrieval remains unchanged. Semantic candidates never assert symbol existence, currentness or completion."
   },

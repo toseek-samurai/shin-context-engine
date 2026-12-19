@@ -365,6 +365,8 @@ int run(int argc, char** argv, char** environment) {
     if (!client_config.empty()) options.server_instructions = options.server_instructions.value() +
         " The catalog follows this agent's reviewed settings. After the user connects another project, call shin_projects again; no adapter restart is needed.";
     const std::string retrieval_guidance =
+        "Ask one focused question in English. Preserve exact identifiers, paths, error text and quoted literals in their original language. "
+        "Answer the user in their preferred language. "
         "Honor explicit retrieval_ready when present; otherwise a successful local_ready=true response permits retrieval. "
         "During refresh, verified source text can be partial. Use only returned excerpts and snapshot-bound file reads. "
         "Missing results or relationships do not establish absence. "
@@ -397,7 +399,12 @@ int run(int argc, char** argv, char** environment) {
             required.push_back(name);
         };
         if (scopes && project_operation) field("project", 65);
-        if (method == "query") field("query", 4096);
+        if (method == "query") {
+            field("query", 4096);
+            properties["query"]["description"] =
+                "Use English for the question. Preserve exact identifiers, paths and literal text. "
+                "Distinguish 'Who calls X?' from 'What does X call?' and 'Where is X passed as a callback?'";
+        }
         if (method == "inspect" || method == "read") {
             field("path", 4096);
             properties["snapshot"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", scopes ? 128 : 32},
@@ -443,7 +450,7 @@ int run(int argc, char** argv, char** environment) {
                     {"pattern", "^[0-9a-f]{64}$"}, {"description", "Optional request_trace.request_id from the query being followed."}};
         }
         mcp::ToolOptions tool;
-        std::string description = method == "query" ? "Use first for unfamiliar project code or context recovery, before broad searches. Ask one focused question; read known files directly. Automatically waits up to 20 seconds for readiness in this call; no manual sleep or status polling. No call quotas." :
+        std::string description = method == "query" ? "Use first for unfamiliar project code or context recovery, before broad searches. Read known files directly. Automatically waits up to 20 seconds for readiness in this call. No manual sleep, status polling or call quotas." :
             method == "inspect" ? "Inspect declarations and links at the query snapshot. For change impact, pass the declaration path and symbol from context_result.call_usage, jsx_usage or function_value_usage. Function arguments and props are references. Follow impact.chains for named static callers only. Review scope and coverage before inferring absence. Follow source_inventory.relation_page.next_cursor until null for all indexed sites. Read relevant source_path and source_line ranges." :
             method == "read" ? "Read an indexed source file or an exact range from a query SOURCE locator using its snapshot and path. For an omitted fragment, pass its byte_start and byte_end in range. Document-only evidence and files outside source coverage require an authorized ordinary local reader. After snapshot mismatch, query the same project again before reading." :
             method == "checkpoint" ? "Save compact explicit task notes locally outside the project at a useful milestone or before handoff. Requires a real session ID and stable task key. Notes are caller assertions; omit transcripts, credentials and raw tool output. Use the returned revision for later saves. Total draft bound: 4 KiB." :

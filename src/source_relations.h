@@ -2,6 +2,7 @@
 
 #include "context_types.h"
 #include "source_syntax.h"
+#include <deque>
 
 namespace shin::context {
 
@@ -79,12 +80,31 @@ std::vector<LinkRow> resolve_source_relations(
     const std::vector<SourceRelationInputs>& inputs,
     const std::set<std::string>& indexed_paths);
 
+using GraphLink = LinkFields<const std::string&>;
+
 struct SourceGraph {
-    std::vector<LinkRow> links;
-    std::map<std::string, std::vector<std::size_t>> incoming;
-    std::map<std::string, std::vector<std::size_t>> outgoing;
+    // Entries borrow path keys from these node-based containers. Moving
+    // the whole graph transfers the nodes. Copying would alias another
+    // graph's storage. Keep disconnected rows out of the adjacency maps.
+    SourceGraph() = default;
+    SourceGraph(const SourceGraph&) = delete;
+    SourceGraph& operator=(const SourceGraph&) = delete;
+    SourceGraph(SourceGraph&&) = default;
+    SourceGraph& operator=(SourceGraph&&) = default;
+    std::map<std::string, std::vector<std::uint32_t>> incoming;
+    std::map<std::string, std::vector<std::uint32_t>> outgoing;
+    std::set<std::string> disconnected_paths;
+    // Stable across moves. Keep arbitrary display text and overflow labels
+    // out of the shared dictionary. Appending never moves an earlier value.
+    std::set<std::string> relation_labels;
+    std::deque<std::string> relation_strings;
+    std::vector<GraphLink> links;
     // Offsets only. No duplicate path or spelling storage on the reader.
     std::vector<std::uint32_t> named_callers;
+    // Also include unresolved calls. A narrow search window cannot prove
+    // that a spoken caller name belongs to just one declaration.
+    std::vector<std::uint32_t> calls_by_owner;
+    bool unique_call_owner(std::string_view name, std::string_view path, int line) const;
     std::size_t unresolved = 0;
     std::map<std::string, std::map<std::string, std::size_t>> resolution_issues;
 };
@@ -97,6 +117,6 @@ bool source_relation_kind(std::string_view kind) noexcept;
 bool named_source_relation_kind(std::string_view kind) noexcept;
 bool function_reference_kind(std::string_view kind) noexcept;
 bool script_site_kind(std::string_view kind) noexcept;
-bool jsx_usage_site(const LinkRow& link) noexcept;
+bool jsx_usage_site(const GraphLink& link) noexcept;
 
 }  // namespace shin::context

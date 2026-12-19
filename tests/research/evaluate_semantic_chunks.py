@@ -30,8 +30,8 @@ def validate_heldout(spec, development, manifest, units):
     if len(spec["projects"]) != 5:
         raise ValueError("The held-out cohort requires five projects")
     for project in spec["projects"]:
-        if Counter(c["kind"] for c in project["cases"]) != Counter({k: 1 for k in ("exact", "english", "russian", "negative")}):
-            raise ValueError("Each project requires exact, English, Russian and negative controls")
+        if Counter(c["kind"] for c in project["cases"]) != Counter({k: 1 for k in ("exact", "english", "paraphrase", "negative")}):
+            raise ValueError("Each project requires exact, English, English paraphrase and negative controls")
         inventory = inventories[project["id"]]
         expected[project["id"]] = {}
         for case in project["cases"]:

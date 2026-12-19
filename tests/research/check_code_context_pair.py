@@ -32,16 +32,16 @@ def thresholds(rows, policy):
     tool_medians = {v: median(row["tool_seconds"] for row in group) for v, group in by.items()}
     native = [seconds for row in candidate for seconds in row["native_seconds"]]
     limits = policy["acceptance"]
-    languages = {language: sum(row["passed"] for row in new if row["language"] == language)
-                 for language in ("english", "russian")}
+    formulations = {formulation: sum(row["passed"] for row in new if row["formulation"] == formulation)
+                 for formulation in ("english", "paraphrase")}
     regressions = [row["id"] for row in controls if (row["passed"] and not lookup[row["id"], "candidate"]["passed"])
         or row["supported_clauses"] > lookup[row["id"], "candidate"]["supported_clauses"]]
     byte_gain = bool(common) and common_bytes["candidate"] * 5 <= common_bytes["baseline"] * 4
     checks = {
         "candidate_new_tasks": sum(row["passed"] for row in new) >= limits["minimum_passed"],
-        "candidate_each_language": all(value >= limits["minimum_per_language"] for value in languages.values()),
+        "candidate_each_formulation": all(value >= limits["minimum_per_formulation"] for value in formulations.values()),
         "candidate_writer": len(writer) == 2 and all(row["passed"] and row["supported_clauses"] ==
-                                                      limits["writer_clauses_per_language"] for row in writer),
+                                                      limits["writer_clauses_per_formulation"] for row in writer),
         "no_unsupported_candidate_claims": not any(row["unsupported_claims"] for row in candidate),
         "no_baseline_task_or_clause_regression": not regressions,
         "additional_task_or_twenty_percent_bytes": completed["candidate"] > completed["baseline"] or byte_gain,
@@ -52,7 +52,7 @@ def thresholds(rows, policy):
         "task_deadline": all(row["seconds"] <= policy["budgets"]["task_seconds"] for row in rows),
         "response_budget": all(row["bytes"] <= policy["budgets"]["response_bytes"] for row in rows),
     }
-    return {"passed": all(checks.values()), "checks": checks, "completed": completed, "new_by_language": languages,
+    return {"passed": all(checks.values()), "checks": checks, "completed": completed, "new_by_formulation": formulations,
         "regressions": regressions, "common_completed_tasks": common, "common_completed_bytes": common_bytes,
         "candidate_byte_reduction": 1 - common_bytes["candidate"] / common_bytes["baseline"] if common_bytes["baseline"] else None,
         "median_tool_seconds": tool_medians, "candidate_native_median_seconds": median(native) if native else None,
@@ -68,7 +68,7 @@ def evaluate(binding, run, review_path, policy, output):
     rows = []
     for case in binding["cases"]:
         expected = 4 if case["group"] == "writer" else len(next(topic for topic in policy["topics"]
-            if case["id"] == topic["id"] + "-" + case["language"])["clauses"])
+            if case["id"] == topic["id"] + "-" + case["formulation"])["clauses"])
         for variant in ("baseline", "candidate"):
             folder = run / (case["id"] + "-" + variant + ".task")
             receipt_bytes, trace_bytes = (folder / "receipt.json").read_bytes(), (folder / "trace.json").read_bytes()
@@ -88,7 +88,7 @@ def evaluate(binding, run, review_path, policy, output):
                 check_answer(receipt["answer"], trace["responses"], receipt.get("answer_contract", "legacy-v1"))
                 require(receipt["forwarded_tool_bytes"] == receipt["delivered_bytes"], "paired-unforwarded-success")
             supported = sum(reviewed["clauses_supported"])
-            rows.append({"id": case["id"], "variant": variant, "group": case["group"], "language": case["language"],
+            rows.append({"id": case["id"], "variant": variant, "group": case["group"], "formulation": case["formulation"],
                 "passed": bool(sound and supported == expected and not reviewed["unsupported_claims"]),
                 "supported_clauses": supported, "required_clauses": expected, "unsupported_claims": reviewed["unsupported_claims"],
                 "reason": reviewed["reason"], "failure": receipt["failure"], "stop_reason": receipt["stop_reason"],

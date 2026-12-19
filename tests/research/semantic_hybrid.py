@@ -140,7 +140,7 @@ def regression_gate(rows, protect_ordinary_lexical=False):
         if row["kind"] == "negative":
             continue
         before, after = row["semantic_rank"], row["hybrid_rank"]
-        if row["kind"] in ("english", "russian"):
+        if row["kind"] in ("english", "paraphrase"):
             if before is not None and after is None:
                 failures.append({"id": row["id"], "reason": "semantic-top20-hit-lost"})
             if before is not None and before <= 5 and (after is None or after > 5):

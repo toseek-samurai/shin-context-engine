@@ -377,15 +377,13 @@ Treat marked lines as unavailable when interpreting the code.
 
 ## Getting useful context
 
-The default engine uses lexical retrieval. For unfamiliar code, ask one focused
-question and include concrete API, class or feature names already present in the
-task. Broad descriptions can return the relevant contract without locating the
-implementation. Retain relevant code names in a Russian question; the UI language
-does not control the search language.
+Ask one focused question in English, even when the conversation is in another
+language. Keep identifiers, paths, quoted strings and error text exactly as
+they appear in the repository. Reply in the user's preferred language.
 
 ### Find JSX usages
 
-Try “Where is ItemGrid used?” or “Где используется ItemGrid?” with a component
+Try “Where is ItemGrid used?” or “Which views render ItemGrid?” with a component
 name from your project. For broader discovery, ask “Which shared React controls
 implement table filters and dialogs?”
 A `jsx-declaration-window` starts at the component definition and can contain
@@ -431,8 +429,8 @@ only when the response gives a continuation.
 
 ### Review change impact
 
-In a build with generator v29, ask “Which files call loadItems?” or “Кто
-вызывает loadItems?” Check `context_result.call_usage`. Follow the same
+Ask “Which files call loadItems?” or “Who calls
+loadItems?” Check `context_result.call_usage`. Follow the same
 inspection steps as for JSX, using the declaration file and exact name.
 `sites_found` counts distinct lines, even when several belong to one file.
 `sites_shown` counts the explicit examples that reached the agent. Use the
@@ -510,17 +508,43 @@ within its original deadline. No results from different generations are merged.
 
 ### Search language and coverage
 
-Native source search removes common EN/RU question words,
-normalizes English word forms, and adds English hints for a bounded vocabulary
-of Russian software terms. It runs offline and retains the original search
-words. For descriptions with at least four meaningful words, it shows different
-files before second fragments of an already selected file, within the same eight
-result limit. It is not a general translator: unfamiliar vocabulary and ambiguous
-descriptions can still miss the implementation. Core document search now uses Unicode normalization and case folding, including
-Cyrillic and canonically equivalent character sequences. Profile aliases also
-support Unicode. This preserves words; it does not translate a Russian question
-into an English document. Native source hints and document matching remain
-separate retrieval paths.
+English is the working language for agent questions, project guidance and
+Shin documentation. Monitor and terminal language settings affect only the
+interface. Existing projects can keep their documents in any language.
+Shin matches Unicode text and identifiers directly. It does not translate
+documents or expand translated keywords.
+
+Use “Where is saveEntry defined?” to find an implementation. “Who calls
+saveEntry?” looks for callers. “What does saveEntry call?” follows direct
+calls from a named owner. “Where is saveEntry passed as a callback?” looks
+for uses as a value. These are examples, not required commands. Negative or
+ambiguous questions may need direct inspection. A search cannot prove absence.
+
+You can also describe the behavior in English, for example “Find the code
+that removes duplicate parcels.” Shin can match related terms such as
+`remove` and `erase` when other words in the code support the match. Include
+a familiar domain term if possible. Use the exact identifier or path when
+you already know it. No project-specific synonym list is required.
+
+An implementation question can also use wording from a project guide, a
+comment or a test description. A `referenced-definition` is a definition
+found by following a name in that text. A `documented-key` shows where a
+quoted field or diagnostic is used in code. Check the excerpt for the
+behavior you need. These labels do not establish a call relationship.
+
+When a test or example ranks first, Shin can also show the implementation
+it calls. Look for a related `syntax-declaration` and its `source-call`
+site. This requires one distinct resolved cross-file target in the leading
+excerpt and room in the response. If several functions could be involved,
+inspect the calls before choosing one.
+
+For a question such as “Where are invoice rows compared?”, look for an
+`implementation-window` in the source results. A verified
+`implementation-continuation` can show the next lines of the same function.
+A separate `implementation-detail` highlights another matching operation in
+the same file. It may be in a different function. These excerpts have exact
+byte ranges for `shin_read`. Check the ranges before assuming you have seen
+the entire function.
 
 Managed projects discover eligible text recursively,
 including extensionless files and unfamiliar suffixes. Known formats can return

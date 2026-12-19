@@ -28,6 +28,11 @@ class PairTests(unittest.TestCase):
         self.assertEqual(old["acceptance"], new["acceptance"])
         self.assertNotEqual(old_sha, new_sha)
         self.assertEqual(len(new["topics"]), 4)
+        for policy in (old, new):
+            for topic in [*policy["topics"], policy["writerControl"]]:
+                self.assertNotEqual(topic["english"], topic["paraphrase"])
+                self.assertNotIn("russian", topic)
+                self.assertNotRegex(topic["english"] + topic["paraphrase"], r"[\u0400-\u04ff]")
         self.assertFalse({row["id"] for row in old["topics"]} & {row["id"] for row in new["topics"]})
 
     def test_queued_quota_yields_one_final_request_without_tools(self):

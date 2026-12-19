@@ -133,7 +133,7 @@ def run(freeze, control, output):
     if fingerprint(source / "units.jsonl") != manifest["units_sha256"]:
         raise ValueError("Frozen corpus changed during the reference run")
     summary = {}
-    for kind in ("exact", "english", "russian", "negative"):
+    for kind in ("exact", "english", "paraphrase", "negative"):
         members = [r for r in results if r["kind"] == kind]
         summary[kind] = {channel: {"first5": sum(r[channel] is not None and r[channel] <= 5 for r in members),
                                   "top20": sum(r[channel] is not None for r in members)}

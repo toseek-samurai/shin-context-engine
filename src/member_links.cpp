@@ -126,9 +126,12 @@ struct TypedMembers {
         if (node_type(modifiers) != "modifiers") return {};
         for (auto a = child(modifiers, 0); !ts_node_is_null(a); a = ts_node_next_named_sibling(a)) {
             if (node_text(field(a, "name"), out.content) != annotation) continue;
-            auto args = field(a, "arguments");
-            auto arg = child(args, 0);
-            if (ts_node_named_child_count(args) != 1 || node_type(arg) != "string_literal") return "!";
+            // Marker annotations have no argument list. Tree-sitter's count
+            // API requires a real node, even for a syntactically valid marker.
+            const auto args = field(a, "arguments");
+            if (ts_node_is_null(args) || ts_node_named_child_count(args) != 1) return "!";
+            const auto arg = child(args, 0);
+            if (node_type(arg) != "string_literal") return "!";
             const auto literal = node_text(arg, out.content);
             return literal.size() > 2 ? literal.substr(1, literal.size() - 2) : "!";
         }

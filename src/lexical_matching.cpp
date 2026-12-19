@@ -184,9 +184,9 @@ static void add_index_terms_from_text(IndexTermSet& terms, std::string_view text
             segment_start = i;
             segment_needs_preparation = special_segment_char;
         } else if (segment_char) {
-            const unsigned char previous = static_cast<unsigned char>(view[i - 1]);
+            const unsigned char previous_byte = static_cast<unsigned char>(view[i - 1]);
             const bool camel_boundary =
-                is_ascii_upper(c) && (is_ascii_lower(previous) || is_ascii_digit(previous));
+                is_ascii_upper(c) && (is_ascii_lower(previous_byte) || is_ascii_digit(previous_byte));
             segment_needs_preparation = segment_needs_preparation || special_segment_char || camel_boundary;
         } else if (!segment_char && segment_start != std::string_view::npos) {
             if (segment_needs_preparation) {

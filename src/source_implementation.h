@@ -1,0 +1,32 @@
+#pragma once
+
+#include "context_types.h"
+#include "source_relations.h"
+#include <optional>
+
+namespace shin::context {
+struct SourcePreference;
+struct SourceRedaction;
+
+// Resolve a single directly asserted call in the already selected examples.
+const GraphLink* asserted_implementation(const SourceGraph& graph, const Json& bodies, std::string_view query);
+
+struct ImplementationDetails {
+    std::optional<Json> primary, companion;
+};
+
+// The first result and at most one independently supported description
+// share one lookup budget. The selected source bytes are already verified.
+class ImplementationSearch {
+public:
+    ImplementationSearch(const SourcePreference& preference, const Json& bodies, std::size_t selected_count);
+    std::optional<std::size_t> description() const { return focus; }
+    ImplementationDetails inspect(const RuntimeOptions& options, std::size_t index, std::string_view masked,
+                                  const SourceRedaction& redaction, const std::vector<std::size_t>& offsets);
+private:
+    const SourcePreference& preference;
+    const Json& bodies;
+    std::optional<std::size_t> focus;
+    std::size_t remaining_records = 64, remaining_owners = 4;
+};
+}

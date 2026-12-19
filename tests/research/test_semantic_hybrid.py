@@ -209,7 +209,7 @@ class CombinationTests(unittest.TestCase):
                                             dict(reversed(list(semantic.items()))), False, CODE_ANCHOR))
 
     def test_extended_gate_catches_ordinary_lexical_and_document_first_losses(self):
-        rows = [{"id": "lexical-loss", "kind": "russian", "semantic_rank": None,
+        rows = [{"id": "lexical-loss", "kind": "paraphrase", "semantic_rank": None,
                  "lexical_rank": 2, "document_first_rank": 18, "hybrid_rank": 18},
                 {"id": "navigation-loss", "kind": "english", "semantic_rank": 6,
                  "lexical_rank": None, "document_first_rank": 4, "hybrid_rank": 6}]

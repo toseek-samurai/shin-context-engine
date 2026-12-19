@@ -186,7 +186,7 @@ def run(args):
                         "semantic_grants_lexical_coverage", "symbol_existence_asserted", "current_source_verified", "pack_completion_asserted"))
                 results.append({"id": case["id"], "cohort": name, "project": project_id, "kind": case["kind"],
                     "parent_rank": before, "window_rank": after, "regression": regression,
-                    "improved_miss": case["kind"] in ("english", "russian") and (before is None or before > 5) and after is not None and after <= 5,
+                    "improved_miss": case["kind"] in ("english", "paraphrase") and (before is None or before > 5) and after is not None and after <= 5,
                     "parent": parent if project_id == "shin" else None,
                     "window": candidate if project_id == "shin" else None})
     budget()

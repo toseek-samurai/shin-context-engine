@@ -40,7 +40,8 @@ tests after product sources are imported.
 
 For enrolled projects, use Shin first for unfamiliar code, context recovery and
 contract discovery, before broad filesystem or semantic searches. Select the exact
-project and verify readiness; then ask one focused question. Read known files and
+project and verify readiness. Ask one focused question in English. Keep identifiers,
+paths and quoted text verbatim. Read known files and
 symbols directly with file tools, rg/jq or the IDE. Do not repeat successful discovery.
 If Shin is unavailable, blocked or insufficient, report the limitation and continue
 with direct sources or another search tool. Preserve project authority and freshness

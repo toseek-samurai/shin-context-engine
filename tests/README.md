@@ -24,10 +24,89 @@ regressions run without downloading models or starting an agent campaign.
 Optional experiments have their own explicit prerequisites, including the pinned
 [semantic requirements](research/semantic-pilot-requirements.txt).
 
+Current agent and retrieval experiments pair an English question with an
+independent English paraphrase. The two formulations keep separate gates.
+The paired workflow verifies the frozen input policies, applies
+[the English prompts](fixtures/english-query-paraphrases.json) and binds the
+effective questions and rubric to a new digest. Historical control IDs and
+frozen inputs retain their original bytes. Unicode fixtures exercise literal
+matches, file paths and byte offsets regardless of the UI locale.
+
 Component-specific checks stay with their owners: [Observer](../observer/tests/),
 [native installer](../observer/installer/), [desktop UI](../observer/tray/),
 and the test directories under `shared/`. This keeps component builds independent
 of a single global test launcher.
+
+## Compare source retrieval
+
+Keep query inputs, answer ranges and run outputs in a private directory outside
+the checkout. Freeze the question and the lines that justify the answer before
+evaluating a change. Use different projects for development and the holdout.
+Once a holdout has informed a change, keep it for regression coverage and choose
+new projects for the next independent check.
+
+Build `shin-source-retrieval-replay` with testing, source discovery and native
+Observer enabled. The macOS and Linux kit configurations also build the Core
+CLI. Their CI jobs require a passing `shin-context-source-retrieval-native`
+case in the CTest report. The separate `shin-context-source-retrieval-replay`
+case exercises the Python evaluator.
+
+Run the recorder in each build directory. It runs normal source
+queries against an isolated index, including freshness checks, and renders
+the 8,192-byte Observer view with fixed-width test identities. Its output
+contains source paths, ranges, clipped line boundaries, redaction intervals,
+the one-based shown-body inventory and sizes. Question text and source
+bodies stay out of the output.
+Use the same project alias, source tree, profile, snapshot and requests for
+both builds. The recorder accepts up to 512 questions in a 256 KiB file.
+
+```json
+{"project":"queue","questions":[{"id":"queue-1","question":"Where is pendingPackets defined?"}]}
+```
+
+Run the two builds separately. Concatenate their JSON arrays across projects
+with `jq -s 'add'` for each build. Keep the labels in a separate JSON array.
+
+```sh
+"$BUILD/shin-source-retrieval-replay" "$ROOT" "$INDEX" "$PROFILES" generic-source "$REQUESTS" > "$OUT"
+python3 tests/research/evaluate_source_retrieval.py "$LABELS" "$BASELINE" "$TRIAL" \
+  --labels-sha256 "$FROZEN_DIGEST" --require-line-edges --require-no-regressions --require-holdout-gain
+```
+
+A label binds `id`, `project`, `snapshot`, the exact UTF-8 `question_sha256`,
+`split` (`replay` or `holdout`) and `alternatives`. Store the SHA-256 of the
+labels file separately before running the trial. In the example below,
+the caller and guard together are sufficient. A single alternative
+implementation can also satisfy the case.
+
+```json
+{"alternatives":[[["queue.c",8,12],["guard.c",4,6]],[["bridge.c",2,19]]]}
+```
+
+All line intervals are inclusive. A cut line counts as complete only when the
+union of the delivered pieces covers every non-whitespace byte. A newline by
+itself cannot satisfy a label for the preceding statement. The recorder stores
+only counts for these boundaries. Use the same recorder for both builds.
+The report separates candidates, native bodies (including related code)
+and the text delivered to the agent. The recorder checks each span hash
+against the masked source. It records hidden candidate lines even if a
+body never fits. Hidden lines and omitted bodies cannot complete visible evidence. The original
+overlap metric tracks the first range of the first alternative. With
+`--require-holdout-gain`, the comparison fails on any visible coverage loss,
+loss of an original overlap, or no newly complete holdout case. Review the
+changed cases for answer quality and check latency and memory separately.
+Full line coverage alone cannot establish that the code answers the question.
+
+For candidate selection changes, `--require-no-regressions` also rejects a
+loss of labelled coverage at any earlier stage. Inspect `by_project` and
+`changes` even when the total improves. The `context_displaced` count
+and `displaced_context_cases` IDs flag any formerly complete visible line
+that is no longer fully covered, including lines outside the labels.
+Review these separately. A substitution can remove useful context or
+replace irrelevant material. Keep manually written questions separate from queries
+derived from symbols, comments or test titles. Record a new holdout before
+using a previous one to diagnose failures. Compare the same workload on
+fresh and restored readers, including peak process memory and disk usage.
 
 ## Run checks
 

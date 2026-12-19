@@ -111,7 +111,7 @@ def summarize(rows):
     summary = {}
     for engine in ("stable", "native", "jbcontext"):
         summary[engine] = {}
-        for kind in ("exact", "english", "russian", "negative"):
+        for kind in ("exact", "english", "paraphrase", "negative"):
             group = [row for row in rows if row["engine"] == engine and row["kind"] == kind]
             summary[engine][kind] = {
                 "attempted": len(group), "successful": sum(row["successful"] for row in group),

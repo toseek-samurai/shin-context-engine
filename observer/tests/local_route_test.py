@@ -437,7 +437,8 @@ class LocalRouteTests(unittest.TestCase):
         self.assertGreater(tick['refresh_work']['source_files'], 0)
         self.assertGreater(tick['refresh_work']['source_bytes'], 0)
         self.assertGreater(tick['refresh_work']['source_chunks'], 0)
-        for metric in ('source_read_scan_ms', 'source_chunking_ms', 'source_index_ms', 'source_persist_ms'):
+        for metric in ('source_read_scan_ms', 'source_chunking_ms', 'source_index_ms', 'source_persist_ms',
+                       'source_freshness_ms', 'source_terminology_ms', 'source_routing_ms'):
             self.assertIsInstance(tick['refresh_work'][metric], (int, float))
             self.assertGreaterEqual(tick['refresh_work'][metric], 0)
         for metric in ('qualification_snapshot_ms', 'qualification_generation_ms',

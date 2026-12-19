@@ -100,6 +100,9 @@ agent connections and history. Indexes live in the private data home.
 
 ### Before a React refactor
 
+Agents ask Shin questions in English and keep exact names, paths and error
+messages in the original language. You can chat with your agent in any language.
+
 Ask **“Where is ItemGrid used?”** Shin can find the declaration, count the
 files and lines that use it, and show examples. If you see two examples for
 five indexed lines, your agent can [list all five locations](docs/native-client-setup.md#find-jsx-usages)

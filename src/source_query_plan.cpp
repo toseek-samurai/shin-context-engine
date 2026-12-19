@@ -1,0 +1,371 @@
+#include "source_query_plan.h"
+#include "context_internal.h"
+#include "source_relations.h"
+#include "source_terminology.h"
+#include <re2/re2.h>
+
+namespace shin::context {
+namespace {
+// Interpret a path as a constraint on the declaration, never as an
+// extra ranking point for an otherwise unrelated occurrence. This only
+// compares names in the admitted inventory. No query path is opened.
+struct ScopedQuestion {
+    std::string clause;
+    std::string file;
+
+    explicit ScopedQuestion(std::string_view query) {
+        static const re2::RE2 qualifier(
+            R"rx((?i)(\b(?:in|from|within)\s+(\x60[^\x60\n]+\x60|"[^"\n]+"|'[^'\n]+'|[^\s?,;"'\x60]+)))rx");
+        re2::StringPiece match, name;
+        if (!re2::RE2::PartialMatch(query, qualifier, &match, &name)) return;
+        if (name.ends_with('.')) name.remove_suffix(1);
+        if (name.size() > 1 && (name.front() == '\x60' || name.front() == '"' || name.front() == '\'')) {
+            name.remove_prefix(1);
+            name.remove_suffix(1);
+        }
+        if (name.find_first_of("./\\") == name.npos) return;
+        if (name.starts_with("./")) name.remove_prefix(2);
+        if (name.empty()) return;
+        file.assign(name);
+        const auto at = static_cast<std::size_t>(match.data() - query.data());
+        clause.assign(query.substr(0, at));
+        clause.append(query.substr(at + match.size()));
+        if (!at && clause.starts_with(',')) clause.erase(0, 1);
+    }
+};
+
+struct DependencyQuestion {
+    QuestionIntent direction;
+    std::string_view subject;
+    bool allows_non_call_usage;
+};
+
+// Parse the operator and its argument together. In "who relies on X" the
+// argument is the target. In "what does X rely on" it is the caller.
+// A rejected clause must never be reparsed as a positive occurrence
+// of its first identifier. Only a complete clause authorizes a count.
+std::optional<DependencyQuestion> dependency_question(std::string_view question, QuestionIntent intent) {
+    using Intent = QuestionIntent;
+    if (intent == Intent::literal || intent == Intent::definition ||
+        question.size() > 512 || question.find_first_of("/\\\"#") != question.npos) return {};
+    static const re2::RE2 mixed(R"((?i:\b(?:and|or|except|excluding|neither|nor|without|never|not|cannot|avoid|outside|indirect(?:ly)?|transitive(?:ly)?)\b|n't))");
+    if (re2::RE2::PartialMatch(question, mixed)) {
+        // A denied relation is distinct from an ordinary lookup. A broad
+        // topic such as "tables and dialogs" can still use component search.
+        if (intent == Intent::callers || intent == Intent::callback || intent == Intent::callees)
+            return DependencyQuestion{Intent::literal, {}, false};
+        return {};
+    }
+    struct Clause {
+        Intent direction;
+        re2::RE2 pattern;
+        Clause(Intent kind, std::string_view before, std::string_view after = {})
+            : direction(kind), pattern(std::string(R"((?i)^\s*(?:please\s+)?)") + std::string(before) +
+                R"(\s+(?:the\s+)?(?:code\s+for\s+)?([a-z_$][\w$]*(?:\s+[a-z][a-z0-9]*){0,5}?|\x60[a-z_$][\w$]*\x60)(?:\(\))?)" +
+                std::string(after) + R"(\s*[?.]?\s*$)") {}
+    };
+    static const Clause clauses[] = {
+        {Intent::callback, R"((?:where|how|when|to whom|which(?:\s+\w+){0,3})\s+(?:is|was|gets?))",
+            R"(\s+(?:used|passed|supplied|provided)\s+as\s+(?:an?\s+)?(?:callback|call back|prop|argument|handler|parameter|listener))"},
+        {Intent::callback, R"((?:who|what|which)(?:\s+\w+){0,3}\s+(?:receive[sd]?|take[sn]?|pass(?:es)?|use[sd]?))",
+            R"(\s+as\s+(?:an?\s+)?(?:callback|call back|prop|argument|handler|parameter|listener))"},
+        {Intent::imports, R"((?:who|what|which)(?:\s+\w+){0,3}\s+imports?)"},
+        {Intent::imports, R"((?:where|how)\s+is)", R"(\s+imported)"},
+        // "calls" can be the object of "make" rather than a verb with
+        // the next words as its object. Resolve nominal frames first.
+        {Intent::callees, R"((?:(?:what|which|list|show)(?:\s+are)?\s+)?(?:the\s+)?(?:direct\s+)?(?:calls?|invocations?)\s+(?:(?:is|are)\s+)?(?:made|issued|initiated)\s+(?:by|from|inside|within))"},
+        {Intent::callees, R"((?:what|which)\s+(?:direct\s+)?(?:calls?|invocations?)\s+(?:does|do))",
+            R"(\s+(?:directly\s+)?(?:make|issue|initiate))"},
+        {Intent::callers, R"((?:who|what|which)(?:\s+\w+){0,3}\s+(?:makes?|issues?|initiates?)\s+(?:(?:a|the)\s+)?(?:direct\s+)?(?:calls?|invocations?)\s+to)"},
+        {Intent::callees, R"((?:what|which)(?:\s+\w+){0,3}\s+(?:does|do))",
+            R"(\s+(?:directly\s+)?(?:call(?:\s+into)?|invoke|use|depend\s+on|rely\s+(?:on|upon)|delegate\s+to)(?:\s+(?:directly|internally))?)"},
+        {Intent::callees, R"((?:what|which)(?:\s+\w+){0,3}\s+(?:is|are|gets?)\s+(?:directly\s+)?(?:called|invoked|used)\s+(?:by|from))"},
+        {Intent::callees, R"((?:(?:list|show|find|what\s+are)(?:\s+me)?\s+)?(?:the\s+)?(?:direct\s+)?(?:callees|dependencies)\s+of)"},
+        {Intent::callers, R"((?:what|where|who|which)(?:\s+\w+){0,3}\s+(?:is|are))",
+            R"(\s+(?:directly\s+)?(?:called|invoked|used)(?:\s+(?:by|from))?)"},
+        {Intent::callers, R"((?:(?:list|show|find|what\s+are|who\s+is)(?:\s+me)?\s+)?(?:(?:the|all)\s+)?(?:direct\s+)?(?:callers?|dependents|call\s+sites?)\s+(?:of|for|to))"},
+        // Prefer the first verb. A later "use" can start a hook name.
+        {Intent::callers, R"((?:who|what|which)(?:\s+\w+){0,6}?\s+(?:directly\s+)?(?:calls?(?:\s+into)?|invokes?|uses?|depends?\s+on|rel(?:y|ies)\s+(?:on|upon)|delegates?\s+to))",
+            R"((?:\s+directly)?)"}
+    };
+    for (const auto& clause : clauses) {
+        re2::StringPiece argument;
+        if (!re2::RE2::FullMatch(question, clause.pattern, &argument)) continue;
+        // "use" in a compound hook name is not the question's verb.
+        static const re2::RE2 usage(R"((?i:\b(?:use|used|uses)\b))");
+        const auto start = static_cast<std::size_t>(argument.data() - question.data());
+        const bool allows_usage = re2::RE2::PartialMatch(question.substr(0, start), usage) ||
+                                  re2::RE2::PartialMatch(question.substr(start + argument.size()), usage);
+        if (argument.front() == '\x60') argument = argument.substr(1, argument.size() - 2);
+        return DependencyQuestion{clause.direction, argument, allows_usage && clause.direction == Intent::callers};
+    }
+    return {};
+}
+
+// Take the subject once, before walking a potentially large graph. A bare
+// lowercase word needs a syntactic slot or explicit quoting. An identifier
+// embedded in a path qualifies a subject but cannot supply it.
+std::string_view source_subject(std::string_view query, QuestionIntent intent) {
+    if (intent != QuestionIntent::definition && intent != QuestionIntent::implementation) return {};
+    static const re2::RE2 definition(
+        R"((?i:\b(?:is|was)\s+([a-z_$][a-z0-9_$]*)\s+(?:defined|declared|implemented)\b|\b(?:definition|declaration)\s+of\s+([a-z_$][a-z0-9_$]*)))");
+    re2::StringPiece left, right;
+    if (intent == QuestionIntent::definition && re2::RE2::PartialMatch(query, definition, &left, &right)) {
+        const auto& word = left.empty() ? right : left;
+        if (word != "the" && word != "a" && word != "an") return {word.data(), word.size()};
+    }
+    const auto part = [](unsigned char ch) { return is_ascii_alnum(ch) || ch == '_' || ch == '$' || ch >= 128; };
+    std::string_view result;
+    for (std::size_t i = 0; i < query.size();) {
+        if (!part(query[i])) { ++i; continue; }
+        const auto start = i++;
+        bool code = false;
+        while (i < query.size() && part(query[i])) {
+            code |= query[i] == '_' || query[i] == '$' || identifier_word_boundary(query, i);
+            ++i;
+        }
+        const auto token = query.substr(start, i - start);
+        const auto before = start ? query[start-1] : ' ';
+        const auto after = i < query.size() ? query[i] : ' ';
+        const bool quoted = before == '`' && after == '`';
+        if (token.size() > 128 || before == '/' || after == '/' || before == '.' ||
+            (after == '.' && i+1 < query.size() && part(query[i+1]))) continue;
+        if (quoted) return token;
+        if (!code) continue;
+        if (!result.empty() && result != token) return {};
+        result = token;
+    }
+    return result;
+}
+
+// A definition question can show several distinct declarations. Counts
+// and call examples below require a single owner instead.
+std::vector<DeclarationTarget> named_source_targets(const SourceGraph& graph, std::string_view file,
+                                                    std::string_view subject) {
+    std::vector<DeclarationTarget> result;
+    for (const auto& edge : graph.links) {
+        if (edge.status != "resolved" || !script_site_kind(edge.kind) || edge.target != subject ||
+            edge.target_start_line <= 0 || (!file.empty() && file != edge.resolved_path)) continue;
+        const auto& path = edge.resolved_path;
+        const auto same = std::find_if(result.begin(), result.end(), [&](const auto& item) { return item.path == path; });
+        if (same != result.end()) {
+            if (same->line != edge.target_start_line) return {};
+            if (edge.path != path) ++same->sites;
+            continue;
+        }
+        if (result.size() == 4) return {};
+        result.push_back({path, edge.target, edge.target_start_line, edge.target_end_line, 0,
+                          edge.path == path ? 0U : 1U, UsageKind::definition});
+    }
+    std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        return a.sites > b.sites;
+    });
+    return result;
+}
+
+// Count sites for one explicitly named, resolved declaration. A more
+// popular homonym cannot break a tie. A qualified path may disambiguate it.
+std::vector<DeclarationTarget> incoming_sites(const SourceGraph& graph, std::string_view name,
+                                              UsageKind usage, const std::string& file) {
+    if (name.empty()) return {};
+    std::vector<DeclarationTarget> owners;
+    // An explicit path also reduces work to the target's adjacency list.
+    auto it = file.empty() ? graph.incoming.begin() : graph.incoming.find(file);
+    for (; it != graph.incoming.end(); ++it) {
+        const auto& [path, incoming] = *it;
+        if (!file.empty() && file != path) break;
+        const GraphLink* first = nullptr;
+        std::size_t consumers = 0, sites = 0;
+        std::string_view previous;
+        int previous_line = 0;
+        for (auto i : incoming) {
+            const auto& edge = graph.links[i];
+            if (edge.target != name || !edge.target_start_line) continue;
+            if (usage == UsageKind::function_value ? !function_reference_kind(edge.kind) : edge.kind != "source-call")
+                continue;
+            if (edge.status != "resolved" || edge.target_range_origin != "syntax-declaration" ||
+                edge.target_end_line < edge.target_start_line) return {};
+            if (!first) first = &edge;
+            if (first->target_start_line != edge.target_start_line || first->target_end_line != edge.target_end_line)
+                return {};
+            if (previous != edge.path || previous_line != edge.line) ++sites;
+            if (previous != edge.path) ++consumers;
+            previous = edge.path;
+            previous_line = edge.line;
+        }
+        if (!first) continue;
+        if (!owners.empty()) return {};
+        owners.push_back({path, std::string(name), first->target_start_line, first->target_end_line,
+                          consumers, sites, usage});
+    }
+    return owners;
+}
+
+std::vector<DeclarationTarget> direct_call_targets(const SourceGraph& graph, const DependencyQuestion& request,
+                                                  const std::optional<SourceVocabulary::Target>& spoken,
+                                                  const std::string& file) {
+    const auto name = spoken ? std::string_view(spoken->name) : request.subject;
+    if (request.direction != QuestionIntent::callees) {
+        const auto kind = request.direction == QuestionIntent::callback ? UsageKind::function_value : UsageKind::call;
+        auto targets = incoming_sites(graph, name, kind, file);
+        if (targets.size() != 1 || (spoken && (spoken->path != targets.front().path ||
+            spoken->line != targets.front().line))) return {};
+        return targets;
+    }
+    const auto fits = [&](const GraphLink& edge) {
+        return edge.kind == "source-call" && edge.status == "resolved" &&
+               edge.target_range_origin == "syntax-declaration" && edge.target_start_line > 0 &&
+               edge.target_end_line >= edge.target_start_line;
+    };
+    const auto& ids = graph.calls_by_owner;
+    auto it = std::lower_bound(ids.begin(), ids.end(), name,
+        [&](auto id, auto token) { return graph.links[id].source_symbol < token; });
+    const GraphLink* owner = nullptr;
+    int last = 0;
+    std::size_t inspected = 0;
+    const GraphLink* helper = nullptr;
+    bool multiple = false;
+    for (; it != ids.end(); ++it) {
+        const auto& edge = graph.links[*it];
+        if (edge.source_symbol != name) break;
+        if (++inspected > 512) return {};
+        if (!file.empty() && file != edge.path) continue;
+        if (!owner) owner = &edge;
+        if (edge.source_start_line < 1 || edge.path != owner->path ||
+            edge.source_start_line != owner->source_start_line || edge.status != "resolved") return {};
+        if (!fits(edge)) { multiple = true; continue; }
+        last = std::max(last, edge.line);
+        if (!helper) helper = &edge;
+        else if (helper->resolved_path != edge.resolved_path || helper->target_start_line != edge.target_start_line ||
+                 helper->target != edge.target) multiple = true;
+    }
+    if (!helper || !owner || (spoken && (spoken->path != owner->path || spoken->line != owner->source_start_line)))
+        return {};
+    std::vector<DeclarationTarget> result{{owner->path, owner->source_symbol, owner->source_start_line,
+                                          last, 0, 0, UsageKind::callee}};
+    // A dependency can already be a strong lexical result. Keep its
+    // declaration in the ranked window instead of moving it to related text.
+    if (!multiple && helper->resolved_path != owner->path &&
+        source_implementation_candidate(helper->resolved_path))
+        result.push_back({helper->resolved_path, helper->target, helper->target_start_line,
+                          helper->target_end_line, 0, 0, UsageKind::dependency});
+    return result;
+}
+
+bool jsx_question(std::string_view text) {
+    static const re2::RE2 render(R"((?i:\brender(?:s|ed)?\b))");
+    return re2::RE2::PartialMatch(text, render);
+}
+
+QuestionIntent bind_relation(sqlite3* db, const DependencyQuestion& request,
+                             const SourceTerminology& terms, const SourceGraph& graph,
+                             SourceQuery& input, SourcePreference& preference) {
+    const bool spoken = request.subject.find_first_of(" \t\r\n") != request.subject.npos;
+    const auto owner = spoken ? terms.spoken_declaration(db, request.subject, graph) : std::nullopt;
+    if (!spoken || owner)
+        preference.declarations = direct_call_targets(graph, request, owner, preference.target_file);
+    if (request.direction == QuestionIntent::callees) {
+        input.incoming_terms.reset();
+        if (!spoken && !preference.declarations.empty()) {
+            auto& first = preference.declarations.front();
+            first.path_scoped = terms.has_competing_declaration(
+                SourcePassageQuery(db, "", false, false), first.symbol, first.path, first.line);
+        }
+        return QuestionIntent::callees;
+    }
+    // Generic usage questions may instead have JSX or import evidence.
+    if (request.allows_non_call_usage && preference.declarations.empty()) return input.intent;
+    input.incoming_terms.reset();
+    if (!preference.declarations.empty())
+        input.incoming_terms = std::vector<std::string>{to_lower(preference.declarations.front().symbol)};
+    return request.direction == QuestionIntent::callback ? QuestionIntent::callback : QuestionIntent::direct_callers;
+}
+
+} // namespace
+
+SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQuery parsed,
+                                 const SourceTerminology& terminology, const Graph& current_graph,
+                                 bool allow_graph, bool has_jsx)
+    : input(std::move(parsed)), preference{input.focus, {}}, context_intent(input.intent) {
+    auto& [terms, distinct_paths_first, incoming_terms, workspace_configuration, operation, focus, intent] = input;
+    const bool eligible = allow_graph && !workspace_configuration && !operation && !preference.prefers_files();
+    const ScopedQuestion question(query);
+    const auto clause = question.file.empty() ? std::string_view(query) : std::string_view(question.clause);
+    const auto request = eligible ? dependency_question(clause, intent) : std::nullopt;
+    const auto subject = request ? std::string_view{} : source_subject(clause, intent);
+    if (eligible) {
+        preference.target_file = question.file;
+        if (request && request->direction == QuestionIntent::literal) {
+            context_intent = QuestionIntent::literal;
+            incoming_terms.reset();
+        } else if (request && request->direction == QuestionIntent::imports) {
+            context_intent = QuestionIntent::imports;
+            incoming_terms = std::vector<std::string>{to_lower(std::string(request->subject))};
+        } else if (request) {
+            context_intent = bind_relation(raw, *request, terminology, current_graph(), input, preference);
+        } else if (!subject.empty()) {
+            preference.declarations = named_source_targets(current_graph(), question.file, subject);
+            if (intent == QuestionIntent::definition && preference.declarations.empty() &&
+                question.file.empty() && query.find_first_of("/\\") == query.npos && query.find(".py") == query.npos) {
+                // A glossary start is not a complete declaration. Only use
+                // it where append_declaration rechecks the grammar and name.
+                if (auto target = terminology.exact_declaration(raw, subject);
+                    target && target->path.ends_with(".py")) {
+                    preference.declarations.push_back({target->path, target->name, target->line,
+                                                       target->line, 0, 0, UsageKind::python_start});
+                }
+            }
+            if (!preference.declarations.empty() && intent == QuestionIntent::implementation)
+                preference.anchors = source_query_anchors(query);
+        } else if ((incoming_terms || intent == QuestionIntent::callees) &&
+                   focus != SourceFocus::components && !jsx_question(clause)) {
+            // Preserve text matches, without completing a rejected request
+            // from a lexical symbol or a separately ranked JSX declaration.
+            context_intent = QuestionIntent::literal;
+            incoming_terms.reset();
+        }
+        // Only a general lookup or a usage question can be served by JSX.
+        const bool allow_jsx = context_intent == QuestionIntent::callers ||
+                               context_intent == QuestionIntent::lookup ||
+                               context_intent == QuestionIntent::implementation ||
+                               context_intent == QuestionIntent::definition;
+        if (allow_jsx && has_jsx && preference.declarations.empty() &&
+            (focus == SourceFocus::components || focus == SourceFocus::named)) {
+            preference.declarations = component_targets(current_graph(), focus, query, terms, question.file);
+            if (!preference.declarations.empty() && focus == SourceFocus::components && !incoming_terms)
+                incoming_terms = terms;
+        }
+    }
+    if (!operation && !workspace_configuration && !preference.prefers_files() && preference.declarations.empty() &&
+        (intent == QuestionIntent::implementation || intent == QuestionIntent::definition ||
+         (intent == QuestionIntent::literal && distinct_paths_first)) && terms.size() >= 2) {
+        const bool constraint = intent == QuestionIntent::literal && source_question_constraint(query);
+        passage_query.emplace(raw, query, intent == QuestionIntent::implementation && subject.empty(), constraint);
+        if (passage_query->active() || passage_query->concepts().active() || passage_query->has_constraint() ||
+            passage_query->has_operation())
+            preference.passages = &*passage_query;
+    }
+    if (allow_graph && intent == QuestionIntent::implementation && subject.empty())
+        preference.owner_index = &terminology;
+    if (allow_graph && preference.passages && preference.passages->concepts().active()) {
+        preference.terminology = terminology.select(*preference.passages);
+        preference.graph = current_graph;
+    } else if (preference.owner_index && passage_query) {
+        preference.terminology = terminology.short_name(*passage_query);
+        if (preference.terminology) preference.passages = &*passage_query;
+    }
+    deferred_condition = eligible && !request && !incoming_terms && intent == QuestionIntent::condition &&
+                         focus == SourceFocus::lexical && preference.declarations.empty();
+}
+
+void SourceQueryPlan::prepare_context(sqlite3* raw, const std::string& query, const SourceTerminology& terminology) {
+    // Preserve the lexical shortlist for a condition far from its declaration.
+    if (!deferred_condition) return;
+    passage_query.emplace(raw, query, true, false);
+    if (passage_query->concepts().active()) {
+        preference.passages = &*passage_query;
+        preference.owner_index = &terminology;
+        context_intent = QuestionIntent::implementation;
+    }
+}
+} // namespace shin::context

@@ -9,6 +9,10 @@ shin-ce service-status --text
 shin-ce query "Where are requests validated?"
 ```
 
+Use English for search questions. Keep exact identifiers, paths and error
+messages in their original spelling. Changing the display language in Monitor
+or `shin-ce stats` leaves retrieval unchanged.
+
 Native Windows ZIP/MSI previews and source builds provide the same retrieval
 CLI/MCP contracts, with `.exe` binaries. The terminal dashboard, automatic client
 setup, agent-history collection and update installation have platform limits;
@@ -280,6 +284,20 @@ zero-based and the end is exclusive. Alternatively, use inclusive, one-based
 split into smaller reads. `read_complete` describes the delivered source span,
 including the effect of the response budget and hidden lines.
 
+### Verify a search result
+
+`context_result.evidence=found` reports that text or document records arrived.
+Check `source_basis` before using the result. For `search-candidates`, verify
+the statement in a shown `TEXT` block. For `static-reference-examples`, check
+the relation kind and the actual site. A reference cannot prove execution.
+If a relevant statement is missing, use a narrow read at the query snapshot.
+Respect hidden ranges. If the evidence stays inconclusive, report that gap.
+
+`omitted_sources` and `redacted_sources` refer to one-based `SOURCE` numbers.
+`upstream_omissions` counts earlier collection omissions. The `END` receipt
+records which blocks were actually shown. A missing block cannot prove that
+code is absent.
+
 ### List JSX usages
 
 In dev.157, ask `shin-ce query "Where is ItemGrid used?"` from an enrolled
@@ -308,14 +326,17 @@ shin-ce inspect src/grid.tsx --snapshot SNAPSHOT_ID --symbol ItemGrid --cursor N
 ```
 
 Stop when `next_cursor` is null. If the snapshot changes, query again and
-start from the first page. The development build also accepts a function name.
-For the development build, try two questions about the same declaration.
+start from the first page. In the development build, ask about a function
+from different directions.
 
 ```sh
 shin-ce query "Who calls saveEntry?"
+shin-ce query "What does saveEntry call?"
 shin-ce query "Where is saveEntry passed as a callback?"
 ```
 
+The first question asks for incoming calls. The second follows direct calls
+from a named owner. The third finds references passed as values.
 `context_result.call_usage` and `context_result.function_value_usage` count
 different sites. With the latest snapshot, inspect the declaration file and
 symbol. In `relation_page.impact`, `same_file_sites` overlaps the other totals.

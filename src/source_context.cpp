@@ -3,10 +3,14 @@
 #include "source_read.h"
 #include "source_relations.h"
 #include "source_query_terms.h"
+#include "source_implementation.h"
+
+#include <algorithm>
 
 namespace shin::context {
 namespace {
 constexpr std::size_t kContextBytes = 32 * 1024;
+constexpr std::size_t kSerializedBodyBytes = 16 * 1024;
 constexpr std::size_t kRelatedFileBytes = 4096;
 constexpr std::size_t kRelatedBodies = 4;
 constexpr std::size_t kDeclarationProbeRows = 64;
@@ -20,9 +24,36 @@ void require_context(bool condition) {
         "Use a current, complete source publication.");
 }
 
+// A description can match a use site better than its implementation.
+// Only a single cross-file declaration reached from the leading excerpt
+// can contribute an unnamed call. Repetition of that call is one target.
+const GraphLink* leading_call(const SourceGraph& graph, const Json& body) {
+    if (body.at("state") != "complete") return nullptr;
+    const auto& path = body.at("path").get_ref<const std::string&>();
+    constexpr std::size_t max_edges = 512;
+    const auto edges = graph.outgoing.find(path);
+    if (edges == graph.outgoing.end() || edges->second.size() > max_edges) return nullptr;
+    const int first = body.at("start_line").get<int>();
+    const int last = body.at("end_line").get<int>();
+    const GraphLink* winner = nullptr;
+    for (const auto index : edges->second) {
+        const auto& edge = graph.links.at(index);
+        if (edge.kind != "source-call" || edge.line < first || edge.line > last || edge.resolved_path == path)
+            continue;
+        if (edge.status != "resolved" || edge.target_range_origin != "syntax-declaration" ||
+            edge.target_start_line <= 0 || edge.target_end_line < edge.target_start_line || edge.target.empty() ||
+            !source_implementation_candidate(edge.resolved_path)) return nullptr;
+        if (!winner) winner = &edge;
+        else if (winner->resolved_path != edge.resolved_path || winner->target != edge.target ||
+                 winner->target_start_line != edge.target_start_line || winner->target_end_line != edge.target_end_line)
+            return nullptr;
+    }
+    return winner;
+}
+
 // An import resolves a file. A shared identifier can select evidence inside it
 // without asserting that the graph resolved a call to that declaration.
-std::optional<FactRow> matching_declaration(const RuntimeOptions& options, const LinkRow& link,
+std::optional<FactRow> matching_declaration(const RuntimeOptions& options, const GraphLink& link,
                                             const Json& bodies, std::string_view query) {
     auto probe = probe_generated_path(options, link.resolved_path, kDeclarationProbeRows);
     if (!probe.complete) return std::nullopt;
@@ -43,12 +74,100 @@ std::optional<FactRow> matching_declaration(const RuntimeOptions& options, const
     }
     return match;
 }
+
+// Only a unique, complete syntax range whose bytes still match can
+// establish a continuation. A lexical hit by itself has no such authority.
+std::optional<Json> implementation_continuation(const RuntimeOptions& options, const Json& row,
+                                                const std::string& content, const std::vector<std::size_t>& offsets) {
+    const auto& path = row.at("path").get_ref<const std::string&>();
+    const auto begin = row.at("byte_end").get<std::size_t>();
+    const auto start = row.at("byte_start").get<std::size_t>();
+    const auto header = row.at("start_line").get<int>();
+    const auto first = row.at("end_line").get<std::size_t>() + 1;
+    if (begin >= content.size() || content[begin - 1] != '\n' ||
+        start != offsets.at(static_cast<std::size_t>(header - 1))) return std::nullopt;
+
+    const auto probe = probe_generated_path(options, path, kDeclarationProbeRows);
+    if (!probe.complete) return std::nullopt;
+    const FactRow* owner = nullptr;
+    for (const auto& fact : probe.facts) {
+        if (fact.start_line != header || fact.range_origin != "syntax" ||
+            !fact.source.starts_with("source-fact:") || fact.symbol_name.empty() || fact.span_hash.empty()) continue;
+        if (owner && (owner->end_line != fact.end_line || owner->span_hash != fact.span_hash ||
+                      owner->symbol_name != fact.symbol_name)) return std::nullopt;
+        owner = &fact;
+    }
+    if (!owner || owner->end_line < static_cast<int>(first) ||
+        !mentions_identifier(std::string_view(content).substr(start, begin - start), owner->symbol_name)) return std::nullopt;
+    const auto last = static_cast<std::size_t>(owner->end_line);
+    require_context(last <= offsets.size());
+    const auto line_end = [&](std::size_t line) { return line == offsets.size() ? content.size() : offsets[line]; };
+    if (fnv1a64(std::string_view(content).substr(start, line_end(last) - start)) != owner->span_hash)
+        throw_index_error("source-read-span-mismatch", "Selected declaration does not match its source bytes.", false);
+
+    auto through = first - 1;
+    while (through < last && line_end(through + 1) - begin <= 1024) ++through;
+    if (through < first) return std::nullopt;
+    const auto end = line_end(through);
+    const auto text = std::string_view(content).substr(begin, end - begin);
+    if (text.find_first_not_of(" \t\r\n") == text.npos) return std::nullopt;
+    return Json{{"path", path}, {"source_content_hash", row.at("source_content_hash")}, {"span_hash", fnv1a64(text)},
+                {"byte_start", begin}, {"byte_end", end}, {"start_line", first}, {"end_line", through},
+                {"target_symbol", owner->symbol_name}, {"range_origin", "implementation-continuation"}};
+}
+
+struct MaterializedSource {
+    std::string text;
+    SourceRedaction redaction;
+};
+
+// Only after the graph and additional evidence have spent their budgets.
+// Preserve the ranked locators and their line numbers. Each delivered body
+// gets the hash and byte offsets of the actual verified excerpt it carries.
+void complete_source_lines(Json& body, const Json& bodies, const MaterializedSource& file,
+                           std::size_t& serialized) {
+    const auto& path = body.at("path").get_ref<const std::string&>();
+    if (body.at("state") != "complete" || !source_program_path(path)) return;
+    const std::string_view src(file.text);
+    const auto available = [&](std::size_t a, std::size_t b) {
+        return src.substr(a, b - a).find_first_not_of(" \t\r\n") != src.npos &&
+            !file.redaction.intersects(a, b) &&
+            std::none_of(bodies.begin(), bodies.end(), [&](const Json& other) {
+                return other.at("path") == path && other.at("byte_start") < b && other.at("byte_end") > a;
+            });
+    };
+    const auto start = body.at("byte_start").get<std::size_t>(), end = body.at("byte_end").get<std::size_t>();
+    if (end - start >= 1024) return;
+    const auto previous = start ? src.rfind('\n', start - 1) : src.npos;
+    const auto next = src.find('\n', end - 1);
+    const auto line_start = previous == src.npos ? 0 : previous + 1;
+    const auto line_end = next == src.npos ? src.size() : next;
+    auto left = start, right = end;
+    const auto seen = src.substr(start, end - start);
+    if (line_start < start && end - line_start <= 1024 &&
+        seen.substr(0, seen.find('\n')).find_first_not_of(" \t\r") != seen.npos &&
+        available(line_start, start)) left = line_start;
+    if (end < line_end && line_end - left <= 1024 && available(end, line_end)) right = line_end;
+    if (left == start && right == end) return;
+    auto adjusted = body;
+    const auto expanded = src.substr(left, right - left);
+    adjusted["text"] = expanded;
+    adjusted["byte_start"] = left;
+    adjusted["byte_end"] = right;
+    adjusted["span_hash"] = fnv1a64(expanded);
+    const auto size = serialized - body.dump().size() + adjusted.dump().size();
+    if (size <= kSerializedBodyBytes) {
+        serialized = size;
+        body = std::move(adjusted);
+    }
+}
 }
 
 Json collect_source_context(const RuntimeOptions& options, const std::string& snapshot,
                             const Json& candidates, const std::map<std::string, std::string>& sources,
                             const std::optional<std::vector<std::string>>& incoming_terms, std::string_view query,
-                            SourceContextScope scope, const SourceGraph* ranked_graph) {
+                            SourceContextScope scope, const SourceGraph* ranked_graph, QuestionIntent intent,
+                            const SourcePreference* preference) {
     require_context(candidates.is_array() && candidates.size() <= 8);
     Json context = {{"policy", "selected-source-and-declared-target-ranges-v5"},
         {"answer_complete", false}, {"compiler_semantics", false}, {"readiness_assessed", false},
@@ -60,19 +179,15 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                     {"max_related_bodies", kRelatedBodies},
                     {"max_related_file_bytes", kRelatedFileBytes}, {"max_relations", kLinks},
                     {"max_materialization_source_bytes", kSourceBytes}}}};
-    struct MaterializedSource {
-        std::string text;
-        SourceRedaction redaction;
-    };
     std::map<std::string, MaterializedSource> contents;
     std::size_t source_bytes = 0;
+    const auto file_budget = options.profile.source_fact_max_file_bytes > 0 ?
+        std::min<std::size_t>(options.profile.source_fact_max_file_bytes, 2U * 1024U * 1024U) : 1024U * 1024U;
     const auto read = [&](const std::string& path) -> const MaterializedSource& {
         require_context(sources.contains(path));
         auto found = contents.find(path);
         if (found == contents.end()) {
             require_context(contents.size() < 12);
-            const auto file_budget = options.profile.source_fact_max_file_bytes > 0 ?
-                std::min<std::size_t>(options.profile.source_fact_max_file_bytes, 2U * 1024U * 1024U) : 1024U * 1024U;
             auto content = read_bound_source(options.root, path, sources.at(path), file_budget);
             require_context(content.size() <= kSourceBytes - source_bytes);
             source_bytes += content.size();
@@ -85,7 +200,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         context["omissions"].push_back({{"path", path}, {"reason", reason}, {"role", role}});
     };
     std::size_t serialized_bodies = 2; // array delimiters
-    const auto append_body = [&](Json body, const std::string& text,
+    const auto append_body = [&](Json body, std::string_view text,
                                  const std::vector<std::size_t>& offsets, const char* role) {
         const auto& redaction = contents.at(body.at("path").get_ref<const std::string&>()).redaction;
         body["text"] = text;
@@ -95,7 +210,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         redaction.annotate_body(body, offsets, body.at("byte_start"), body.at("byte_end"));
         // Reserve space for bounded metadata; never clip an evidence body.
         const auto bytes = body.dump().size() + !context["bodies"].empty();
-        if (serialized_bodies + bytes > 16 * 1024) {
+        if (serialized_bodies + bytes > kSerializedBodyBytes) {
             omit(body.at("path"), "serialized-body-budget", role);
             // Keep the exact missing declaration address, not its rejected text.
             // Otherwise a bounded follow-up cannot distinguish targets in a file.
@@ -109,18 +224,22 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     std::vector<std::string> seeds;
     for (const auto& candidate : candidates) {
         const auto path = candidate.at("path").get<std::string>();
-        const auto& content = read(path).text;
+        const auto& file = read(path);
+        const auto& content = file.text;
         const auto begin = candidate.at("byte_start").get<std::size_t>();
         const auto end = candidate.at("byte_end").get<std::size_t>();
         require_context(begin < end && end <= content.size() && end - begin <= 1024 &&
                         candidate.at("source_content_hash") == sources.at(path));
-        const auto text = content.substr(begin, end - begin);
-        const auto offsets = source_line_offsets(content);
-        require_context(fnv1a64(text) == candidate.at("span_hash").get<std::string>() &&
-            static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), begin) - offsets.begin()) ==
-                candidate.at("start_line").get<std::size_t>() &&
-            static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), end - 1) - offsets.begin()) ==
-                candidate.at("end_line").get<std::size_t>());
+        const auto text = std::string_view(content).substr(begin, end - begin);
+        // A trailing LF belongs to the line it terminates. Validate both
+        // endpoints without a full line table on ordinary selections.
+        // Redacted files still need offsets for hidden ranges.
+        const auto first = 1 + std::count(content.data(), content.data() + begin, '\n');
+        const auto last = first + std::count(text.begin(), text.end() - 1, '\n');
+        require_context(fnv1a64(text) == candidate.at("span_hash").get_ref<const std::string&>() &&
+                        candidate.at("start_line") == first && candidate.at("end_line") == last);
+        std::vector<std::size_t> offsets;
+        if (!file.redaction.ranges.empty()) offsets = source_line_offsets(content);
         append_body(candidate, text, offsets, "selected");
         if (std::find(seeds.begin(), seeds.end(), path) == seeds.end()) seeds.push_back(path);
     }
@@ -139,18 +258,37 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     require_context(inspection.freshness().snapshot_id == snapshot);
     const auto local_graph = ranked_graph ? nullptr : reader_source_graph(options);
     const auto& graph = ranked_graph ? *ranked_graph : *local_graph;
-    struct RelatedLink { const LinkRow* link; bool incoming; };
+    struct RelatedLink { const GraphLink* link; bool incoming; };
     std::vector<RelatedLink> retained;
     std::size_t incoming_count = 0;
-    const bool function_values = incoming_terms && source_query_function_values(*incoming_terms);
-    const auto names_target = [&](const LinkRow& link) {
+    const bool function_values = intent == QuestionIntent::callback;
+    const auto names_target = [&](const GraphLink& link) {
         if (link.target_start_line <= 0) return false;
         const auto separator = link.target.find_last_of(".:");
         auto name = separator == std::string::npos ? link.target : link.target.substr(separator + 1);
         std::transform(name.begin(), name.end(), name.begin(), ascii_lower);
         return std::find(incoming_terms->begin(), incoming_terms->end(), name) != incoming_terms->end();
     };
+    const auto retain = [&](const GraphLink& link, bool incoming) {
+        context["relations"].push_back({{"direction", incoming ? "incoming" : "outgoing"},
+            {"path", incoming ? link.path : link.resolved_path},
+            {"source_path", link.path}, {"source_line", link.line}, {"target_path", link.resolved_path},
+            {"kind", link.kind}, {"status", link.status}});
+        if (!link.source_symbol.empty()) {
+            context["relations"].back()["source_symbol"] = link.source_symbol;
+            context["relations"].back()["source_start_line"] = link.source_start_line;
+        }
+        if (link.target_start_line > 0) {
+            auto& edge = context["relations"].back();
+            edge["target_start_line"] = link.target_start_line;
+            edge["target_end_line"] = link.target_end_line;
+            edge["target_range_origin"] = link.target_range_origin;
+            edge["target_symbol"] = link.target;
+        }
+        retained.push_back({&link, incoming});
+    };
     const auto select_relations = [&](const std::string& seed, bool incoming) {
+        if (incoming && preference && !preference->target_file.empty() && preference->target_file != seed) return;
         const auto& adjacency = incoming ? graph.incoming : graph.outgoing;
         const auto edges = adjacency.find(seed);
         if (edges == adjacency.end()) return;
@@ -159,35 +297,49 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             return row.at("path") == seed && (row.contains("jsx_consumer_files") || row.contains("caller_files") ||
                                                  row.contains("function_value_files"));
         });
+        if (intent == QuestionIntent::direct_callers && owner == candidates.end()) return;
         const bool named_target = incoming && owner == candidates.end() && std::any_of(edges->second.begin(), edges->second.end(),
             [&](std::size_t index) { return names_target(graph.links.at(index)); });
         std::set<std::string_view> site_consumers;
         const auto select_edge = [&](std::size_t index) {
             const auto& link = graph.links.at(index);
             if (!source_relation_kind(link.kind)) return;
-            if (!incoming && script_site_kind(link.kind) && (link.path == link.resolved_path ||
+            if (intent == QuestionIntent::imports && (link.kind != "source-import" || !names_target(link))) return;
+            if (intent == QuestionIntent::literal && script_site_kind(link.kind)) return;
+            const bool direct_callee = !incoming && intent == QuestionIntent::callees && !selected_only;
+            if (direct_callee && (link.kind != "source-call" || link.source_symbol.empty() ||
+                !std::any_of(candidates.begin(), candidates.end(), [&](const Json& row) {
+                    return row.at("path") == seed && call_owner_window(row.at("range_origin").get_ref<const std::string&>()) &&
+                        row.at("target_symbol") == link.source_symbol && row.at("start_line") == link.source_start_line;
+                }))) return;
+            if (!direct_callee && !incoming && script_site_kind(link.kind) && (link.path == link.resolved_path ||
                 ((function_reference_kind(link.kind) || link.kind == "source-construct") &&
                  !mentions_identifier(query, link.target)))) return;
             // Incoming references must point to a declaration. A name in the
             // question selects that declaration even if a neighboring source
             // range ranked above it.
             if (incoming && link.target_start_line <= 0) return;
+            // A lexical hit in a file does not resolve an ambiguous call or
+            // callback. Only a bound declaration can supply those examples.
+            if (incoming && owner == candidates.end() &&
+                (link.kind == "source-call" || function_reference_kind(link.kind))) return;
             if (incoming && function_values && !function_reference_kind(link.kind)) return;
             if (incoming && owner != candidates.end() &&
                 (owner->at("target_symbol") != link.target ||
+                 owner->at("start_line") != link.target_start_line ||
                  (owner->value("cross_file_only", false) && link.path == seed) ||
                  (owner->contains("function_value_files") ? !function_reference_kind(link.kind) :
                   owner->contains("caller_files") ? link.kind != "source-call" : !jsx_usage_site(link)))) return;
             // An outgoing import already offers a named declaration probe.
             // Do not spend the body budget on every other call in a fragment.
-            if (!incoming && link.kind == "source-call" && !mentions_identifier(query, link.target)) return;
+            if (!direct_callee && !incoming && link.kind == "source-call" && !mentions_identifier(query, link.target)) return;
             const int first = incoming ? link.target_start_line : link.line;
             const int last = incoming ? link.target_end_line : link.line;
             const bool selected_owner = named_target ? names_target(link) : std::any_of(candidates.begin(), candidates.end(), [&](const Json& c) {
                 return c.at("path") == seed && c.at("start_line").get<int>() <= last &&
                        first <= c.at("end_line").get<int>();
             });
-            if (!selected_owner) return;
+            if (!selected_owner && !direct_callee) return;
             // An old import can locate a possible file, but cannot establish
             // a current edge. Only an independently verified, named declaration
             // from that file may join the selected excerpts.
@@ -203,22 +355,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                 !site_consumers.insert(link.path).second) return;
             if (incoming) ++incoming_count;
             ++returned;
-            context["relations"].push_back({{"direction", incoming ? "incoming" : "outgoing"},
-                {"path", incoming ? link.path : link.resolved_path},
-                {"source_path", link.path}, {"source_line", link.line}, {"target_path", link.resolved_path},
-                {"kind", link.kind}, {"status", link.status}});
-            if (!link.source_symbol.empty()) {
-                context["relations"].back()["source_symbol"] = link.source_symbol;
-                context["relations"].back()["source_start_line"] = link.source_start_line;
-            }
-            if (link.target_start_line > 0) {
-                auto& edge = context["relations"].back();
-                edge["target_start_line"] = link.target_start_line;
-                edge["target_end_line"] = link.target_end_line;
-                edge["target_range_origin"] = link.target_range_origin;
-                edge["target_symbol"] = link.target;
-            }
-            retained.push_back({&link, incoming});
+            retain(link, incoming);
         };
         // Usage questions reserve their existing incoming budget for actual
         // call and JSX sites before filling it with other declared references.
@@ -237,25 +374,26 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             {"returned", returned}, {"total", total}, {"omitted", total - returned}, {"complete", total == returned}});
     };
     if (!selected_only && incoming_terms) for (const auto& seed : seeds) select_relations(seed, true);
-    for (const auto& seed : seeds) select_relations(seed, false);
+    if (intent != QuestionIntent::direct_callers && intent != QuestionIntent::imports && intent != QuestionIntent::callback)
+        for (const auto& seed : seeds) select_relations(seed, false);
     // Keep existing payload delivery ahead of newly available declaration ranges.
     std::stable_partition(retained.begin() + static_cast<std::ptrdiff_t>(incoming_count), retained.end(),
                           [](const RelatedLink& related) { return related.link->target_start_line == 0; });
     std::set<std::tuple<std::string, int, int>> related;
     std::size_t attempted_related = 0;
     const auto selected_count = context["bodies"].size();
-    for (const auto& [link, incoming] : retained) {
+    const auto collect = [&](const GraphLink* link, bool incoming, bool supplemental) {
         const auto& path = incoming ? link->path : link->resolved_path;
-        // The import probe requires one unambiguous identifier in the
-        // question. A second path to the same file must not bypass it.
-        if (!incoming && link->kind == "source-call" &&
+        // Explicit identifiers use the unambiguous import probe. A
+        // supplemental call has its own independently bound declaration.
+        if (!incoming && !supplemental && link->kind == "source-call" &&
             std::any_of(retained.begin(), retained.end(), [&](const RelatedLink& item) {
                 return !item.incoming && item.link->kind == "source-import" &&
                        item.link->path == link->path && item.link->resolved_path == path;
-            })) continue;
+            })) return;
         int first = incoming ? link->line : link->target_start_line;
         int last = incoming ? link->line : link->target_end_line;
-        if (!related.emplace(path, first, last).second) continue;
+        if (!related.emplace(path, first, last).second) return;
         std::optional<FactRow> declaration;
         const auto omit_related = [&](const char* reason) {
             omit(path, reason, selected_only ? "selected" : "related");
@@ -267,14 +405,19 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             }
         };
         if (selected_only) {
-            if (!sources.contains(path) || attempted_related == kRelatedBodies || query.empty()) continue;
+            if (!sources.contains(path) || attempted_related == kRelatedBodies || query.empty()) return;
             declaration = matching_declaration(options, *link, context.at("bodies"), query);
-            if (!declaration) continue;
+            if (!declaration) return;
             first = declaration->start_line;
             last = declaration->end_line;
         }
-        if (!sources.contains(path)) { omit_related("not-scanned-source"); continue; }
-        if (attempted_related == kRelatedBodies && !contents.contains(path)) { omit_related("related-body-budget"); continue; }
+        if (!sources.contains(path)) { omit_related("not-scanned-source"); return; }
+        if (attempted_related == kRelatedBodies && !contents.contains(path)) { omit_related("related-body-budget"); return; }
+        if (supplemental && file_budget > kSourceBytes - source_bytes && !contents.contains(path) &&
+            source_file_metadata(options.root / path, "read-source-metadata").byte_count > kSourceBytes - source_bytes) {
+            omit_related("related-body-budget");
+            return;
+        }
         const auto& materialized = read(path);
         const auto& content = materialized.text;
         const auto offsets = source_line_offsets(content);
@@ -287,20 +430,54 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             }
         }
         const bool ranged = first > 0;
-        const auto text = ranged ? source_physical_range(content, offsets, first, last) : content;
+        const auto text = ranged ? source_physical_view(content, offsets, first, last) : std::string_view(content);
         const auto begin = ranged ? offsets.at(static_cast<std::size_t>(first - 1)) : 0;
         const auto end = begin + text.size();
-        const bool covered = std::any_of(context["bodies"].begin(), context["bodies"].end(), [&](const Json& body) {
+        auto& bodies = context["bodies"];
+        const auto covered = std::find_if(bodies.begin(), bodies.end(), [&](const Json& body) {
             return body.at("path") == path && body.at("byte_start").get<std::size_t>() <= begin &&
                    body.at("byte_end").get<std::size_t>() >= end;
         });
+        // The ranked answer can already contain this exact direct callee.
+        // Preserve the call site on that body and the independent graph
+        // locator, without spending a second text slot or clipping either.
+        if (intent == QuestionIntent::callees && link->kind == "source-call" && covered != bodies.end() &&
+            covered->at("range_origin") == "referenced-definition" &&
+            covered->value("target_symbol", "") == link->target &&
+            covered->at("byte_start") == begin && covered->at("byte_end") == end) {
+            Json evidence{{"source_path", link->path}, {"source_line", link->line},
+                          {"relation_kind", link->kind}, {"also_related", true}};
+            const auto extra = evidence.dump().size() - 1;
+            if (serialized_bodies + extra <= kSerializedBodyBytes) {
+                covered->update(evidence);
+                serialized_bodies += extra;
+                return;
+            }
+        }
         // Keep a precise, typed call locator even when a ranked fragment
         // already contains the line along with unrelated source.
-        if (covered && !(incoming && script_site_kind(link->kind))) continue;
-        if (attempted_related == kRelatedBodies) { omit_related("related-body-budget"); continue; }
+        if (covered != bodies.end() && !(incoming && script_site_kind(link->kind)) &&
+            !(intent == QuestionIntent::callees && link->kind == "source-call")) {
+            // Replacing a whole dependency with the exact same selected
+            // bytes must not demote it when the compact view spends its budget.
+            constexpr std::string_view marker = R"(,"also_related":true)";
+            if (!selected_only && !incoming && !ranged && covered->at("role") == "selected" &&
+                covered->at("state") == "complete" && covered->at("byte_start") == begin &&
+                covered->at("byte_end") == end && !covered->contains("also_related") &&
+                serialized_bodies + marker.size() <= kSerializedBodyBytes) {
+                (*covered)["also_related"] = true;
+                serialized_bodies += marker.size();
+            }
+            return;
+        }
+        if (attempted_related == kRelatedBodies) { omit_related("related-body-budget"); return; }
         ++attempted_related;
-        if (materialized.redaction.intersects(begin, end) && trim(text).empty()) { omit_related("redacted"); continue; }
-        if (text.size() > kRelatedFileBytes) { omit_related(ranged ? "related-range-too-large" : "related-file-too-large"); continue; }
+        if (materialized.redaction.intersects(begin, end) &&
+            std::all_of(text.begin(), text.end(), [](unsigned char c) { return is_ascii_space(c); })) {
+            omit_related("redacted");
+            return;
+        }
+        if (text.size() > kRelatedFileBytes) { omit_related(ranged ? "related-range-too-large" : "related-file-too-large"); return; }
         const auto end_line = ranged ? static_cast<std::size_t>(last) : content.empty() ? std::size_t{1} :
             static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), content.size() - 1) - offsets.begin());
         const auto span_hash = fnv1a64(text);
@@ -321,9 +498,93 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                 body["target_path"] = link->resolved_path;
         }
         append_body(std::move(body), text, offsets, selected_only ? "selected" : "related");
+    };
+    for (const auto& [link, incoming] : retained) collect(link, incoming, false);
+    // Reuse one spare related-body slot, after graph evidence. No additional
+    // source files are opened and a partial refresh never follows the old index.
+    if (!selected_only && attempted_related < kRelatedBodies) {
+        for (const auto& row : candidates) {
+            const auto origin = row.value("range_origin", "");
+            if (origin != "implementation-window" && origin != "referenced-definition") continue;
+            const auto& path = row.at("path").get_ref<const std::string&>();
+            const auto same_file = [&](const auto& other) { return other.at("path") == path; };
+            const auto& bodies = context.at("bodies");
+            if (std::count_if(candidates.begin(), candidates.end(), same_file) != 1 ||
+                std::count_if(bodies.begin(), bodies.end(), same_file) != 1) continue;
+            const auto& content = contents.at(path).text;
+            const auto offsets = source_line_offsets(content);
+            auto extra = implementation_continuation(options, row, content, offsets);
+            if (!extra) continue;
+            const auto start = extra->at("byte_start").get<std::size_t>();
+            const auto end = extra->at("byte_end").get<std::size_t>();
+            append_body(std::move(*extra), std::string_view(content).substr(start, end - start), offsets, "related");
+            ++attempted_related;
+            break;
+        }
+    }
+    // A use site is also a candidate generator. Explicit relations and
+    // verified continuations get first use of both inventories. A graph
+    // edge supplies its own coordinates, without guessing from an import.
+    const bool descriptive = intent == QuestionIntent::implementation || intent == QuestionIntent::definition ||
+                             intent == QuestionIntent::literal;
+    if (descriptive && !selected_only && !incoming_terms && selected_count &&
+        context.at("bodies").front().at("path") == seeds.front()) {
+        const auto* call = leading_call(graph, context.at("bodies").front());
+        if (!call && attempted_related < kRelatedBodies && retained.size() < kLinks &&
+            preference && preference->focus == SourceFocus::lexical && preference->declarations.empty())
+            call = asserted_implementation(graph, context.at("bodies"), query);
+        if (call && !mentions_identifier(query, call->target)) {
+            // A matching example can come from a later selected file.
+            auto& inventories = context["relation_inventories"];
+            const auto record = std::find_if(inventories.begin(), inventories.end(), [&](const auto& entry) {
+                return entry.at("path") == call->path;
+            });
+            require_context(record != inventories.end());
+            auto& inventory = *record;
+            const auto increment = [](Json& value) { value = value.get<std::size_t>() + 1; };
+            increment(context["eligible_relations"]);
+            increment(inventory["total"]);
+            if (retained.size() < kLinks) {
+                increment(inventory["returned"]);
+                retain(*call, false);
+                collect(call, false, true);
+            } else {
+                increment(inventory["omitted"]);
+                inventory["complete"] = false;
+            }
+        }
+    }
+    if (!selected_only && intent == QuestionIntent::implementation && !incoming_terms && selected_count &&
+        attempted_related < kRelatedBodies && preference && preference->passages && preference->owner_index &&
+        context.at("bodies").front().at("path") == seeds.front()) {
+        const auto& selected = context.at("bodies");
+        ImplementationSearch search(*preference, selected, selected_count);
+        const auto extend = [&](std::size_t index) {
+            const auto& file = contents.at(selected.at(index).at("path").get_ref<const std::string&>());
+            const auto offsets = source_line_offsets(file.text);
+            auto evidence = search.inspect(options, index, file.text, file.redaction, offsets);
+            if (!evidence.primary) return false;
+            for (auto* part : {&evidence.primary, &evidence.companion}) {
+                if (!*part || attempted_related == kRelatedBodies) break;
+                const auto left = (*part)->at("byte_start").get<std::size_t>();
+                const auto right = (*part)->at("byte_end").get<std::size_t>();
+                append_body(std::move(**part), std::string_view(file.text).substr(left, right - left), offsets, "related");
+                ++attempted_related;
+            }
+            return true;
+        };
+        const auto choice = search.description();
+        if (!extend(0) && choice && *choice != 0) extend(*choice);
     }
     // Keep selected locators stable. The compact view schedules text by intent.
     auto& bodies = context["bodies"];
+    if (!selected_only && intent == QuestionIntent::implementation && !incoming_terms) {
+        for (std::size_t i = 0; i < selected_count; ++i) {
+            auto& body = bodies[i];
+            const auto& file = contents.at(body.at("path").get_ref<const std::string&>());
+            complete_source_lines(body, bodies, file, serialized_bodies);
+        }
+    }
     const auto extra = bodies.begin() + static_cast<std::ptrdiff_t>(selected_count);
     if (selected_only) std::rotate(bodies.begin(), extra, bodies.end());
     else std::stable_partition(extra, bodies.end(),

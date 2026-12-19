@@ -22,9 +22,9 @@
       ]
     },
     {
-      "id": "artifact-lock-russian",
-      "kind": "russian",
-      "query": "Как сессия повторно использует загруженное поколение и отказывает, если текущая публикация уже изменилась?",
+      "id": "artifact-lock-paraphrase",
+      "kind": "paraphrase",
+      "query": "When a newer index goes live, what stops a session from serving the generation it already loaded?",
       "expected_paths": [
         "src/retrieval_session.cpp"
       ],
@@ -54,9 +54,9 @@
       ]
     },
     {
-      "id": "route-file-russian",
-      "kind": "russian",
-      "query": "Какие проверки файлов и обхода не позволяют принять небезопасные пути сгенерированного снимка?",
+      "id": "route-file-paraphrase",
+      "kind": "paraphrase",
+      "query": "How does the reader reject paths that would lead it outside the generated snapshot?",
       "expected_paths": [
         "src/snapshot_verification.cpp"
       ],

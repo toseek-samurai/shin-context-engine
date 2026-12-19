@@ -114,7 +114,7 @@ std::map<std::string, ImpactPath> impacted_paths(
                 const auto found = adjacency->find(path);
                 if (found == adjacency->end()) continue;
                 for (const std::size_t index : found->second) {
-                    const LinkRow& relation = graph.links[index];
+                    const GraphLink& relation = graph.links[index];
                     const std::string& other = relation.path == path ? relation.resolved_path : relation.path;
                     if (other == path || !owned_paths.contains(other)) continue;
                     auto [candidate, inserted] = result.try_emplace(other, ImpactPath{depth, {}});
@@ -154,7 +154,7 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
                    {"scope_coverage", "recommendations-not-complete-text-diff"}, {"test_source", false}};
     for (const std::size_t index : candidate.relations) {
         if (record["relations"].size() == 8) break;
-        const LinkRow& relation = graph.links[index];
+        const GraphLink& relation = graph.links[index];
         record["relations"].push_back({{"from", relation.path}, {"to", relation.resolved_path},
             {"kind", relation.kind}, {"line", relation.line}, {"basis", "published-snapshot"},
             {"source_state", source_state(inventory, baseline, relation.path)},

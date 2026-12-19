@@ -2,22 +2,21 @@
 """P4 accounting tests; no inference or semantic-judgment automation."""
 
 from copy import deepcopy
-from pathlib import Path
 import unittest
 
 from check_code_context_pair import thresholds, answer_available
-from shin_semantic.artifact import decode
+from code_context_pair import cohort_policy
 
 
 class ReviewTests(unittest.TestCase):
     def setUp(self):
-        self.policy = decode((Path(__file__).resolve().parents[1] / "fixtures/code-context-pilot-policy.json").read_bytes())
+        self.policy, _ = cohort_policy("p4-regression")
         self.rows = []
         for topic in [row["id"] for row in self.policy["topics"]] + ["writer"]:
-            for language in ("english", "russian"):
+            for formulation in ("english", "paraphrase"):
                 for variant in ("baseline", "candidate"):
-                    self.rows.append({"id": topic + "-" + language, "variant": variant,
-                        "group": "writer" if topic == "writer" else "new", "language": language,
+                    self.rows.append({"id": topic + "-" + formulation, "variant": variant,
+                        "group": "writer" if topic == "writer" else "new", "formulation": formulation,
                         "passed": True, "supported_clauses": 4 if topic == "writer" else 3,
                         "unsupported_claims": [], "bytes": 1000 if variant == "baseline" else 800,
                         "tool_seconds": 1.0, "seconds": 30.0, "native_seconds": [0.2]})
@@ -50,13 +49,13 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse(result["checks"]["no_unsupported_candidate_claims"])
         self.assertFalse(result["passed"])
 
-    def test_writer_and_per_language_gates_cannot_be_hidden_by_total(self):
+    def test_writer_and_per_formulation_gates_cannot_be_hidden_by_total(self):
         row = next(row for row in self.candidate() if row["group"] == "writer")
         row.update(passed=False, supported_clauses=3)
         self.assertFalse(thresholds(self.rows, self.policy)["checks"]["candidate_writer"])
-        for row in [row for row in self.candidate() if row["group"] == "new" and row["language"] == "russian"][:2]:
+        for row in [row for row in self.candidate() if row["group"] == "new" and row["formulation"] == "paraphrase"][:2]:
             row["passed"] = False
-        self.assertFalse(thresholds(self.rows, self.policy)["checks"]["candidate_each_language"])
+        self.assertFalse(thresholds(self.rows, self.policy)["checks"]["candidate_each_formulation"])
 
     def test_cost_limits_remain_separate_from_correctness(self):
         for field, value, check in (("native_seconds", [5.01], "candidate_native_max"),

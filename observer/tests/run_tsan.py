@@ -1,6 +1,7 @@
 """Check service concurrency and surface reports from otherwise silent workers."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -19,16 +20,31 @@ def reports(build):
     return {p: p.stat().st_mtime_ns for p in build.glob('tsan-report.*')}
 
 
-def check(build, tool, *native_tests):
-    # Never inherit developer suppressions or a custom exit status. The service
-    # executable must have its own working defaults even without TSAN_OPTIONS.
-    env = dict(os.environ, TSAN_OPTIONS='halt_on_error=1')
+def check_report_writer(build, tool):
+    # Match the worker environment. A help listing does not establish that
+    # the runtime can actually write to the directory we monitor.
     before = reports(build)
     probe = subprocess.run([tool, '--version'], text=True, capture_output=True,
-                           env=dict(env, TSAN_OPTIONS='help=1'), timeout=30)
-    if probe.returncode or str(build / 'tsan-report') not in probe.stderr + probe.stdout:
-        print(probe.stderr[-1500:], file=sys.stderr)
-        raise SystemExit('Expected an instrumented shin-ce with worker reporting enabled')
+                           env={'LC_ALL': 'C', 'SHIN_TSAN_PROBE': '1'}, timeout=30)
+    created = [path for path, stamp in reports(build).items() if before.get(path) != stamp]
+    if probe.returncode or len(created) != 1:
+        print(probe.stderr[-2000:], file=sys.stderr)
+        raise SystemExit(f'Expected an instrumented shin-ce to write one probe report in {build} '
+                         f'(exit {probe.returncode}, reports {len(created)})')
+    path = created[0]
+    stack = path.read_text(errors='replace')
+    if not re.search(r'^\s*#0\s', stack, re.M) or 'ThreadSanitizer:' in stack:
+        print(stack[:2000], file=sys.stderr)
+        raise SystemExit(f'Unexpected sanitizer output during the probe: {path}')
+    if path not in before:
+        path.unlink()
+
+
+def check(build, tool, *native_tests):
+    check_report_writer(build, tool)
+    env = dict(os.environ, TSAN_OPTIONS='halt_on_error=1')
+    env.pop('SHIN_TSAN_PROBE', None)
+    before = reports(build)
 
     tests = Path(__file__).resolve().parent
     service = [sys.executable, '-B', tests / 'local_service_test.py', tool,

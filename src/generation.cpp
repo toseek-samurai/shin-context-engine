@@ -3,6 +3,7 @@
 #include "context_internal.h"
 #include "project_files.h"
 #include "source_routing.h"
+#include "source_glossary.h"
 #include "incremental_sources.h"
 #include "document_lifecycle.h"
 #include "compact_terms.h"
@@ -599,6 +600,7 @@ static std::string manifest_json(const Profile& profile,
                           const std::map<std::string, std::string>& generated_files,
                           int broken_local_link_count,
                           const Json& document_lifecycle, const Json& project_files) {
+    const auto glossary = generated_files.find(std::string(kSourceGlossaryFile));
     const auto redacted_count = std::count_if(source_facts.sources.begin(), source_facts.sources.end(),
         [](const auto& source) { return !source.redaction_reason.empty(); });
     std::ostringstream out;
@@ -606,7 +608,7 @@ static std::string manifest_json(const Profile& profile,
         << "  \"schema_version\": \"shin.context.kb-enterprise.v1\",\n"
         << "  \"tool\": \"shin-context\",\n"
         << "  \"generator_version\": " << json_string(kGeneratorVersion) << ",\n"
-        << "  \"term_index_format\": \"shin.lexical.v1\",\n"
+        << "  \"term_index_format\": \"" << kTermIndexFormat << "\",\n"
         << "  \"generated_at_utc\": \"stable\",\n"
         << "  \"profile\": " << json_string(profile.id) << ",\n"
         << "  \"source\": " << json_string(profile.source_label) << ",\n"
@@ -615,6 +617,8 @@ static std::string manifest_json(const Profile& profile,
         << "  \"bootstrap_only\": " << (profile.bootstrap_only ? "true" : "false") << ",\n"
         << (project_files.is_null() ? "" : "  \"project_files\": " + project_files.dump() + ",\n")
         << (source_facts.file_routing ? "  \"source_routing\": \"file-vocabulary-v1\",\n" : "")
+        << (glossary == generated_files.end() ? "" :
+            "  \"source_glossary\": " + json_string(std::string(kSourceGlossaryFormat)) + ",\n")
         << "  \"document_lifecycle\": " << document_lifecycle.dump() << ",\n"
         << "  \"required_root_files\": " << json_string_array(profile.root_files) << ",\n"
         << "  \"optional_root_files\": " << json_string_array(profile.optional_root_files) << ",\n"
@@ -685,7 +689,7 @@ static std::string manifest_json(const Profile& profile,
         << "    {\"name\":\"sections-index\",\"type\":\"tsv\",\"path\":\"docs/kb/generated/sections.index.tsv\",\"rows\":" << section_count << "},\n"
         << "    {\"name\":\"links\",\"type\":\"jsonl\",\"path\":\"docs/kb/generated/links.jsonl\",\"rows\":" << link_count << "},\n"
         << "    {\"name\":\"topics\",\"type\":\"jsonl\",\"path\":\"docs/kb/generated/topics.jsonl\",\"rows\":" << topic_count << "},\n"
-        << "    {\"name\":\"terms\",\"type\":\"shin.lexical.v1\",\"path\":\"docs/kb/generated/terms.lex\",\"rows\":" << term_count << "},\n"
+        << "    {\"name\":\"terms\",\"type\":\"" << kTermIndexFormat << "\",\"path\":\"docs/kb/generated/terms.lex\",\"rows\":" << term_count << "},\n"
         << "    {\"name\":\"decisions\",\"type\":\"jsonl\",\"path\":\"docs/kb/generated/decisions.jsonl\",\"rows\":" << decision_count << "},\n"
         << "    {\"name\":\"decisions-index\",\"type\":\"tsv\",\"path\":\"docs/kb/generated/decisions.index.tsv\",\"rows\":" << decision_count << "},\n"
         << "    {\"name\":\"contracts\",\"type\":\"jsonl\",\"path\":\"docs/kb/generated/contracts.jsonl\",\"rows\":" << contract_count << "},\n"
@@ -696,6 +700,9 @@ static std::string manifest_json(const Profile& profile,
         << "    {\"name\":\"facts-index\",\"type\":\"tsv\",\"path\":\"docs/kb/generated/facts.index.tsv\",\"rows\":" << fact_count << "},\n"
         << (source_facts.file_routing ? "    {\"name\":\"source-routing\",\"type\":\"jsonl\",\"path\":" +
             json_string(std::string(kSourceRoutingFile)) + ",\"rows\":" + std::to_string(source_facts.sources.size()) + "},\n" : "")
+        << (glossary == generated_files.end() ? "" :
+            "    {\"name\":\"source-glossary\",\"type\":\"tsv\",\"path\":" + json_string(glossary->first) +
+            ",\"rows\":" + std::to_string(std::count(glossary->second.begin(), glossary->second.end(), '\n')) + "},\n")
         << "    {\"name\":\"manifest\",\"type\":\"json\",\"path\":\"docs/kb/generated/manifest.json\",\"rows\":1}\n"
         << "  ],\n"
         << "  \"generated_file_integrity\": {\"algorithm\":\"fnv1a64\",\"files\":[\n";
@@ -1129,6 +1136,8 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     generated.link_count = static_cast<int>(rows.links.size());
     generated.topic_count = static_cast<int>(rows.topic_docs.size());
     auto phase_start = SteadyClock::now();
+    auto glossary = source_glossary(rows);
+    if (!glossary.empty()) generated.files.emplace(kSourceGlossaryFile, std::move(glossary));
     // The publication no longer needs individual edges after sorting.
     // Release their paths and owner strings before the postings and fact
     // buffers reach their peak. Keep the serialized artifact exactly once.

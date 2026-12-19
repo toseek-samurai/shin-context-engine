@@ -104,7 +104,8 @@ void RetrievalSession::bind_project_exclusions(const Json& manifest) {
 }
 
 void RetrievalSession::verify_project_exclusions() const {
-    require_project_exclusions(options_.root, exclusions_);
+    const auto& policy = options_.generated_snapshot ? options_.generated_snapshot->declared_exclusions() : exclusions_;
+    require_project_exclusions(options_.root, policy);
 }
 
 const Json& RetrievalSession::manifest() const {
@@ -124,12 +125,8 @@ RetrievalSession::RetrievalSession(std::shared_ptr<const GeneratedSnapshot> snap
     const bool pinned = mode == RetrievalSessionOpenMode::verified_snapshot ||
                         mode == RetrievalSessionOpenMode::verified_current;
     if (pinned) lock_ = lock_index_for_read(options_.out_root);
-    freshness_.status = "not-assessed";
-    freshness_.mode = "verified-generated-snapshot";
-    freshness_.snapshot_id = options_.generated_snapshot->id();
-    bind_project_exclusions(options_.generated_snapshot->manifest());
-    freshness_.source_count = static_cast<int>(manifest().at("sources").size());
-    freshness_.notes.push_back("Generated snapshot integrity is verified; source freshness is not assessed.");
+    verify_project_exclusions();
+    freshness_ = options_.generated_snapshot->unassessed_freshness();
     if (mode == RetrievalSessionOpenMode::require_current || mode == RetrievalSessionOpenMode::verified_current) {
         // Admission proof is short-lived; resident bytes never retain the publication lock.
         auto lock = pinned ? nullptr : lock_index_for_read(options_.out_root);

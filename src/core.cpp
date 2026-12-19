@@ -366,9 +366,10 @@ static void fnv1a64_update(std::uint64_t& hash, std::string_view text) noexcept 
 }
 
 static std::string format_fnv1a64(std::uint64_t hash) {
-    std::ostringstream out;
-    out << "fnv1a64:" << std::hex << std::setw(16) << std::setfill('0') << hash;
-    return out.str();
+    std::string text = "fnv1a64:0000000000000000";
+    for (std::size_t i = text.size(); i > 8; hash >>= 4)
+        text[--i] = "0123456789abcdef"[hash & 15];
+    return text;
 }
 
 std::string fnv1a64(std::string_view text) {
@@ -511,14 +512,19 @@ FileMetadata file_metadata(const fs::path& path) {
 }
 
 FileFingerprint fingerprint_file(const fs::path& path) {
-    const FileMetadata before = file_metadata(path);
+    return fingerprint_file(path, file_metadata(path));
+}
+
+FileFingerprint fingerprint_file(const fs::path& path, const FileMetadata& before) {
     errno = 0;
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         const std::error_code ec(errno == 0 ? EIO : errno, std::generic_category());
         throw fs::filesystem_error("Cannot open source for fingerprint", path, ec);
     }
-    std::array<char, 64 * 1024> buffer{};
+    // Only gcount() bytes enter the digest. Do not clear 64 KiB per file
+    // when walking a tree of mostly small sources.
+    std::array<char, 64 * 1024> buffer;
     std::uint64_t hash = kFnv1a64Offset;
     std::uintmax_t byte_count = 0;
     while (input) {
@@ -551,9 +557,10 @@ FileMetadata source_file_metadata(const fs::path& path, const std::string& opera
     }
 }
 
-FileFingerprint source_fingerprint_file(const fs::path& path, const std::string& operation) {
+FileFingerprint source_fingerprint_file(const fs::path& path, const std::string& operation,
+                                        const FileMetadata* before) {
     try {
-        return fingerprint_file(path);
+        return before ? fingerprint_file(path, *before) : fingerprint_file(path);
     } catch (const CliError& error) {
         if (error.code() == "file-changed-during-verification") {
             throw_source_changed_during_verification("verify-source-metadata");

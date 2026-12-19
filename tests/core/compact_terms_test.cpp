@@ -42,9 +42,10 @@ protected:
 };
 void block_validation() {
     TermPostingMap map;
-    for (int i = 0; i < 20000; ++i) map["bounded-term-" + std::to_string(i)].sections = {0, 2};
+    for (int i = 0; i < 140000; ++i) map["bounded-term-" + std::to_string(i)].sections = {0, 2};
     const TermRowCounts counts{70000, 0, 0, 0, 0};
     const auto bytes = encode_compact_terms(map, counts);
+    expect(bytes.size() < map.size() * 12, "shared prefixes or sparse lists stored redundantly");
     CountingBuffer buffer(bytes); std::istream input(&buffer); CompactTerms terms(input, counts);
     terms.validate_all();
     expect(buffer.seeks < 100 && buffer.reads < 100, "validation performs per-term I/O");
@@ -54,19 +55,74 @@ void block_validation() {
     expect(buffer.reads > reads, "validation reused stale cross-call buffers");
     expect(same(terms.posting(terms.lower_bound("bounded-term-9999")), map.at("bounded-term-9999")),
            "random access after full validation differs");
-    auto corrupt_tail = bytes; corrupt_tail.back() = char(127); reject(corrupt_tail, counts);
-    auto corrupt_offsets = bytes; corrupt_offsets[32 + 8192 * 8] = 0;
+    auto corrupt_tail = bytes; corrupt_tail.back() = 0; reject(corrupt_tail, counts);
+    auto corrupt_offsets = bytes;
     // Force an invalid offset exactly beyond the first table window.
     for (int i = 0; i < 8; ++i) corrupt_offsets[32 + 8192 * 8 + i] = char(255);
     reject(corrupt_offsets, counts);
     map.clear();
     auto& large = map["large"].sections;
     for (int i = 0; i < 70000; ++i) large.push_back(i);
+    map["larger"].sections = {17};
     const auto big = encode_compact_terms(map, counts);
     std::istringstream big_input(big); CompactTerms large_terms(big_input, counts);
     large_terms.validate_all();
+    CountingBuffer skipped(big);
+    std::istream random(&skipped);
+    CompactTerms reader(random, counts);
+    expect(reader.lower_bound("larger") == 1 && same(reader.posting(1), map.at("larger")) &&
+           skipped.largest_read < 4096, "lookup decoded a large preceding posting");
     expect(same(large_terms.posting(0), map.at("large")), "large posting fallback differs");
 }
+void prefix_boundaries() {
+    // Sorted adjacent keys share a leading byte of a multibyte codepoint.
+    // Validate the reconstructed key, never a prefix or suffix in isolation.
+    const TermRowCounts counts{0, 80, 0, 0, 0};
+    TermPostingMap terms;
+    std::vector<std::string> sorted;
+    for (unsigned n = 0; n < 67; ++n) {
+        auto key = std::string(125, 'x') + static_cast<char>('a' + n / 16) +
+            "\xce" + static_cast<char>(0xb0 + n % 16);
+        terms[key].facts.push_back(static_cast<int>(n));
+        sorted.push_back(key);
+    }
+    const auto encoded = encode_compact_terms(terms, counts);
+    std::istringstream input(encoded);
+    CompactTerms reader(input, counts);
+    reader.validate_all();
+    for (std::size_t n = sorted.size(); n-- > 0;) {
+        const auto& key = sorted[n];
+        expect(reader.lower_bound(key) == n && reader.term(static_cast<std::uint32_t>(n)) == key &&
+               reader.lower_bound(key + "x") == n + 1, "restart, partial last group or gap lookup");
+    }
+    auto damaged = encoded;
+    constexpr std::size_t first_block = 32 + 6 * 8;
+    damaged.at(first_block + 2 + 128 + 1 + 3) = char(128);
+    reject(damaged, counts); // prefix plus a nonempty suffix exceeds 128
+    damaged = encoded;
+    // Change only the last key. Ordering still holds, but the shared UTF-8
+    // lead byte is now followed by an invalid continuation. Four trailing
+    // bytes encode the payload length, list mask, row count and delta.
+    damaged.at(damaged.size() - 5) = char(0xc0);
+    reject(damaged, counts);
+    damaged = encoded;
+    std::size_t second_block = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        second_block |= static_cast<std::size_t>(static_cast<unsigned char>(encoded[40 + i])) << (8U * i);
+    damaged.at(second_block) = 1;
+    reject(damaged, counts);
+    damaged = encoded;
+    damaged.at(second_block + 2) = 'a';
+    reject(damaged, counts); // valid key, wrong order across a restart
+    input.str(damaged);
+    try { reader.validate_all(); }
+    catch (const CliError& error) {
+        expect(error.code() == "index-corrupt", "wrong repeated validation code");
+        return;
+    }
+    throw std::runtime_error("validation reused an earlier lookup window");
+}
+
 void segmented_codec() {
     using Kind = PostingKind;
     // Rebuild the reference map from logical rows, independently of the
@@ -135,6 +191,7 @@ void segmented_codec() {
 
 void codec() {
     segmented_codec();
+    prefix_boundaries();
     block_validation();
     TermPostingMap map{{"alpha", {{0, 1, 128, 4000}, {0, 299}, {}, {3}, {0}}},
                        {"alphabet", {{2}, {}, {0}, {}, {}}}, {"βeta", {{12}, {}, {}, {}, {}}}};
@@ -164,14 +221,30 @@ void codec() {
     damaged = bytes; damaged[32] = 0; reject(damaged, counts);
     damaged = bytes; damaged[40] = 0; reject(damaged, counts);
     auto wrong_counts = counts; ++wrong_counts[0]; reject(bytes, wrong_counts);
-    // First record starts at 64: len=5 + alpha + count=4 + first delta=1.
-    damaged = bytes; damaged[71] = 0; reject(damaged, counts);
-    damaged = bytes; damaged[70] = char(127); reject(damaged, counts);
-    damaged = bytes; damaged[64] = char(0x85); damaged[65] = 0; reject(damaged, counts);
-    damaged = bytes; damaged[64] = char(0xff); damaged[65] = char(0xff);
-    damaged[66] = char(0xff); damaged[67] = char(0xff); damaged[68] = char(0x08); reject(damaged, counts);
-    damaged = bytes; damaged[65] = char(0xff); reject(damaged, counts);
-    damaged = bytes; damaged[65] = 'z'; reject(damaged, counts); // out-of-order keys
+    // First group begins at 48. Its first key is [0,5,alpha], followed by
+    // the posting size, a row-kind mask, four section IDs and the other lists.
+    const auto bad_byte = [&](std::size_t at, unsigned value) {
+        auto invalid = bytes; invalid.at(at) = static_cast<char>(value); reject(invalid, counts);
+    };
+    bad_byte(48, 1); // restart with a predecessor
+    bad_byte(49, 0);
+    bad_byte(49, 129);
+    bad_byte(50, 0xff); // malformed UTF-8
+    bad_byte(55, 0); // empty or overlapping record
+    bad_byte(55, 127);
+    bad_byte(56, 32); // unknown kind
+    bad_byte(57, 0); // noncanonical empty list
+    bad_byte(57, 127);
+    bad_byte(58, 0); // zero delta
+    damaged = bytes; damaged[55] = char(0x85); damaged[56] = 0; reject(damaged, counts);
+    damaged = bytes; damaged.replace(55, 4, 4, char(0xff)); damaged[59] = char(0x08); reject(damaged, counts);
+    const auto second = 56U + static_cast<unsigned char>(bytes.at(55));
+    bad_byte(second, 6); // longer than the preceding key
+    damaged = bytes; damaged[second] = 0; damaged[second + 2] = 'a'; damaged[second + 3] = 'a';
+    reject(damaged, counts); // unsorted keys
+    damaged = bytes; damaged[second] = 4; damaged[second + 2] = 'a';
+    reject(damaged, counts); // a shorter shared prefix must not encode a duplicate prefix byte
+    bad_byte(second + 2, 0);
     std::mt19937 random(9137);
     map.clear();
     for (unsigned key = 0; key < 500; ++key) {
@@ -182,13 +255,14 @@ void codec() {
     std::istringstream random_input(randomized); CompactTerms decoded(random_input, counts);
     decoded.validate_all();
     for (const auto& [key, posting] : map) expect(same(decoded.posting(decoded.lower_bound(key)), posting), "random parity");
-    for (const auto* generator : {"shin-generator-v21-cpp-syntax", "shin-generator-v22-compact-lexical"}) {
+    for (const auto* generator : {"shin-generator-v21-cpp-syntax", "shin-generator-v22-compact-lexical",
+                                  "shin-generator-v29-static-impact"}) {
         bool refused = false;
-        try { (void)compact_lexical_manifest({{"generator_version", generator}, {"term_index_format", "shin.lexical.v1"}}); }
+        try { (void)compact_lexical_manifest({{"generator_version", generator}, {"term_index_format", "shin.lexical.v2"}}); }
         catch (const CliError& error) { refused = error.code() == "index-generator-unsupported"; }
         expect(refused, "retired generator accepted for retrieval");
     }
-    for (const auto& marker : {Json(nullptr), Json(123), Json("")}) {
+    for (const auto& marker : {Json(nullptr), Json(123), Json(""), Json("shin.lexical.v1")}) {
         bool refused = false;
         try { (void)compact_lexical_manifest({{"generator_version", kGeneratorVersion}, {"term_index_format", marker}}); }
         catch (const CliError&) { refused = true; }
@@ -204,10 +278,16 @@ void codec() {
     constexpr std::uint32_t large_count = 10000000;
     auto inflated = encode_compact_terms({{"aa", {{0}, {}, {}, {}, {}}}}, {large_count, 0, 0, 0, 0});
     inflated.resize(48); // header and two offsets
+    inflated.push_back(0);
     inflated += std::string(1, char(2)) + "aa";
+    auto payload_length = large_count + 5U;
+    while (payload_length >= 128) {
+        inflated.push_back(static_cast<char>((payload_length & 127U) | 128U)); payload_length >>= 7U;
+    }
+    inflated.push_back(static_cast<char>(payload_length));
+    inflated.push_back(1);
     for (unsigned char byte : {0x80, 0xad, 0xe2, 0x04}) inflated.push_back(static_cast<char>(byte));
     inflated.append(large_count, char(1));
-    inflated.append(4, char(0));
     for (unsigned byte = 0; byte < 8; ++byte)
         inflated[40 + byte] = static_cast<char>((static_cast<std::uint64_t>(inflated.size()) >> (8U * byte)) & 255U);
     reject(inflated, {large_count, 0, 0, 0, 0});
@@ -225,7 +305,7 @@ void manifest_reuse(const fs::path& base) {
     options.lexical_manifest_cache = make_lexical_manifest_cache();
     const auto manifest = options.out_root / kGeneratedDir / "manifest.json";
     const TermRowCounts counts{1, 0, 0, 0, 0};
-    const Json valid{{"generator_version", kGeneratorVersion}, {"term_index_format", "shin.lexical.v1"},
+    const Json valid{{"generator_version", kGeneratorVersion}, {"term_index_format", "shin.lexical.v2"},
         {"row_counts", {{"sections", 1}, {"facts", 0}, {"decisions", 0}, {"contracts", 0}, {"runbooks", 0}, {"terms", 1}}},
         {"unrelated", {{"generator_version", "nested-marker-is-not-root-metadata"}}}};
     write(manifest, valid.dump());

@@ -114,16 +114,6 @@ std::vector<std::string> source_query_terms(const std::vector<std::string>& toke
     return result;
 }
 
-bool mentions_identifier(std::string_view text, std::string_view name) {
-    if (name.empty()) return false;
-    const auto part = [](unsigned char c) { return is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128; };
-    for (auto at = text.find(name); at != std::string_view::npos; at = text.find(name, at + name.size())) {
-        const auto end = at + name.size();
-        if ((at == 0 || !part(text[at - 1])) && (end == text.size() || !part(text[end]))) return true;
-    }
-    return false;
-}
-
 SourceFocus source_query_focus(std::string_view query, const std::vector<std::string>& terms, bool incoming) {
     const auto any = [&](std::initializer_list<std::string_view> choices) {
         return std::any_of(choices.begin(), choices.end(), [&](auto word) {

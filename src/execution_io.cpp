@@ -83,7 +83,8 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
     }
     std::string content;
     content.reserve(static_cast<std::size_t>(status.st_size));
-    std::array<char, 65536> buffer{};
+    // Append exactly the bytes returned by read(), including short reads.
+    std::array<char, 65536> buffer;
     for (;;) {
         const ssize_t count = ::read(file.get(), buffer.data(), buffer.size());
         if (count < 0 && errno == EINTR) continue;

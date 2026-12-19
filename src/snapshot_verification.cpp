@@ -1,4 +1,5 @@
 #include "context_internal.h"
+#include "compact_terms.h"
 #include "generated_io.h"
 #include "snapshot_verification.h"
 
@@ -47,6 +48,20 @@ bool generated_snapshot_path_valid(const std::string& path) {
     }
     const std::string prefix = (kGeneratedDir / "").generic_string();
     return starts_with(path, prefix) && path.size() > prefix.size();
+}
+
+// Raw ownership verification can hash an earlier lexical artifact before
+// rebuilding a project. Never stream that payload into a resident reader or
+// authorize an old format under the current generator.
+bool lexical_artifact_type(std::string_view type, std::string_view generator, bool loading) {
+    if (type == kTermIndexFormat) return true;
+    constexpr std::string_view prefix = "shin.lexical.v";
+    if (loading || generator == kGeneratorVersion || !type.starts_with(prefix)) return false;
+    const auto version = type.substr(prefix.size());
+    constexpr auto current = kTermIndexFormat.substr(prefix.size());
+    if (version.empty() || version.front() == '0' || version.find_first_not_of("0123456789") != version.npos)
+        return false;
+    return version.size() < current.size() || (version.size() == current.size() && version < current);
 }
 
 std::uintmax_t required_nonnegative_size(const Json& object,
@@ -361,14 +376,16 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
         const std::string path = json_string_value(output, "path");
         const std::string type = json_string_value(output, "type");
         (void)required_nonnegative_size(output, "rows", "outputs");
-        if (!generated_snapshot_path_valid(path) ||
-            (type != "json" && type != "jsonl" && type != "tsv" &&
-            !(type == "shin.lexical.v1" && path == (kGeneratedDir / "terms.lex").generic_string() &&
-              json_string_value(manifest, "term_index_format") == "shin.lexical.v1"))) {
+        const bool lexical = path == (kGeneratedDir / "terms.lex").generic_string();
+        const bool valid_type = lexical
+            ? type == json_string_value(manifest, "term_index_format") &&
+              lexical_artifact_type(type, snapshot.generator_version, static_cast<bool>(consume))
+            : type == "json" || type == "jsonl" || type == "tsv";
+        if (!generated_snapshot_path_valid(path) || !valid_type) {
             throw_index_error("snapshot-manifest-invalid",
                               "Generated manifest output is invalid.", false);
         }
-        if (type == "shin.lexical.v1" && required_nonnegative_size(output, "rows", "outputs") !=
+        if (lexical && required_nonnegative_size(output, "rows", "outputs") !=
             required_nonnegative_size(*row_counts, "terms", "row_counts"))
             throw_index_error("snapshot-manifest-invalid", "Compact lexical row counts disagree.", false);
         if (path == (kGeneratedDir / "manifest.json").generic_string()) {

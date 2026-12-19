@@ -88,7 +88,7 @@ std::map<std::string, SourceState> current_document_sources(const RuntimeOptions
             options.root / paths[index], "read-source-content");
         states[index] = {paths[index], "", fingerprint.content_hash,
                          fingerprint.metadata.byte_count, fingerprint.metadata, true};
-    });
+    }, kMaxVerificationReaders);
     std::map<std::string, SourceState> result;
     for (SourceState& state : states) {
         result.emplace(state.path, std::move(state));
@@ -129,7 +129,7 @@ std::map<std::string, SourceState> current_source_fact_sources(
                 throw_source_changed_during_verification("verify-source-metadata");
             fingerprint = audit_source_text(path, metadata, content, *audit);
         } else {
-            fingerprint = source_fingerprint_file(full_path, "read-source-content");
+            fingerprint = source_fingerprint_file(full_path, "read-source-content", &metadata);
             if (audit) ++audit->excluded_files;
         }
         states[index] = {path, "scanned", fingerprint.content_hash,
@@ -138,7 +138,7 @@ std::map<std::string, SourceState> current_source_fact_sources(
     // Like the automatic doctor scan, retain at most one full source body.
     if (audit) {
         for (std::size_t i = 0; i < paths.paths.size(); ++i) observe(i);
-    } else parallel_for_indices(paths.paths.size(), observe);
+    } else parallel_for_indices(paths.paths.size(), observe, kMaxVerificationReaders);
     std::map<std::string, SourceState> result;
     for (SourceState& state : states) {
         result.emplace(state.path, std::move(state));

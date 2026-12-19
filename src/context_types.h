@@ -51,7 +51,7 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 
 inline const fs::path kGeneratedDir = fs::path("docs") / "kb" / "generated";
-inline const std::string kGeneratorVersion = "shin-generator-v29-static-impact";
+inline const std::string kGeneratorVersion = "shin-generator-v30-block-lexical";
 inline constexpr std::size_t kMaxSectionIndexedTextBytes = 16384;
 inline constexpr std::size_t kMaxDocumentIndexedTextBytes = 131072;
 inline const std::string kMatchingMode = "field-aware-v1";
@@ -321,23 +321,28 @@ struct SectionRow {
     auto operator<=>(const SectionRow&) const = default;
 };
 
-struct LinkRow {
-    std::string path;
-    std::string kind;
-    std::string text;
+// Generated rows own all strings. Decoded edges borrow paths, display
+// text, source symbols and classification labels from the graph.
+template<class BoundString>
+struct LinkFields {
+    BoundString path;
+    BoundString kind;
+    BoundString text;
     std::string target;
-    std::string status;
-    std::string resolved_path;
+    BoundString status;
+    BoundString resolved_path;
     int line = 1;
     int target_start_line = 0;
     int target_end_line = 0;
-    std::string target_range_origin{};
+    BoundString target_range_origin{};
     // A lexical owner is identified by declaration, never inferred from
     // a filename or the proximity of two lines in a rendered snippet.
-    std::string source_symbol{};
+    BoundString source_symbol{};
     int source_start_line = 0;
-    std::string resolution_reason{};
+    BoundString resolution_reason{};
 };
+
+using LinkRow = LinkFields<std::string>;
 
 struct DecisionRow {
     std::string id;
@@ -397,6 +402,12 @@ struct EvidenceProvenance {
     std::string verification_level;
 };
 
+// Temporary normalized descriptions for the compact, per-generation glossary.
+struct SourceDescription {
+    int line;
+    std::string words, subject;
+};
+
 struct SourceFactSource {
     std::string path;
     std::string content_hash;
@@ -406,6 +417,9 @@ struct SourceFactSource {
     bool has_metadata = false;
     std::string redaction_reason{};
     std::string routing_terms{};
+    std::vector<SourceDescription> descriptions{};
+    // Derived from masked bytes on every scan, including extraction reuse.
+    std::vector<std::pair<int, std::uint64_t>> behaviors{};
 };
 
 struct SourceFactBuildResult {

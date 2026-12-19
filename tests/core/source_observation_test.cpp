@@ -231,6 +231,39 @@ void layered_project_ignore_rules(const fs::path& parent) {
            automatic_project_event_relevant(root, "sub/.gitignore", true), "watch effective Git rule files and replacements");
     expect(scanned.link_status("node_modules") == "outside-scope", "kit-excluded directories stay outside link scope");
     expect(scanned.exclusions.current(root), "published exclusions match before a change");
+    const auto rules = root / "sub/.gitignore";
+    const auto stamp = fs::last_write_time(rules);
+    write("sub/.gitignore", "!skip.tmp\nonly-here.md\n/anchored\n");
+    fs::last_write_time(rules, stamp);
+    expect(!scanned.exclusions.current(root), "matching size and timestamp must not hide changed rule bytes");
+    write("sub/.gitignore", "!keep.tmp\nonly-here.md\n/anchored\n");
+    bool inserted = false;
+    expect(!scanned.exclusions.current(root, [&](const auto& path, const auto&) {
+        if (path == ".gitignore") {
+            write("block/a/.gitignore", "public\n");
+            inserted = true;
+        }
+    }) && inserted, "observe a new rule created before its directory is visited");
+    fs::remove(root / "block/a/.gitignore");
+#ifndef _WIN32
+    // The pinned directory still contains the expected rules after a rename.
+    // It is no longer authoritative for the spelling supplied by the caller.
+    Fixture replacement(parent);
+    const auto moved = root.string() + "-moved";
+    bool swapped = false;
+    const auto unchanged = scanned.exclusions.current(root, [&](const auto& path, const auto&) {
+        if (path == "sub/.gitignore") {
+            fs::rename(root, moved);
+            fs::rename(replacement.root, root);
+            swapped = true;
+        }
+    });
+    if (swapped) {
+        fs::rename(root, replacement.root);
+        fs::rename(moved, root);
+    }
+    expect(swapped && !unchanged, "replacing the root during the exclusion pass must revoke the result");
+#endif
     fs::create_directory(root / "new-empty-directory");
     expect(ProjectFiles::scan(profile, root).exclusions.revision == scanned.exclusions.revision,
            "a directory without ignore rules does not change the policy revision");

@@ -26,6 +26,9 @@ std::string to_lower(std::string value);
 bool contains_ascii_case_insensitive(std::string_view haystack, std::string_view lower_needle) noexcept;
 bool portable_identifier_valid(std::string_view value) noexcept;
 unsigned int worker_count_for_items(std::size_t item_count, std::size_t target_items_per_worker = 1);
+// Share the admission reader limit across the other file verification
+// passes. CPU count alone over-subscribes filesystem lookups on large trees.
+inline constexpr unsigned kMaxVerificationReaders = 8;
 void capture_first_exception(std::exception_ptr& first_exception,
                              std::mutex& exception_mutex,
                              std::exception_ptr candidate);
@@ -122,8 +125,12 @@ private:
 };
 FileMetadata file_metadata(const fs::path& path);
 FileFingerprint fingerprint_file(const fs::path& path);
+// Use only the live pre-read observation from the adjacent size check.
+// Every byte is still read and the closing identity must match this value.
+FileFingerprint fingerprint_file(const fs::path& path, const FileMetadata& before);
 FileMetadata source_file_metadata(const fs::path& path, const std::string& operation);
-FileFingerprint source_fingerprint_file(const fs::path& path, const std::string& operation);
+FileFingerprint source_fingerprint_file(const fs::path& path, const std::string& operation,
+                                        const FileMetadata* before = nullptr);
 [[noreturn]] void throw_source_observation_error(const std::string& operation,
                                                 const std::error_code& error,
                                                 bool missing_is_change = true);
@@ -304,6 +311,7 @@ void finalize_planner_unit_coverage(BriefExecution& execution);
 bool can_prefix_complete_lookup_term(std::string_view term);
 bool field_contains_term(FieldMatchInput& field, const PreparedMatchTerm& term);
 LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTerm& term);
+bool test_source_path(const std::string& path);
 bool is_query_stop_word(const std::string& term);
 std::vector<std::string> parse_terms(const std::string& query);
 std::vector<std::vector<std::string>> expand_query_term_groups(const Profile& profile,

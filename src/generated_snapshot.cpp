@@ -2,7 +2,9 @@
 
 #include "context_internal.h"
 #include "generated_io.h"
+#include "project_files.h"
 #include "snapshot_verification.h"
+#include "source_glossary.h"
 
 #ifdef _WIN32
 #include "shin/windows/file.h"
@@ -137,6 +139,11 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
         verified.profile_config_hash != profile_config_hash(options.profile))
         throw_index_error("snapshot-route-mismatch", "Snapshot generator or profile does not match the route.", false);
     (void)compact_lexical_manifest(verified.manifest);
+    const auto terms = verified.files.find(std::string(kSourceGlossaryFile));
+    if (verified.manifest.contains("source_glossary") != (terms != verified.files.end()) ||
+        (terms != verified.files.end() && (verified.manifest.at("source_glossary") != kSourceGlossaryFormat ||
+         !terms->second.bytes || terms->second.bytes > kGlossaryBytes)))
+        throw_index_error("snapshot-manifest-invalid", "Invalid source glossary binding.", false);
     for (const auto& key : expected_generated_relative_files()) {
         if (key != (kGeneratedDir / "manifest.json").generic_string() && !verified.files.contains(key))
             throw_index_error("index-unavailable", "A complete generated index is required for resident loading.");
@@ -185,6 +192,23 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     });
     result->payload_bytes_ = total;
     if (admission) *admission = std::move(*loaded);
+    return result;
+}
+
+const ProjectIgnoreBinding& GeneratedSnapshot::declared_exclusions() const {
+    std::call_once(exclusions_once_, [&] {
+        exclusions_ = published_project_exclusions(options_.profile, manifest_);
+    });
+    return exclusions_;
+}
+
+IndexFreshness GeneratedSnapshot::unassessed_freshness() const {
+    IndexFreshness result;
+    result.status = "not-assessed";
+    result.mode = "verified-generated-snapshot";
+    result.snapshot_id = id_;
+    result.source_count = static_cast<int>(manifest_.at("sources").size());
+    result.notes.push_back("Generated snapshot integrity is verified; source freshness is not assessed.");
     return result;
 }
 

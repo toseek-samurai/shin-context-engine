@@ -1,5 +1,6 @@
 #pragma once
 
+#include "source_evidence.h"
 #include <optional>
 #include <string>
 #include <string_view>
@@ -7,7 +8,6 @@
 
 namespace shin::context {
 struct SourceGraph;
-bool mentions_identifier(std::string_view text, std::string_view name);
 enum class SourceFocus { lexical, styles, documentation, components, named };
 enum class UsageKind { jsx, shared_jsx, call, function_value };
 struct DeclarationTarget {

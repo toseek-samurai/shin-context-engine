@@ -30,6 +30,10 @@ public:
 
     const RuntimeOptions& options() const noexcept { return options_; }
     const Json& manifest() const noexcept { return manifest_; }
+    // Only the declared directory list and digest are immutable. Callers
+    // must still check the current rules at each access boundary.
+    const ProjectIgnoreBinding& declared_exclusions() const;
+    IndexFreshness unassessed_freshness() const;
     const std::string& id() const noexcept { return id_; }
     std::uintmax_t payload_bytes() const noexcept { return payload_bytes_; }
     std::string_view file(const fs::path& path) const;
@@ -51,6 +55,8 @@ private:
     std::unique_ptr<Backing> backing_;
     std::map<std::string, std::string_view> files_;
     std::uintmax_t payload_bytes_ = 0;
+    mutable std::once_flag exclusions_once_;
+    mutable ProjectIgnoreBinding exclusions_;
     mutable std::once_flag graph_once_;
     mutable std::shared_ptr<const SourceGraph> graph_;
 };

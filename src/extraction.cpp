@@ -3,6 +3,7 @@
 #include "incremental_sources.h"
 #include "source_read.h"
 #include "source_routing.h"
+#include "source_glossary.h"
 #include "source_syntax.h"
 #include "script_modules.h"
 #include <iterator>
@@ -1780,6 +1781,9 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
             if (reuse) reuse->remember(index, result.file_routing, large_corpus, dependencies,
                                        rows, relations, source.routing_terms, chunks);
         }
+        // Use the masked bytes already in this scan, including on an
+        // extraction hit. Rebind test descriptions after resolving links.
+        collect_source_descriptions(source, content, rows);
         if (result.file_routing) {
             source_chunks.fetch_add(chunks, std::memory_order_relaxed);
             const auto bytes = source.routing_terms.size();

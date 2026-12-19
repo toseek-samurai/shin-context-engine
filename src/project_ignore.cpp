@@ -3,6 +3,12 @@
 #include "execution_io.h"
 #include <re2/set.h>
 #include <simdjson/simdjson.h>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace shin::context {
 namespace {
@@ -36,6 +42,36 @@ std::string read_rules(const fs::path& root, const std::string& path, bool shin)
 std::string git_file(std::string_view directory) {
     return directory.empty() ? ".gitignore" : std::string(directory) + "/.gitignore";
 }
+
+#ifndef _WIN32
+// One root per verification pass. Only a fresh negative lookup skips the
+// full read path. Every existing rule still goes through read_rules.
+class RuleDirectory {
+public:
+    explicit RuleDirectory(const fs::path& root)
+        : fd_(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) {}
+    RuleDirectory(const RuleDirectory&) = delete;
+    RuleDirectory& operator=(const RuleDirectory&) = delete;
+    ~RuleDirectory() { if (fd_ >= 0) ::close(fd_); }
+
+    bool missing(const std::string& relative) const {
+        if (fd_ < 0) return false;
+        struct stat status {};
+        if (::fstatat(fd_, relative.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) return false;
+        if (errno == ENOENT || errno == ENOTDIR) return true;
+        throw_source_observation_error("read-project-exclusions", {errno, std::generic_category()});
+    }
+
+    bool still_named(const fs::path& root) const {
+        if (fd_ < 0) return true; // All lookups used the ordinary path.
+        struct stat opened {}, named {};
+        return ::fstat(fd_, &opened) == 0 && ::lstat(root.c_str(), &named) == 0 &&
+               opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+    }
+private:
+    int fd_;
+};
+#endif
 
 Fnv1a64Hasher scope_hash(const std::string& shin_digest) {
     Fnv1a64Hasher hash;
@@ -298,18 +334,31 @@ ProjectIgnoreBinding ProjectExclusions::binding() const {
 bool ProjectIgnoreBinding::current(const fs::path& root,
     const std::function<void(const std::string&, const std::string&)>& observe) const {
     if (revision.empty()) return true;
+#ifndef _WIN32
+    const RuleDirectory base(root);
+#endif
     const auto read = [&](const std::string& path, bool shin) {
         auto bytes = read_rules(root, path, shin);
         if (observe && !bytes.empty()) observe(path, bytes);
         return bytes;
     };
     auto hash = scope_hash(fnv1a64(read(".shinignore", true)));
+    std::string path;
     const auto collect = [&](const std::string& dir) {
-        const auto bytes = read(git_file(dir), false);
+        path.assign(dir);
+        if (!dir.empty()) path += '/';
+        path += ".gitignore";
+#ifndef _WIN32
+        if (base.missing(path)) return; // No digest for missing or empty rules.
+#endif
+        const auto bytes = read(path, false);
         hash_directory(hash, dir, bytes.empty() ? "" : fnv1a64(bytes));
     };
     collect("");
     for (const auto& directory : directories) collect(directory);
+#ifndef _WIN32
+    if (!base.still_named(root)) return false;
+#endif
     return hash.digest() == revision;
 }
 

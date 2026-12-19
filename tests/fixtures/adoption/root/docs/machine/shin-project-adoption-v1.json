@@ -10,7 +10,7 @@
   },
   "engine": {
     "minimumVersion": "1.14.0",
-    "generatorIdentity": "shin-generator-v29-static-impact"
+    "generatorIdentity": "shin-generator-v30-block-lexical"
   },
   "profile": {
     "id": "fixture",

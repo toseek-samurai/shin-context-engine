@@ -145,6 +145,9 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/read.cpp
     src/source_read.cpp
     src/source_routing.cpp
+    src/source_behavior.cpp
+    src/source_evidence.cpp
+    src/source_glossary.cpp
     src/task_request.cpp
     src/agent_context_pack.cpp
     src/agent_context_pack_render.cpp

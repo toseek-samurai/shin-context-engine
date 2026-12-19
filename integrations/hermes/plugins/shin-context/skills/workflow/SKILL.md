@@ -14,7 +14,7 @@ metadata:
 Use Shin first for unfamiliar code; read known files directly.
 Read [reader selection](references/source-verification.md#choosing-the-right-reader) for context/read recovery.
 
-Require Shin v2.0.0 or newer with `shin-generator-v29-static-impact`.
+Require Shin v2.0.0 or newer with `shin-generator-v30-block-lexical`.
 Older indexes require rebuilding. Local use needs no login. Configure native MCP separately;
 a Python plugin does not replace it.
 

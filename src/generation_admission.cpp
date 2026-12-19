@@ -45,7 +45,6 @@ std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files,
     // Many concurrent opens of small files contend for filesystem resources.
     // The bounded snapshot stream shares the same reader budget and starts
     // first so its largest artifact does not become a serial tail.
-    constexpr unsigned max_readers = 8;
     std::vector<const std::map<fs::path, FileFingerprint>::value_type*> selected;
     selected.reserve(files.size());
     for (const auto& entry : files) selected.push_back(&entry);
@@ -57,7 +56,7 @@ std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files,
         const auto& [path, expected] = *selected[index];
         const auto current = fingerprint_file(path);
         if (current.metadata != expected.metadata || current.content_hash != expected.content_hash) changed();
-    }, max_readers);
+    }, kMaxVerificationReaders);
     return selected.size();
 }
 } // namespace

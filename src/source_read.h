@@ -34,6 +34,9 @@ std::string_view source_redaction_rule(std::string_view reason);
 std::string read_bound_source(const fs::path& root, const std::string& path,
                               const std::string& expected_hash, std::size_t maximum_bytes);
 std::vector<std::size_t> source_line_offsets(const std::string& content);
+// Borrows the caller's already verified, redacted buffer.
+std::string_view source_physical_view(std::string_view content,
+                                     const std::vector<std::size_t>& offsets, int start, int end);
 std::string source_physical_range(const std::string& content,
                                   const std::vector<std::size_t>& offsets, int start, int end);
 SecretScanHit source_range_secret(const std::string& text, std::string_view path);

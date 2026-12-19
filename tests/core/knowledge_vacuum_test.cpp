@@ -184,8 +184,11 @@ void check_publication_in_progress_rejected(const RuntimeOptions& options) {
 void check_streamed_comparison(const fs::path& base) {
     const auto options = make_fixture_options(base);
     std::string source = "# Chunk Boundary Fixture\n";
-    for (int i = 0; i < 1200; ++i)
-        source += "\n## tokenBoundaryItem" + std::to_string(i) + "\n\nUnique indexed text.\n";
+    // Vary both identifiers so prefix compression still leaves multiple
+    // 64 KiB comparison windows, including a partial final window.
+    for (unsigned i = 0; i < 1600; ++i)
+        source += "\n## tokenBoundaryItem" + std::to_string(i * 2654435761U) +
+                  "\n\nUnique indexed text for chunkProbe" + std::to_string(i * 2246822519U) + ".\n";
     write_text(options.root / "README.md", source);
     publish_generation(options);
     const auto file = options.out_root / kGeneratedDir / "terms.lex";

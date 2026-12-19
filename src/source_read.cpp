@@ -2,6 +2,8 @@
 #include "execution_io.h"
 #include "source_read.h"
 
+#include <algorithm>
+
 namespace shin::context {
 
 std::string read_bound_source(const fs::path& root, const std::string& path,
@@ -19,14 +21,16 @@ std::string read_bound_source(const fs::path& root, const std::string& path,
 }
 
 std::vector<std::size_t> source_line_offsets(const std::string& content) {
-    std::vector<std::size_t> offsets{0};
+    std::vector<std::size_t> offsets;
+    offsets.reserve(1 + static_cast<std::size_t>(std::count(content.begin(), content.end(), '\n')));
+    offsets.push_back(0);
     for (std::size_t i = 0; i < content.size(); ++i)
         if (content[i] == '\n') offsets.push_back(i + 1);
     return offsets;
 }
 
-std::string source_physical_range(const std::string& content,
-                                  const std::vector<std::size_t>& offsets, int start, int end) {
+std::string_view source_physical_view(std::string_view content,
+                                      const std::vector<std::size_t>& offsets, int start, int end) {
     if (start < 1 || end < start || static_cast<std::size_t>(end) > offsets.size())
         throw_index_error("source-read-invalid-range", "Published range is outside its source bytes.", false);
     const auto begin = offsets[static_cast<std::size_t>(start - 1)];
@@ -35,6 +39,11 @@ std::string source_physical_range(const std::string& content,
     if (begin > finish || finish > content.size())
         throw_index_error("source-read-invalid-range", "Published range is outside its source bytes.", false);
     return content.substr(begin, finish - begin);
+}
+
+std::string source_physical_range(const std::string& content,
+                                  const std::vector<std::size_t>& offsets, int start, int end) {
+    return std::string(source_physical_view(content, offsets, start, end));
 }
 
 }  // namespace shin::context

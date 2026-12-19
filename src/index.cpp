@@ -2,6 +2,7 @@
 #include "context_internal.h"
 #include "project_files.h"
 #include "source_routing.h"
+#include "source_glossary.h"
 #include "compact_terms.h"
 #include "generated_snapshot.h"
 #include "generation_admission.h"
@@ -33,10 +34,11 @@ static Json read_lexical_manifest(const RuntimeOptions& options, const fs::path&
     if (!cache->bytes.empty() && cache->bytes == text) return cache->metadata;
     const auto parsed = parse_json_text(text, path.string());
     if (!parsed.is_object() || json_string_value(parsed, "generator_version") != kGeneratorVersion ||
-        json_string_value(parsed, "term_index_format") != "shin.lexical.v1" ||
+        json_string_value(parsed, "term_index_format") != kTermIndexFormat ||
         !parsed.contains("row_counts") || !parsed.at("row_counts").is_object()) return parsed;
-    Json metadata{{"generator_version", kGeneratorVersion}, {"term_index_format", "shin.lexical.v1"},
+    Json metadata{{"generator_version", kGeneratorVersion}, {"term_index_format", kTermIndexFormat},
                   {"row_counts", Json::object()}};
+    if (parsed.contains("source_glossary")) metadata["source_glossary"] = parsed.at("source_glossary");
     if (parsed.contains("source_routing")) metadata["source_routing"] = parsed.at("source_routing");
     for (const auto* key : {"sections", "facts", "decisions", "contracts", "runbooks", "terms"}) {
         const auto field = parsed.at("row_counts").find(key);
@@ -51,7 +53,7 @@ static Json read_lexical_manifest(const RuntimeOptions& options, const fs::path&
 bool compact_lexical_manifest(const Json& manifest) {
     const auto generator = json_string_value(manifest, "generator_version");
     const auto format = json_string_value(manifest, "term_index_format");
-    if (generator == kGeneratorVersion && format == "shin.lexical.v1") return true;
+    if (generator == kGeneratorVersion && format == kTermIndexFormat) return true;
     throw_index_error("index-generator-unsupported", "Unsupported lexical format or generator identity.", false);
 }
 
@@ -63,25 +65,28 @@ bool compact_lexical_index(const RuntimeOptions& options) {
     return compact_lexical_manifest(read_lexical_manifest(options, path));
 }
 
-std::vector<std::string> expected_generated_relative_files(const RuntimeOptions& options) {
+static std::vector<std::string> publication_paths(const Json& manifest) {
+    (void)compact_lexical_manifest(manifest);
     auto paths = expected_generated_relative_files();
-    const auto include_optional = [&](const Json& manifest) {
-        (void)compact_lexical_manifest(manifest);
-        if (manifest.contains("source_routing")) {
-            if (manifest.at("source_routing") != "file-vocabulary-v1")
-                throw_index_error("source-routing-unsupported", "Unrecognized source routing format.");
-            paths.emplace_back(kSourceRoutingFile);
-        }
-    };
-    if (options.generated_snapshot) include_optional(options.generated_snapshot->manifest());
-    else {
-        const auto path = options.out_root / kGeneratedDir / "manifest.json";
-        if (fs::exists(path)) {
-            verify_snapshot_manifest_file(options.out_root);
-            include_optional(read_lexical_manifest(options, path));
-        }
+    if (manifest.contains("source_glossary")) {
+        if (manifest.at("source_glossary") != kSourceGlossaryFormat)
+            throw_index_error("source-glossary-unsupported", "Unrecognized source glossary format.");
+        paths.emplace_back(kSourceGlossaryFile);
+    }
+    if (manifest.contains("source_routing")) {
+        if (manifest.at("source_routing") != "file-vocabulary-v1")
+            throw_index_error("source-routing-unsupported", "Unrecognized source routing format.");
+        paths.emplace_back(kSourceRoutingFile);
     }
     return paths;
+}
+
+std::vector<std::string> expected_generated_relative_files(const RuntimeOptions& options) {
+    if (options.generated_snapshot) return publication_paths(options.generated_snapshot->manifest());
+    const auto path = options.out_root / kGeneratedDir / "manifest.json";
+    if (!fs::exists(path)) return expected_generated_relative_files();
+    verify_snapshot_manifest_file(options.out_root);
+    return publication_paths(read_lexical_manifest(options, path));
 }
 
 std::vector<std::string> expected_generated_relative_files() {
@@ -475,13 +480,13 @@ static void persist_freshness_cache(const RuntimeOptions& options,
     }
 }
 
-static std::vector<SourceFactSource> current_source_fact_sources(const RuntimeOptions& options,
-                                                          const SourceFactPathResult& paths) {
-    std::vector<SourceFactSource> sources(paths.paths.size());
+// Freshness needs only file identities and hashes. Keep extraction payloads
+// (descriptions, operations and routing terms) out of this per-file array.
+static std::vector<FileFingerprint> current_source_fact_sources(const RuntimeOptions& options,
+                                                               const SourceFactPathResult& paths) {
+    std::vector<FileFingerprint> sources(paths.paths.size());
     parallel_for_indices(paths.paths.size(), [&](std::size_t index) {
-        SourceFactSource& source = sources[index];
-        source.path = paths.paths[index];
-        const fs::path full_path = options.root / source.path;
+        const fs::path full_path = options.root / paths.paths[index];
         const FileMetadata metadata = file_metadata(full_path);
         if (options.profile.source_fact_max_file_bytes > 0 &&
             metadata.byte_count > static_cast<std::uintmax_t>(options.profile.source_fact_max_file_bytes)) {
@@ -489,27 +494,19 @@ static std::vector<SourceFactSource> current_source_fact_sources(const RuntimeOp
             if (metadata != after) {
                 throw_file_changed_during_verification(full_path);
             }
-            source.byte_count = metadata.byte_count;
-            source.status = "skipped-large";
-            source.metadata = metadata;
-            source.has_metadata = true;
+            sources[index].metadata = metadata;
             return;
         }
-        const FileFingerprint fingerprint = fingerprint_file(full_path);
-        source.byte_count = fingerprint.metadata.byte_count;
-        source.content_hash = fingerprint.content_hash;
-        source.status = "scanned";
-        source.metadata = fingerprint.metadata;
-        source.has_metadata = true;
-    });
+        sources[index] = fingerprint_file(full_path, metadata);
+    }, kMaxVerificationReaders);
     return sources;
 }
 
 static void assess_source_fact_freshness(const RuntimeOptions& options,
+                                  const SourceFactPathResult& paths,
                                   const Json& manifest,
                                   IndexFreshness& freshness,
-                                  std::vector<FreshnessCacheEntry>& cache_entries) {
-    const SourceFactPathResult paths = enumerate_source_fact_paths(options.profile, options.root);
+                                  std::vector<FreshnessCacheEntry>* cache_entries) {
     const Json* manifest_counts = find_json_field(manifest, "source_fact_counts");
     if (manifest_counts == nullptr || !manifest_counts->is_object()) {
         ++freshness.stale_files;
@@ -520,7 +517,7 @@ static void assess_source_fact_freshness(const RuntimeOptions& options,
         freshness.notes.push_back("Source-fact candidate set changed.");
     }
 
-    std::map<std::string, SourceFactSource> manifest_sources;
+    std::map<std::string, const Json*> manifest_sources;
     const Json* source_array = find_json_field(manifest, "source_fact_sources");
     if (source_array == nullptr || !source_array->is_array()) {
         ++freshness.stale_files;
@@ -532,43 +529,37 @@ static void assess_source_fact_freshness(const RuntimeOptions& options,
             ++freshness.stale_files;
             continue;
         }
-        SourceFactSource source;
-        source.path = json_string_value(item, "path");
-        source.status = json_string_value(item, "status");
-        source.content_hash = json_string_value(item, "content_hash");
-        source.byte_count = item.value("bytes", std::uintmax_t{0});
-        if (source.path.empty() || !manifest_sources.emplace(source.path, source).second) {
+        auto path = json_string_value(item, "path");
+        if (path.empty() || !manifest_sources.emplace(std::move(path), &item).second) {
             ++freshness.stale_files;
         }
     }
 
-    const std::vector<SourceFactSource> current_sources = current_source_fact_sources(options, paths);
-    std::set<std::string> current_paths;
-    for (const SourceFactSource& current : current_sources) {
-        if (current.has_metadata) {
-            cache_entries.push_back({"source-fact", current.path, current.status, current.metadata});
-        }
-        current_paths.insert(current.path);
-        const auto expected = manifest_sources.find(current.path);
+    const auto current_sources = current_source_fact_sources(options, paths);
+    for (std::size_t i = 0; i < current_sources.size(); ++i) {
+        const auto& current = current_sources[i];
+        const auto& path = paths.paths[i];
+        // A scanned file has a hash even when its length is zero.
+        const auto* status = current.content_hash.empty() ? "skipped-large" : "scanned";
+        if (cache_entries) cache_entries->push_back({"source-fact", path, status, current.metadata});
+        const auto expected = manifest_sources.find(path);
         if (expected == manifest_sources.end()) {
             ++freshness.missing_sources;
             continue;
         }
-        const SourceFactSource& recorded = expected->second;
-        if (recorded.status != current.status || recorded.byte_count != current.byte_count ||
-            recorded.content_hash != current.content_hash) {
+        const Json& recorded = *expected->second;
+        if (json_string_value(recorded, "status") != status ||
+            recorded.value("bytes", std::uintmax_t{0}) != current.metadata.byte_count ||
+            json_string_value(recorded, "content_hash") != current.content_hash) {
             ++freshness.stale_sources;
         }
+        manifest_sources.erase(expected);
     }
-    for (const auto& [path, source] : manifest_sources) {
-        (void)source;
-        if (current_paths.find(path) == current_paths.end()) {
-            ++freshness.extra_sources;
-        }
-    }
+    freshness.extra_sources += static_cast<int>(manifest_sources.size());
 }
 
 static void assess_generated_file_integrity(const RuntimeOptions& options,
+                                     std::vector<std::string> expected_paths,
                                      const Json& manifest,
                                      IndexFreshness& freshness,
                                      std::vector<FreshnessCacheEntry>& cache_entries) {
@@ -609,7 +600,6 @@ static void assess_generated_file_integrity(const RuntimeOptions& options,
         }
     }
 
-    std::vector<std::string> expected_paths = expected_generated_relative_files(options);
     expected_paths.erase(std::remove(expected_paths.begin(), expected_paths.end(),
                                      (kGeneratedDir / "manifest.json").generic_string()),
                          expected_paths.end());
@@ -621,7 +611,7 @@ static void assess_generated_file_integrity(const RuntimeOptions& options,
             current_fingerprints[index] = fingerprint_file(path);
             current_status[index] = 1;
         }
-    });
+    }, kMaxVerificationReaders);
 
     std::set<std::string> expected_set;
     for (std::size_t index = 0; index < expected_paths.size(); ++index) {
@@ -654,36 +644,67 @@ static void assess_generated_file_integrity(const RuntimeOptions& options,
     }
 }
 
-static IndexFreshness assess_index_freshness_fast(const RuntimeOptions& options, bool publish_cache = false,
+static IndexFreshness assess_index_freshness_fast(const RuntimeOptions& options,
+                                                 bool publish_cache = false,
                                                  bool use_metadata_cache = true) {
     IndexFreshness freshness;
     freshness.mode = "manifest-all-source-and-output-hash";
-    for (const std::string& relative : expected_generated_relative_files(options)) {
-        if (!fs::exists(options.out_root / relative)) {
-            ++freshness.missing_files;
-        }
-    }
+    // Admit the manifest before reading it. Parse these bytes once per
+    // pass and bind every output check to the layout they describe.
     const fs::path manifest_path = options.out_root / kGeneratedDir / "manifest.json";
-    if (freshness.missing_files > 0 || !fs::exists(manifest_path)) {
+    verify_snapshot_manifest_file(options.out_root);
+    const std::string manifest_content = read_file(manifest_path);
+    const Json manifest = parse_json_text(manifest_content, manifest_path.string());
+    const auto verified_paths = publication_paths(manifest);
+    if (options.generated_snapshot && verified_paths != publication_paths(options.generated_snapshot->manifest()))
+        throw_index_error("stale-index", "Publication layout changed during verification.");
+    const std::set<std::string> layout(verified_paths.begin(), verified_paths.end());
+    verify_snapshot_filesystem(options.out_root, layout);
+    const auto verify_publication = [&] {
+        verify_snapshot_filesystem(options.out_root, layout);
+        if (!generated_file_matches(manifest_path, manifest_content))
+            throw_index_error("stale-index", "Publication changed during verification.");
+    };
+    for (const std::string& relative : verified_paths) {
+        if (!fs::exists(options.out_root / relative)) ++freshness.missing_files;
+    }
+    if (freshness.missing_files > 0) {
         freshness.status = "missing";
         freshness.current = false;
         freshness.fully_verified = false;
         return freshness;
     }
-
-    const std::string manifest_content = read_file(manifest_path);
     const std::string manifest_hash = fnv1a64(manifest_content);
     freshness.snapshot_id = manifest_hash;
     const std::string current_profile_config_hash = profile_config_hash(options.profile);
-    const Json manifest = parse_json_text(manifest_content, manifest_path.string());
-    if (options.profile.automatic_project_files &&
-        !published_project_exclusions(options.profile, manifest).current(options.root)) {
+    const auto exclusions = options.profile.automatic_project_files ?
+        published_project_exclusions(options.profile, manifest) : ProjectIgnoreBinding{};
+    if (options.profile.automatic_project_files && !exclusions.current(options.root)) {
         ++freshness.stale_files;
         freshness.notes.push_back("Project exclusions changed; a fresh index is required.");
     }
-    const std::vector<std::string> source_paths = enumerate_source_paths(options.profile, options.root);
+    std::vector<FreshnessCacheEntry> cache_entries;
+    std::vector<std::string> source_paths;
+    std::optional<SourceFactPathResult> selected_facts;
+    if (options.profile.automatic_project_files && !use_metadata_cache) {
+        // A document is a projection of the same sorted, capped source set.
+        // Take one fresh selection at the late inventory boundary, after
+        // checking generated bytes. Never reuse it across admission, cache
+        // persistence or closing verification.
+        assess_generated_file_integrity(options, verified_paths, manifest, freshness, cache_entries);
+        auto project = ProjectFiles::scan(options.profile, options.root);
+        if (project.exclusions.revision != exclusions.revision) {
+            ++freshness.stale_files;
+            freshness.notes.push_back("Project exclusions changed during verification.");
+        }
+        source_paths = std::move(project.documents);
+        selected_facts.emplace(std::move(project.sources));
+    } else {
+        source_paths = enumerate_source_paths(options.profile, options.root);
+    }
     if (!freshness.stale_files && use_metadata_cache && freshness_cache_matches(options, manifest_hash, current_profile_config_hash, source_paths)) {
         freshness.status = "current";
+        verify_publication();
         freshness.mode = "verified-metadata-cache";
         freshness.current = true;
         freshness.fully_verified = true;
@@ -714,8 +735,7 @@ static IndexFreshness assess_index_freshness_fast(const RuntimeOptions& options,
         freshness.notes.push_back("Manifest source_count does not match the current source set.");
     }
 
-    std::vector<FreshnessCacheEntry> cache_entries;
-    cache_entries.reserve(source_paths.size() + expected_generated_relative_files(options).size());
+    cache_entries.reserve(source_paths.size() + verified_paths.size());
     std::vector<FileFingerprint> source_fingerprints(source_paths.size());
     std::vector<unsigned char> source_status(source_paths.size(), 0);
     parallel_for_indices(source_paths.size(), [&](std::size_t index) {
@@ -724,7 +744,7 @@ static IndexFreshness assess_index_freshness_fast(const RuntimeOptions& options,
             source_fingerprints[index] = fingerprint_file(full_path);
             source_status[index] = 1;
         }
-    });
+    }, kMaxVerificationReaders);
 
     std::map<std::string, std::string> expected_hashes;
     for (std::size_t index = 0; index < source_paths.size(); ++index) {
@@ -774,9 +794,14 @@ static IndexFreshness assess_index_freshness_fast(const RuntimeOptions& options,
         }
     }
 
-    assess_generated_file_integrity(options, manifest, freshness, cache_entries);
-    assess_source_fact_freshness(options, manifest, freshness, cache_entries);
+    if (!selected_facts) {
+        assess_generated_file_integrity(options, verified_paths, manifest, freshness, cache_entries);
+        selected_facts.emplace(enumerate_source_fact_paths(options.profile, options.root));
+    }
+    assess_source_fact_freshness(options, *selected_facts, manifest, freshness,
+                                 publish_cache ? &cache_entries : nullptr);
 
+    verify_publication();
     freshness.current = freshness.missing_files == 0 && freshness.stale_files == 0 &&
                         freshness.missing_sources == 0 && freshness.stale_sources == 0 &&
                         freshness.extra_sources == 0;
@@ -799,14 +824,13 @@ static IndexFreshness assess_index_freshness_fast(const RuntimeOptions& options,
 IndexFreshness assess_index_freshness(const RuntimeOptions& options, bool require_current) {
     if (require_current && options.generation_admission)
         return options.generation_admission->assess(options);
+    if (!require_current) return assess_index_freshness_fast(options);
     const auto paths = expected_generated_relative_files(options);
     verify_snapshot_filesystem(options.out_root, {paths.begin(), paths.end()});
-    return require_current ? assess_index_freshness_exact(options) : assess_index_freshness_fast(options);
+    return assess_index_freshness_exact(options);
 }
 
 IndexFreshness assess_source_discovery_freshness(const RuntimeOptions& options) {
-    const auto paths = expected_generated_relative_files(options);
-    verify_snapshot_filesystem(options.out_root, {paths.begin(), paths.end()});
     // Source discovery reads current source bytes, not generated fact bodies.
     // Verify the entire inventory and content hashes without regenerating facts.
     return assess_index_freshness_fast(options, false, false);
@@ -814,8 +838,6 @@ IndexFreshness assess_source_discovery_freshness(const RuntimeOptions& options) 
 
 void prepare_freshness_cache(const RuntimeOptions& options) {
     const auto lock = lock_index_for_read(options.out_root);
-    const auto paths = expected_generated_relative_files(options);
-    verify_snapshot_filesystem(options.out_root, {paths.begin(), paths.end()});
     (void)assess_index_freshness_fast(options, true);
 }
 

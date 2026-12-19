@@ -94,7 +94,10 @@ public:
         if (!pending.empty() && metadata.byte_count > batch_bytes - bytes) flush();
         pending.push_back({path, metadata, {}});
         bytes += metadata.byte_count;
-        if (!visit || pending.size() == 256 || bytes >= batch_bytes) flush();
+        // A cold inventory needs the same bounded reads as a text visitor.
+        // Cache hits still avoid I/O and the final selection is sorted before
+        // applying the file cap, independent of which reads were deferred.
+        if (pending.size() == 256 || bytes >= batch_bytes) flush();
     }
     void flush() {
         if (pending.empty()) return;

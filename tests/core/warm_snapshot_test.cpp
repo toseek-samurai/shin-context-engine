@@ -370,6 +370,31 @@ void assert_load_rejections(const fs::path& parent) {
     publish_files(options, old_generator.files);
     expect_cli_error([&] { (void)GeneratedSnapshot::load(options); },
                      "snapshot-route-mismatch", "pre-redaction generator");
+
+    // Integrity-only inspection may establish ownership for replacement.
+    // Neither the loading callback nor borrowed metadata admits a retired codec.
+    const auto change_format = [&](const std::string& format) {
+        old_manifest["term_index_format"] = format;
+        for (auto& row : old_manifest["outputs"])
+            if (row.at("name") == "terms") row["type"] = format;
+        old_generator.files[old_manifest_path] = old_manifest.dump();
+        publish_files(options, old_generator.files);
+    };
+    change_format("shin.lexical.v1");
+    const auto previous = load_verified_snapshot(options.out_root);
+    expect_cli_error([&] { (void)GeneratedSnapshot::load(options); },
+                     "snapshot-manifest-invalid", "old vocabulary cannot enter a reader");
+    expect_cli_error([&] { (void)GeneratedSnapshot::load(options, {}, &previous); },
+                     "snapshot-route-mismatch", "old observation cannot enter a reader");
+    for (const auto* invalid : {"shin.lexical.v0", "shin.lexical.v01", "shin.lexical.v999", "unknown"}) {
+        change_format(invalid);
+        expect_cli_error([&] { (void)load_verified_snapshot(options.out_root); },
+                         "snapshot-manifest-invalid", "invalid historical lexical metadata");
+    }
+    old_manifest["generator_version"] = kGeneratorVersion;
+    change_format("shin.lexical.v1");
+    expect_cli_error([&] { (void)load_verified_snapshot(options.out_root); },
+                     "snapshot-manifest-invalid", "current generator requires the current vocabulary");
     publish_generation(options);
 
     RuntimeOptions wrong_profile = options;

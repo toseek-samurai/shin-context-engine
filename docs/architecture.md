@@ -66,6 +66,21 @@ fragments and add related current owners under existing output and safety budget
 Cycles, drafts and incomplete relation inventories remain explicit uncertainty.
 The [lexical contract](machine/lexical-retrieval-v1.json) owns these rules.
 
+Core stores sorted UTF-8 terms in groups of 16 in `terms.lex`. Each group
+starts with a full key. Later entries encode the shared byte prefix and the
+remaining bytes. The reader reconstructs the full key before validating UTF-8.
+A length lets a lookup skip long posting lists, and a five-bit mask identifies
+which lists have rows. Each request can advance within a group using a 1 KiB
+window. Full validation reads the stream again and checks every key, offset,
+row number and logical byte limit. This representation preserves the graph,
+source ranges and candidate budgets.
+
+When replacing a preceding generation, the integrity check can hash its
+opaque lexical artifact and verify the complete output inventory. A reader
+requires the current generator and dictionary format. Automatic preparation
+rebuilds from the project's files and records the kit identity together with
+the new snapshot after qualification.
+
 Core also recovers ordinary prose split across Markdown sections
 when a shorter query initially returns incomplete context from one document.
 With one record per file, an allowed section representing a more complete
@@ -269,8 +284,9 @@ stop publication.
 
 Unchanged groups contribute their original JSON lines. The lexical merge
 translates the retained fact row numbers, discards deleted references and
-merges freshly indexed rows by key. It copies a term record directly only
-when its entire posting list stays current. Sections, decisions, contracts
+merges freshly indexed rows by key. It copies a posting payload only when
+its entire list stays current. It recomputes prefixes and group offsets because
+an insertion can move every later group boundary. Sections, decisions, contracts
 and runbooks always supply fresh postings. The completed output has the
 same order, offsets and size limits as a clean generation.
 
@@ -364,6 +380,44 @@ in service telemetry exposes its most recent `active_refresh_stage` without
 paths or query text.
 
 ### Reader preparation
+
+For an automatic project, each uncached standalone reader check selects
+eligible text once. Document paths come from the same sorted, capped
+inventory as source paths. Each projection still verifies its content
+hashes. Admission, closing verification and verification after writing
+the cache use separate observations. A cold classification batches reads
+within 512 KiB and 256 files. A larger eligible file is read alone.
+
+Within one check the reader parses the admitted manifest once. It checks
+the complete layout against the manifest and any bound snapshot, including
+optional routing and glossary files. After reading source bytes it verifies
+the layout again and compares the complete manifest byte for byte. File
+timestamps cannot establish freshness on this route.
+
+File fingerprint batches use at most eight readers per pass, including
+the batches used by generation admission. When the size limit requires a
+metadata check immediately before reading a source, that observation also
+anchors the fingerprint. The reader still hashes the complete file and
+compares the final identity, size and timestamps with the opening values.
+
+A retained snapshot can share the parsed list of directories and the
+expected exclusion digest between sessions. The reader checks the live
+rules on entry, before expanding related context and again before handing
+back the result. This includes directories where a new `.gitignore` could
+appear. On POSIX systems each pass can use one open project directory
+to check for missing rules with relative paths. It repeats every lookup,
+reads existing rules through the ordinary bounded reader and verifies
+that the project path still names the opened directory. A negative result
+never carries over to another pass.
+The final check uses the original snapshot binding without opening
+another session. A snapshot query reports `not-assessed` for whole-project
+freshness. The caller remains responsible for current project authority.
+
+During refresh, `source_freshness_ms` totals the reader's preparation
+checks. `source_terminology_ms` measures loading the publication glossary
+and `source_routing_ms` measures building file routes. These counters
+describe work inside preparation. The resident's request wait and the
+worker's full lifetime are measured separately.
 
 On service startup, an existing automatic project with a matching kit,
 published snapshot and qualification receipt can run its first full check

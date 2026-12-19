@@ -539,7 +539,7 @@ once. A skipped binary extension may also fall under the built-in exclusions.
 See [project text and exclusions](local-kit.md#project-text-and-exclusions) for
 project `.gitignore` files and the optional root `.shinignore`.
 
-The current generator is `shin-generator-v29-static-impact`. Each new kit
+The current generator is `shin-generator-v30-block-lexical`. Each new kit
 [rebuilds managed indexes](local-kit.md#core-transitions-and-index-rebuilds)
 from approved project sources. Project settings, permissions, histories and
 recovery notes remain intact. Standalone Core users run `build` explicitly.

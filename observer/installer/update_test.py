@@ -22,6 +22,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from integration_test import Fixture
+from agent_skill_fixture import previous_instructions
 
 parser = argparse.ArgumentParser()
 parser.add_argument('cmake')
@@ -52,6 +53,8 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
     root.mkdir()
     (root / 'quota.cpp').write_text('int updateQuota() { return 41; }\n')
     env = {**os.environ, 'HOME': str(user), 'PATH': ''}
+    for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR'):
+        env.pop(key, None)
     shutil.copytree(source, prefix)
     names = ['shin-ce', 'shin-context', 'shin-observer', 'shin-mcp', 'shin-usage']
     for name in names:
@@ -153,7 +156,10 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
     # An installed kit may have no enrolled projects yet. Updating it must not
     # require a registry that only the first project connection creates.
     empty_prefix, empty_home, empty_bin = user / 'empty-kit', user / 'empty-data', user / 'empty-bin'
-    call('install', '--prefix', empty_prefix, '--home', empty_home, '--bin-dir', empty_bin)
+    initial = call('install', '--prefix', empty_prefix, '--home', empty_home, '--bin-dir', empty_bin)
+    assert initial['agent_skills'] == {agent: {'state': 'unmanaged'} for agent in ('codex', 'claude')}
+    assert not (user / '.codex').exists() and not (user / '.claude').exists()
+    previous_instructions(call, 'claude', user / '.claude')
     empty_manifest = json.loads((empty_prefix / 'shin-kit.json').read_text())
     empty_manifest['version'] = '2.0.5-dev.0'
     write_json(empty_prefix / 'shin-kit.json', empty_manifest)
@@ -171,6 +177,8 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
     with refuse_payload_removal(empty_prefix, empty_stage, 'share/shin-context/profiles'):
         empty_update = call('update', '--prefix', empty_prefix)
     assert empty_update['changed'] and empty_update['data_preserved'], empty_update
+    assert empty_update['agent_skills']['claude']['state'] == 'updated', empty_update
+    assert call('claude-skill')['state'] == 'current' and not (user / '.codex').exists()
     assert empty_update['previous_kit_retained'] and empty_update['previous_kit_cleanup_error'], empty_update
     assert empty_state_path.is_file() and json.loads(empty_state_path.read_text())['previous']['removing']
     assert not (empty_stage / 'bin/shin-ce').exists(), 'expected partial removal of the retiring kit'
@@ -413,12 +421,15 @@ with tempfile.TemporaryDirectory(prefix='shin-up-', dir='/tmp') as temporary:
 
         # A damaged newly switched payload is rolled back before reporting success.
         stop_service()
+        entry, owner = previous_instructions(call, 'codex', user / '.codex')
+        previous_owner = owner.read_bytes()
         completed = json.loads(state_file.read_text())
         pending = {**completed, 'phase': 'activating', 'update': {**journal, 'step': 'swapping'}}
         pending.pop('previous')
         write_json(state_file, pending, True)
         (prefix / 'bin/shin-context').chmod(0o600)
         call(*update, error='installation-update-rolled-back', progress='json')
+        assert owner.read_bytes() == previous_owner and entry.read_bytes() == b'# Previous guidance\n'
         assert call('installation', '--prefix', prefix)['version'] == old['kit']['version']
         assert call('query', 'updateQuota', executable=prefix / 'bin/shin-ce')['local_ready']
         assert (home / 'registry/state.json').read_bytes() == registry

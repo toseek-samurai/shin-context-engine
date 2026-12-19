@@ -71,6 +71,23 @@ std::optional<fs::path> bundled_profiles() {
     return bundled_profile_registry(executable_path());
 }
 
+#ifndef _WIN32
+// An archive replacement and a Homebrew keg switch have no native installer
+// callback. Only the selected, running per-user service can speak for them.
+void refresh_service_instructions(const fs::path& executable, const fs::path& home, char** environment) {
+#ifdef __APPLE__
+    if (!homebrew_managed()) return; // native updates can still roll back here
+#endif
+    try {
+        if (::geteuid() == 0 || !packaged_managed_routes() || !bundled_profile_registry(executable)) return;
+        const auto user = fs::canonical(user_home(environment));
+        const auto relative = home.lexically_relative(user);
+        if (relative.empty() || relative == "." || *relative.begin() == "..") return;
+        (void)refresh_managed_agent_skills(executable, user, environment, SHIN_OBSERVER_VERSION);
+    } catch (...) { /* Agent settings must not prevent service startup. */ }
+}
+#endif
+
 int run(int argc, char** argv, char** environment) {
 #ifdef _WIN32
     if (argc == 2 && std::string_view(argv[1]) == "_scm-host") return windows_scm_dispatch();
@@ -462,7 +479,12 @@ int run(int argc, char** argv, char** environment) {
         const auto service_image = executable_path();
         for (;;) {
             result = serve_local_projects(request, watch_roots, service_image, stopped, registered, supervised_child,
-                                          [&] { installation_guard.reset(); }, [&]() -> Json {
+                                          [&] {
+                                              installation_guard.reset();
+#ifndef _WIN32
+                                              if (registered) refresh_service_instructions(service_image, request.home, environment);
+#endif
+                                          }, [&]() -> Json {
                                               if (!registered) return nullptr;
                                               try { return default_model_usage_sources(environment); }
                                               catch (...) { return Json::object(); }

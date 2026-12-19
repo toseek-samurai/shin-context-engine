@@ -1,5 +1,6 @@
 #include "shin/observer/local_client_setup.h"
 #include "shin/observer/local_package.h"
+#include "shin/observer/local_updates.h"
 #include "shin/observer/observer.h"
 #include <cctype>
 #include <map>
@@ -175,7 +176,7 @@ Plan preview(const fs::path& executable, const std::string& client, const fs::pa
     for (const auto& [name, text] : plan.current) observed[name] = hash_of(text);
     Json directories = Json::object();
     for (const auto& [path, identity] : plan.directories) directories[path.string()] = identity;
-    const auto revision = digest(Json::array({client, location.string(), plan.bundle.revision, plan.saved, plan.pending_io, observed, directories}).dump());
+    const auto revision = digest(Json::array({client, location.string(), plan.bundle.version, plan.bundle.revision, plan.saved, plan.pending_io, observed, directories}).dump());
     const std::string status = recovery ? "recovery-required" : !modified.empty() ? "customized" :
         !changed.empty() ? (managed ? "update-available" : "not-installed") : "current";
     plan.result = {{"ok", true}, {"schema_version", "shin." + client + "-skill.v1"}, {"state", status},
@@ -284,5 +285,47 @@ Json local_agent_skill(const fs::path& executable, const std::string& client, co
     plan.result["changed"] = false; plan.result["changed_files"] = Json::array();
     plan.result["client_modified"] = !edits.empty(); plan.result["ownership_saved"] = true;
     return plan.result;
+}
+
+namespace {
+Json refresh_skill(const fs::path& executable, const fs::path& user_home, char** environment,
+                   const std::string& client, const std::string& kit_version) {
+    const auto location = local_skill_location(client, user_home, environment);
+    const auto home = client == "codex" ? location.parent_path() : location;
+    const auto relative = home.lexically_relative(user_home);
+    if (!user_home.is_absolute() || relative.empty() || relative == "." || *relative.begin() == "..")
+        return {{"state", "review-required"}, {"code", "client-config-path"}};
+    // No ownership means no opt-in. Do not inspect a user's unrelated skill
+    // or create settings/lock files just because an agent is installed.
+    if (!present(home / ".shin-agent-skills/shin-context")) return {{"state", "unmanaged"}};
+    const auto plan = preview(executable, client, location, "shin." + client + "-skill-owner.v1");
+    const auto state = plan.result.at("state").get<std::string>();
+    if (state == "recovery-required") return {{"state", state}};
+    if (plan.saved.empty()) return {{"state", "unmanaged"}};
+    const auto& files = plan.saved.at("files");
+    if (!files.contains("SKILL.md") || plan.saved.value("bundle_revision", "") != digest(files.dump()))
+        return {{"state", "review-required"}, {"code", "agent-skill-state-invalid"}};
+    if (plan.bundle.version != kit_version)
+        return {{"state", "review-required"}, {"code", "agent-skill-bundle-invalid"}};
+    if (state != "update-available") return {{"state", state}};
+    const auto previous = plan.saved.value("version", "");
+    if (kit_version != previous && !release_is_newer(kit_version, previous))
+        return {{"state", "review-required"}, {"code", "agent-skill-version-conflict"}};
+    // Repeat all observations under the same stale-review, file replacement
+    // and rollback rules as an explicit instruction update.
+    const auto applied = local_agent_skill(executable, client, location, plan.result.at("revision"));
+    return {{"state", applied.value("client_modified", false) ? "updated" : "current"}};
+}
+}
+
+Json refresh_managed_agent_skills(const fs::path& executable, const fs::path& user_home,
+                                  char** environment, const std::string& kit_version) {
+    Json results = Json::object();
+    for (const auto* client : {"codex", "claude"}) {
+        try { results[client] = refresh_skill(executable, user_home, environment, client, kit_version); }
+        catch (const Error& error) { results[client] = {{"state", "review-required"}, {"code", error.code}}; }
+        catch (...) { results[client] = {{"state", "review-required"}, {"code", "agent-skill-unavailable"}}; }
+    }
+    return results;
 }
 } // namespace shin::observer

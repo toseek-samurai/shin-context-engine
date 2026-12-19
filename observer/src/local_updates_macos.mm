@@ -19,6 +19,14 @@
 #include "shin/observer/updater_bundle.h"
 namespace shin::observer {
 namespace {
+NSDictionary* installer_environment(const fs::path& user) {
+    NSMutableDictionary* values = [@{@"PATH":@"/usr/bin:/bin", @"LC_ALL":@"C", @"HOME":ns(user.string())} mutableCopy];
+    for (NSString* key in @[@"CODEX_HOME", @"CLAUDE_CONFIG_DIR"]) {
+        NSString* value = NSProcessInfo.processInfo.environment[key];
+        if (value.length) values[key] = value;
+    }
+    return values;
+}
 fs::path own_prefix() {
     const auto exe=fs::canonical(current_executable_path());return exe.parent_path().parent_path();
 }
@@ -373,12 +381,12 @@ Json run_updater_request(int argc,char** argv,const fs::path& user,const Release
         if(command=="update-download")return state;
         installing=true;state["phase"]="installing";owner.save(state);
         report(ReleaseUpdateStep::installing);
-        const auto result=run(kit/"bin/shin-ce",{"update","--prefix",prefix.string(),"--progress-json"},0,nullptr,record);
+        const auto result=run(kit/"bin/shin-ce",{"update","--prefix",prefix.string(),"--progress-json"},0,nullptr,record,installer_environment(user));
         state["result"]=result;
         const auto after=inspect_local_installation(prefix,user);
         const auto disposition=update_disposition(state,after);
         state["ok"]=disposition=="installed";state["phase"]=disposition;
-        for(const auto* field:{"projects_pending","project_preparation","project_diagnostic","all_projects_ready"})if(result.contains(field))state[field]=result.at(field);
+        for(const auto* field:{"projects_pending","project_preparation","project_diagnostic","all_projects_ready","agent_skills"})if(result.contains(field))state[field]=result.at(field);
         owner.save(state);
         if(state.at("ok")==true) {
             report(ReleaseUpdateStep::confirming);const auto confirmed=inspect_local_installation(prefix,user).status;
@@ -424,7 +432,7 @@ Json install_local_release(int argc,char** argv,const fs::path& user) {
     options.insert(options.end(),forwarded.begin(),forwarded.end());
     TerminalUpdateProgress terminal(true);const auto sink=terminal.sink();
     if(options.front()=="update")options.push_back("--progress-json");
-    return run(kit/"bin/shin-ce",options,0,nullptr,sink);
+    return run(kit/"bin/shin-ce",options,0,nullptr,sink,installer_environment(user));
  }
 }
 

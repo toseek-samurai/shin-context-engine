@@ -351,7 +351,7 @@
         const bool apply = plan.value("can_apply", false) && (recovery || plan.value("changed", false) || !plan.value("managed", false));
         NSAlert* alert = [[NSAlert alloc] init];
         alert.messageText = ui_text(shin::ui::client_skill_label(state, plan.value("managed", false)));
-        NSMutableString* detail = [NSMutableString stringWithFormat:@"%@\n\n%@", ui_text("Only unchanged Shin files are updated. Your own files and agent settings stay in place."), diagnostic_text_content(plan.value("directory", ""))];
+        NSMutableString* detail = [NSMutableString stringWithFormat:@"%@\n\n%@", ui_text("Only unchanged Shin instructions can update automatically with the kit. Your edits and agent settings are preserved."), diagnostic_text_content(plan.value("directory", ""))];
         for (const auto& file : plan.value("modified_files", Json::array())) [detail appendFormat:@"\n%@", diagnostic_text_content(file.get<std::string>())];
         alert.informativeText = detail;
         if (apply) [alert addButtonWithTitle:ui_text(shin::ui::client_skill_action(state))];

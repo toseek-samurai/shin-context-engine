@@ -615,7 +615,7 @@
     {"Only part of the request history is available.", "Доступна только часть истории обращений."},
     {"Only part of the session history is available.", "Доступна только часть истории сессий."},
     {"Only the latest three observed episodes are shown.", "Показаны три последних наблюдаемых эпизода."},
-    {"Only unchanged Shin files are updated. Your own files and agent settings stay in place.", "Обновляются только неизменённые файлы Shin. Ваши файлы и настройки агента сохраняются."},
+    {"Only unchanged Shin instructions can update automatically with the kit. Your edits and agent settings are preserved.", "Вместе с комплектом автоматически обновляются только неизменённые инструкции Shin. Ваши правки и настройки агента сохраняются."},
     {"Open Check for updates to retry or finish the transfer.", "Откройте «Проверить обновления», чтобы повторить или завершить переход."},
     {"Open Monitor", "Открыть Monitor"},
     {"Open Shin → Storage to review caches outside projects.", "Откройте меню Shin → Хранилище и проверьте кеши вне проектов."},

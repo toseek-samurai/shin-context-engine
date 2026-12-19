@@ -1,4 +1,5 @@
 #include "shin/observer/local_installation.h"
+#include "shin/observer/local_client_setup.h"
 #include "shin/observer/local_package.h"
 #include "shin/observer/local_service.h"
 #include "shin/observer/local_supervision.h"
@@ -1123,12 +1124,24 @@ static Json local_installation_command(const std::string& command, int argc, cha
         within(home, user_home) && home != user_home && !within(home, prefix) && !within(prefix, home) &&
         !within(bin, prefix) && !within(prefix, bin) && !within(bin, home) && !within(home, bin),
         "installation-path-conflict", "Use separate installation, command and data directories inside your home.");
+    const auto confirmed = [&](Json result) {
+        // Keep the operation fence through the instruction check. A Homebrew
+        // migration owns a wider transaction and performs it after MCP cutover.
+        try {
+            const auto transfer = home / "homebrew-transition";
+            if (!updating && present(transfer) && StateStore(transfer, false).writer_present())
+                return result;
+            result["agent_skills"] = refresh_managed_agent_skills(prefix / "bin/shin-ce", user_home,
+                                                                  environment, SHIN_OBSERVER_VERSION);
+        } catch (...) { result["agent_skills"] = {{"state", "review-required"}}; }
+        return result;
+    };
     if (updating) {
         require(source != prefix, "installation-update-source", "Run update using shin-ce from the new extracted kit, outside the installed directory.");
         require(!adopt || (seen.contains("--prefix") && seen.contains("--home") && seen.contains("--bin-dir")),
             "invalid-arguments", "Adopting an existing kit requires explicit --prefix, --home and --bin-dir.");
         try {
-            const auto result = update_kit(source, prefix, bin, home, adopt, owner, saved, progress);
+            const auto result = confirmed(update_kit(source, prefix, bin, home, adopt, owner, saved, progress));
             report_update(progress, {ReleaseUpdateStep::completed});
             return result;
         } catch (...) { report_update(progress, {ReleaseUpdateStep::failed}); throw; }
@@ -1284,7 +1297,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
             "installation-options-conflict", "An existing installation cannot change its data or command directories.");
         verify_files(prefix, kit, true);
         links(receipt, true, false);
-        return {{"ok", true}, {"command", command}, {"phase", "installed"}, {"changed", false}, {"prefix", prefix.string()}, {"home", receipt.at("home")}};
+        return confirmed({{"ok", true}, {"command", command}, {"phase", "installed"}, {"changed", false}, {"prefix", prefix.string()}, {"home", receipt.at("home")}});
     }
     require(!present(prefix) || (saved && saved->at("phase") == "installing"),
         "installation-not-owned", "The destination already exists and is not owned by this installer; it was preserved.");
@@ -1363,9 +1376,9 @@ static Json local_installation_command(const std::string& command, int argc, cha
     links(state.at("receipt"), true, false);
     sync_directory(bin);
     state["phase"] = "installed"; store.save(state);
-    return {{"ok", true}, {"command", command}, {"phase", "installed"}, {"changed", true}, {"prefix", prefix.string()},
+    return confirmed({{"ok", true}, {"command", command}, {"phase", "installed"}, {"changed", true}, {"prefix", prefix.string()},
         {"home", home.string()}, {"bin_dir", bin.string()}, {"version", kit.at("version")},
-        {"client_settings_changed", false}, {"autostart_installed", false}, {"next_command", "shin-ce init"}};
+        {"client_settings_changed", false}, {"autostart_installed", false}, {"next_command", "shin-ce init"}});
 }
 Json local_installation(int argc, char** argv, const fs::path& user_home, char** environment) {
     return local_installation_command(argv[1], argc, argv, user_home, {}, nullptr, environment);

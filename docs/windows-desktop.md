@@ -391,3 +391,6 @@ from replacing one version with another.
 Since dev.111, Monitor shows the verified MSI result and project preparation
 separately. If projects are pending, use **Retry project preparation** to prepare
 the enrolled folders under the installed kit with their saved agent connections.
+In the development build, successful preparation also checks
+[managed agent instructions](native-client-setup.md#managed-instruction-updates)
+as the signed-in user. The read-only setup check never applies changes.

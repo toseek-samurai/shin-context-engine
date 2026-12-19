@@ -139,6 +139,11 @@ Json local_client_connections(const fs::path& executable, const fs::path& root,
     }
     return targets;
 }
+fs::path local_skill_location(const std::string& client, const fs::path& user_home, char** environment) {
+    if (client == "codex") return location("CODEX_HOME", user_home / ".codex", environment) / "config.toml";
+    if (client == "claude") return location("CLAUDE_CONFIG_DIR", user_home / ".claude", environment);
+    throw Error("invalid-arguments", "This agent has no bundled instructions.");
+}
 Json local_client_targets(const fs::path& user_home, char** environment) {
     Json targets = Json::array();
     std::set<fs::path> seen;
@@ -151,12 +156,12 @@ Json local_client_targets(const fs::path& user_home, char** environment) {
         targets.push_back({{"client", client}, {"label", label}, {"config", ""}, {"detected", true},
             {"config_exists", false}, {"choose_config_required", true}});
     };
-    try { add("codex", "Codex", location("CODEX_HOME", user_home / ".codex", environment) / "config.toml"); }
+    try { add("codex", "Codex", local_skill_location("codex", user_home, environment)); }
     catch (const std::exception&) { unavailable("codex", "Codex"); }
     try {
         const auto custom = location("CLAUDE_CONFIG_DIR", {}, environment);
         const auto config = (custom.empty() ? user_home : custom) / ".claude.json";
-        const auto skill_home = custom.empty() ? user_home / ".claude" : custom;
+        const auto skill_home = local_skill_location("claude", user_home, environment);
         if (!seen.contains(config)) {
             add("claude", "Claude Code", config);
             targets.back()["detected"] = present(config) || present(skill_home);

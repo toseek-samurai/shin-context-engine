@@ -248,7 +248,7 @@ void render_management() {
                 }
                 if (i == management.skill_index && management.skill_review.is_object()) {
                     const auto& review = management.skill_review;
-                    ImGui::TextWrapped("%s", tr("Only unchanged Shin files are updated. Your own files and agent settings stay in place."));
+                    ImGui::TextWrapped("%s", tr("Only unchanged Shin instructions can update automatically with the kit. Your edits and agent settings are preserved."));
                     ImGui::TextWrapped("%s", review.value("directory", "").c_str());
                     for (const auto& file : review.value("modified_files", Json::array())) ImGui::TextWrapped("%s", file.get_ref<const std::string&>().c_str());
                     const auto skill_state = review.value("state", "unavailable");

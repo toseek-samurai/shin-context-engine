@@ -1,4 +1,5 @@
 #include "shin/observer/windows_setup.h"
+#include "shin/observer/local_client_setup.h"
 #include "shin/observer/local_registry.h"
 #include "shin/observer/local_package.h"
 #include "shin/observer/local_service.h"
@@ -87,6 +88,14 @@ Json prepare_windows_projects(const fs::path& input_home, const fs::path& execut
     if(result.at("ok")==true) try {check_ready(home,result);} catch(...) {result["ok"]=false;}
     result["readiness_assessed"]=true;
     result["phase"]=result.at("ok")==true?"completed":"review-required";
+    if (result.at("ok") == true && executable.parent_path().filename() == "bin") {
+        // Post-MSI preparation runs as the desktop user, never as the service
+        // account. The --check path above only reads the saved outcome.
+        try {
+            result["agent_skills"] = refresh_managed_agent_skills(executable, user.profile_home().parent_path(),
+                                                                  nullptr, SHIN_OBSERVER_VERSION);
+        } catch (...) { result["agent_skills"] = {{"state", "review-required"}}; }
+    }
     if(result.at("ok")==false && !result.contains("error"))
         result["error"]={{"code","installation-project-not-ready"},{"message","Some enrolled projects require review. Their policy and previous data are preserved."}};
     operation.save(result);return result;

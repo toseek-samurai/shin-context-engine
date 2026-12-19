@@ -406,6 +406,7 @@ Json run_homebrew_transition(int argc, char** argv, const fs::path& user, char**
         journal.save(state);
         cutting_over = false;
         monitor.prefix = request.prefix;
+        state["agent_skills"] = refresh_managed_agent_skills(native_cli, user, environment, version);
         if (state.at("remove_package") == true) {
             try {
                 brew.require_current();

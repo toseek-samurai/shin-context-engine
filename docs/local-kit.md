@@ -306,7 +306,7 @@ history; retain the old snapshot for any history no longer present in the client
 ## Connect a coding agent
 
 Monitor opens **Set up Shin** on a fresh installation. Choose the first folder, select agents
-and profiles, and apply their MCP settings directly. Existing settings are preserved. You can opt into background service
+and apply their MCP settings directly. Existing settings are preserved. You can opt into background service
 startup at login from the same window. It does not register Monitor itself.
 See [guided client setup](native-client-setup.md#automatic-setup).
 
@@ -316,6 +316,8 @@ default installation its path is `~/.local/opt/shin-local/bin/shin-mcp`; expand
 `~` to an absolute path in client JSON. It uses the installation's recorded data
 home. See [native client setup](native-client-setup.md) for command and argument
 examples, including portable extraction and multiple project roots.
+See [managed instruction updates](native-client-setup.md#managed-instruction-updates)
+for the development build's post-install check of approved agent skills.
 
 ## Automatic startup
 

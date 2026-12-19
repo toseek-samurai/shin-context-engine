@@ -265,7 +265,7 @@ public:
         std::vector<std::string> environment_values{"LC_ALL=C"};
         for (auto** entry = environ; entry && *entry; ++entry) {
             const std::string_view value(*entry);
-            for (const auto* key : {"HOME=", "CODEX_HOME=", "XDG_DATA_HOME=", "HERMES_HOME="})
+            for (const auto* key : {"HOME=", "CODEX_HOME=", "CLAUDE_CONFIG_DIR=", "XDG_DATA_HOME=", "HERMES_HOME="})
                 if (value.starts_with(key)) environment_values.emplace_back(value);
         }
         std::vector<char*> environment; environment.reserve(environment_values.size()+1);

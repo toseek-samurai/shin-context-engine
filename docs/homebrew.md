@@ -92,6 +92,10 @@ The service resumes with its existing projects, agent grants, settings and
 history. A new kit rebuilds project indexes using the current sources,
 `.gitignore` files and optional root `.shinignore` overrides.
 
+In the development build, the selected service also checks previously
+approved [Codex and Claude Code instructions](native-client-setup.md#managed-instruction-updates)
+when it starts. A stopped service checks them on its next start.
+
 For the first upgrade from an older service without automatic handoff, follow
 the instructions for its startup mode.
 

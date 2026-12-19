@@ -14,9 +14,40 @@ resolves `mcp-protocol-changed` after the upgrade. Keep your existing projects
 and permissions.
 
 To check the connection, look for both options in the client's `shin_inspect`
-tool description. If you use the optional `shin-context` skill, review its
-update separately for [Codex](#codex-instruction-updates) or
-[Claude Code](#claude-code). The kit update leaves installed skill files unchanged.
+tool description. In dev.157 and dev.158, review the optional `shin-context`
+skill separately for [Codex](#codex-instruction-updates) or
+[Claude Code](#claude-code).
+
+## Managed instruction updates
+
+In the development build, **Review instructions…** is still required for
+the first installation. Connecting MCP alone never installs a skill. Once
+you approve the skill, Shin compares the bundled files with its ownership
+receipt and the installed bytes on each of these occasions.
+
+| Installation | When Shin checks previously approved instructions |
+| --- | --- |
+| Native macOS | After a successful install, reinstall or update, including an unchanged kit |
+| Homebrew | When the registered service starts from the selected keg, including automatic handoff |
+| Homebrew to native | After the new installation and client connections are confirmed |
+| Linux terminal archive | When the packaged registered service starts |
+| Windows MSI | After successful project preparation in the signed-in user's session |
+
+Shin checks Codex and Claude Code independently. It updates intact managed
+files, adds new bundled pages and removes retired pages only if they still
+match the receipt. A current skill needs no write. A missing or edited page,
+an unowned installation, a conflicting version or an interrupted edit requires
+review. The kit stays usable. Project instructions such as `AGENTS.md`,
+extra notes, MCP settings and grants are outside this check.
+
+The check uses the default client homes or `CODEX_HOME` and `CLAUDE_CONFIG_DIR`
+when supplied to the installer or service. Automatic updates stay inside the
+user's home. For other locations, portable Windows ZIPs or manually copied
+skills, review the destination explicitly. The setup screen shows the current
+state under **Project settings → Agent access**. The native install and update
+JSON reports a separate `agent_skills` outcome for each client. Use
+`shin-ce codex-skill` or `shin-ce claude-skill` for a read-only check.
+An open agent session can keep instructions it has already loaded.
 
 ## Automatic setup
 
@@ -157,7 +188,7 @@ manual review. An unmanaged copy exactly matching the current bundle can be
 adopted without rewriting it. A differing unmanaged copy is preserved: review
 it manually rather than assuming it is an unmodified old release. Content hashes,
 not a release number alone, determine whether an instruction update is needed.
-Each later update uses the same preview-and-confirm workflow.
+For later updates, see [managed instruction updates](#managed-instruction-updates).
 
 Private ownership and interrupted-write state live under
 `<Codex home>/.shin-agent-skills/shin-context`. Recovery restores the previous

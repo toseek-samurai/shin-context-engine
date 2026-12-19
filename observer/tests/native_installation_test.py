@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from agent_skill_fixture import previous_instructions
 
 parser = argparse.ArgumentParser()
 parser.add_argument('cmake')
@@ -39,6 +40,8 @@ with tempfile.TemporaryDirectory(prefix='shin-ins-', dir='/tmp') as temporary:
     user = work / 'user'
     user.mkdir(mode=0o700)
     env = {**os.environ, 'HOME': str(user), 'PATH': ''}
+    for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR'):
+        env.pop(key, None)
     prefix, bin_dir, data = user / 'opt/kit', user / 'commands', user / 'state'
     root = user / 'project'
     root.mkdir()
@@ -68,6 +71,17 @@ with tempfile.TemporaryDirectory(prefix='shin-ins-', dir='/tmp') as temporary:
         state_file.write_text(json.dumps(state))
         state_file.chmod(0o600)
 
+    # An update may change an opted-in skill without touching client settings.
+    codex_home, claude_home = user / 'Codex settings', user / 'Claude settings'
+    env.update(CODEX_HOME=str(codex_home), CLAUDE_CONFIG_DIR=str(claude_home))
+    entry, owner = previous_instructions(call, 'codex', codex_home)
+    other, other_owner = previous_instructions(call, 'claude', claude_home)
+    other.write_bytes(b'# My instructions\n')
+    notes = entry.parent / 'notes.md'
+    notes.write_bytes(b'local notes')
+    settings = codex_home / 'config.toml'
+    settings.write_bytes(b'# personal settings\n')
+    original_owner, original_other = owner.read_bytes(), other_owner.read_bytes()
     # Missing, extra, changed and linked source files fail before an install.
     extra = source / 'foreign.txt'
     extra.write_text('not a kit file')
@@ -101,7 +115,49 @@ with tempfile.TemporaryDirectory(prefix='shin-ins-', dir='/tmp') as temporary:
     call(*command, error='installation-command-conflict')
     assert foreign.read_text() == 'user-owned command' and not prefix.exists()
     foreign.unlink()
+    assert owner.read_bytes() == original_owner and entry.read_bytes() == b'# Previous guidance\n'
     installed = call(*command)
+    assert installed['agent_skills'] == {'codex': {'state': 'updated'}, 'claude': {'state': 'customized'}}, installed
+    assert entry.read_bytes() == (source / 'share/shin-observer/agent-skills/codex/shin-context/SKILL.md').read_bytes()
+    assert not (entry.parent / 'retired.md').exists() and notes.read_bytes() == b'local notes'
+    assert settings.read_bytes() == b'# personal settings\n' and call('codex-skill')['state'] == 'current'
+    assert other.read_bytes() == b'# My instructions\n' and other_owner.read_bytes() == original_other
+    unchanged = owner.stat().st_mtime_ns
+    assert call(*command)['agent_skills']['codex']['state'] == 'current'
+    assert owner.stat().st_mtime_ns == unchanged
+    # A matching reinstall still repairs outdated guidance. A status query
+    # cannot adopt, restore or overwrite any of these copies.
+    retry = user / 'another codex'
+    env['CODEX_HOME'] = str(retry)
+    entry, owner = previous_instructions(call, 'codex', retry)
+    assert status()['integrity_verified'] and call('codex-skill')['state'] == 'update-available'
+    repeated = call(*command)
+    assert not repeated['changed'] and repeated['agent_skills']['codex']['state'] == 'updated'
+    entry.unlink()
+    assert call(*command)['agent_skills']['codex']['state'] == 'customized' and not entry.exists()
+    newer = user / 'future codex'
+    env['CODEX_HOME'] = str(newer)
+    entry, owner = previous_instructions(call, 'codex', newer, '999.0.0')
+    assert call(*command)['agent_skills']['codex']['code'] == 'agent-skill-version-conflict'
+    assert entry.read_bytes() == b'# Previous guidance\n'
+    saved = json.loads(owner.read_bytes())
+    saved['version'] = '2.0.5-dev.0'
+    saved['pending'] = {'directories': {'': saved['directory_identity']}, 'edits': [
+        {'path': 'SKILL.md', 'before': entry.read_text(), 'after': hashlib.sha256(b'new').hexdigest()}]}
+    owner.write_text(json.dumps(saved))
+    interrupted = owner.read_bytes()
+    assert call(*command)['agent_skills']['codex']['state'] == 'recovery-required'
+    assert owner.read_bytes() == interrupted and entry.read_bytes() == b'# Previous guidance\n'
+    del saved['pending']
+    saved['bundle_revision'] = '0' * 64
+    owner.write_text(json.dumps(saved))
+    assert call(*command)['agent_skills']['codex']['code'] == 'agent-skill-state-invalid'
+    assert entry.read_bytes() == b'# Previous guidance\n'
+    owner.unlink()
+    assert call(*command)['agent_skills']['codex']['state'] == 'unmanaged'
+    assert not owner.exists() and entry.read_bytes() == b'# Previous guidance\n'
+    env.pop('CODEX_HOME')
+    env.pop('CLAUDE_CONFIG_DIR')
     assert installed['schema_version'] == 'shin.local-install-response.v1' and not installed['readiness_assessed']
     assert installed['changed'] and not installed['client_settings_changed']
     assert not installed['autostart_installed']

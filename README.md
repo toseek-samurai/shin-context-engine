@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Qualified dev.157 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.157)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157)
+[![Qualified dev.159 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.159)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159)
 
 **Local code and documentation context for coding agents.**
 
@@ -13,18 +13,19 @@ Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
 [Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
-[Download preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157)
+[Download preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159)
 
-**Preview dev.157** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
-There is no stable release yet. If an agent was open during the upgrade,
-[reconnect Shin once](docs/native-client-setup.md#upgrading-to-dev157) to load the new inspection options.
+**Preview dev.159** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
+This preview rebuilds indexes in the background and keeps your projects, history
+and agent permissions. [Reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
+in agents that were open during the update. There is no stable release yet.
 
 ## Get started on macOS
 
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -98,18 +99,19 @@ previously registered folders under these rules and keeps their
 agent connections and history. Indexes live in the private data home.
 [Setup, startup and recovery](docs/local-kit.md) · [Inspect and read evidence](docs/cli.md#inspect-evidence).
 
-### Before a React refactor
+### Before a refactor
 
 Agents ask Shin questions in English and keep exact names, paths and error
 messages in the original language. You can chat with your agent in any language.
 
-Ask **“Where is ItemGrid used?”** Shin can find the declaration, count the
-files and lines that use it, and show examples. If you see two examples for
-five indexed lines, your agent can [list all five locations](docs/native-client-setup.md#find-jsx-usages)
-and read the relevant code before editing. Dynamic rendering can require
-further checks. The [development build](docs/native-client-setup.md#review-change-impact)
-also shows where a function is called, passed to a handler or used as a
-JSX prop. Follow a static chain from a helper to the components that use it.
+| Ask Shin | What to check |
+| --- | --- |
+| “Where is ItemGrid used?” | Compare JSX usage lines with the examples shown. If two of five are visible, [list all five locations](docs/native-client-setup.md#find-jsx-usages). |
+| “Who calls saveEntry in src/orders.ts?” | Scope the lookup to one declaration. [Follow incoming calls](docs/native-client-setup.md#review-change-impact) to see which code may be affected. |
+| “Where is saveEntry passed as a callback?” | Find code that passes the function to another API. Check the receiving code to see when it runs. |
+
+Check the source lines before editing. Shin distinguishes text matches from
+static references. Dynamic dispatch and runtime behavior still need verification.
 
 ## See your project's state
 

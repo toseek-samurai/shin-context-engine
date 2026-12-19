@@ -135,7 +135,7 @@ supply bounded lexical evidence and managed selection is independent of extensio
 
 ### English questions and static relationships
 
-The development build uses English for agent questions and documentation.
+Shin uses English for agent questions and documentation.
 Users can speak to their agent in any language. UI locale does not affect
 retrieval. Identifiers, paths, diagnostics and source literals keep their
 original spelling, including non-ASCII text.

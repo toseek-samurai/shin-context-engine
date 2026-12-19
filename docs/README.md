@@ -2,10 +2,10 @@
 
 ## Current preview
 
-[Download preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157)
-or read the [release notes](releases/v2.0.5-dev.157.md).
-The packages use Core **2.0.5-dev.47** and Observer, CLI and MCP **2.0.5-dev.157**.
-The desktop packages also include Monitor **2.0.5-dev.157**.
+[Download preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159)
+or read the [release notes](releases/v2.0.5-dev.159.md).
+The packages use Core **2.0.5-dev.49** and Observer, CLI and MCP **2.0.5-dev.159**.
+The desktop packages also include Monitor **2.0.5-dev.159**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -14,11 +14,18 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-**Upgrading to dev.157?** [Reconnect Shin once](native-client-setup.md#upgrading-to-dev157)
-in agents that were running during the update. Existing project access stays in place.
+**Upgrading to dev.159?** The v30 generator rebuilds registered projects in
+the background. Settings, exclusions, history and grants stay in place.
+[Reconnect Shin once](native-client-setup.md#after-an-upgrade) in running MCP
+clients. Shin also checks previously approved [Codex and Claude Code skills](native-client-setup.md#managed-instruction-updates)
+on supported installs.
 
 ### Finding code before a refactor
 
+- [Review change impact](native-client-setup.md#review-change-impact) with a
+  file-scoped question such as “Who calls saveEntry in src/orders.ts?”
+  Calls, imports and callbacks are separate observations. Check
+  [the evidence returned](cli.md#inspect-evidence) before relying on a count.
 - [Find JSX usages](native-client-setup.md#find-jsx-usages) by declaration name.
   The query counts direct usage lines separately from the examples it shows.
   [Page through the locations in the CLI](cli.md#list-jsx-usages) or use MCP.
@@ -37,8 +44,10 @@ PostgreSQL, CI workflows and container configurations.
 Monitor can [connect Claude Code and install its optional skill](native-client-setup.md#claude-code).
 The same reviewed setup is available from the CLI on all three platforms.
 
-The native packages use RE2-based secret scanning. Shin reports the triggering
-rules at each hidden line range and keeps surrounding text available.
+The native packages use RE2-based secret scanning. A ready project can have
+[partial coverage](cli.md#project-readiness-and-coverage). Shin reports the
+triggering rules at each hidden line range and keeps surrounding text available.
+
 The Homebrew tap has an independent qualified version, which can lag these
 binary downloads. After installing, check the version selected by the tap with
 `brew info toseek-samurai/tap/shin-context-engine`.

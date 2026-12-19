@@ -90,7 +90,7 @@ std::vector<fs::path> local_client_live_roots(const fs::path& executable, const 
     std::error_code error;
     if (!fs::path(command).is_absolute() || fs::weakly_canonical(command, error) != executable || error) refuse();
     const auto args = arguments(server, client);
-    if (!args.is_array() || args.size() > 38) refuse();
+    if (!args.is_array() || args.size() > kMcpClientArgumentLimit) refuse();
     std::set<std::string> seen;
     std::set<fs::path> unique;
     std::vector<fs::path> roots;
@@ -109,7 +109,7 @@ std::vector<fs::path> local_client_live_roots(const fs::path& executable, const 
             else refuse();
         }
     }
-    if (roots.empty() || roots.size() > 16 || !seen.contains("--home") ||
+    if (roots.empty() || roots.size() > kMcpCatalogRootLimit || !seen.contains("--home") ||
         !seen.contains("--client-config") || !seen.contains("--client-format")) refuse();
     if (server.contains("enabled")) {
         if (!server.at("enabled").is_boolean()) refuse();

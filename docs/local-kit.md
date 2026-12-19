@@ -15,7 +15,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to [preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157).
+Use the assets attached to [preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -23,7 +23,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -187,11 +187,12 @@ formats can supply structured evidence. Other text supplies bounded lexical
 excerpts with source locations. Adding a README, defining a source layout or
 writing a project profile, adoption marker or evaluation suite is unnecessary.
 
-The development build follows direct imports, supported TypeScript aliases and
+Shin follows direct imports, supported TypeScript aliases and
 local re-exports to JSX components and functions. It also identifies calls
 inside the declaration file, separates passed functions from calls and
 shows bounded chains of named callers.
-See [Find JSX usages](native-client-setup.md#find-jsx-usages).
+See [Find JSX usages](native-client-setup.md#find-jsx-usages) and
+[Review change impact](native-client-setup.md#review-change-impact).
 
 C, C#, Python, Kotlin, Groovy, and shell scripts supply syntax ranges for
 declarations. CSS supplies selector and custom-property ranges, and Jenkinsfiles
@@ -317,7 +318,7 @@ default installation its path is `~/.local/opt/shin-local/bin/shin-mcp`; expand
 home. See [native client setup](native-client-setup.md) for command and argument
 examples, including portable extraction and multiple project roots.
 See [managed instruction updates](native-client-setup.md#managed-instruction-updates)
-for the development build's post-install check of approved agent skills.
+for the post-install check of approved Codex and Claude Code skills.
 
 ## Automatic startup
 
@@ -373,8 +374,10 @@ commands for full removal. The installer keeps its removal record for recovery.
 
 To update through Monitor, choose **Check for updates…** from the menu bar
 icon and review the [release offer](#release-offers-in-monitor). After
-upgrading to dev.157, [reconnect Shin once](native-client-setup.md#upgrading-to-dev157)
-in agents that were running during the update.
+upgrading, [reconnect Shin once](native-client-setup.md#after-an-upgrade)
+in agents that were running during the update. The v30 generator in dev.159
+rebuilds registered projects in the background. Use `shin-ce service-status --text`
+to check current progress if the installer reported pending projects.
 
 Monitor always displays its installed version, including while offline.
 The current layout keeps it in the fixed footer; previews before the new

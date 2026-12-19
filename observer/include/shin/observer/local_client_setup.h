@@ -2,6 +2,14 @@
 #include "io.h"
 
 namespace shin::observer {
+// An agent's explicit grants can include offline or detached folders. They do
+// not allocate service readers or enroll projects. Bound configuration work
+// independently of the service registry and the serialized catalog byte limit.
+inline constexpr std::size_t kMcpCatalogRootLimit = 64;
+inline constexpr std::size_t kMcpCatalogByteLimit = 32 * 1024;
+// Each root is a flag/value pair, as are home, client-config and client-format.
+inline constexpr std::size_t kMcpClientArgumentLimit = 2 * (kMcpCatalogRootLimit + 3);
+
 // Read-only export. Does not enroll a root or edit a client.
 Json local_client_setup(const fs::path& executable, const fs::path& root,
                         const fs::path& home, const std::string& client);

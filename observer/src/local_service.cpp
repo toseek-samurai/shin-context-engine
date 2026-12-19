@@ -848,7 +848,7 @@ private:
         const auto command = request.at("command").get<std::string>();
         client.request_id = id;
         client.method = command;
-        client.readiness_wait = std::chrono::milliseconds(request.value("readiness_wait_ms", 5000));
+        client.readiness_wait = std::chrono::milliseconds(request.value("readiness_wait_ms", local_rpc::kMinQueryReadinessMs));
         client.session_id = request.value("session_id", "");
         client.model_id = request.value("model_id", "");
         client.parent_request_id = request.value("parent_request_id", "");

@@ -167,15 +167,19 @@ Json plan_clients(const Transfer& request, const Brew& brew, const fs::path& sta
         const auto path = fs::path(command.get<std::string>());
         std::error_code error;
         if (!path.is_absolute() || fs::canonical(path, error) != brew.keg / "bin/shin-mcp" || error) continue;
-        require(arguments.is_array() && arguments.size() <= 38 && arguments.size() % 2 == 0 && !server.contains("url"),
+        require(arguments.is_array() && arguments.size() <= kMcpClientArgumentLimit && arguments.size() % 2 == 0 && !server.contains("url"),
             "client-config-conflict", "A Homebrew Shin connection needs review before it can be relocated.");
         bool same_home = false;
+        std::size_t roots = 0;
         for (std::size_t i = 0; i < arguments.size(); i += 2) {
+            if (arguments[i] == "--root") ++roots;
             if (arguments[i] != "--home") continue;
             require(!same_home && arguments[i+1] == request.home.string(), "client-config-conflict",
                 "A Homebrew Shin connection refers to a different data directory.");
             same_home = true;
         }
+        require(roots <= kMcpCatalogRootLimit, "client-config-limit",
+            "Review the project list before relocating this Homebrew Shin connection.");
         require(same_home, "client-config-conflict", "A Homebrew Shin connection has no verified data directory.");
         const auto updated = client_config::rebind_command(source, client, request.prefix / "bin/shin-mcp");
         const auto index = std::to_string(planned.size());

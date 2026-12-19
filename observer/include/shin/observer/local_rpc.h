@@ -3,6 +3,9 @@
 #include "local_mcp_bridge.h"
 
 namespace shin::observer::local_rpc {
+inline constexpr int kMinQueryReadinessMs = 5000;
+inline constexpr int kMaxQueryReadinessMs = 20000;
+
 Json reply(const std::string& id);
 Json failure(const std::string& id, const std::string& code, const std::string& message, const Json& diagnostic = nullptr);
 Json project_response(const Json& response, const std::string& id);

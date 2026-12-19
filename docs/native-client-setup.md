@@ -5,25 +5,28 @@ package, and Windows Monitor. The CLI provides the reviewed setup workflow
 on macOS, Linux and Windows. See the [Windows guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/windows-desktop.md)
 for MSI and portable-kit ownership.
 
-## Upgrading to dev.157
+## After an upgrade
 
-This preview adds `symbol` and `cursor` to `shin_inspect`. If your client kept
-an older connection open, reload or reconnect the **Shin** MCP server once in
-that client. Restart the client only if it has no reconnect action. This also
-resolves `mcp-protocol-changed` after the upgrade. Keep your existing projects
-and permissions.
-
-To check the connection, look for both options in the client's `shin_inspect`
-tool description. In dev.157 and dev.158, review the optional `shin-context`
-skill separately for [Codex](#codex-instruction-updates) or
-[Claude Code](#claude-code).
+1. **Check indexing.** In dev.159 the v30 generator rebuilds indexes in the
+   background. Open **Projects** or run `shin-ce service-status --text` for
+   current progress. The installer can report pending projects while the
+   service finishes preparation. A `current` project with a `standby` reader
+   can take a query and warm up on demand.
+2. **Reconnect running agents.** Reload the **Shin** MCP connection once
+   to pick up the new adapter, including after `mcp-protocol-changed`.
+   Restart a client only if it has no reconnect action.
+3. **Verify access.** Call `shin_projects`, select the exact folder and run
+   `shin_status`. The service lists registered folders. Each agent sees its
+   own approved roots. If a folder is missing, check **Project settings →
+   Agent access** before changing any project or index.
 
 ## Managed instruction updates
 
-In the development build, **Review instructions…** is still required for
-the first installation. Connecting MCP alone never installs a skill. Once
-you approve the skill, Shin compares the bundled files with its ownership
-receipt and the installed bytes on each of these occasions.
+Use **Review instructions…** for the first installation of the optional
+`shin-context` skill for [Codex](#codex-instruction-updates) or
+[Claude Code](#claude-code). Connecting MCP alone never installs a skill.
+Starting with dev.159, Shin checks previously approved files against its
+ownership receipt and the bundled version at the following times.
 
 | Installation | When Shin checks previously approved instructions |
 | --- | --- |
@@ -76,6 +79,8 @@ that a model has called Shin. Initial MCP activation and migration from older st
 `--root` configurations still require the host to load the new connection once:
 use its MCP reconnect/reload action, or restart that agent if it has no such action.
 Released previews without this live-catalog mechanism retain their reconnect step.
+
+If **Connection needs review** appears, [check the existing Shin entry](#an-existing-shin-entry-conflicts).
 
 Each live connection reads only its selected agent/profile's `shin` settings.
 Connecting a project for Codex does not grant it to Hermes or another profile.
@@ -283,6 +288,20 @@ using that host's STDIO settings.
 
 ### An existing Shin entry conflicts
 
+In dev.159, a connection with 16 saved roots can report
+`client-config-conflict` when adding another folder. A detached folder can
+still occupy a slot. Compare `shin_projects` with `shin-ce service-status --text`
+and review the agent's `--root` entries. Confirm which folders should retain
+access before removing an obsolete entry. Rebuilding the index leaves the
+agent's list unchanged.
+
+Starting with dev.160, the agent's catalog is separate from service enrollment.
+It allows up to 64 explicit roots per connection within a 32 KiB catalog.
+Long paths can exhaust the byte budget earlier. The setup preview reports
+`client-config-limit` and preserves the file if there is insufficient room.
+The service still registers at most 16 projects. Saved permissions alone
+do not enroll a folder or make a detached project readable.
+
 Compare the existing executable, `--home` and all `--root` arguments with the
 installation you intend to use. If both installations are needed, create a
 separately named MCP server entry through the client's own settings. If replacing
@@ -460,8 +479,10 @@ only when the response gives a continuation.
 
 ### Review change impact
 
-Ask “Which files call loadItems?” or “Who calls
-loadItems?” Check `context_result.call_usage`. Follow the same
+Ask “Who calls loadItems?” If several files define that name, ask
+“Who calls loadItems in src/items.ts?” to select the declaration.
+“What does loadItems call?” follows the opposite direction.
+Check `context_result.call_usage` for incoming calls. Follow the same
 inspection steps as for JSX, using the declaration file and exact name.
 `sites_found` counts distinct lines, even when several belong to one file.
 `sites_shown` counts the explicit examples that reached the agent. Use the

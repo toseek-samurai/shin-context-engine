@@ -146,6 +146,8 @@ collection is performed by the TUI. Partial, stale, and missing measurements
 remain explicit. Project management and cleanup use the existing CLI commands;
 outside explicit update actions, the dashboard observes existing state.
 
+### Project readiness and coverage
+
 `status` describes the current project. `service-status` lists all projects in
 the selected service, their search and observer states, recent memory usage,
 active queries, and request counters for the current run. Omit `--text` for JSON.
@@ -168,6 +170,13 @@ For a managed project, `project_quality=automatic` identifies the kit's checks
 and `readiness_scope=automatic-project-files` identifies the selected folder.
 Use `retrieval_ready`, or a successful `local_ready=true` where returned, to
 determine availability. No project-authored quality suite is needed.
+
+Coverage is separate from readiness. When `source_coverage.state=partial`
+includes `redacted_files`, the count refers to files with hidden lines.
+Other lines remain available. The diagnostic lists up to eight filenames,
+subject to its byte limit. Here `omitted_files` counts additional names
+left out of that list. Check the rule beside each hidden range before
+drawing conclusions about the surrounding code.
 
 On an explicitly attached standalone profile route, a search miss can return `local_ready=true`
 and `retrieval_ready=true` with `canonical_ready=false`, `project_quality=degraded`
@@ -300,7 +309,7 @@ code is absent.
 
 ### List JSX usages
 
-In dev.157, ask `shin-ce query "Where is ItemGrid used?"` from an enrolled
+Run `shin-ce query "Where is ItemGrid used?"` from an enrolled
 folder. Substitute a component in your project. In `context_result.jsx_usage`,
 `sites_found` counts distinct usage lines and `sites_shown` counts examples
 in the answer. Use `declaration_source` to find the declaration file in
@@ -326,17 +335,23 @@ shin-ce inspect src/grid.tsx --snapshot SNAPSHOT_ID --symbol ItemGrid --cursor N
 ```
 
 Stop when `next_cursor` is null. If the snapshot changes, query again and
-start from the first page. In the development build, ask about a function
-from different directions.
+start from the first page.
+
+### Trace calls and callbacks
+
+Use a declaration path to distinguish functions that share a name.
+Ask about one direction at a time.
 
 ```sh
-shin-ce query "Who calls saveEntry?"
+shin-ce query "Who calls saveEntry in src/orders.ts?"
 shin-ce query "What does saveEntry call?"
 shin-ce query "Where is saveEntry passed as a callback?"
 ```
 
-The first question asks for incoming calls. The second follows direct calls
-from a named owner. The third finds references passed as values.
+The first question asks for callers of the definition in `src/orders.ts`.
+The second looks for direct calls from a named owner. Check the returned
+function body for the outgoing calls. The third finds references passed
+as values. Mixed or negated questions can return text without a usage count.
 `context_result.call_usage` and `context_result.function_value_usage` count
 different sites. With the latest snapshot, inspect the declaration file and
 symbol. In `relation_page.impact`, `same_file_sites` overlaps the other totals.
@@ -458,11 +473,24 @@ Reader readiness and completed requests wake admission
 immediately. Transitioning from cold preparation to an occupied execution slot
 also caps that phase at 500 ms. Repeated internal checks never extend a deadline.
 
-The MCP adapter runs at most two source operations at a time. Two more source
-requests can wait in arrival order for up to 500 ms, within the eight-request
-total bound. Cancelled, expired and disconnected waiters release their slots.
-Status, project discovery and help can use the other slots immediately. The MCP
-journal distinguishes a full adapter, a full source queue and an expired wait.
+The MCP adapter runs two source operations at a time and queues two more in
+arrival order. The connection accepts eight outstanding requests in total.
+Status, project discovery and help can use the other slots immediately.
+
+- **dev.159** allows 500 ms in the adapter queue. For a search across
+  several cold projects, send queries in pairs.
+- **dev.160** allows four concurrent `shin_query` requests to
+  share a connection. Each queued query can wait up to 15 seconds for a
+  slot. Time spent waiting comes out of that query's 20-second readiness
+  budget, leaving at least five seconds for the service. Other source
+  operations retain their 500 ms queue limit. The service checks the
+  project's current access and readiness before returning evidence.
+
+Cancelled, expired and disconnected waiters release their slots. The MCP
+journal distinguishes a full adapter, a full queue and an expired wait.
+If the adapter reports a capacity error, let outstanding calls finish and
+retry the affected request once.
+
 A persistent `service-busy` response can include `shin.local-service-admission.v1` metadata
 identifying project contention, global execution pressure or a full waiting queue.
 This is not a project validation failure. Continue useful direct-source work and,

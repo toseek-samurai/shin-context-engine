@@ -11,14 +11,14 @@ interactive desktop and installation lifecycle checks remain separate proof.
 
 ## Download a preview
 
-Choose a Windows x64 package from [preview dev.157](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.157).
+Choose a Windows x64 package from [preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159).
 
-- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.msi.sha256)
-- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.157/shin-desktop-2.0.5-dev.157-windows-AMD64.zip.sha256)
+- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.msi.sha256)
+- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.zip.sha256)
 
 In PowerShell, compare `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package`
-with the matching checksum before use. After upgrading to dev.157,
-[reconnect Shin](native-client-setup.md#upgrading-to-dev157) in each running agent.
+with the matching checksum before use. After upgrading,
+[reconnect Shin](native-client-setup.md#after-an-upgrade) in each running agent.
 
 Installation and new-project connection are separate steps. The MSI Finish action
 prepares already enrolled projects and opens Monitor. In published previews, use
@@ -391,6 +391,6 @@ from replacing one version with another.
 Since dev.111, Monitor shows the verified MSI result and project preparation
 separately. If projects are pending, use **Retry project preparation** to prepare
 the enrolled folders under the installed kit with their saved agent connections.
-In the development build, successful preparation also checks
+Starting with dev.159, successful preparation also checks
 [managed agent instructions](native-client-setup.md#managed-instruction-updates)
 as the signed-in user. The read-only setup check never applies changes.

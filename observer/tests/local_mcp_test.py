@@ -1523,6 +1523,48 @@ class McpTests(unittest.TestCase):
         content=json.dumps({'mcpServers':{'shin':{'command':str(MCP),'args':args,'enabled':enabled}}})
         stage=config.with_suffix('.pending');stage.write_text(content);stage.chmod(0o600);stage.replace(config)
 
+    def test_agent_catalog_capacity_is_independent_of_service_enrollment(self):
+        other = self.base / 'added'
+        other.mkdir()
+        (other / 'limits.js').write_text('export function readLimit() { return 41; }\n')
+        self.init(root=other)
+        self.roots.append(other)
+        self.start()
+        config = self.base / 'agent.json'
+        stale = [self.base / f'offline-{i}' for i in range(63)]
+        initial = [self.root, *stale[:15]]
+        self.live_config(config, initial)
+        child = self.adapter(roots=initial, config=config)
+        def catalog(adapter):
+            return {row['root']: row for row in self.tool(adapter, 'shin_projects', {})['projects']}
+        before = catalog(child)
+        self.assertEqual(sum(row['binding_active'] for row in before.values()), 1)
+        args = ('client-connect', '--client', 'command-code', '--config', config)
+        plan = self.run_ce(*args, root=other)
+        self.run_ce(*args, '--revision', plan['revision'], root=other)
+        updated = catalog(child)
+        self.assertEqual(set(updated), {*before, str(other)})
+        self.assertEqual(updated[str(self.root)], before[str(self.root)])
+        self.assertTrue(updated[str(other)]['binding_active'])
+        result = self.tool(child, 'shin_query', {'project': updated[str(other)]['project'], 'query': 'readLimit'})
+        self.assertTrue(result['ok'], result)
+        self.assertIn('return 41;', result['source_context'])
+        self.assertEqual(len(self.raw('service-status')['result']['projects']), 2)
+
+        # A restarted client passes the stored arguments on the command line.
+        full = [self.root, *stale]
+        self.live_config(config, full)
+        original = config.read_bytes()
+        self.assertEqual(len(catalog(self.adapter(roots=full, config=config))), 64)
+        self.assertEqual(len(catalog(self.adapter(roots=full))), 64)
+        self.assertEqual(self.run_ce(*args)['status'], 'already-configured')
+        failure = self.run_ce(*args, root=other, expected=2)
+        self.assertEqual(failure['error']['code'], 'client-config-limit')
+        self.assertEqual(config.read_bytes(), original)
+        self.live_config(config, [*full, other])
+        self.assertFalse(self.tool(child, 'shin_projects', {})['ok'])
+        self.assertFalse(self.tool(child, 'shin_status', {'project': updated[str(other)]['project']})['ok'])
+
     def test_multi_project_live_client_access_without_reconnect(self):
         other=self.base/'added';other.mkdir();(other/'limits.js').write_text('export function readLimit() { return 99; }\n')
         hidden=self.base/'hidden';hidden.mkdir();(hidden/'README.md').write_text('# Hidden\n')
@@ -1557,6 +1599,31 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.tool(child,'shin_projects',{})['projects'],[])
         self.assertEqual(self.tool(child,'shin_status',{'project':b})['error']['code'],'mcp-project-denied')
         self.assertIsNone(child.poll());self.assertIsNone(separate.poll())
+
+    def test_queued_query_rechecks_grant_before_service_dispatch(self):
+        other = self.base / 'other'
+        other.mkdir()
+        (other / 'README.md').write_text('# Other\n')
+        self.init(root=other)
+        config = self.base / 'agent.json'
+        self.live_config(config, [self.root, other])
+        listener = self.delayed_service()
+        child = self.adapter(config=config)
+        first, second = self.tool(child, 'shin_projects', {})['projects']
+        held = [self.pending_query(child, listener, project=first['project']) for _ in range(2)]
+        queued = self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {
+            'project': second['project'], 'query': 'readLimit'}})
+        # A control call completes after the reader has enqueued the query.
+        self.assertIn('result', self.rpc(child, 'ping', {}, timeout=2))
+        self.live_config(config, [self.root])
+        for request, connection in held:
+            self.notify_cancel(child, request)
+            self.assertEqual(connection.recv(1), b'')
+            self.response(child, request, timeout=2)
+        rejected = self.response(child, queued, timeout=2)['result']
+        self.assertEqual(json.loads(rejected['content'][0]['text'])['error']['code'], 'mcp-project-denied')
+        self.assertEqual(select.select([listener], [], [], 0.1)[0], [])
+        self.assertEqual(self.tool(child, 'shin_projects', {})['projects'], [first])
 
     def test_multi_project_live_access_revoked_during_reply_discards_body(self):
         other=self.base/'other';other.mkdir();(other/'README.md').write_text('# Other\n');self.init(root=other)
@@ -2550,12 +2617,17 @@ class McpTests(unittest.TestCase):
         self.assertIn('conflicts', self.response(child, str(third), timeout=2)['error']['message'])
         self.notify_cancel(child, str(third))
         self.assertIn('result', self.rpc(child, 'ping', {}, timeout=2))
+        # Simulate cold readers holding both slots past the old 500 ms cutoff.
+        self.assertEqual(select.select([listener], [], [], 0.65)[0], [])
+        self.assertTrue(self.tool(child, 'shin_help', {}, timeout=2)['ok'])
         for request_id, connection, expected in [(first, left, 'third'), (second, right, 'fourth')]:
             self.notify_cancel(child, request_id)
             self.assertEqual(connection.recv(1), b'')
             self.response(child, request_id, timeout=2)
             replacement, request = self.accept_service_request(listener)
             self.assertEqual(request['query'], expected)
+            self.assertGreaterEqual(request['readiness_wait_ms'], 5000)
+            self.assertLess(request['readiness_wait_ms'], 19500)
             if expected == 'third':
                 third_connection = replacement
             else:
@@ -2571,10 +2643,14 @@ class McpTests(unittest.TestCase):
         held = [self.pending_query(child, listener) for _ in range(2)]
         query = {'name': 'shin_query', 'arguments': {'query': 'readLimit'}}
         cancelled = self.send(child, 'tools/call', query)
-        waiting = self.send(child, 'tools/call', query)
         self.notify_cancel(child, cancelled)
         self.assertEqual(self.response(child, cancelled, timeout=2)['error']['code'], -32800)
+        # The short read expires even though a longer-lived query is ahead of it.
+        queued = self.send(child, 'tools/call', query)
+        waiting = self.send(child, 'tools/call', {'name': 'shin_read', 'arguments': {'path': 'limits.js'}})
         self.assertIn('capacity', self.response(child, waiting, timeout=2)['error']['message'])
+        self.notify_cancel(child, queued)
+        self.assertEqual(self.response(child, queued, timeout=2)['error']['code'], -32800)
         for request_id, connection in held:
             self.notify_cancel(child, request_id)
             self.assertEqual(connection.recv(1), b'')

@@ -257,8 +257,8 @@ LocalMcpScope::LocalMcpScope(const fs::path& home, const std::vector<fs::path>& 
         config_parent_identity_ = directory_identity(config_.parent_path());
         refresh_locked(); return;
     }
-    if (roots.empty() || roots.size() > kLocalServiceProjectLimit)
-        throw Error("invalid-arguments", "Allow between one and sixteen explicit project roots.");
+    if (roots.empty() || roots.size() > kMcpCatalogRootLimit)
+        throw Error("invalid-arguments", "Allow between one and " + std::to_string(kMcpCatalogRootLimit) + " explicit project roots.");
     std::set<fs::path> unique;
     for (const auto& root : roots) {
         if (root.empty()) throw Error("invalid-arguments", "Project root must not be empty.");
@@ -345,7 +345,7 @@ Json LocalMcpScope::catalog() const {
     }
     Json result{{"ok", true}, {"schema_version", "shin.mcp-projects.v1"}, {"projects", projects},
                 {"readiness_assessed", false}, {"scope", config_.empty() ? "explicit-startup-roots" : "explicit-client-settings"}};
-    if (result.dump().size() > 32768)
+    if (result.dump().size() > kMcpCatalogByteLimit)
         throw Error("mcp-catalog-too-large", "Allowed project metadata exceeds the response bound.");
     return result;
 }

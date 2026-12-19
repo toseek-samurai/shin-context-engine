@@ -124,8 +124,8 @@ void validate_request(const Json& value) {
             throw Error("service-request-invalid", "The MCP runtime identity is invalid or cannot control the service.");
     }
     if (value.contains("readiness_wait_ms") && (command != "query" ||
-        !value.at("readiness_wait_ms").is_number_integer() || value.at("readiness_wait_ms") < 5000 ||
-        value.at("readiness_wait_ms") > 20000))
+        !value.at("readiness_wait_ms").is_number_integer() || value.at("readiness_wait_ms") < kMinQueryReadinessMs ||
+        value.at("readiness_wait_ms") > kMaxQueryReadinessMs))
         throw Error("service-request-invalid", "Query readiness waiting must be between 5000 and 20000 milliseconds.");
     if (value.contains("wait_for_ready") && (command != "status" || !value.at("wait_for_ready").is_boolean()))
         throw Error("service-request-invalid", "Readiness waiting is a boolean for project status only.");

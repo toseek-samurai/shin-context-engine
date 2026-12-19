@@ -1,8 +1,10 @@
 #include "shin/observer/local_service.h"
+#include "shin/observer/local_client_setup.h"
 #include "shin/observer/local_stdio.h"
 #include "shin/observer/local_installation.h"
 #include "shin/observer/local_mcp_bridge.h"
 #include "shin/observer/local_mcp_scope.h"
+#include "shin/observer/local_rpc.h"
 #include "mcp_activity_tracker.h"
 #include "mcp_session_tools.h"
 #include "mcp_followups.h"
@@ -125,7 +127,7 @@ public:
                 const std::lock_guard lock(mutex);
                 const auto found = active.find(key(id));
                 // The SDK keys cancellation by text. Enforce typed identity before sending it.
-                if (found == active.end() || found->second.first != id) return true;
+                if (found == active.end() || found->second.id != id) return true;
             }
             return transport.dispatch(std::move(message));
         }
@@ -133,7 +135,7 @@ public:
         if (!request) return transport.dispatch(std::move(message));
         const auto id = request->id;
         const auto text_id = key(id);
-        const bool source = source_work(*request);
+        const auto work = classify(*request);
         auto call = activity.begin(message);
         std::optional<Refusal> reason;
         bool defer = false;
@@ -142,37 +144,49 @@ public:
             if (active.contains(text_id) || std::any_of(waiting.begin(), waiting.end(),
                     [&](const auto& entry) { return key(entry.id) == text_id; })) reason = Refusal::duplicate;
             else if (active.size() + waiting.size() >= 8) reason = Refusal::total_capacity;
-            else if (source && (!waiting.empty() || source_active() >= 2)) {
+            else if (work != Work::control && (!waiting.empty() || source_active() >= 2)) {
                 if (waiting.size() >= 2) reason = Refusal::source_capacity;
                 else defer = true;
             } else {
-                active.emplace(text_id, std::pair{id, source});
+                active.emplace(text_id, ActiveCall{id, work});
             }
         }
         if (reason) return refuse(id, std::move(call), *reason);
-        else if (defer) waiting.push_back({id, std::move(message), std::move(call), Clock::now() + std::chrono::milliseconds(500)});
+        else if (defer) waiting.push_back({id, std::move(message), std::move(call), work, Clock::now()});
         else return dispatch(std::move(message), std::move(call));
         return true;
     }
     bool drain() {
-        while (!waiting.empty()) {
-            auto& front = waiting.front();
-            if (Clock::now() >= front.deadline) {
-                const bool written = refuse(front.id, std::move(front.call), Refusal::source_timeout);
-                waiting.pop_front();
+        // A short-lived read behind a query must still expire on time. Only
+        // the head may start work, even if a worker finishes during this scan.
+        for (auto it = waiting.begin(); it != waiting.end();) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - it->queued).count();
+            const bool query = it->work == Work::query;
+            if (elapsed >= (query ? kQueryQueueMs : 500)) {
+                const bool written = refuse(it->id, std::move(it->call), Refusal::source_timeout);
+                it = waiting.erase(it);
                 if (!written) return false;
                 continue;
             }
             {
                 const std::lock_guard lock(mutex);
-                if (source_active() >= 2) return true;
-                active.emplace(key(front.id), std::pair{front.id, true});
+                if (it != waiting.begin() || source_active() >= 2) {
+                    ++it;
+                    continue;
+                }
+                ActiveCall next{it->id, it->work};
+                if (query) next.readiness_ms -= static_cast<int>(elapsed);
+                active.emplace(key(it->id), std::move(next));
             }
-            auto ready = std::move(front);
-            waiting.pop_front();
+            auto ready = std::move(*it);
+            it = waiting.erase(it);
             if (!dispatch(std::move(ready.message), std::move(ready.call))) return false;
         }
         return true;
+    }
+    int query_readiness_ms(const mcp::RequestId& id) {
+        const std::lock_guard lock(mutex);
+        return active.at(key(id)).readiness_ms;
     }
     void disconnected() {
         for (auto& item : waiting) activity.rejected(std::move(item.call), "mcp-adapter-disconnected", false);
@@ -185,27 +199,38 @@ public:
         if (id) { const std::lock_guard lock(mutex); active.erase(key(*id)); }
     }
 private:
+    // The queue shares the query's readiness budget. The service must still
+    // receive at least the minimum legal wait, even for the last FIFO entry.
+    static constexpr int kQueryQueueMs = local_rpc::kMaxQueryReadinessMs - local_rpc::kMinQueryReadinessMs;
+    enum class Work { control, source, query };
+    struct ActiveCall {
+        mcp::RequestId id;
+        Work work;
+        int readiness_ms = local_rpc::kMaxQueryReadinessMs;
+    };
     enum class Refusal { duplicate, total_capacity, source_capacity, source_timeout, cancelled };
     struct WaitingCall {
         mcp::RequestId id;
         mcp::JsonRpcMessage message;
         std::optional<McpActivityTracker::Call> call;
-        Clock::time_point deadline;
+        Work work;
+        Clock::time_point queued;
     };
     static std::string key(const mcp::RequestId& id) {
         if (const auto* number = std::get_if<std::int64_t>(&id)) return std::to_string(*number);
         return std::get<std::string>(id);
     }
-    static bool source_work(const mcp::JsonRpcRequest& request) {
-        if (request.method != "tools/call") return false;
-        if (!request.params || !request.params->IsObject()) return true;
+    static Work classify(const mcp::JsonRpcRequest& request) {
+        if (request.method != "tools/call") return Work::control;
+        if (!request.params || !request.params->IsObject()) return Work::source;
         const auto* name = request.params->Find("name");
-        if (!name || !name->IsString()) return true;
+        if (!name || !name->IsString()) return Work::source;
         const auto method = name->GetString();
-        return method != "shin_status" && method != "shin_projects" && method != "shin_help";
+        if (method == "shin_status" || method == "shin_projects" || method == "shin_help") return Work::control;
+        return method == "shin_query" ? Work::query : Work::source;
     }
     std::ptrdiff_t source_active() const {
-        return std::count_if(active.begin(), active.end(), [](const auto& row) { return row.second.second; });
+        return std::count_if(active.begin(), active.end(), [](const auto& row) { return row.second.work != Work::control; });
     }
     bool dispatch(mcp::JsonRpcMessage message, std::optional<McpActivityTracker::Call> call) {
         activity.activate(message, std::move(call));
@@ -219,7 +244,10 @@ private:
         const char* code = "mcp-adapter-source-capacity";
         switch (reason) {
         case Refusal::total_capacity: code = "mcp-adapter-total-capacity"; break;
-        case Refusal::source_timeout: code = "mcp-adapter-source-wait-timeout"; break;
+        case Refusal::source_timeout:
+            code = "mcp-adapter-source-wait-timeout";
+            reply.error.message = "Timed out waiting for MCP adapter capacity. The request did not start. Retry once after outstanding calls finish.";
+            break;
         case Refusal::source_capacity: break;
         case Refusal::duplicate:
             reply.error.code = mcp::McpErrorCode::InvalidRequest;
@@ -239,7 +267,7 @@ private:
     Stdio& transport;
     McpActivityTracker& activity;
     std::mutex mutex;
-    std::map<std::string, std::pair<mcp::RequestId, bool>> active;
+    std::map<std::string, ActiveCall> active;
     std::deque<WaitingCall> waiting;
 };
 
@@ -310,7 +338,8 @@ int run(int argc, char** argv, char** environment) {
             (name != "--root" && !seen.insert(name).second) || index + 1 == argc)
             throw Error("invalid-arguments", "Usage: shin-mcp --root DIR [--root DIR ...] [--home DIR]");
         if (name == "--root") {
-            if (roots.size() == kLocalServiceProjectLimit) throw Error("invalid-arguments", "At most sixteen roots are allowed.");
+            if (roots.size() == kMcpCatalogRootLimit)
+                throw Error("invalid-arguments", "At most " + std::to_string(kMcpCatalogRootLimit) + " roots are allowed.");
             roots.emplace_back(argv[++index]);
             if (roots.back().empty()) throw Error("invalid-arguments", "Project root must not be empty.");
         }
@@ -590,7 +619,7 @@ int run(int argc, char** argv, char** environment) {
                     };
                     verify();
                     auto query_binding = method == "query" ? followups.begin(followup_key) : nullptr;
-                    if (method == "query") request.readiness_wait_ms = 20000;
+                    if (method == "query") request.readiness_wait_ms = admission.query_readiness_ms(context.GetRequest().id);
                     if (project_operation) activity.attribute(context.GetRequest().id, request);
                     request.observe_request_id = [&](const std::string& id) { activity.service_request(context.GetRequest().id, id); };
                     auto progress = method == "query" ? progress_token(context.GetRequest()) : std::nullopt;

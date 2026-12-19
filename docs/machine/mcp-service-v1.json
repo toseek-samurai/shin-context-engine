@@ -63,6 +63,7 @@
   },
   "clientCatalog": {
     "status": "source-candidate",
+    "bounds": "Up to 64 explicit roots per connection and at most 32768 bytes of serialized catalog JSON. Adding a grant reserves room for selector and error metadata. An over-budget addition returns client-config-limit without editing settings. The 16-project service registry, resident reader and worker limits are independent of this list.",
     "authority": "Automatic connection writers add --client-config and --client-format alongside the existing explicit roots/home. The selected private client settings file is the sole live allowlist; service enrollment does not grant MCP access.",
     "refresh": "Live adapters re-read the bounded selected Shin entry on catalog, select and verification calls. Existing entries retain their original root, workspace and lifecycle identities. Unrelated added roots do not rotate existing selectors.",
     "revocation": "Observed removal, disabling, or unverifiable settings revoke cached grants. Re-granted roots receive fresh selectors. Post-request verification withholds responses after access revocation. Unrelated client/profile configurations remain isolated.",

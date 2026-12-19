@@ -4,8 +4,13 @@ The [Homebrew tap](https://github.com/toseek-samurai/homebrew-tap) pins a publis
 source preview. It can lag GitHub Releases while its macOS checks run.
 `brew info toseek-samurai/tap/shin-context-engine` shows the version Homebrew
 offers. After installation, run `"$(brew --prefix shin-context-engine)/bin/shin-ce" --version`
-to check the installed kit. The [JSX inspection options](cli.md#list-jsx-usages)
-require dev.157 or later.
+to check the installed kit.
+
+| Feature | First preview |
+| --- | --- |
+| [Page through JSX usages](cli.md#list-jsx-usages) | dev.157 |
+| [Trace calls and callbacks](cli.md#trace-calls-and-callbacks) | dev.158 |
+| [Check approved agent instructions on service startup](native-client-setup.md#managed-instruction-updates) | dev.159 |
 
 The project-owned tap distributes the complete macOS preview: Core, Observer,
 CLI, MCP, usage collector, Sand TUI and Shin Monitor. It builds from the pinned
@@ -92,7 +97,7 @@ The service resumes with its existing projects, agent grants, settings and
 history. A new kit rebuilds project indexes using the current sources,
 `.gitignore` files and optional root `.shinignore` overrides.
 
-In the development build, the selected service also checks previously
+With a dev.159 or newer keg, the selected service also checks previously
 approved [Codex and Claude Code instructions](native-client-setup.md#managed-instruction-updates)
 when it starts. A stopped service checks them on its next start.
 

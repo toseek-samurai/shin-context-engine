@@ -219,4 +219,30 @@ with tempfile.TemporaryDirectory(prefix='shin-client-connect-',dir='/tmp') as te
     assert next(r for r in rows if r['client']=='codex')['access_state']=='configured'
     assert next(r for r in rows if r['client']=='hermes')['access_state']=='not-configured'
     assert config.read_bytes()==saved and not home.exists()
+
+    # The agent's allowlist can outlive a project enrollment. Adding a new
+    # grant after sixteen saved roots does not silently prune any other grant.
+    def codex_catalog(roots):
+        argv = ['--home', str(home), '--client-config', str(config), '--client-format', 'codex']
+        for folder in roots:
+            argv.extend(['--root', str(folder)])
+        original = json.dumps(old_server['args'], ensure_ascii=False)
+        config.write_text(fixtures['codex'].replace(original, json.dumps(argv)))
+        return argv
+
+    connect = ('client-connect', '--client', 'codex', '--root', root, '--home', home, '--config', config)
+    retained = codex_catalog([base / f'former-{i}' for i in range(16)])
+    plan = run(*connect)
+    assert not plan['restart_required']
+    run(*connect, '--revision', plan['revision'])
+    changed = tomllib.loads(config.read_text())
+    assert changed['mcp_servers']['shin']['args'] == [*retained, '--root', str(root)]
+    assert changed['mcp_servers']['other']['command'] == 'other'
+    assert '# keep suffix' in config.read_text()
+    assert run(*connect)['status'] == 'already-configured'
+    # Long paths can saturate the byte limit before the root count is reached.
+    codex_catalog([base / (str(i) + 'x' * 220) for i in range(58)])
+    saved = config.read_bytes()
+    assert run(*connect, ok=False)['error']['code'] == 'client-config-limit'
+    assert config.read_bytes() == saved and not home.exists()
 print('Client settings preservation, precedence, backups, idempotence, stale edits and unsafe-path refusals passed')

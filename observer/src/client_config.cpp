@@ -1,4 +1,5 @@
 #include "client_config.h"
+#include "shin/observer/local_client_setup.h"
 #include "shin/observer/local_installation.h"
 #include <set>
 
@@ -85,12 +86,29 @@ Json merge_server(const Json& before, const Json& desired, bool opencode) {
     }
     // An installed adapter pins its home. Older explicit-home entries are also
     // accepted. An unpinned legacy adapter needs an operator's route review.
-    if (!roots || roots > 16 || (roots == 16 && !root_seen) || config_seen != format_seen) conflict();
+    if (!roots || config_seen != format_seen) conflict();
+    if (roots > kMcpCatalogRootLimit || (roots == kMcpCatalogRootLimit && !root_seen))
+        throw Error("client-config-limit", "This MCP connection allows up to " +
+            std::to_string(kMcpCatalogRootLimit) +
+            " project roots. Review obsolete --root entries in this client's Shin settings.");
     if (!home_seen) {
         const auto installed = installed_local_home(fs::path(command));
         if (!installed || installed->lexically_normal() != fs::path(desired.at("args").at(3).get<std::string>()).lexically_normal()) conflict();
     }
-    if (!root_seen) { args.push_back("--root"); args.push_back(root); }
+    if (!root_seen) {
+        // Avoid saving a connection whose project list cannot be returned.
+        // Reserve the envelope, then each selector, keys and a bounded error
+        // code. Count escaped paths without opening any other project's files.
+        unique_roots.emplace(root);
+        std::size_t bytes = 160;
+        for (const auto& path : unique_roots)
+            bytes += 256 + Json::array({path.string(), path.filename().string()}).dump().size();
+        if (bytes > kMcpCatalogByteLimit)
+            throw Error("client-config-limit", "The project paths leave too little room in the MCP catalog. "
+                "Review obsolete --root entries or use a separate connection.");
+        args.push_back("--root");
+        args.push_back(root);
+    }
     if (desired.at("args").size() == 8) {
         if (!home_seen) { args.push_back("--home"); args.push_back(desired.at("args").at(3)); }
         if (!config_seen) for (std::size_t i = 4; i < 8; ++i) args.push_back(desired.at("args").at(i));

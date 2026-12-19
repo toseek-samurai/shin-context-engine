@@ -79,7 +79,7 @@ Json watch_local_project(const LocalProjectRequest& request, std::uint64_t sampl
                          const std::function<bool()>& stopped);
 struct LocalEnrollmentHooks {
     std::function<std::vector<LocalProjectRequest>()> read;
-    std::function<void(const LocalProjectRequest&, const std::string&)> report;
+    std::function<void(const LocalProjectRequest&, const std::string&, unsigned retry_after_ms)> report;
     std::function<void(const fs::path&)> removed;
     std::function<void(const fs::path&, bool)> preparing;
     // A private, already published generation may qualify in its first

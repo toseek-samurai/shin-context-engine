@@ -981,6 +981,23 @@ class StorageTests(unittest.TestCase):
     def test_storage_inside_another_known_project_is_rejected(self):
         self.call('project-add','--profile-dir',REGISTRY,root=self.base,error='unsafe-project-storage')
 
+    def test_refresh_reservation_excludes_cleanup_and_expires_on_exit(self):
+        # A live claim belongs to its OS lock, never to persisted owner data.
+        # Exercise both slots separately, including a vacant first slot.
+        for slot in ('refresh-0', 'refresh-1'):
+            directory = self.home / 'storage' / slot
+            directory.mkdir(mode=0o700, exist_ok=True)
+            with (directory / 'observer.lock').open('a+b') as claim:
+                os.fchmod(claim.fileno(), 0o600)
+                fcntl.flock(claim, fcntl.LOCK_EX)
+                plan = self.preview()
+                self.call('storage-clean', '--revision', plan['revision'], error='writer-busy')
+                self.call('storage-policy', '--auto-clean', 'on', error='writer-busy')
+                self.assertFalse(self.preview()['auto_clean'])
+            self.call('storage-policy', '--auto-clean', 'on')
+            self.assertTrue(self.preview()['auto_clean'])
+            self.call('storage-policy', '--auto-clean', 'off')
+
     def test_quota_blocks_new_growth_without_deleting_existing_data(self):
         large = self.home / 'reserved-fixture'
         with large.open('wb') as out:

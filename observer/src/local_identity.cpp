@@ -172,7 +172,7 @@ Json local_identity(const LocalProjectRequest& request, bool enroll) {
     auto owner = enroll ? writer(workspace) : nullptr;
     StateStore binding(workspace,false);
     const auto saved = binding.load();
-    if (!saved || saved->value("prepared_snapshot",Json("")) == "")
+    if (!saved || !local_preparation_recorded(*saved,root,workspace))
         throw Error("local-identity-unavailable", "A prepared local project binding is required.");
     require_local_project_active(workspace);
     const auto key = local_binding_key(*saved,root,workspace);

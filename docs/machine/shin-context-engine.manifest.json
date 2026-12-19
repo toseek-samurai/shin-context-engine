@@ -397,6 +397,21 @@
       "owner": "shin-development"
     },
     {
+      "id": "shin-observer-api",
+      "path": "profiles/shin-observer-api.json",
+      "owner": "shin-development"
+    },
+    {
+      "id": "shin-observer-tests",
+      "path": "profiles/shin-observer-tests.json",
+      "owner": "shin-development"
+    },
+    {
+      "id": "shin-ui",
+      "path": "profiles/shin-ui.json",
+      "owner": "shin-development"
+    },
+    {
       "id": "generic-cpp",
       "path": "profiles/generic-cpp.json",
       "owner": "core"
@@ -726,6 +741,7 @@
   "profileFiles": [
     "profiles/shin.json",
     "profiles/shin-observer.json",
+    "profiles/shin-observer-api.json",
     "profiles/shin-observer-tests.json",
     "profiles/shin-ui.json",
     "profiles/generic-cpp.json",
@@ -1771,11 +1787,17 @@
   ],
   "selfProfiles": {
     "core": "profiles/shin.json",
-    "observer": "profiles/shin-observer.json"
+    "observer": "profiles/shin-observer.json",
+    "observerApi": "profiles/shin-observer-api.json",
+    "observerTests": "profiles/shin-observer-tests.json",
+    "ui": "profiles/shin-ui.json"
   },
   "profileOwners": {
     "shin": "core",
     "shin-observer": "shin-development",
+    "shin-observer-api": "shin-development",
+    "shin-observer-tests": "shin-development",
+    "shin-ui": "shin-development",
     "generic-cpp": "core",
     "generic-docs": "core",
     "generic-dotnet": "core",

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include "shin/observer/local_project.h"
 #include "local_refresh_stages.h"
+#include "local_refresh_recovery.h"
 #include <array>
 #include <cmath>
 #include <set>
@@ -205,6 +206,9 @@ void LocalTelemetry::record(const fs::path& root, const Json& state) {
                 value["error_code"] = "project-check-failed";
         }
         value["next_action"] = result.value("next_action", "");
+        if (phase == "blocked" && value.at("next_action") == "")
+            if (const auto* advice = refresh_recovery(value.at("error_code").get_ref<const std::string&>()))
+                value["next_action"] = advice->action;
     }
     const bool active_issue = phase == "blocked" || (phase == "checking" && project.completed_phase == "blocked");
     value["recovering"] = !active_issue && (phase == "checking" || phase == "coalescing") &&
@@ -389,11 +393,12 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         const auto number = value.get<double>();
         return std::isfinite(number) && number >= 0.0 && number <= max_refresh_ms ? value : Json(nullptr);
     };
-    static const std::array<const char*, 47> work_fields{{"retained_source_segments", "reused_fact_segments", "reused_fact_rows",
+    static constexpr const char* work_fields[]{"retained_source_segments", "reused_fact_segments", "reused_fact_rows",
         "reused_fact_bytes", "copied_term_records", "remapped_fact_postings", "candidate_reused_files", "candidate_reused_bytes",
         "publication_cloned_files", "validation_metadata_only_files", "source_files", "source_bytes", "source_chunks",
         "source_cache_builds", "source_reused_files", "source_reused_chunks", "source_reused_extractions", "source_reused_documents",
         "source_read_scan_ms", "source_chunking_ms", "source_index_ms", "source_persist_ms",
+        "source_freshness_ms", "source_terminology_ms", "source_routing_ms",
         "qualification_reused_output_bytes", "qualification_reused_output_files",
         "qualification_snapshot_ms", "qualification_generation_ms", "qualification_profile_ms",
         "qualification_doctor_ms", "qualification_adoption_ms",
@@ -402,7 +407,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         "validation_eval_ms", "validation_pack-eval_ms", "validation_adoption-check_ms",
         "source_transfer_ms", "source_transfer_verify_ms", "source_transfer_snapshot_ms",
         "validation_generation_runs", "validation_reuses", "validation_verified_source_files", "validation_verified_source_bytes",
-        "metadata_reconciliation_ms", "worker_elapsed_ms"}};
+        "metadata_reconciliation_ms", "worker_elapsed_ms"};
     Json work = Json::object();
     const auto supplied_work = report.value("work", Json());
     if (supplied_work.is_object()) {

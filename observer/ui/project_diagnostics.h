@@ -113,6 +113,12 @@ inline const char* state_text(ProjectState state) {
 struct Explanation { std::string cause, next; };
 
 inline Explanation explain(const std::string& code) {
+    if (code == "refresh-worker-disconnected" || code == "refresh-worker-failed") return {
+        tr("Shin could not finish indexing this project. Search is paused until verification succeeds."),
+        tr("Shin will retry automatically. If this repeats, copy the report. No project changes are needed.")};
+    if (code == "snapshot-memory-budget-exceeded") return {
+        tr("This project's index exceeds Shin's size limit. Closing other apps will not help."),
+        tr("Check for a Shin update. If the limit persists, copy the report. Keep your project files intact.")};
     if (code == "storage-quota-exceeded") return {
         shin::ui::tr("Shin reached its service storage budget and could not save a new context version."),
         shin::ui::tr("Open Shin → Storage to review search caches outside projects and safe cleanup options.")};
@@ -304,6 +310,12 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
     auto code = error_code(project, "error_code");
     if (code.empty()) code = historical_code(project);
     const auto reason = shin::observer::validation_failure_reason(project.value("validation_diagnostic", Json()));
+    if (code == "refresh-worker-disconnected" || code == "refresh-worker-failed" ||
+        code == "snapshot-memory-budget-exceeded") {
+        const auto detail = explain(code);
+        return {code == "snapshot-memory-budget-exceeded" ? tr("Index size limit") : tr("Indexing interrupted"),
+                detail.cause, detail.next};
+    }
     if (code == "storage-quota-exceeded") return {shin::ui::tr("Shin storage budget reached"),
         shin::ui::tr("The service could not save a new context version."), shin::ui::tr("Open Shin → Storage to review caches outside projects.")};
     if (code == "storage-free-space-low") return {shin::ui::tr("Free disk space needed"),
@@ -338,7 +350,7 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, bool connecte
     return diagnostic_overview(project, project_presentation(project, connected));
 }
 
-enum class RecoveryAction { none, profile, search, storage, folder, report };
+enum class RecoveryAction { none, profile, search, storage, folder, report, updates };
 struct RecoveryOptions {
     bool automatic = false;
     RecoveryAction action = RecoveryAction::none;
@@ -359,6 +371,10 @@ inline RecoveryOptions recovery_options(const Json& project, bool connected) {
     auto code = error_code(project, "error_code");
     if (code.empty() && active_issue(project)) code = historical_code(project);
     const auto overview = diagnostic_overview(project, true);
+    if (state == ProjectState::blocked && code == "snapshot-memory-budget-exceeded")
+        return {false, RecoveryAction::updates, tr("Updates"), overview.next};
+    if (state == ProjectState::blocked && (code == "refresh-worker-disconnected" || code == "refresh-worker-failed"))
+        return {true, RecoveryAction::report, tr("Automatic recovery"), overview.next};
     if ((state == ProjectState::current || state == ProjectState::standby) && has_hidden_lines && !limited)
         return {false, RecoveryAction::folder, tr("Coverage details"), overview.next};
     if (code == "route-revision-conflict") return {false, RecoveryAction::profile,

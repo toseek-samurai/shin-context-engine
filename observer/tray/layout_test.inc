@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
             unsigned rendered = 0;
             for (const auto maximum_size : {ImVec2{520, 680}, ImVec2{620, 810}, ImVec2{400, 560}, ImVec2{448, 620}, ImVec2{432, 460}, ImVec2{360, 440}, ImVec2{280, 340}, ImVec2{280, 240}}) {
                 if (fit_test && maximum_size.x != 520) continue;
-                for (const auto* scenario : {"project-analytics", "project-analytics-empty", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "redacted-lines", "profile-partial", "blocked", "secret-blocked", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
+                for (const auto* scenario : {"project-analytics", "project-analytics-empty", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "redacted-lines", "profile-partial", "blocked", "worker-lost", "index-limit", "secret-blocked", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
                      "projection-partial", "timing-live-partial", "timing-live", "timing-retained", "timing-missing", "timing-offline", "timing-empty", "timing-partial",
                      "overview", "overview-hourly", "overview-warning", "overview-warning-short", "search-warning", "search-warning-details", "search-warning-invalid", "search-warning-opened", "settings", "settings-history", "about", "project-settings", "project-disconnect", "language-live-en", "language-live-ru", "language-live-auto", "sessions", "sessions-project", "sessions-partial", "sessions-full", "sessions-full-end", "sessions-empty", "sessions-notes", "sessions-details", "sessions-reorder-back", "sessions-unavailable", "sessions-omitted", "models", "models-partial", "models-stale", "models-details", "route-review", "profile-review", "profile-review-loading", "profile-review-error",
                      "profile-review-stale", "profile-review-waiting", "profile-review-success", "profile-review-partial", "profile-review-failed", "profile-review-disabled"}) {
@@ -297,6 +297,9 @@ int main(int argc, char** argv) {
                     timing_retained = kind != "timing-live" && kind != "timing-live-partial";
                     timing_filter = 0;
                     if (kind == "blocked") project.update({{"phase", "blocked"}, {"active_issue", true}, {"error_code", "refresh-validation-failed"}});
+                    if (kind == "worker-lost" || kind == "index-limit")
+                        project.update({{"phase", "blocked"}, {"active_issue", true}, {"query_ready", false},
+                            {"error_code", kind == "worker-lost" ? "refresh-worker-disconnected" : "snapshot-memory-budget-exceeded"}});
                     if (kind == "route-review") project.update({{"phase", "blocked"}, {"active_issue", true}, {"error_code", "route-revision-conflict"}});
                     if (kind == "profile-partial") project["source_coverage"] = {{"state", "partial"}, {"reason", "profile-revision-pending"}};
                     if (kind == "redacted-lines") project["source_coverage"] = {{"state", "partial"}, {"redacted_files", 2},
@@ -447,7 +450,7 @@ int main(int argc, char** argv) {
                             {"complete", kind == "models"}, {"unassigned_sessions", 42}, {"skipped_sessions", kind == "models" ? 0 : 92},
                             {"sources", {{"codex", {{"state", kind == "models" ? "available" : "partial"},
                                 {"skipped_reasons", kind == "models" ? Json::object() : Json{{"rollout-missing", 92}, {"rollout-lines-omitted", 6}}}}}}},
-                            {"projects", Json::array({{{"id", ""}, {"name", "Все проекты"}, {"totals", totals},
+                            {"projects", Json::array({{{"id", ""}, {"name", "All projects"}, {"totals", totals},
                                 {"models", models}, {"days", Json::array({day})}}})}});
                     }
                     if (kind.starts_with("sessions")) {
@@ -669,6 +672,15 @@ int main(int argc, char** argv) {
                             return item.chart == expected && item.enabled;
                         });
                         if (action == ui_actions.end()) throw std::runtime_error("recovery action missing: " + context);
+                    }
+                    if (kind == "worker-lost" || kind == "index-limit") {
+                        const auto available = [&](int code) {
+                            return std::any_of(ui_actions.begin(), ui_actions.end(), [code](const auto& item) {
+                                return item.chart == code && item.enabled;
+                            });
+                        };
+                        if (!available(36) || available(update_settings) != (kind == "index-limit") || available(38))
+                            throw std::runtime_error("incorrect project recovery controls: " + context);
                     }
                     if (kind == "route-review") {
                         const auto action = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& item) {
@@ -907,6 +919,9 @@ int main(int argc, char** argv) {
             complete_panel_disconnect(first->ticket, {{"ok", true}});
             if (!project_disconnection.pending_for("a", "/fixture/a") || project_disconnection.result())
                 throw std::runtime_error("a stale detach ticket replaced the pending request");
+            activate(update_settings);
+            if (dashboard_view != 3 || settings_view != SettingsPage::updates || selected != "b")
+                throw std::runtime_error("update action did not open settings from the selected project");
             dashboard_view = 3;
             settings_view = SettingsPage::history;
             complete_panel_disconnect(second->ticket, {{"ok", true}});

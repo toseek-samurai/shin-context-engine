@@ -197,9 +197,38 @@ do not merge the projects or establish runtime reachability.
 
 ## Quality gates and performance limitations
 
-Observer dev.75 adds an idle refresh path shared by Windows, macOS and Linux.
-Package availability follows guarded CI publication. The local service retains
-one owned serial refresh process rather than starting one for every timer tick.
+Windows, macOS and Linux share the idle refresh path. The service keeps
+one primary refresh process for repeated work. When another project needs
+attention, the coordinator can start a second process for one refresh.
+Only the primary retains idle checkpoints. Each worker generation has a
+distinct identity. A worker change still requires independent verification
+before the reader can reuse a previously qualified result.
+
+Both processes report progress to the same event loop. Each has its own
+framing limits, sleep detection, stage deadline and operation deadline.
+The coordinator accepts only one active writer per root and workspace.
+An incomplete exchange retires that process without cancelling the other
+project. Registered projects enter the same queue for initial preparation
+and later checks. Standalone `watch` keeps its serial execution policy.
+
+Short checks get 250 ms to finish before ordinary background work can use
+the second process. A waiting reader can bypass that delay. Overlap requires
+at least four available logical CPUs and a combined reservation of at most
+one quarter of effective physical memory, capped at 6 GiB. Each job reserves
+at least 2 GiB for admission. The estimate for a running job also covers
+its current RSS and highest observed stage RSS. Available memory must cover
+the outstanding reservations plus 2 GiB of headroom. These estimates guide
+admission, with serial fallback when measurements are missing or capacity
+is insufficient. They impose no new size limit on any project.
+
+Disk admission serializes the inventory and reservation checks. Two
+OS-owned locks under `storage` can each reserve 1 GiB for private index
+publication. The next check counts outstanding claims against the same
+storage quota and free-space floor, conservatively including any files
+already staged. The locks expire on process exit. Initialization, external
+publication, larger reservations and cleanup still require exclusive access.
+Project-specific writer, lifecycle and publication checks apply throughout.
+
 A continuously watched private index can step from
 15 to 30 and 60 seconds between reconciliations after consecutive unchanged
 checks with a healthy native watcher. File events and pending reader demand
@@ -426,11 +455,19 @@ resident slots. Waiting queries take priority in the startup queue. Until a
 reader verifies the generation, runs doctor and confirms the binding and
 active lifecycle, the project is still waiting for qualification. The service
 reports a successful check as `startup_qualification` in reader preparation.
-The serial refresh worker handles standby projects, new kits, manual routes,
-pending publications and recovery. It also reconciles the first reader's
+The refresh workers handle standby projects, new kits, manual routes,
+pending publications and recovery. The primary also reconciles the first reader's
 result against fresh source bytes before retaining an idle checkpoint.
 If the first check falls back and the worker reports a blocker, registered
 startup exposes its code in `enrollment_errors` until the project qualifies.
+
+Registry polling can retry at most one failed enrollment per scan, in
+deadline order. Each retry belongs to the same root and workspace identity.
+Due watches keep their turn before the retry. A pending worktree observation
+can also finish its second check, with the ordinary coalescing delay. A
+fixed cutoff limits each watch to two turns ahead of that retry, even if
+files keep changing. This orders work before dispatch. It neither interrupts
+a running publication nor grants access to an unqualified index.
 
 A cold on-demand reader starts a separate process. Before serving its first
 request, it rechecks the qualified generation, including a fresh worktree
@@ -444,6 +481,20 @@ still run. The digest never enters a project, public request, history or disk
 cache. A normal worker refusal drops only that project's idle checkpoint.
 A hard timeout invalidates the worker's native watches and requires fresh
 content checks. A service restart also clears every comparison digest.
+
+If the refresh worker disconnects before replying, the service discards
+that worker and reports a project-local failure. The project remains
+unavailable until verification succeeds. Retry delays start at five seconds
+for worker failures and one minute for a snapshot size refusal. Before a
+watch exists, the service tracks retries by project and directory identity,
+with a five-minute ceiling. Other projects retain their normal schedule.
+
+When an initial import failed before recording a prepared snapshot, the
+next kit can finish preparation in its automatic slot. Enrollment verifies
+that slot against the original binding, both directory identities, the
+current kit and the exact generation receipt. The original record remains
+available for rollback. A preparation receipt alone cannot authorize a read.
+
 After a publication the worker runs doctor on the destination and derives
 the comparison digest from the saved receipt, including its timestamp and
 image seal, and the updated binding. The next reader and the first
@@ -488,6 +539,13 @@ current snapshot bytes without constructing the source-discovery reader. They
 share existing per-project FIFO ordering and the service's two execution slots;
 they neither evict nor wait for an otherwise qualified source reader. A project
 still undergoing qualification retains its bounded readiness wait.
+
+When a source edit supersedes a refresh, Observer withdraws readiness
+and access to selected fragments. It can keep an idle automatic reader
+in memory while waiting for the next observation. Only a successful
+stale observation of the same published head can restore selected reads.
+The reader checks the current rules and bytes for each such request.
+Publishing a new head invalidates requests bound to the previous one.
 
 Observer shares a macOS FSEvents stream only between monitors with
 identical normalized root sets. Each subscription retains its own predicate,

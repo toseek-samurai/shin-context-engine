@@ -77,6 +77,7 @@ void activate(int code, const std::string& target = {}) {
         dashboard_view = utility_return_view;
         platform_save_view(dashboard_view);
     } else if (code == update_settings || code == history_settings || code == back_to_settings) {
+        if (code == update_settings && dashboard_view != 3) activate(13);
         settings_view = code == update_settings ? SettingsPage::updates :
             code == history_settings ? SettingsPage::history : SettingsPage::overview;
     } else if (code == project_settings || code == back_to_project_settings) {

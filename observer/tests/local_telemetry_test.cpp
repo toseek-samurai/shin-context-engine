@@ -1,4 +1,5 @@
 #include "shin/observer/local_telemetry.h"
+#include "../src/local_refresh_deadline.h"
 #include "shin/observer/observer.h"
 #include <algorithm>
 #include <chrono>
@@ -234,6 +235,30 @@ int telemetry_scenario() {
             warned.record("/project/warning", sample);
             if (!warned.snapshot().at("project_states").at(0).at("quality_warning").is_null()) return 62;
         }
+        {
+            using namespace std::chrono_literals;
+            AdmissionRetry retry;
+            const auto now = AdmissionRetry::Clock::time_point{};
+            const AdmissionRetry::Identity id{"root", "workspace"};
+            if (retry.record(id, "refresh-worker-disconnected", now) != 5000 ||
+                !retry.pending(id, now + 1s) || retry.pending(id, now + 5s) ||
+                retry.pending({"changed", "workspace"}, now) || retry.pending({"root", "new"}, now)) return 81;
+            if (retry.record(id, "refresh-worker-disconnected", now + 5s) != 10000 ||
+                retry.record(id, "snapshot-memory-budget-exceeded", now + 15s) != 60000 ||
+                refresh_failure_delay_ms("snapshot-memory-budget-exceeded", 100) != 300000 ||
+                refresh_failure_delay_ms("access-denied", 1) != 2000) return 82;
+            LocalTelemetry failed;
+            for (const auto& [code, action] : {
+                     std::pair{"refresh-worker-disconnected", "wait-for-background-refresh"},
+                     std::pair{"snapshot-memory-budget-exceeded", "check-for-shin-update"}}) {
+                failed.record("/project/refused", {{"phase", "blocked"}, {"ticks", 0}, {"publications", 0},
+                    {"failures", 1}, {"refresh_authority", "unqualified"}, {"retry_after_ms", 60000},
+                    {"last_result", {{"ok", false}, {"error", {{"code", code}}}}}});
+                const auto row = failed.snapshot().at("project_states").at(0);
+                if (row.at("active_issue") != true || row.at("error_code") != code ||
+                    row.at("next_action") != action || row.at("retry_after_ms") != 60000) return 83;
+            }
+        }
         LocalTelemetry telemetry;
         Json state{{"phase", "checking"}, {"ticks", 0}, {"publications", 0}, {"failures", 0},
             {"refresh_authority", "private-bootstrap"}, {"last_result", nullptr}};
@@ -468,6 +493,7 @@ int telemetry_scenario() {
                 {"work", {{"source_files", 12}, {"source_bytes", 4096}, {"source_chunks", 4},
                     {"source_cache_builds", 1}, {"source_read_scan_ms", 20.0}, {"source_chunking_ms", 5.0},
                     {"source_index_ms", 7.0}, {"source_persist_ms", 3.0},
+                    {"source_freshness_ms", 11.0}, {"source_terminology_ms", 2.0}, {"source_routing_ms", 0.0},
                     {"source_transfer_ms", 111.123456789}, {"source_transfer_verify_ms", 22.123456789},
                     {"source_transfer_snapshot_ms", 33.123456789}, {"validation_generation_runs", 1},
                     {"validation_reuses", 3}, {"validation_verified_source_files", 99999},
@@ -505,7 +531,10 @@ int telemetry_scenario() {
                 !current[0]["active_ms"].is_null() || !current[0]["sleep_ms"].is_null() ||
                 current[3]["active_ms"] != 90.0 || current[3]["sleep_ms"] != 60000.0 ||
                 current[0]["work"] != Json{{"idle_checkpoint_miss", "observation-unavailable"}} ||
-                current[3]["work"].size() != 37 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"].size() != 40 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"]["source_freshness_ms"] != 11.0 ||
+                current[3]["work"]["source_terminology_ms"] != 2.0 ||
+                current[3]["work"]["source_routing_ms"] != 0.0 ||
                 current[3]["work"]["transfer_observation_reused"] != true || current[3]["work"]["live_checks_reused"] != false ||
                 current[3]["work"]["idle_checkpoint_hit"] != false || current[3]["work"]["idle_checkpoint_miss"] != "observation-unavailable" ||
                 current[3]["work"]["idle_observation_failure"] != "events-lost" ||

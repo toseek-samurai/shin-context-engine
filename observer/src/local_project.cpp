@@ -18,6 +18,8 @@
 #include "worktree_state.h"
 #include "validation_generation.h"
 #include "local_refresh_guard.h"
+#include "local_refresh_deadline.h"
+#include "local_refresh_dispatch.h"
 #include "local_context_delivery.h"
 #include "local_profile_revision.h"
 #include "local_partial_context.h"
@@ -168,7 +170,8 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                                                         previous.at("source_image_seal"));
         }
     }
-    LocalStorageReservation storage(home, options.out_root, 2 * config.max_snapshot_bytes + 512ULL * 1024 * 1024);
+    LocalStorageReservation storage(home, options.out_root, 2 * config.max_snapshot_bytes + 512ULL * 1024 * 1024,
+                                    {}, grant ? StorageUse::exclusive : StorageUse::private_refresh);
     RefreshCandidate candidate(workspace);
     const bool incremental = !grant && !repair && options.incremental_sources && options.incremental_sources->seed;
     shin::generated_io::StagingReuse staged;
@@ -310,7 +313,8 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         work["copied_term_records"] = segments->copied_postings;
         work["remapped_fact_postings"] = segments->remapped_postings;
     }
-    for (const auto* key : {"transfer_ms", "transfer_verify_ms", "transfer_snapshot_ms"})
+    for (const auto* key : {"freshness_ms", "terminology_ms", "routing_ms",
+                            "transfer_ms", "transfer_verify_ms", "transfer_snapshot_ms"})
         work[std::string("source_") + key] = metrics.at(key);
     for (const auto* key : {"generation_runs", "reuses", "verified_source_files", "verified_source_bytes"})
         if (checked.contains("preparation")) work[std::string("validation_") + key] = checked.at("preparation").at(key);
@@ -1753,7 +1757,8 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         throw Error("project-updating", "The automatic source generation requires background admission.");
     const bool prepare = initialize || first_refresh;
     if (first_refresh)
-        storage_admission = std::make_unique<LocalStorageReservation>(home, home, storage_reservation, root);
+        storage_admission = std::make_unique<LocalStorageReservation>(home, data / "index", storage_reservation, root,
+                                                                     StorageUse::private_refresh);
     if ((private_slot || packaged) && !writer && fresh_kit) return preparing();
     const bool kit_policy = fresh_kit && (prepare || refresh) && bundled && *bundled == registry;
     const bool unfinished_import = prepare && loaded && loaded->at("prepared_snapshot") == "";
@@ -1793,7 +1798,11 @@ static Json local_project_impl(const LocalProjectRequest& input) {
             binding["data_identity"] = directory_identity(data, true);
         }
     }
-    if (private_slot && automatic && prepare) binding["source_kit"] = automatic_source_kit();
+    // A source build can refresh a direct automatic binding in place. Record
+    // its new kit together with the prepared snapshot, just as for the private
+    // slot. Authority checks below compare the on-disk state with loaded.
+    if (automatic && binding.contains("source_selection") && (prepare || refresh))
+        binding["source_kit"] = automatic_source_kit();
     const bool bootstrap_policy_changed = (unfinished_import || kit_policy) &&
         binding.at("profile_config_hash") != policy.at("revision").at("profile_config_hash");
     if (bootstrap_policy_changed) binding["profile_config_hash"] = policy.at("revision").at("profile_config_hash");
@@ -2128,6 +2137,27 @@ static Json local_project_impl(const LocalProjectRequest& input) {
     return result;
 }
 
+bool local_preparation_recorded(const Json& original, const fs::path& root, const fs::path& workspace) {
+    if (!original.value("prepared_snapshot", "").empty()) return true;
+    // A first import may fail after recording its binding but before a
+    // reader is ready. A new kit writes its own receipt in the automatic
+    // slot. The original must stay untouched for rollback and stable IDs.
+    if (original.value("schema_version", "") != "shin.local-project-binding.v1" ||
+        original.value("source_selection", "") != "automatic-project-files") return false;
+    const auto data = workspace / "automatic";
+    if (!present(data)) return false;
+    const auto bundled = bundled_profile_registry(current_executable_path());
+    if (current_automatic_primary(original, bundled) || (packaged_managed_routes() && !bundled)) return false;
+    const auto identity = directory_identity(root);
+    verify_binding(original, root, identity, workspace, {}, false);
+    const auto active = StateStore(data, false).load();
+    if (!active || !current_automatic_primary(*active, bundled)) return false;
+    verify_binding(*active, root, identity, workspace, local_binding_key(original, root, workspace));
+    const auto snapshot = active->at("prepared_snapshot").get<std::string>();
+    return !snapshot.empty() && active->at("generator_version") == core::kGeneratorVersion &&
+           active->at("core_version") == SHIN_VERSION && current_index_generation(data, snapshot);
+}
+
 Json local_project(const LocalProjectRequest& request) {
     refresh_stage(request, "admission");
     const auto before = core::generation_execution_count();
@@ -2186,7 +2216,7 @@ std::string startup_snapshot(const LocalProjectRequest& input, const fs::path& w
 class LocalWatch {
 public:
     LocalWatch(LocalProjectRequest input, const std::function<bool()>& stopped, LocalRefresh execute,
-               std::function<void()> wake, const LocalEnrollmentHooks& enrollment)
+               std::function<void()> wake, const LocalEnrollmentHooks& enrollment, bool defer = false)
         : request(std::move(input)), refresh(std::move(execute)), notify(std::move(wake)) {
         request.command = "_refresh";
         request.home = fs::absolute(request.home).lexically_normal();
@@ -2200,8 +2230,38 @@ public:
         if (!refresh) request.refresh_session = &idle_session;
         const auto snapshot = refresh && enrollment.start_reader && enrollment.reader_starting ?
             startup_snapshot(request, workspace) : std::string{};
+        if (defer && snapshot.empty()) {
+            pending_lifecycle = lifecycle;
+            return;
+        }
         const auto admission = snapshot.empty() ? (refresh ? refresh(request) : local_project(request)) :
             Json{{"refresh_authority", "private-bootstrap"}, {"workspace_identity", directory_identity(workspace, true)}};
+        install(admission, lifecycle, snapshot, enrollment);
+    }
+
+    bool enrolling() const { return pending_lifecycle.has_value(); }
+    bool refreshing() const { return started.has_value(); }
+    const LocalProjectRequest& project() const { return request; }
+    void begin_admission(LocalRefreshDispatch& dispatch) {
+        const auto workspace = request.home / "projects" / digest(request.root.string());
+        if (require_local_project_active(workspace) != *pending_lifecycle)
+            throw Error("project-detached", "Project lifecycle changed before controller admission.");
+        dispatch.begin_refresh(request);
+        started = std::chrono::steady_clock::now();
+    }
+    bool finish_admission(LocalRefreshDispatch& dispatch, const LocalEnrollmentHooks& enrollment) {
+        auto admission = dispatch.collect_refresh(request.root);
+        if (!admission) return false;
+        started.reset();
+        install(*admission, *pending_lifecycle, {}, enrollment);
+        pending_lifecycle.reset();
+        return true;
+    }
+
+private:
+    void install(const Json& admission, const LocalProjectLifecycle& lifecycle, const std::string& snapshot,
+                 const LocalEnrollmentHooks& enrollment) {
+        const auto workspace = request.home / "projects" / digest(request.root.string());
         if (!admission.contains("refresh_authority") ||
             (admission.at("refresh_authority") != "private-bootstrap" &&
              admission.at("refresh_authority") != "external-publication-read-only" &&
@@ -2257,6 +2317,7 @@ public:
         if (!snapshot.empty()) enrollment.start_reader(request, snapshot, lifecycle.revision);
     }
 
+public:
     bool pending(std::uint64_t samples) const {
         return controller && (samples == 0 || state.at("ticks").get<std::uint64_t>() < samples);
     }
@@ -2274,6 +2335,15 @@ public:
         return now >= due;
     }
 
+    // Give a due watch its normal turn before retrying an admission.
+    // A stale observation also gets a chance to confirm the worktree.
+    // The fixed cutoff bounds this to two samples even under continuous edits.
+    bool precedes_retry(std::chrono::steady_clock::time_point cutoff) const {
+        if (due <= cutoff) return true;
+        return previous_completed < cutoff && !storage_retry &&
+               state.at("phase") == "coalescing" && !request.maintenance_worktree.empty();
+    }
+
     void wake_for_reader() {
         // A lost reader is not a source notification. Wake an idle controller,
         // retaining its normal coalescing floor and all failure/storage backoff.
@@ -2281,8 +2351,7 @@ public:
             due = std::min(due, last_completed + std::chrono::seconds(1));
     }
 
-    void sample(bool continuous, const std::function<void()>& checking) {
-        const auto start = std::chrono::steady_clock::now();
+    void begin_check(std::chrono::steady_clock::time_point start, const std::function<void()>& checking) {
         if (!changes->healthy()) last_monitor_error = changes->failure_reason();
         if (!changes->healthy() && start >= next_monitor_retry) {
             // Recreate only the observation stream, never authority or indexes.
@@ -2310,8 +2379,23 @@ public:
         storage_retry = false;
         state["state_persisted"] = true;
         if (checking) checking();
+    }
+
+    void sample(bool continuous, const std::function<void()>& checking, LocalRefreshDispatch* dispatch) {
+        const auto start = started.value_or(std::chrono::steady_clock::now());
+        if (!started) begin_check(start, checking);
         try {
-            auto tick = refresh ? refresh(request) : local_project(request);
+            Json tick;
+            if (dispatch) {
+                if (!started) {
+                    dispatch->begin_refresh(request);
+                    started = start;
+                    return;
+                }
+                auto reply = dispatch->collect_refresh(request.root);
+                if (!reply) return;
+                tick = std::move(*reply);
+            } else tick = refresh ? refresh(request) : local_project(request);
             if (!tick.contains("refresh_authority"))
                 throw Error("refresh-policy-invalid", "Bound local policy no longer permits refresh.");
             if (failed_source_observation_tick(tick)) {
@@ -2352,6 +2436,7 @@ public:
             state["last_result"] = {{"ok", false}, {"error", {{"code", "refresh-failed"},
                 {"message", "Local refresh failed; inspect the owned index and available resources."}}}};
         }
+        started.reset();
         if (failures) request.maintenance_worktree.clear();
         state["ticks"] = state.at("ticks").get<std::uint64_t>() + 1;
         state["failures"] = state.at("failures").get<std::uint64_t>() + (failures ? 1 : 0);
@@ -2369,7 +2454,9 @@ public:
             state.at("refresh_authority") == "private-bootstrap";
         const auto idle_limit = extended_idle ? static_cast<unsigned>(kIdleDelaysMs.size() - 1) : kRegularIdleLimit;
         idle_checks = idle ? std::min(idle_limit, idle_checks + 1) : 0;
-        state["retry_after_ms"] = failures ? std::min(30000U, 1000U << failures) :
+        state["retry_after_ms"] = failures ?
+            refresh_failure_delay_ms(result.contains("error") && result.at("error").is_object() ?
+                result.at("error").value("code", "") : "", failures) :
             kIdleDelaysMs[idle_checks];
         state["change_monitor_healthy"] = changes->healthy() && !monitor_requalification;
         state["change_monitor_restarts"] = monitor_restarts;
@@ -2380,6 +2467,7 @@ public:
         state["last_tick_duration_ms"] = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         controller->save(state);
+        previous_completed = last_completed;
         last_completed = std::chrono::steady_clock::now();
         due = last_completed + std::chrono::milliseconds(state.at("retry_after_ms").get<unsigned>());
     }
@@ -2460,6 +2548,8 @@ private:
     LocalProjectRequest request;
     std::shared_ptr<LocalRefreshSession> idle_session;
     LocalRefresh refresh;
+    std::optional<LocalProjectLifecycle> pending_lifecycle;
+    std::optional<std::chrono::steady_clock::time_point> started;
     std::function<void()> notify;
     std::unique_ptr<StateStore> controller;
     std::unique_ptr<LocalChanges> changes;
@@ -2469,7 +2559,7 @@ private:
     bool monitor_requalification = false;
     std::string last_monitor_error;
     std::chrono::steady_clock::time_point next_monitor_retry{};
-    std::chrono::steady_clock::time_point last_completed{};
+    std::chrono::steady_clock::time_point previous_completed{}, last_completed{};
     bool storage_retry = false;
     std::uint64_t tick_before = 0;
 };
@@ -2482,6 +2572,18 @@ Json watch_local_projects(const LocalProjectRequest& input, const std::vector<fs
                           const LocalRefresh& refresh, const LocalReaderDemand& reader_demand,
                           LocalCoordinator* coordinator,
                           const std::function<void(std::chrono::steady_clock::time_point)>& service_wait) {
+    return run_local_watch_loop(input, roots, samples, stopped, service_poll, enrollment, report, refresh,
+                                reader_demand, coordinator, service_wait, nullptr);
+}
+
+Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs::path>& roots,
+                          std::uint64_t samples, const std::function<bool()>& stopped,
+                          const std::function<void()>& service_poll, const LocalEnrollmentHooks& enrollment,
+                          const std::function<void(const fs::path&, const Json&)>& report,
+                          const LocalRefresh& refresh, const LocalReaderDemand& reader_demand,
+                          LocalCoordinator* coordinator,
+                          const std::function<void(std::chrono::steady_clock::time_point)>& service_wait,
+                          LocalRefreshDispatch* dispatch) {
     if ((roots.empty() && !enrollment.read) || roots.size() > 16 || samples > 3600)
         throw Error("invalid-arguments", "Watch permits 1..16 projects and at most 3600 samples per project.");
     std::vector<fs::path> canonical;
@@ -2496,6 +2598,7 @@ Json watch_local_projects(const LocalProjectRequest& input, const std::vector<fs
     auto owned_coordinator = coordinator ? nullptr : std::make_unique<LocalCoordinator>();
     auto& events = coordinator ? *coordinator : *owned_coordinator;
     std::vector<std::unique_ptr<LocalWatch>> watches;
+    watches.reserve(kLocalServiceProjectLimit);
     // Admit the whole explicit set before publishing any changed source.
     for (const auto& root : canonical) {
         if (stopped()) break;
@@ -2512,9 +2615,43 @@ Json watch_local_projects(const LocalProjectRequest& input, const std::vector<fs
         }
     }
     std::map<fs::path, std::pair<std::string, std::string>> admitted;
+    std::map<fs::path, AdmissionRetry> retries;
+    std::vector<std::unique_ptr<LocalWatch>> admissions;
+    const auto report_enrollment = [&](const LocalProjectRequest& request, const std::string& error, unsigned delay = 1000) {
+        if (enrollment.report) enrollment.report(request, error, delay);
+    };
+    const auto failed_admission = [&](const LocalProjectRequest& request, const std::string& code) {
+        const auto identities = std::pair{request.maintenance_root_identity, request.maintenance_workspace_identity};
+        const auto delay = admitted.contains(request.root) ? 1000U :
+            retries[request.root].record(identities, code, AdmissionRetry::Clock::now());
+        report_enrollment(request, code, delay);
+    };
+    const auto admit = [&](std::unique_ptr<LocalWatch>& watch) {
+        const auto& request = watch->project();
+        admitted.emplace(request.root, std::pair{request.maintenance_root_identity, request.maintenance_workspace_identity});
+        try {
+            report_enrollment(request, "");
+            watches.push_back(std::move(watch));
+        } catch (...) {
+            admitted.erase(request.root);
+            std::erase(canonical, request.root);
+            throw;
+        }
+        retries.erase(request.root);
+    };
+    const auto sample = [&](LocalWatch& watch) {
+        const auto report_state = [&] {
+            if (report) report(watch.project().root, watch.state);
+        };
+        try { watch.sample(samples == 0, [&] { report_state(); if (service_poll) service_poll(); }, dispatch); }
+        catch (const Error& error) { watch.storage_failed(&error); }
+        catch (const std::exception&) { watch.storage_failed(); }
+        if (!watch.refreshing()) report_state();
+    };
+    std::optional<AdmissionRetry::Clock::time_point> retry_cutoff;
     auto next_enrollment = std::chrono::steady_clock::time_point{};
     std::size_t next_watch = 0;
-    bool demand_served = false;
+    bool demand_served = false, admission_served = false;
     while (!stopped()) {
         for (auto it = watches.begin(); it != watches.end();) {
             const fs::path root = (*it)->state.at("root").get<std::string>();
@@ -2523,7 +2660,7 @@ Json watch_local_projects(const LocalProjectRequest& input, const std::vector<fs
                 auto request = input;
                 request.root = root;
                 try {
-                    if (enrollment.report) enrollment.report(request, error ? error->code : "lifecycle-unavailable");
+                    report_enrollment(request, error ? error->code : "lifecycle-unavailable");
                 } catch (const std::exception&) {
                     // Keep the recorded storage failure without terminating other roots.
                     return;
@@ -2536,115 +2673,216 @@ Json watch_local_projects(const LocalProjectRequest& input, const std::vector<fs
             } catch (const Error& error) {
                 failed(&error);
             } catch (const std::exception&) { failed(nullptr); }
+            if (dispatch) dispatch->cancel_refresh(root);
             admitted.erase(root);
             std::erase(canonical, root);
             it = watches.erase(it);
         }
+        const auto starting = [&](const LocalWatch& watch) {
+            return enrollment.reader_starting && watch.state.at("ticks") == 0 &&
+                   enrollment.reader_starting(watch.state.at("root").get<std::string>());
+        };
         if (enrollment.read && std::chrono::steady_clock::now() >= next_enrollment) {
             try {
                 const auto requested = enrollment.read();
                 if (requested.size() > 16) throw Error("registry-invalid", "Too many project enrollments.");
+                // A deferred admission is a reservation, not a grant. Discard
+                // it when the binding disappears or either identity changes.
+                std::erase_if(admissions, [&](const auto& watch) {
+                    const auto& project = watch->project();
+                    if (std::any_of(requested.begin(), requested.end(), [&](const auto& item) {
+                        return item.root == project.root &&
+                            item.maintenance_root_identity == project.maintenance_root_identity &&
+                            item.maintenance_workspace_identity == project.maintenance_workspace_identity;
+                    })) return false;
+                    dispatch->cancel_refresh(project.root);
+                    std::erase(canonical, project.root);
+                    if (enrollment.preparing) enrollment.preparing(project.root, false);
+                    if (enrollment.removed) enrollment.removed(project.root);
+                    return true;
+                });
+                std::erase_if(retries, [&](const auto& entry) {
+                    return std::none_of(requested.begin(), requested.end(), [&](const auto& request) {
+                        return request.root == entry.first && entry.second.identity == AdmissionRetry::Identity{
+                            request.maintenance_root_identity, request.maintenance_workspace_identity};
+                    });
+                });
                 for (const auto& [root, identities] : admitted) {
                     (void)identities;
                     if (std::none_of(requested.begin(), requested.end(), [&](const auto& request) { return request.root == root; }))
                         throw Error("registry-removal-unsupported", "Live removal needs explicit lifecycle support; existing bindings stay pinned.");
                 }
-                if (enrollment.report) enrollment.report({}, "");
+                report_enrollment({}, "");
+                // A retry may rebuild a whole index and tie up a worker.
+                // Reserve at most one retry per scan, earliest deadline first.
+                // New registrations and changes of identity use normal admission.
+                const auto now = AdmissionRetry::Clock::now();
+                const auto queued = [&](const fs::path& root) {
+                    return std::any_of(admissions.begin(), admissions.end(), [&](const auto& watch) {
+                        return watch->project().root == root;
+                    });
+                };
+                auto oldest = retries.end();
+                for (auto it = retries.begin(); it != retries.end(); ++it) {
+                    if (!queued(it->first) && (oldest == retries.end() || it->second.due < oldest->second.due))
+                        oldest = it;
+                }
+                std::optional<fs::path> retry_root;
+                if (oldest != retries.end() && oldest->second.due <= now) {
+                    if (!retry_cutoff) retry_cutoff = now;
+                    const bool waiting = std::any_of(watches.begin(), watches.end(), [&](const auto& watch) {
+                        return watch->pending(samples) && !watch->refreshing() && !starting(*watch) &&
+                               watch->precedes_retry(*retry_cutoff);
+                    });
+                    if (!waiting) {
+                        retry_root = oldest->first;
+                        retry_cutoff.reset();
+                    }
+                } else retry_cutoff.reset();
                 for (auto request : requested) {
                     if (stopped()) break;
+                    const auto identities = std::pair{request.maintenance_root_identity, request.maintenance_workspace_identity};
+                    if (retries.contains(request.root) && retry_root != request.root) continue;
+                    if (queued(request.root)) continue;
                     try {
-                        const auto identities = std::pair{request.maintenance_root_identity, request.maintenance_workspace_identity};
                         if (const auto found = admitted.find(request.root); found != admitted.end()) {
                             if (found->second != identities) throw Error("registry-binding-changed", "An admitted identity cannot be replaced.");
-                            if (enrollment.report) enrollment.report(request, "");
+                            report_enrollment(request, "");
                             continue;
                         }
-                        if (watches.size() == 16 || fs::canonical(request.root) != request.root)
+                        if (canonical.size() == 16 || fs::canonical(request.root) != request.root)
                             throw Error("registry-root-conflict", "Enrolled root is no longer canonical or capacity is full.");
                         for (const auto& root : canonical)
                             if (overlaps(root, request.root)) throw Error("registry-root-conflict", "Enrolled root overlaps an active project.");
                         request.maintenance_worktree.clear();
                         if (enrollment.preparing) enrollment.preparing(request.root, true);
-                        auto watch = std::make_unique<LocalWatch>(request, stopped, refresh, events.notifier(), enrollment);
+                        auto watch = std::make_unique<LocalWatch>(request, stopped, refresh, events.notifier(),
+                                                                  enrollment, dispatch != nullptr);
                         canonical.push_back(request.root);
-                        admitted.emplace(request.root, identities);
-                        watches.push_back(std::move(watch));
-                        if (enrollment.report) enrollment.report(request, "");
+                        if (watch->enrolling()) {
+                            admissions.push_back(std::move(watch));
+                            continue;
+                        }
+                        admit(watch);
                     } catch (const Error& error) {
-                        if (enrollment.report) enrollment.report(request, error.code);
+                        failed_admission(request, error.code);
                     } catch (const std::exception&) {
-                        if (enrollment.report) enrollment.report(request, "enrollment-unavailable");
+                        failed_admission(request, "enrollment-unavailable");
                     }
                     if (enrollment.preparing) enrollment.preparing(request.root, false);
                 }
             } catch (const Error& error) {
-                if (enrollment.report) enrollment.report({}, error.code);
+                report_enrollment({}, error.code);
             } catch (const std::exception&) {
-                if (enrollment.report) enrollment.report({}, "registry-unavailable");
+                report_enrollment({}, "registry-unavailable");
             }
             next_enrollment = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }
         if (service_poll) service_poll();
-        const auto starting = [&](const LocalWatch& watch) {
-            return enrollment.reader_starting && watch.state.at("ticks") == 0 &&
-                   enrollment.reader_starting(watch.state.at("root").get<std::string>());
-        };
+        if (stopped()) break;
+        // Install each reply on the coordinator thread before another
+        // request can observe it. Never wait for the other worker here.
+        for (auto it = admissions.begin(); it != admissions.end();) {
+            auto& watch = **it;
+            if (!watch.refreshing()) { ++it; continue; }
+            const auto root = watch.project().root;
+            try {
+                if (!watch.finish_admission(*dispatch, enrollment)) { ++it; continue; }
+                admit(*it);
+            } catch (const Error& error) {
+                std::erase(canonical, root);
+                failed_admission(watch.project(), error.code);
+            } catch (const std::exception&) {
+                std::erase(canonical, root);
+                failed_admission(watch.project(), "enrollment-unavailable");
+            }
+            if (enrollment.preparing) enrollment.preparing(root, false);
+            it = admissions.erase(it);
+        }
+        for (const auto& watch : watches)
+            if (watch->refreshing()) sample(*watch);
         bool pending = static_cast<bool>(enrollment.read);
         std::vector<LocalWatch*> due;
         for (std::size_t offset = 0; offset < watches.size(); ++offset) {
             auto& watch = watches[(next_watch + offset) % watches.size()];
             if (watch->pending(samples)) {
                 pending = true;
-                if (!starting(*watch) && watch->ready()) due.push_back(watch.get());
+                if (!watch->refreshing() && !starting(*watch) && watch->ready()) due.push_back(watch.get());
             }
         }
         LocalWatch* selected = nullptr;
         const auto requested = reader_demand ? reader_demand() : std::vector<fs::path>{};
+        auto admission = admissions.end();
         for (const auto& root : requested) {
+            if (!demand_served && !selected && admission == admissions.end())
+                admission = std::find_if(admissions.begin(), admissions.end(), [&](const auto& entry) {
+                    return !entry->refreshing() && entry->project().root == root;
+                });
             const auto watch = std::find_if(watches.begin(), watches.end(), [&](const auto& entry) {
                 return entry->state.at("root") == root.string();
             });
-            if (watch == watches.end() || !(*watch)->pending(samples) || starting(**watch)) continue;
+            if (watch == watches.end() || !(*watch)->pending(samples) || (*watch)->refreshing() || starting(**watch)) continue;
             (*watch)->wake_for_reader();
-            if (!selected && !demand_served && (*watch)->ready()) selected = watch->get();
+            if (!selected && admission == admissions.end() && !demand_served && (*watch)->ready()) selected = watch->get();
         }
-        const bool prioritized = selected != nullptr;
-        if (!selected && !due.empty()) selected = due.front();
-        if (selected && !stopped()) {
-            // One completion returns to polling/selection so a newly waiting
-            // reader need not sit behind an entire round of unrelated refreshes.
-            // Alternate priority with due round-robin work to preserve fairness.
-            demand_served = prioritized;
-            const auto position = std::find_if(watches.begin(), watches.end(), [&](const auto& entry) {
-                return entry.get() == selected;
+        const bool prioritized = selected || admission != admissions.end();
+        if (!prioritized && (!admission_served || due.empty()))
+            admission = std::find_if(admissions.begin(), admissions.end(), [](const auto& watch) {
+                return !watch->refreshing();
             });
-            next_watch = (static_cast<std::size_t>(position - watches.begin()) + 1) % watches.size();
-            const auto report_state = [&] {
-                if (report) report(fs::path(selected->state.at("root").get<std::string>()), selected->state);
-            };
-            try { selected->sample(samples == 0, [&] { report_state(); if (service_poll) service_poll(); }); }
-            catch (const Error& error) { selected->storage_failed(&error); }
-            catch (const std::exception&) { selected->storage_failed(); }
-            report_state();
+        if (!selected && admission == admissions.end() && !due.empty()) selected = due.front();
+        const bool capacity = (selected || admission != admissions.end()) && (!dispatch || dispatch->available(prioritized));
+        if (capacity && !stopped()) {
+            // Alternate interactive demand with background work. Within the
+            // latter alternate registrations with existing watch turns.
+            demand_served = prioritized;
+            admission_served = admission != admissions.end();
+            if (admission_served) {
+                const auto& project = (*admission)->project();
+                try { (*admission)->begin_admission(*dispatch); }
+                catch (const std::exception& error) {
+                    const auto* failure = dynamic_cast<const Error*>(&error);
+                    std::erase(canonical, project.root);
+                    failed_admission(project, failure ? failure->code : "enrollment-unavailable");
+                    if (enrollment.preparing) enrollment.preparing(project.root, false);
+                    admissions.erase(admission);
+                }
+            } else {
+                const auto position = std::find_if(watches.begin(), watches.end(), [&](const auto& entry) {
+                    return entry.get() == selected;
+                });
+                next_watch = (static_cast<std::size_t>(position - watches.begin()) + 1) % watches.size();
+                sample(*selected);
+            }
+            if (dispatch) continue; // Consider a second eligible project before sleeping.
         }
         if (!pending) break;
         // Timers keep the same admission, coalescing, backoff and reconciliation
         // deadlines. Notifications only request another ordinary checked turn.
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         if (enrollment.read) deadline = std::min(deadline, next_enrollment);
+        const auto now = std::chrono::steady_clock::now();
         for (const auto& watch : watches)
-            if (watch->pending(samples) && !starting(*watch)) deadline = std::min(deadline, watch->due);
+            if (watch->pending(samples) && !watch->refreshing() && !starting(*watch) &&
+                (!dispatch || watch->due > now))
+                deadline = std::min(deadline, watch->due);
         if (service_wait) service_wait(deadline);
         else events.wait(deadline);
     }
+    for (auto& watch : admissions) {
+        dispatch->cancel_refresh(watch->project().root);
+        if (enrollment.preparing) enrollment.preparing(watch->project().root, false);
+    }
     for (auto& watch : watches) {
+        if (dispatch) dispatch->cancel_refresh(watch->project().root);
         try { watch->stop(); }
         catch (const std::exception&) { watch->storage_failed(); }
     }
     auto result = envelope("watch", true);
     if (watches.size() == 1) result["watch"] = watches.front()->state;
     else {
-        result["scheduler"] = {{"policy", "serial-demand-and-due-round-robin-v2"}, {"max_active_refreshes", 1},
+        result["scheduler"] = {{"policy", dispatch ? "bounded-demand-and-due-round-robin-v3" : "serial-demand-and-due-round-robin-v2"},
+            {"max_active_refreshes", dispatch ? 2 : 1},
             {"project_count", watches.size()}, {"project_limit", 16}, {"samples_per_project", samples},
             {"query_transport", "independent-local-cli"}};
         result["projects"] = Json::array();

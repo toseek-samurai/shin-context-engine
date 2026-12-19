@@ -1,4 +1,5 @@
 #include "shin/observer/local_mcp_scope.h"
+#include "local_refresh_recovery.h"
 #include "shin/observer/local_client_setup.h"
 #include "shin/observer/validation_diagnostic.h"
 #include <algorithm>
@@ -76,6 +77,11 @@ Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::st
                 "the MCP integration or restart its client application to load the installed adapter. Verify that "
                 "both components use the current installation. A current running service can keep serving other "
                 "clients. Preserve project bindings and data; do not re-enroll projects or launch another service."}};
+    if (const auto* advice = refresh_recovery(code))
+        return with_diagnostic({{"kind", "maintainer-diagnosis"}, {"responsible_party", "shin-maintainers"},
+            {"next_action", advice->action}, {"retry_same_request", false}, {"safe_report_fields", safe_report_fields()},
+            {"message", std::string(advice->message) + " Do not poll, re-enroll the project or change its exclusions."}},
+            diagnostic);
     if (code == "service-unavailable" || code == "service-disconnected" || code == "service-executable-changed")
         return {{"kind", "environment-action"}, {"responsible_party", "operator"},
             {"next_action", "review-service-and-matched-kit"},

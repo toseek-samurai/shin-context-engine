@@ -337,6 +337,20 @@ int check_language() try {
         assert(!explanation.next.empty());
         assert(explanation.cause != explain("unknown-code-123").cause);
     }
+    for (const auto* code : {"refresh-worker-disconnected", "refresh-worker-failed", "snapshot-memory-budget-exceeded"}) {
+        const bool budget = std::string_view(code) == "snapshot-memory-budget-exceeded";
+        const Json project{{"phase", "blocked"}, {"active_issue", true}, {"error_code", code},
+            {"source_coverage", {{"redacted_files", 1}}}};
+        const auto overview = diagnostic_overview(project, true);
+        const auto recovery = recovery_options(project, true);
+        assert(overview.title == (budget ? expected("Index size limit", "Лимит размера индекса") :
+            expected("Indexing interrupted", "Индексация прервалась")));
+        assert(!overview.summary.empty() && !overview.next.empty() && recovery.next == overview.next);
+        assert(recovery.action == (budget ? RecoveryAction::updates : RecoveryAction::report));
+        assert(recovery.automatic == !budget);
+        assert(diagnostic_overview(project, false).title == tr("Service offline"));
+        assert(recovery_options(project, false).action == RecoveryAction::none);
+    }
     for (const auto* code : {"storage-quota-exceeded", "storage-free-space-low"}) {
         const auto explanation = explain(code);
         assert(explanation.next.find(expected("Storage", "Хранилище")) != std::string::npos);

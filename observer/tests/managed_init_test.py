@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Managed native init without a shell, global installation or a server."""
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import hashlib
 import os
@@ -156,6 +157,17 @@ class ManagedInitTests(unittest.TestCase):
         self.assertEqual(len(restarted['projects']), 16)
         self.assertLessEqual(len(restarted['resident_projects']), 5)
         self.assertIn('return 115;', self.run_ce('query', 'readLimit', root=roots[15])['source_context'])
+
+    def test_stop_releases_service_ownership_before_returning(self):
+        self.run_ce('init')
+        for _ in range(3):
+            self.assertIn('return 7;', self.run_ce('query', 'readLimit')['source_context'])
+            stopped = self.run_ce('service-stop')
+            self.assertTrue(stopped['stop_requested'])
+            self.assertFalse(self.endpoint.exists())
+            with (self.home / 'service/observer.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertTrue(self.run_ce('service-start')['started'])
 
     def test_concurrent_init_does_not_lose_enrollment_or_restart(self):
         roots = [self.root, self.project('other')]

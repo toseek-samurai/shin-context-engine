@@ -204,13 +204,19 @@ reads during an update. These replies carry `state=refreshing`,
 full search coverage. Inspect, record reads and session operations still
 require ordinary admission. The partial result expires with its snapshot.
 
-A pending read wakes an idle project's background qualification and receives
-priority between refreshes. Only one refresh runs at a time; due background work
-still receives round-robin turns. Existing source checks, failure backoff and
-publication authority remain enforced. CLI reader admission waits at most five
+A pending read wakes an idle project's background qualification and gets
+priority for the next available worker. The service can refresh two distinct
+projects concurrently when CPU and memory allow. Other due projects keep
+their round-robin turns. Each project retains a single writer, source checks,
+failure backoff and publication authority. CLI reader admission waits at most five
 seconds, within the existing 30-second request budget. If preparation is still in
 progress, the call returns `project-updating` while background work continues.
 `service-status` reports this bound as `admission_wait_limit_ms`.
+Its `refresh_workers` and `peak_refresh_workers` fields count active refreshes
+and their peak since service start. `max_refresh_workers` is the upper bound.
+`refresh_pair_budget_bytes` is the combined memory budget at the last admission
+check, or null before a measurement. A nonempty `refresh_pair_refusal` explains
+why pending work is running serially. It does not indicate a project failure.
 A reader scheduling hint remains valid for at most 30 seconds after the initial
 request, allowing qualification to finish after an unrelated refresh releases the
 publisher. It neither extends the caller's wait nor overrides failure backoff.
@@ -243,7 +249,7 @@ native service status for observations and the existing read-only storage
 inventory command. JSON remains available for automation.
 
 Monitor and stats support English and Russian. Monitor's language selector uses
-System, English or Русский and applies immediately without restarting. Stats follows `LC_ALL`, then
+System, English or Russian and applies immediately without restarting. Stats follows `LC_ALL`, then
 `LC_MESSAGES`, then `LANG`; unsupported languages fall back to English. Override
 with `shin-ce stats --language en` or `--language ru`, or press `l` to switch for
 the current terminal session. Russian text requires a UTF-8 terminal locale.
@@ -407,6 +413,18 @@ useful work with direct sources.
 No polling or manual index rebuild is needed. CLI project status keeps its
 existing waiting behavior. Query/inspect/read tools accept `diagnostic: true`
 for explicit probes.
+
+Two project failures have different recovery steps.
+
+- `refresh-worker-disconnected` means the project indexer stopped before
+  returning a verified result. Shin starts a fresh worker automatically.
+  If it repeats, copy the project report in Monitor. Reconnecting MCP or
+  enrolling the project again will not help.
+- `snapshot-memory-budget-exceeded` means the generated index exceeds
+  Shin's byte limit. Freeing system RAM cannot change that limit. Open
+  **Updates** from the project in Monitor or press `u` in `shin-ce stats`.
+  If the latest kit still reports the limit, copy the report. Keep the
+  project files and exclusions unchanged.
 
 ### Requests during contention (dev.45)
 

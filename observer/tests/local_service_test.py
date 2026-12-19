@@ -85,18 +85,28 @@ class LocalServiceTests(unittest.TestCase):
     def test_superseded_generator_is_rebuilt_from_source_without_an_allowlist(self):
         self.previous_generator_rebuild('shin-generator-unlisted-fixture')
 
-    def previous_generator_rebuild(self, previous_generator):
+    def test_direct_automatic_binding_replaces_both_kit_and_lexical_format(self):
+        self.previous_generator_rebuild('shin-generator-v29-static-impact', previous_kit=True)
+
+    def previous_generator_rebuild(self, previous_generator, previous_kit=False):
         workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
         manifest = workspace / 'index/docs/kb/generated/manifest.json'
         original = manifest.read_text()
-        self.assertIn('shin-generator-v29-static-impact', original)
-        prior = original.replace('shin-generator-v29-static-impact', previous_generator)
+        self.assertIn('shin-generator-v30-block-lexical', original)
+        prior = original.replace('shin-generator-v30-block-lexical', previous_generator)
+        if previous_kit:
+            # Only raw integrity is relevant to replacing the private index.
+            # The old vocabulary must never be decoded as current data.
+            prior = prior.replace('shin.lexical.v2', 'shin.lexical.v1')
         manifest.write_text(prior)
         value = 1469598103934665603
         for byte in prior.encode():
             value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
         binding_path = workspace / 'state.json'
         binding = json.loads(binding_path.read_text())
+        expected_kit = binding['source_kit']
+        if previous_kit:
+            binding['source_kit'] = 'prior-kit/' + previous_generator
         binding['generator_version'] = previous_generator
         binding['prepared_snapshot'] = f'fnv1a64:{value:016x}'
         binding_path.write_text(json.dumps(binding))
@@ -108,8 +118,11 @@ class LocalServiceTests(unittest.TestCase):
         self.assertTrue(response['ok'], response)
         self.assertIn('return 7;', response['result']['source_context'])
         current = json.loads(manifest.read_text())
-        self.assertEqual(current['generator_version'], 'shin-generator-v29-static-impact')
-        self.assertEqual(json.loads(binding_path.read_text())['generator_version'], current['generator_version'])
+        self.assertEqual(current['generator_version'], 'shin-generator-v30-block-lexical')
+        self.assertEqual(current['term_index_format'], 'shin.lexical.v2')
+        final_binding = json.loads(binding_path.read_text())
+        self.assertEqual(final_binding['generator_version'], current['generator_version'])
+        self.assertEqual(final_binding['source_kit'], expected_kit)
         self.assertEqual(sentinel.read_text(), 'not derived from project sources')
         self.assertEqual(before_sources, self.file_map(self.root))
 
@@ -323,6 +336,59 @@ class LocalServiceTests(unittest.TestCase):
         self.assertTrue(json.loads(stdout)['service_stopped'])
         self.assertFalse(self.endpoint.exists())
         self.assertFalse(self.run_ce('status')['watch']['running'])
+
+    def test_publication_wait_allows_another_project_to_rebuild(self):
+        other = self.base / 'sibling'
+        other.mkdir()
+        (other / 'README.md').write_text('# Limits\n\nreadLimit controls the ceiling.\n')
+        source = other / 'limits.js'
+        source.write_text('export function readLimit() { return 811; }\n')
+        self.init(root=other)
+        self.roots.append(other)
+        self.start()
+
+        def snapshot(state, root):
+            return next((q['snapshot_id'] for q in state['qualified_projects'] if q['root'] == str(root)), None)
+
+        def held(state):
+            return any(p['root'] == str(self.root) and p.get('active_refresh_stage') == 'publication'
+                       for p in state['telemetry']['project_states'])
+
+        initial = self.raw('service-status')['result']
+        before = snapshot(initial, other)
+        self.assertTrue(before)
+        self.assertEqual(initial['max_refresh_workers'], 2)
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (self.root / 'limits.js').write_text('export function readLimit() { return 231; }\n')
+            self.wait_service_state(held, timeout=10)
+            source.write_text('export function readLimit() { return 92847; }\n')
+
+            def advanced(state):
+                self.assertTrue(held(state))
+                self.assertLessEqual(state['refresh_workers'], 2)
+                return state['refresh_pair_refusal'] or (
+                    snapshot(state, other) not in (None, before) and
+                    any(p['root'] == str(other) and p['ready'] for p in state['resident_projects']))
+
+            changed = self.wait_service_state(advanced, timeout=10)
+            if changed['refresh_pair_refusal']:
+                # Small machines exercise the sequential fallback instead.
+                self.assertIn(changed['refresh_pair_refusal'],
+                              ('cpu-capacity', 'memory-budget', 'memory-headroom', 'memory-unknown'))
+                self.assertEqual(changed['refresh_workers'], 1)
+            else:
+                self.assertEqual(changed['peak_refresh_workers'], 2)
+                result = self.raw('query', root=other, query='readLimit')
+                self.assertTrue(result['ok'], result)
+                self.assertIn('return 92847;', result['result']['source_context'])
+                self.assertNotIn('return 811;', result['result']['source_context'])
+                self.assertTrue(held(self.raw('service-status')['result']))
+        self.wait_service_state(lambda s: all(snapshot(s, r) not in (None, snapshot(initial, r))
+                                              for r in self.roots), timeout=15)
+        for root, expected in [(self.root, 231), (other, 92847)]:
+            response = self.run_ce('query', 'readLimit', '--service', root=root)
+            self.assertIn(f'return {expected};', response['source_context'])
 
     def test_blocked_project_does_not_block_other_queries_or_service_control(self):
         other = self.base / 'other-project'
@@ -606,6 +672,8 @@ class LocalServiceTests(unittest.TestCase):
                 break
             time.sleep(.05)
         self.assertEqual(len(status['qualified_projects']), 2)
+        self.assertEqual(next(p['snapshot_id'] for p in status['qualified_projects'] if p['root'] == str(other)),
+                         sibling_reply['result']['snapshot_id'])
         def after_timeout(row):
             return (row['project_id'] == sibling_id and row['at_ms'] >= persisted['at_ms']
                     and row['work'].get('live_checks_reused'))
@@ -659,6 +727,52 @@ class LocalServiceTests(unittest.TestCase):
         self.assertIn('return 73;', updated['result']['source_context'])
         self.assertNotIn('return 7;', json.dumps(updated))
         self.assertEqual(self.raw('read', path='stable.js', snapshot=snapshot)['error']['code'],
+                         'source-snapshot-mismatch')
+
+    def test_superseded_refresh_parks_reader_until_a_new_stale_observation(self):
+        (self.root / 'fixed.js').write_text('export const stableCode = 1837;\n')
+        self.init()
+        self.start()
+        snapshot = self.raw('query', query='stableCode')['result']['snapshot_id']
+        initial = self.raw('service-status')['result']['resident_projects'][0]['pid']
+
+        def project(status):
+            return status['telemetry']['project_states'][0]
+
+        def publishing(status):
+            return project(status).get('active_refresh_stage') == 'publication'
+
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = self.root / 'limits.js'
+            path.write_text('export function readLimit() { return 228; }\n')
+            first = project(self.wait_service_state(publishing, timeout=10))
+            # Force a second source change after validation, before the
+            # writer can replace the head. The candidate must be rejected.
+            path.write_text('export function readLimit() { return 337; }\n')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            retry = self.wait_service_state(lambda s:
+                project(s)['superseded_refreshes'] > first['superseded_refreshes'], timeout=10)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse(retry['qualified_projects'])
+            self.assertFalse(project(retry)['query_ready'])
+            # A status poll can also see the following completed observation.
+            if project(retry)['ticks'] == first['ticks'] + 1:
+                self.assertFalse(project(retry).get('verified_source_selection'))
+            second = self.wait_service_state(publishing, timeout=10)
+            self.assertTrue(project(second).get('verified_source_selection'))
+            self.assertEqual(second['resident_projects'][0]['pid'], initial)
+            self.assertFalse(second['resident_projects'][0]['ready'])
+            reply = self.raw('read', path='fixed.js', snapshot=snapshot)
+            self.assertEqual(reply['result']['state'], 'refreshing')
+            self.assertIn('1837', reply['result']['source_context'])
+
+        self.wait_service_state(lambda s: any(p['snapshot_id'] != snapshot
+            for p in s['qualified_projects']), timeout=15)
+        current = self.raw('query', query='readLimit')['result']['source_context']
+        self.assertIn('return 337;', current)
+        self.assertNotIn('return 228;', current)
+        self.assertEqual(self.raw('read', path='fixed.js', snapshot=snapshot)['error']['code'],
                          'source-snapshot-mismatch')
 
     def test_refresh_selection_rechecks_policy_and_bytes_before_every_read(self):

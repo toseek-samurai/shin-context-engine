@@ -507,10 +507,7 @@ int run(int argc, char** argv, char** environment) {
     else if (request.command == "watch")
         result = watch_local_projects(request, watch_roots.empty() ? std::vector<fs::path>{request.root} : watch_roots,
                                       samples, stopped, {}, {}, {}, {}, {}, coordinator.get());
-    else if (request.command == "service-stop") {
-        const auto lock = lock_local_service_control(request.home);
-        result = request_local_service(request);
-    }
+    else if (request.command == "service-stop") result = stop_local_service(request.home);
     else if (use_service) result = request_local_service(request);
     else result = local_project(request);
     if (request.command == "init" && result.value("ok", false) && !no_service) {

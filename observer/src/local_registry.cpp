@@ -1,4 +1,5 @@
 #include "shin/observer/local_registry.h"
+#include "shin/observer/local_identity.h"
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -164,7 +165,7 @@ void enroll_local_project(const LocalProjectRequest& input) {
     if (!binding || (binding->value("schema_version", "") != "shin.local-project-binding.v1" &&
                      binding->value("schema_version", "") != "shin.local-route-binding.v1") ||
         binding->value("root", "") != root.string() || binding->value("root_identity", "") != root_id ||
-        binding->value("workspace_identity", "") != workspace_id || binding->value("prepared_snapshot", "").empty())
+        binding->value("workspace_identity", "") != workspace_id || !local_preparation_recorded(*binding,root,workspace))
         throw Error("registry-binding-invalid", "Only a prepared local binding may enroll.");
     ensure_private_directory(home / "registry");
     for (;;) {

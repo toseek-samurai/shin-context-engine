@@ -292,6 +292,8 @@ std::vector<Line> lines(const Snapshot& snapshot, State& state) {
                     out.push_back({"shin-ce profile-review --root PATH", Tone::info});
                 else if (recovery.action == ui::RecoveryAction::storage)
                     out.push_back({"shin-ce storage-status", Tone::info});
+                else if (recovery.action == ui::RecoveryAction::updates)
+                    out.push_back({shin::ui::tr("u                         Settings / Updates"), Tone::info});
                 else if (recovery.action == ui::RecoveryAction::report)
                     out.push_back({"shin-ce status --root PATH", Tone::info});
                 out.push_back({shin::ui::tr("Last successful check (at observation): ") + number(field(row, "last_success_age_ms"), 1000) + shin::ui::tr(" s ago")});

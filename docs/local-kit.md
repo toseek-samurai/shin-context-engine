@@ -335,6 +335,11 @@ shin-ce service-stop
 shin-ce service-start
 ```
 
+For a manually launched service, `service-stop` waits for the service to release
+its ownership lock before returning success. You can then start it again or
+move the profile registry. If shutdown times out, check `service-status` and
+leave the lock in place. For a supervised service, use its OS service manager.
+
 `service-install` registers the background service, not the Monitor UI.
 `service-uninstall` removes automatic service startup. `uninstall` removes an
 owned kit and its command links while preserving project data and history.

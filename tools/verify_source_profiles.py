@@ -9,6 +9,51 @@ import sys
 import tempfile
 
 
+def check_inventory(core, root, output, component, policy):
+    """Compare the declared scope with disk, including the tail past a file cap."""
+    profile = Path(policy["profile"]).stem
+    config = json.loads((root / policy["profile"]).read_text(encoding="utf-8"))
+    manifest = output / profile / "docs/kb/generated/manifest.json"
+    inventory = json.loads(manifest.read_text(encoding="utf-8"))
+    expected = {path.relative_to(root).as_posix(): directory
+                for directory in policy["sourceRoots"] for path in (root / directory).rglob("*")
+                if path.is_file() and not path.is_symlink() and path.suffix in policy["sourceExtensions"]}
+    observed = {row["path"]: row["status"] for row in inventory["source_fact_sources"]}
+    missing = sorted(expected.keys() - observed.keys())
+    not_scanned = sorted(path for path in expected if observed.get(path) != "scanned")
+    matching_scope = (config["sourceFactRoots"] == policy["sourceRoots"] and
+                      config["sourceFactExtensions"] == policy["sourceExtensions"])
+    # Runtime and test profiles intentionally bound individual source files.
+    # Keep that boundary visible. Independently verify any oversized input
+    # with the actual automatic reader policy in its own disposable index.
+    automatic = []
+    if component in ("observer", "observerTests"):
+        large = [path for path in not_scanned if observed.get(path) == "skipped-large" and
+                 (root / path).stat().st_size > config["sourceFactMaxFileBytes"]]
+        for index, directory in enumerate(sorted({expected[path] for path in large})):
+            separate = output / f"{component}-automatic-{index}"
+            result = subprocess.run([str(core), "--root", str(root / directory),
+                                     "--profile-dir", str(root / "profiles"), "--profile", "generic-source",
+                                     "--out-dir", str(separate), "build"], capture_output=True, text=True,
+                                    encoding="utf-8", timeout=180)
+            if result.returncode or not json.loads(result.stdout).get("ok"):
+                continue
+            extra = json.loads((separate / "docs/kb/generated/manifest.json").read_text(encoding="utf-8"))
+            for row in extra["source_fact_sources"]:
+                name = directory + "/" + row["path"]
+                if (name in large and row["status"] == "scanned" and row["content_hash"]
+                        and row["bytes"] == (root / name).stat().st_size):
+                    automatic.append(name)
+    gaps = sorted(set(not_scanned) - set(automatic))
+    coverage = {"expected_files": len(expected), "observed_files": len(observed),
+                "missing_paths": missing, "not_scanned_paths": not_scanned,
+                "scanned_automatically": sorted(automatic), "uncovered_paths": gaps,
+                "matching_declared_scope": matching_scope, "counts": inventory["source_fact_counts"]}
+    (output / f"{component}-source-coverage.json").write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
+    return (bool(expected) and matching_scope and expected.keys() == observed.keys()
+            and not gaps and not inventory["source_fact_counts"]["capped_files"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
@@ -28,7 +73,10 @@ def main():
     core = args.core.resolve(strict=True)
     output.mkdir(parents=True, mode=0o700)
     failed = []
-    for profile in ("shin", "shin-observer", "shin-observer-tests", "shin-ui"):
+    policies = json.loads((root / "docs/machine/shin-component-profiles-v1.json").read_text(encoding="utf-8"))
+    scopes = {"shin-observer": "observer", "shin-observer-api": "observerApi",
+              "shin-observer-tests": "observerTests", "shin-ui": "ui"}
+    for profile in ("shin", *scopes):
         common = [str(core), "--root", str(root), "--profile-dir", str(root / "profiles"),
                   "--profile", profile, "--out-dir", str(output / profile)]
         for command in (["build"], ["validate", "--strict"],
@@ -49,25 +97,13 @@ def main():
                         if case.get("passed") is False][:16]
                 failed.append(failure)
                 break
-    manifest = output / "shin-ui/docs/kb/generated/manifest.json"
-    if manifest.is_file():
-        policy = json.loads((root / "docs/machine/shin-component-profiles-v1.json").read_text(encoding="utf-8"))["ui"]
-        config = json.loads((root / policy["profile"]).read_text(encoding="utf-8"))
-        expected = {path.relative_to(root).as_posix()
-                    for directory in policy["sourceRoots"] for path in (root / directory).rglob("*")
-                    if path.is_file() and not path.is_symlink() and path.suffix in policy["sourceExtensions"]}
-        inventory = json.loads(manifest.read_text(encoding="utf-8"))
-        observed = {row["path"]: row["status"] for row in inventory["source_fact_sources"]}
-        missing = sorted(expected - observed.keys())
-        not_scanned = sorted(path for path in expected if observed.get(path) != "scanned")
-        matching_scope = (config["sourceFactRoots"] == policy["sourceRoots"] and
-                          config["sourceFactExtensions"] == policy["sourceExtensions"])
-        coverage = {"expected_files": len(expected), "observed_files": len(observed),
-                    "missing_paths": missing, "not_scanned_paths": not_scanned,
-                    "matching_declared_scope": matching_scope, "counts": inventory["source_fact_counts"]}
-        (output / "ui-source-coverage.json").write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
-        if missing or not_scanned or not matching_scope or inventory["source_fact_counts"]["capped_files"]:
-            failed.append({"profile": "shin-ui", "command": "source-coverage", "exit": 1})
+        else:
+            if profile in scopes:
+                component = scopes[profile]
+                policy = policies[component]
+                if (policy["profile"] != f"profiles/{profile}.json" or
+                        not check_inventory(core, root, output, component, policy)):
+                    failed.append({"profile": profile, "command": "source-coverage", "exit": 1})
     print(json.dumps({"ok": not failed, "failed": failed}))
     return bool(failed)
 

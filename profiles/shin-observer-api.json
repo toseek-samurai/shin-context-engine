@@ -1,0 +1,84 @@
+{
+  "schemaVersion": "shin.profile.v1",
+  "document": "shin-profile-observer-api",
+  "status": "active",
+  "summary": "Public Observer and shared protocol headers for self-development.",
+  "id": "shin-observer-api",
+  "sourceLabel": "Shin Observer interfaces",
+  "rootFiles": [
+    "AGENTS.md",
+    "docs/machine/shin-component-profiles-v1.json"
+  ],
+  "sourceExtensions": [".md", ".json"],
+  "documentIncludePrefixes": [
+    "AGENTS.md",
+    "docs/machine/shin-component-profiles-v1.json"
+  ],
+  "sourceFactRoots": [
+    "observer/include",
+    "shared/observer-protocol/include"
+  ],
+  "sourceFactExtensions": [".cpp", ".h", ".py", ".mm"],
+  "sourceFactExtractors": ["language"],
+  "sourceFactMaxFiles": 128,
+  "sourceFactMaxFileBytes": 131072,
+  "agentStartPaths": ["AGENTS.md"],
+  "defaultTopic": "observer-api",
+  "evalCases": [
+    {
+      "id": "observer-file-digest-type",
+      "query": "FileDigest",
+      "mustPaths": ["observer/include/shin/observer/observer.h"],
+      "mustTopPaths": ["observer/include/shin/observer/observer.h"],
+      "mustTopN": 2,
+      "limit": 6
+    },
+    {
+      "id": "protocol-validation-error-type",
+      "query": "ValidationError",
+      "mustPaths": ["shared/observer-protocol/include/shin/observer_protocol.h"],
+      "mustTopPaths": ["shared/observer-protocol/include/shin/observer_protocol.h"],
+      "mustTopN": 2,
+      "limit": 6
+    }
+  ],
+  "packEvalCases": [
+    {
+      "id": "observer-interface-evidence",
+      "request": {
+        "schema_version": "shin.task-request.v1",
+        "request_id": "observer-interface-evidence",
+        "task": {
+          "objective": "Locate the public file digest and protocol validation error types.",
+          "must": [
+            {"id": "digest", "query": "FileDigest"},
+            {"id": "validation", "query": "ValidationError"}
+          ]
+        },
+        "budget": {
+          "max_evidence_bytes": 24576,
+          "max_records": 16,
+          "per_query_records": 6,
+          "per_document_records": 3
+        }
+      },
+      "mustPaths": [
+        "observer/include/shin/observer/observer.h",
+        "shared/observer-protocol/include/shin/observer_protocol.h"
+      ],
+      "mustNotPaths": ["profiles/shin-observer-api.json"],
+      "expectedComplete": true,
+      "maxEvidenceBytes": 24576,
+      "maxRecords": 16,
+      "maxCompactBytes": 50000,
+      "requireSerialParallelIdentity": true
+    }
+  ],
+  "topicRules": [
+    {
+      "id": "observer-api",
+      "description": "Public observation and wire protocol types.",
+      "keywords": ["observer", "protocol", "digest", "receipt"]
+    }
+  ]
+}

@@ -9,10 +9,11 @@ void guard_project_storage(const fs::path& home, const fs::path& root, bool priv
 void guard_external_storage(const fs::path& home, const fs::path& root, const fs::path& output);
 void automatic_local_storage(const fs::path& home);
 void verify_storage_capacity(std::uintmax_t used, std::uintmax_t requested, std::uintmax_t available);
+enum class StorageUse { exclusive, private_refresh };
 class LocalStorageReservation {
 public:
     LocalStorageReservation(const fs::path& home, const fs::path& output, std::uintmax_t bytes,
-                            const std::optional<fs::path>& new_root = {});
+                            const std::optional<fs::path>& new_root = {}, StorageUse use = StorageUse::exclusive);
     ~LocalStorageReservation();
 private:
     std::unique_ptr<StateStore> lock_;

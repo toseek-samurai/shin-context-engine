@@ -8,6 +8,7 @@ Json serve_local_projects(const LocalProjectRequest& request, const std::vector<
                           LocalCoordinator* coordinator = nullptr);
 std::unique_ptr<StateStore> lock_local_service_control(const fs::path& home);
 Json start_local_service(const LocalProjectRequest& request, const fs::path& executable);
+Json stop_local_service(const fs::path& home);
 Json initialize_local_service(const LocalProjectRequest& request, const fs::path& executable);
 Json detach_local_service(const LocalProjectRequest& request);
 Json request_local_service(const LocalProjectRequest& request, const std::function<bool()>& cancelled = {});

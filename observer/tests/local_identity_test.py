@@ -52,6 +52,37 @@ class IdentityTests(unittest.TestCase):
         self.run_ce("identity", status=2)
         self.assertFalse(self.home.exists())
 
+    def test_new_kit_can_complete_an_unprepared_automatic_import(self):
+        first = self.run_ce()["identity"]
+        workspace = self.workspace()
+        origin = workspace / "state.json"
+        # A first import that ran out of space for the snapshot left an
+        # unprepared binding. The previous kit's record must stay immutable.
+        prior = dict(json.loads(origin.read_text()), source_kit="older-kit", prepared_snapshot="")
+        self.write(origin, prior)
+        self.assertEqual(self.run_ce("identity", status=2)["error"]["code"], "local-identity-unavailable")
+        result = self.run_ce()
+        self.assertTrue(result["local_ready"])
+        self.assertEqual(result["identity"], first)
+        self.assertEqual(json.loads(origin.read_text()), prior)
+        slot = workspace / "automatic"
+        record = slot / "state.json"
+        active = json.loads(record.read_text())
+        self.assertTrue(active["prepared_snapshot"])
+        self.assertEqual(self.run_ce("identity")["identity"], first)
+        self.assertIn("retryCeiling", self.run_ce("query")["source_context"])
+        for key, value in (("source_kit", "wrong-kit"), ("prepared_snapshot", ""),
+                           ("prepared_snapshot", "fnv1a64:ffffffffffffffff"),
+                           ("data_identity", "wrong-slot"), ("enrollment_key", "wrong-owner")):
+            with self.subTest(key=key, value=value):
+                self.write(record, dict(active, **{key: value}))
+                before = self.files(self.home)
+                self.assertIn(self.run_ce("identity", status=2)["error"]["code"],
+                              ("local-identity-unavailable", "binding-identity-changed"))
+                self.assertEqual(self.files(self.home), before)
+        self.write(record, active)
+        self.assertEqual(self.run_ce("identity")["identity"], first)
+
     def test_stable_across_init_changes_and_read_only_inspection(self):
         first = self.run_ce()["identity"]
         for key in ("installation_id", "local_workspace_id"):

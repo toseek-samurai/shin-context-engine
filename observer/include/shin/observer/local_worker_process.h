@@ -55,6 +55,10 @@ public:
     void send(const Json& payload, Clock::time_point deadline, const std::function<bool()>& cancelled = {});
     LocalWorkerOutput poll();
     LocalReadySource readiness();
+    // Consume available complete frames without waiting. All receive paths
+    // share the per-request progress, suspend and framing checks.
+    std::optional<Json> poll_reply(Clock::time_point deadline, const std::function<bool()>& cancelled,
+                                   const std::function<void(const Json&)>& progress);
     Json receive(Clock::time_point deadline, const std::function<bool()>& cancelled = {},
                  const std::function<void(const Json&)>& progress = {},
                  const std::function<void(Clock::time_point)>& wait = {});
@@ -62,6 +66,8 @@ public:
     std::optional<std::uint64_t> rss_bytes() const;
     void stop() noexcept;
 private:
+    std::optional<Json> next_reply(Clock::time_point deadline, const std::function<bool()>& cancelled,
+                                   const std::function<void(const Json&)>& progress, bool nonblocking);
     LocalWorkerOutput read(Clock::time_point deadline);
     bool cancelled_or_suspended(const std::function<bool()>& cancelled);
     class Impl;
@@ -72,5 +78,6 @@ private:
     std::string buffered_;
     bool ended_ = false;
     bool refresh_idle_ = false;
+    std::size_t progress_frames_ = 0;
 };
 }

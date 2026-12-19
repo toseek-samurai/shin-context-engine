@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bound cold admission independently of the long service/recovery suite."""
 import fcntl
+import hashlib
 import json
 import os
 import signal
@@ -56,7 +57,13 @@ class ColdAdmissionTests(unittest.TestCase):
         (other / 'limits.js').write_text('export function readLimit() { return 91; }\n')
         (other / 'README.md').write_text('# Limits\n\nreadLimit owns the ceiling.\n')
         self.init(root=other)
-        self.roots.append(other)
+        # Occupy both eligible workers. With only one locked index a
+        # spare worker can correctly satisfy the very first cold request.
+        blocked = self.base / 'second-blocker'
+        blocked.mkdir()
+        (blocked / 'limits.js').write_text('export function readLimit() { return 12; }\n')
+        self.init(root=blocked)
+        self.roots.extend([blocked, other])
         self.start()
         deadline = time.monotonic() + 25
         while True:
@@ -67,14 +74,20 @@ class ColdAdmissionTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, status)
             time.sleep(.03)
         workspace = service.fixtures.LocalProjectTests.workspace(self)
-        with (workspace / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
+        second = self.home / 'projects' / hashlib.sha256(str(blocked).encode()).hexdigest()
+        with (workspace / 'index/docs/kb/.shin-context.lock').open('rb') as lock, \
+             (second / 'index/docs/kb/.shin-context.lock').open('rb') as lock2:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock2, fcntl.LOCK_EX)
+            (blocked / 'limits.js').write_text('export function readLimit() { return 18; }\n')
             (self.root / 'limits.js').write_text('export function readLimit() { return 73; }\n')
             deadline = time.monotonic() + 3
             while True:
                 status = self.raw('service-status')['result']
-                active = next(r for r in status['telemetry']['project_states'] if r['root'] == str(self.root))
-                if active['phase'] == 'checking':
+                active = [r['root'] for r in status['telemetry']['project_states']
+                          if r['root'] in (str(self.root), str(blocked)) and r['phase'] == 'checking']
+                if (len(active) == 2 and status['refresh_workers'] == 2) or (
+                        len(active) == 1 and status['refresh_workers'] == 1 and status['refresh_pair_refusal']):
                     break
                 self.assertLess(time.monotonic(), deadline, status)
                 time.sleep(.02)
@@ -88,6 +101,7 @@ class ColdAdmissionTests(unittest.TestCase):
             response = self.raw('query', root=other, query='readLimit')
             self.assertEqual(response['error']['code'], 'project-updating', response)
             self.assertLess(time.monotonic() - started, 7)
+            fcntl.flock(lock2, fcntl.LOCK_UN)
             fcntl.flock(lock, fcntl.LOCK_UN)
         # No second project request to wake it: the initial demand must remain
         # queued after the explicit refusal, without restarting the whole service.

@@ -291,6 +291,7 @@ void LocalWorkerProcess::send(const Json& payload, Clock::time_point deadline, c
     if (role_ == LocalWorkerRole::refresh && refresh_idle_) {
         suspension_ = LocalSuspendObservation(suspend_sampler_);
         refresh_idle_ = false;
+        progress_frames_ = 0;
     }
     const auto checked = [&] { return cancelled_or_suspended(cancelled); };
     active(deadline, checked);
@@ -338,17 +339,27 @@ LocalReadySource LocalWorkerProcess::readiness() {
 Json LocalWorkerProcess::receive(Clock::time_point deadline, const std::function<bool()>& cancelled,
                                  const std::function<void(const Json&)>& progress,
                                  const std::function<void(Clock::time_point)>& wait) {
+    for (;;) {
+        if (auto reply = next_reply(deadline, cancelled, progress, static_cast<bool>(wait))) return std::move(*reply);
+        if (wait) wait(deadline);
+    }
+}
+std::optional<Json> LocalWorkerProcess::poll_reply(Clock::time_point deadline,
+        const std::function<bool()>& cancelled, const std::function<void(const Json&)>& progress) {
+    return next_reply(deadline, cancelled, progress, true);
+}
+std::optional<Json> LocalWorkerProcess::next_reply(Clock::time_point deadline,
+        const std::function<bool()>& cancelled, const std::function<void(const Json&)>& progress, bool nonblocking) {
     const auto checked = [&] { return cancelled_or_suspended(cancelled); };
-    std::size_t progress_frames = 0;
     for (;;) {
         active(deadline, checked);
-        const auto output = read(wait ? Clock::now() : std::min(deadline, Clock::now() + std::chrono::milliseconds(20)));
+        const auto output = read(nonblocking ? Clock::now() : std::min(deadline, Clock::now() + std::chrono::milliseconds(20)));
         active(deadline, checked);
         if (output.frame) {
             if (output.frame->size() + 1 > 128 * 1024) throw Error("service-frame-too-large", "Worker reply exceeds its bound.");
             auto value = parse_json(*output.frame);
             if (role_ == LocalWorkerRole::refresh && value.is_object() && value.value("kind", "") == "progress") {
-                if (++progress_frames > 32)
+                if (++progress_frames_ > 32)
                     throw Error("service-frame-invalid", "Refresh worker exceeded its progress-frame bound.");
                 if (progress) progress(value);
                 continue;
@@ -359,7 +370,7 @@ Json LocalWorkerProcess::receive(Clock::time_point deadline, const std::function
             return value;
         }
         if (output.ended) throw Error("service-disconnected", "Worker closed before its reply.");
-        if (wait) wait(deadline);
+        return std::nullopt;
     }
 }
 }

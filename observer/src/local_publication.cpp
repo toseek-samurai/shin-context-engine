@@ -725,6 +725,26 @@ void guard_external_storage(const fs::path& home, const fs::path& root, const fs
     external_storage(output,projects);
 }
 
+namespace {
+// The admission lock serializes inventory and claims. A live slot reserves a
+// full GiB, even when the candidate is smaller or partly materialized. The OS
+// releases claims on exit, so a crash leaves no durable quota or PID to trust.
+constexpr std::uintmax_t refresh_reserve = 1024ULL * 1024 * 1024;
+struct StorageClaims {
+    std::uintmax_t reserved = 0;
+    fs::path vacant;
+};
+StorageClaims refresh_claims(const fs::path& home) {
+    StorageClaims result;
+    for (const auto* name : {"refresh-0", "refresh-1"}) {
+        const auto path = home / "storage" / name;
+        if (candidate_present(path) && StateStore(path, false).writer_present()) result.reserved += refresh_reserve;
+        else if (result.vacant.empty()) result.vacant = path;
+    }
+    return result;
+}
+} // namespace
+
 Json local_storage(const fs::path& input, const std::optional<fs::path>& root,
                    const std::string& revision, const std::optional<bool>& automatic) {
     const auto home = fs::absolute(input).lexically_normal();
@@ -733,6 +753,7 @@ Json local_storage(const fs::path& input, const std::optional<fs::path>& root,
     (void)directory_identity(home,true);
     ensure_private_directory(home / "storage");
     StateStore operation(home / "storage",true);
+    require(!refresh_claims(home).reserved, "writer-busy", "Project storage is reserved for publication.");
     auto plan = plan_storage(home,root);
     if (automatic) {
         auto policy = storage_policy(home); policy["auto_clean"] = *automatic;
@@ -794,29 +815,54 @@ void verify_storage_capacity(std::uintmax_t used, std::uintmax_t requested, std:
 }
 
 LocalStorageReservation::LocalStorageReservation(const fs::path& input, const fs::path& output, std::uintmax_t bytes,
-                                                 const std::optional<fs::path>& new_root) {
+                                                 const std::optional<fs::path>& new_root, StorageUse use) {
     const auto home = fs::absolute(input).lexically_normal();
     const auto projects = storage_projects(home); external_storage(home,projects); external_storage(output,projects);
     if (!candidate_present(home)) ensure_private_directory(home);
     ensure_private_directory(home / "storage");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (;;) {
-        try { lock_ = std::make_unique<StateStore>(home / "storage",true); break; }
-        catch (const Error& error) {
-            if (error.code!="writer-busy" || std::chrono::steady_clock::now()>=deadline) throw;
+        try {
+            auto gate = std::make_unique<StateStore>(home / "storage", true);
+            // Another initializer may have committed while we waited.
+            const auto current = storage_projects(home);
+            external_storage(home,current); external_storage(output,current);
+            if (new_root) { guard_project_storage(home,*new_root); guard_external_storage(home,*new_root,output); }
+            const bool share = use == StorageUse::private_refresh && bytes <= refresh_reserve &&
+                std::any_of(current.begin(), current.end(), [&](const auto& project) {
+                    return project.output == output && (!new_root || *new_root == project.root) &&
+                        (output == project.workspace / "index" || output == project.workspace / "automatic/index");
+                });
+            const auto claims = refresh_claims(home);
+            if (claims.reserved && (!share || claims.vacant.empty()))
+                throw Error("writer-busy", "Another operation has reserved project storage.");
+            std::uintmax_t used;
+            try { used = total_storage_bytes(home, current); }
+            catch (const fs::filesystem_error& error) {
+                // A concurrent atomic rename can invalidate the inventory.
+                // Retry the entire check, never treat missing entries as zero.
+                if (!claims.reserved || error.code() != std::errc::no_such_file_or_directory) throw;
+                throw Error("writer-busy", "Concurrent publication changed the storage inventory.");
+            }
+            const auto reserve = share ? refresh_reserve : bytes;
+            for (auto target : {home,output}) {
+                while (!candidate_present(target)) target = target.parent_path();
+                const auto space = fs::space(target);
+                try { verify_storage_capacity(used, reserve + claims.reserved, space.available); }
+                catch (const Error&) {
+                    if (!claims.reserved) throw;
+                    throw Error("writer-busy", "Waiting for a concurrent storage reservation to finish.");
+                }
+            }
+            if (share) {
+                ensure_private_directory(claims.vacant);
+                lock_ = std::make_unique<StateStore>(claims.vacant, true);
+            } else lock_ = std::move(gate);
+            return;
+        } catch (const Error& error) {
+            if (error.code != "writer-busy" || std::chrono::steady_clock::now() >= deadline) throw;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-    }
-    // Another initializer may have committed while this admission was waiting.
-    const auto current = storage_projects(home);
-    external_storage(home,current); external_storage(output,current);
-    if (new_root) { guard_project_storage(home,*new_root); guard_external_storage(home,*new_root,output); }
-    const auto used = total_storage_bytes(home,current);
-
-    for (auto target : {home,output}) {
-        while (!candidate_present(target)) target = target.parent_path();
-        const auto space = fs::space(target);
-        verify_storage_capacity(used,bytes,space.available);
     }
 }
 LocalStorageReservation::~LocalStorageReservation() = default;
@@ -836,7 +882,9 @@ void automatic_local_storage(const fs::path& home) {
       catch (const std::exception&) { error="storage-unavailable"; }
     try {
         const auto projects=storage_projects(home); external_storage(home,projects);
-        StateStore store(home / "storage",true); auto policy=storage_policy(home);
+        StateStore store(home / "storage",true);
+        if (refresh_claims(home).reserved) return;
+        auto policy=storage_policy(home);
         policy["last_cleanup_at_ms"]=now_ms(); policy["last_cleanup_bytes"]=reclaimed; policy["last_cleanup_error"]=error;
         policy["last_cleanup_actions"]=actions; policy["last_cleanup_actions_omitted"]=omitted;
         store.save(policy);

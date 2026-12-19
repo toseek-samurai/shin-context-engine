@@ -147,6 +147,13 @@ int main() {
             rendered.find("../../private") == std::string::npos &&
             rendered.find("docs/guide.md") != std::string::npos,
             "project diagnostic must retain only bounded safe identifiers and relative paths");
+        for (const auto* code : {"refresh-worker-disconnected", "refresh-worker-failed", "snapshot-memory-budget-exceeded"}) {
+            const auto hint = local_mcp_recovery(code);
+            check(hint.at("responsible_party") == "shin-maintainers" && hint.at("retry_same_request") == false &&
+                hint.at("next_action") == (std::string_view(code) == "snapshot-memory-budget-exceeded" ?
+                    "check-for-shin-update" : "wait-for-background-refresh"),
+                "project index failures must not suggest reconnecting or changing source files");
+        }
         for (const auto* code : {"service-unavailable", "service-version-mismatch", "service-disconnected"}) {
             const auto hint = local_mcp_recovery(code);
             check(hint.at("kind") == "environment-action" && hint.at("responsible_party") == "operator" &&

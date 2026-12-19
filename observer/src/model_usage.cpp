@@ -61,7 +61,7 @@ Json summarize_model_usage(const Json& input, std::int64_t now) {
     struct Group { Json total = totals(), workspaces = Json::array(); std::map<std::string, Json> models, days; std::string name; };
     std::map<std::string, Group> groups;
     std::set<std::string> workspace_keys;
-    groups[""].name = "Все проекты";
+    groups[""].name = "All projects";
     for (const auto& p : input.at("projects")) {
         keys(p, bound_workspaces ? std::set<std::string>{"id", "name", "workspace_keys"} : std::set<std::string>{"id", "name"});
         const auto id = label(p.at("id"), 80, true);

@@ -12,7 +12,9 @@
 #include "shin/observer/local_telemetry.h"
 #include "shin/observer/resident_retention.h"
 #include "local_startup.h"
-#include "local_refresh_deadline.h"
+#include "local_refresh_pool.h"
+#include "local_refresh_recovery.h"
+#include "local_refresh_dispatch.h"
 #include "source_discovery.h"
 #include <algorithm>
 #include <cmath>
@@ -104,9 +106,10 @@ struct QualifiedProject {
     std::string live_qualification;
     std::uint64_t refresh_epoch = 0;
     bool just_published = false;
+    bool checkpoint_requested = false;
 };
 
-class Service {
+class Service final : public LocalRefreshDispatch {
 public:
     Service(const LocalProjectRequest& input, const std::vector<fs::path>& roots, const fs::path& binary, bool registered, bool managed,
             LocalCoordinator& coordinator)
@@ -127,10 +130,8 @@ public:
 
     ~Service() {
         connections.clear();
-        refresh_process.reset();
         residents.clear();
         telemetry.close_history();
-        endpoint.reset();
     }
 
     void poll() {
@@ -145,7 +146,7 @@ public:
             };
             for (const auto& [root, reader] : residents) { (void)root; account(reader->process.rss_bytes()); }
             for (const auto& client : connections) if (client->session_worker) account(client->session_worker->rss_bytes());
-            if (refresh_process) account(refresh_process->rss_bytes());
+            account(refreshes.rss());
             return rss;
         });
         endpoint->verify();
@@ -185,7 +186,7 @@ public:
             sources.push_back(reader->process.readiness());
             if (!reader->ready) deadline = std::min(deadline, reader->deadline);
         }
-        if (refresh_worker) sources.push_back(refresh_worker->readiness());
+        refreshes.wait_sources(sources, deadline);
         events.wait(deadline, sources);
     }
 
@@ -207,7 +208,24 @@ public:
         }
     }
     LocalTelemetry telemetry;
-    Json refresh(const LocalProjectRequest& input, const std::function<bool()>& stopped) {
+    bool available(bool interactive) override { return refreshes.available(interactive); }
+
+    // Explicit roots keep their all-or-error startup barrier. Once watched
+    // they use the same independent refreshes as registered projects.
+    Json admit_explicit(const LocalProjectRequest& request, const std::function<bool()>& stopped) {
+        begin_refresh(request);
+        for (;;) {
+            poll();
+            if (stopping || stopped()) {
+                cancel_refresh(request.root);
+                throw Error("refresh-stopped", "Service stopped during project admission.");
+            }
+            if (auto result = collect_refresh(request.root)) return std::move(*result);
+            wait(Clock::now() + std::chrono::seconds(1));
+        }
+    }
+
+    void begin_refresh(const LocalProjectRequest& input) override {
         auto request = input;
         // An explicit watch's first admission has not returned its workspace
         // identity yet. Use only the service's already verified binding, so an
@@ -219,193 +237,136 @@ public:
                 throw Error("registry-binding-changed", "The watch no longer matches the service binding.");
             request.maintenance_workspace_identity = binding->second.second;
         }
-        const auto started = Clock::now();
-        const auto wall_started = std::chrono::system_clock::now();
-        LocalSuspendObservation suspension;
-        Json work = Json::object();
-        Json phases = Json::object();
-        Json rss_peaks = Json::object();
-        bool completed_reply = false;
-        std::string last_stage;
-        auto last_progress = started;
-        auto next_rss_sample = started;
-        auto last_elapsed_ms = 0.0;
-        const auto sample_worker_rss = [&](Clock::time_point now) noexcept {
-            if (!refresh_process || last_stage.empty() || now < next_rss_sample) return;
-            next_rss_sample = now + std::chrono::milliseconds(500);
-            try {
-                const auto rss = refresh_process->rss_bytes();
-                if (rss) rss_peaks[last_stage] = std::max(*rss, rss_peaks.value(last_stage, std::uint64_t{0}));
-            } catch (...) { return; }
-        };
-        const auto finish_stage = [&](Clock::time_point now, std::optional<double> measured_ms) {
-            if (last_stage.empty()) return;
-            const auto duration = measured_ms.value_or(
-                std::chrono::duration<double, std::milli>(now - last_progress).count());
-            const auto prior = phases.value(last_stage, 0.0);
-            phases[last_stage] = prior + duration;
-        };
-        const auto persist = [&](const std::string& outcome, const std::string& code, const std::string& phase) {
-            finish_stage(Clock::now(), {});
-            const double sleep_ms = suspension.suspended_ms();
-            // Civil-clock corrections cannot make a timed-out refresh shorter
-            // than the monotonic interval used to enforce its deadline.
-            const double wall_ms = std::max({sleep_ms, std::chrono::duration<double, std::milli>(
-                std::chrono::system_clock::now() - wall_started).count(),
-                std::chrono::duration<double, std::milli>(Clock::now() - started).count()});
-            try {
-                if (!rss_peaks.empty()) work["worker_rss_peak_bytes"] = std::move(rss_peaks);
-                telemetry.refresh_result(request.root, {{"outcome", outcome},
-                    {"duration_ms", wall_ms},
-                    {"active_ms", suspension.available() ? Json(std::max(0.0, wall_ms - sleep_ms)) : Json(nullptr)},
-                    {"sleep_ms", suspension.available() ? Json(sleep_ms) : Json(nullptr)},
-                    {"error_code", code}, {"phase", phase}, {"last_stage", last_stage}, {"phases", phases}, {"work", work}});
-            }
-            catch (...) { return; /* Diagnostics never change project authority or refresh results. */ }
-        };
-        try {
         if (service_executable_identity(executable) != executable_id)
             throw Error("service-executable-changed", "Restart after replacing the native executable.");
-        if (!refresh_process) {
-            refresh_process = std::make_unique<LocalWorkerProcess>(executable, LocalWorkerRole::refresh);
-            ++refresh_epoch;
-        }
-        auto& worker = *refresh_process;
-        refresh_worker = &worker;
-        active_refresh_root = request.root.string();
-        struct ResetRefresh {
-            Service& service;
-            ~ResetRefresh() {
-                service.refresh_worker = nullptr;
-                service.active_refresh_root.clear();
-                service.active_refresh_stage.clear();
-                if (service.retired_refresh_scope) { service.refresh_process.reset(); service.retired_refresh_scope = false; }
-            }
-        } reset_refresh{*this};
-        Json payload{{"schema_version", "shin.local-refresh.v1"}, {"version", SHIN_OBSERVER_VERSION},
-            {"core_version", SHIN_VERSION}, {"root", request.root.string()}, {"home", request.home.string()},
-            {"root_identity", request.maintenance_root_identity},
-            {"workspace_identity", request.maintenance_workspace_identity},
-            {"worktree", request.maintenance_worktree}, {"diagnostics", true}};
-        // A replaced worker and the first reconciliation after a swap have
-        // no idle checkpoint. Compare the last doctor's result only after
-        // an independent byte inventory, snapshot load and safety scan.
-        const auto root = request.root.string();
-        if (const auto prior = qualified.find(root); prior != qualified.end() &&
-            (prior->second.refresh_epoch != refresh_epoch || prior->second.just_published) &&
-            !prior->second.live_qualification.empty())
-            payload["live_qualification"] = prior->second.live_qualification;
-        LocalRefreshDeadline budget;
-        bool deadline_expired = false;
-        const auto pump = [&] {
-            poll();
-            sample_worker_rss(Clock::now());
-            if (stopping || stopped()) return true;
-            deadline_expired = budget.expired();
-            return deadline_expired;
-        };
-        worker.send(payload, Clock::now() + std::chrono::seconds(2), pump);
-        // Only one refresh is active. Keep accepting independent queries and stop
-        // requests even when this project's Core call waits on an index lock.
-        Json result;
-        const auto receive_progress = [&](const Json& frame) {
-            if (!frame.is_object() || frame.value("kind", "") != "progress") return;
-            const auto stage = frame.value("stage", "");
-            const auto elapsed = frame.value("elapsed_ms", Json());
-            if (!elapsed.is_number()) return;
-            const auto value = elapsed.get<double>();
-            const auto now = Clock::now();
-            if (!budget.observe(stage, value, now)) return;
-            active_refresh_stage = stage;
-            if (stage == "source-cache-transfer") {
-                const auto found = residents.find(root);
-                if (found != residents.end() && found->second->scope == Resident::Scope::selecting)
-                    found->second->scope = Resident::Scope::changed;
-            }
-            finish_stage(now, std::max(0.0, value - last_elapsed_ms));
-            if (last_stage != stage) next_rss_sample = now;
-            last_stage = stage;
-            last_elapsed_ms = value;
-            last_progress = now;
-            sample_worker_rss(now);
-        };
+        auto& slot = refreshes.start(request, executable);
         try {
-            result = worker.receive(budget.operation_deadline(), pump, receive_progress,
-                [&](Clock::time_point deadline) {
-                    // The stage stall deadline remains independent of progress
-                    // and the overall operation cap; neither may slide on wake.
-                    wait(std::min({deadline, budget.next_deadline(), Clock::now() + std::chrono::seconds(1)}));
-                });
-        } catch (const Error& error) {
-            if (error.code == "service-timeout" || (deadline_expired && error.code == "service-request-cancelled"))
-                throw Error("refresh-timeout", "Refresh stalled for 60 seconds in one stage or exceeded its 3-minute operation deadline.");
-            throw;
-        }
-        if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
-            throw Error("refresh-worker-failed", "Invalid refresh worker response.");
-        work = result.value("refresh_work", Json::object());
-        auto verified = result.value("live_qualification", std::string{});
-        result.erase("live_qualification");
-        if (result.contains("error")) {
-            const auto& refusal = result.at("error");
-            Error error(refusal.at("code"), refusal.at("message"), refusal.value("diagnostic", Json()));
-            completed_reply = result.at("ok") == false;
-            throw error;
-        }
-        // Preparation is never performed in a caller's query path. The child
-        // qualifies changed generations; idle replies retain an in-memory proof
-        // only behind native-event, metadata and current-authority fences.
-        if (result.at("ok") == true && (result.value("phase", "") == "current" || result.value("phase", "") == "partial")) {
-            const auto snapshot = result.value("snapshot_id", result.value("observation", Json::object()).value("snapshot_id", ""));
-            const auto existing = residents.find(request.root.string());
-            const bool partial = result.value("phase", "") == "partial";
-            if (existing != residents.end() && existing->second->ready &&
-                (existing->second->preparation.value("retained_profile", false) != partial ||
-                 (partial && (existing->second->preparation.value("profile_revision", Json()) != result.value("profile_revision", Json()) ||
-                              existing->second->preparation.value("source_coverage", Json()) != result.value("source_coverage", Json())))))
-                discard_resident(request.root.string(), "project-updating");
+            Json payload{{"schema_version", "shin.local-refresh.v1"}, {"version", SHIN_OBSERVER_VERSION},
+                {"core_version", SHIN_VERSION}, {"root", request.root.string()}, {"home", request.home.string()},
+                {"root_identity", request.maintenance_root_identity},
+                {"workspace_identity", request.maintenance_workspace_identity},
+                {"worktree", request.maintenance_worktree}, {"diagnostics", true}};
+            // A replaced worker and the first reconciliation after a swap have
+            // no idle checkpoint. Compare the last doctor's result only after
+            // an independent byte inventory, snapshot load and safety scan.
+            const auto root = request.root.string();
             if (const auto prior = qualified.find(root); prior != qualified.end() &&
-                work.value("idle_checkpoint_hit", false) && prior->second.snapshot == snapshot &&
-                prior->second.refresh_epoch == refresh_epoch)
-                verified = prior->second.live_qualification;
-            qualified[root] = {request.maintenance_root_identity, request.maintenance_workspace_identity, snapshot,
-                result.value("source_coverage", Json()), std::move(verified), refresh_epoch, result.value("rebuilt", false)};
-            resident_errors.erase(request.root.string());
-            const auto demand = reader_requests.find(request.root.string());
-            prepare_resident(request, snapshot, demand != reader_requests.end() && demand->second > Clock::now());
-        } else {
-            qualified.erase(root);
-            const auto found = residents.find(root);
-            const auto observation = result.value("observation", Json::object());
-            if (found != residents.end() && found->second->ready &&
-                found->second->preparation.value("refresh_selection", false) &&
-                result.at("ok") == true && result.value("phase", "") == "coalescing" &&
-                result.value("refresh_authority", "") == "private-bootstrap" &&
-                !result.value("recovery_pending", false) && !result.contains("error") &&
-                observation.is_object() && observation.value("status", "") == "stale" &&
-                observation.value("snapshot_id", Json()) == found->second->snapshot && !project_blockers.contains(root)) {
-                found->second->scope = Resident::Scope::selecting;
-                wake_admissions();
-            } else discard_resident(root, "project-updating");
-        }
-        const auto code = result.contains("error") ? result.at("error").value("code", "refresh-failed") :
-            (result.value("ok", false) ? std::string{} : std::string("refresh-failed"));
-        persist(code.empty() ? "success" : "error", code, result.value("phase", "unknown"));
-        return result;
+                (prior->second.refresh_epoch != slot.generation || prior->second.just_published) &&
+                !prior->second.live_qualification.empty())
+                payload["live_qualification"] = prior->second.live_qualification;
+            slot.worker->send(payload, Clock::now() + std::chrono::seconds(2),
+                              [&] { return stopping || events.stopped(); });
         } catch (const Error& error) {
-            // Every complete refusal retires its own scope inside the worker.
-            // Only an incomplete exchange requires tearing down the transport.
-            if (!completed_reply) refresh_process.reset();
-            persist(error.code == "refresh-suspended" ? "paused" : "error", error.code,
-                    error.code == "refresh-suspended" ? "coalescing" : "unknown");
+            refresh_failure(slot, error, true);
             throw;
         } catch (...) {
-            refresh_process.reset();
-            persist("error", "refresh-worker-failed", "unknown");
+            refreshes.release(slot, true);
             throw;
         }
     }
-    void enrollment_result(const LocalProjectRequest& request, const std::string& error) {
+
+    void cancel_refresh(const fs::path& root) noexcept override {
+        if (auto* slot = refreshes.find(root)) refreshes.release(*slot, true);
+    }
+
+    void refresh_failure(LocalRefreshPool::Slot& slot, const Error& error, bool incomplete) {
+        const bool lost = incomplete && error.code == "service-disconnected";
+        const bool paused = error.code == "refresh-suspended";
+        const auto code = lost ? "refresh-worker-disconnected" : error.code;
+        slot.run->record(telemetry, paused ? "paused" : "error", code, paused ? "coalescing" : "unknown");
+        refreshes.release(slot, incomplete || error.code == "refresh-worker-failed");
+        if (lost) throw Error(code, refresh_recovery(code)->message);
+    }
+
+    std::optional<Json> collect_refresh(const fs::path& path) override {
+        auto* active = refreshes.find(path);
+        if (!active) throw Error("refresh-worker-failed", "Missing project refresh.");
+        auto& slot = *active;
+        auto& run = *slot.run;
+        const auto& request = run.request;
+        bool completed_reply = false;
+        try {
+            const auto root = path.string();
+            run.sample(*slot.worker, Clock::now());
+            const auto progress = [&](const Json& frame) {
+                if (!run.progress(*slot.worker, frame) || run.stage != "source-cache-transfer") return;
+                const auto found = residents.find(root);
+                if (found != residents.end() && found->second->scope == Resident::Scope::selecting)
+                    found->second->scope = Resident::Scope::changed;
+            };
+            auto reply = slot.worker->poll_reply(run.deadline.operation_deadline(), [&] {
+                return stopping || events.stopped() || run.deadline.expired();
+            }, progress);
+            if (!reply) return {};
+            auto& result = *reply;
+            if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
+                throw Error("refresh-worker-failed", "Invalid refresh worker response.");
+            run.work = result.value("refresh_work", Json::object());
+            auto verified = result.value("live_qualification", std::string{});
+            result.erase("live_qualification");
+            if (result.contains("error")) {
+                const auto& refusal = result.at("error");
+                Error error(refusal.at("code"), refusal.at("message"), refusal.value("diagnostic", Json()));
+                completed_reply = result.at("ok") == false;
+                throw error;
+            }
+            // Preparation is never performed in a caller's query path. The child
+            // qualifies changed generations; idle replies retain an in-memory proof
+            // only behind native-event, metadata and current-authority fences.
+            if (result.at("ok") == true && (result.value("phase", "") == "current" || result.value("phase", "") == "partial")) {
+                const auto snapshot = result.value("snapshot_id", result.value("observation", Json::object()).value("snapshot_id", ""));
+                const auto existing = residents.find(request.root.string());
+                const bool partial = result.value("phase", "") == "partial";
+                if (existing != residents.end() && existing->second->ready &&
+                    (existing->second->preparation.value("retained_profile", false) != partial ||
+                     (partial && (existing->second->preparation.value("profile_revision", Json()) != result.value("profile_revision", Json()) ||
+                                  existing->second->preparation.value("source_coverage", Json()) != result.value("source_coverage", Json())))))
+                    discard_resident(request.root.string(), "project-updating");
+                if (const auto prior = qualified.find(root); prior != qualified.end() &&
+                    run.work.value("idle_checkpoint_hit", false) && prior->second.snapshot == snapshot &&
+                    prior->second.refresh_epoch == slot.generation)
+                    verified = prior->second.live_qualification;
+                qualified[root] = {request.maintenance_root_identity, request.maintenance_workspace_identity, snapshot,
+                    result.value("source_coverage", Json()), std::move(verified), slot.generation, result.value("rebuilt", false)};
+                resident_errors.erase(request.root.string());
+                const auto demand = reader_requests.find(request.root.string());
+                prepare_resident(request, snapshot, demand != reader_requests.end() && demand->second > Clock::now());
+            } else {
+                qualified.erase(root);
+                const auto found = residents.find(root);
+                const auto observation = result.value("observation", Json::object());
+                if (found != residents.end() && found->second->ready &&
+                    found->second->preparation.value("refresh_selection", false) &&
+                    result.at("ok") == true && result.value("phase", "") == "coalescing" &&
+                    result.value("refresh_authority", "") == "private-bootstrap" &&
+                    !result.value("recovery_pending", false) && !result.contains("error") &&
+                    observation.is_object() && observation.value("status", "") == "stale" &&
+                    observation.value("snapshot_id", Json()) == found->second->snapshot && !project_blockers.contains(root)) {
+                    found->second->scope = Resident::Scope::selecting;
+                    wake_admissions();
+                } else discard_resident(root, "project-updating");
+            }
+            const auto code = result.contains("error") ? result.at("error").value("code", "refresh-failed") :
+                (result.value("ok", false) ? std::string{} : std::string("refresh-failed"));
+            run.record(telemetry, code.empty() ? "success" : "error", code, result.value("phase", "unknown"));
+            refreshes.release(slot, false);
+            return reply;
+        } catch (const Error& error) {
+            if (!completed_reply && (error.code == "service-timeout" ||
+                (error.code == "service-request-cancelled" && run.deadline.expired()))) {
+                Error timeout("refresh-timeout", "Refresh stalled for 60 seconds in one stage or exceeded its 3-minute operation deadline.");
+                refresh_failure(slot, timeout, true);
+                throw timeout;
+            }
+            refresh_failure(slot, error, !completed_reply);
+            throw;
+        } catch (...) {
+            run.record(telemetry, "error", "refresh-worker-failed", "unknown");
+            refreshes.release(slot, true);
+            throw;
+        }
+    }
+    void enrollment_result(const LocalProjectRequest& request, const std::string& error, unsigned retry_after_ms) {
         if (request.root.empty()) { registry_error = error; return; }
         const auto root = request.root.string();
         if (!error.empty()) {
@@ -414,7 +375,7 @@ public:
             const Json detail = pending ? Json{{"ok", false}, {"phase", "coalescing"}, {"retry_reason", error}} :
                 Json{{"ok", false}, {"error", {{"code", error}, {"message", "Registered project preparation requires attention."}}}};
             project_state(request.root, {{"phase", pending ? "coalescing" : "blocked"},
-                {"ticks", 0}, {"publications", 0}, {"failures", pending ? 0 : 1},
+                {"ticks", 0}, {"publications", 0}, {"failures", pending ? 0 : 1}, {"retry_after_ms", retry_after_ms},
                 {"refresh_authority", "unqualified"},
                 {"last_result", detail}});
             return;
@@ -426,8 +387,7 @@ public:
         std::erase_if(startup_queue, [&](const auto& item) { return item.root == root.string(); });
         initial_qualifications.erase(root.string());
         // Release native watches for detached scopes as well as their readers.
-        if (refresh_worker) retired_refresh_scope = true;
-        else refresh_process.reset();
+        refreshes.retire(root);
         discard_resident(root.string(), "project-detached");
         bindings.erase(root.string());
         enrollment_errors.erase(root.string());
@@ -443,8 +403,9 @@ public:
         if (phase == "current" || phase == "partial") initial_qualifications.erase(root.string());
         const auto last = state.value("last_result", Json());
         const auto retry = last.is_object() ? last.value("retry_reason", "") : std::string{};
-        if (phase == "current" || phase == "partial" || (phase == "coalescing" &&
-            (retry == "refresh-superseded" || retry == "file-changed-during-verification")))
+        const bool source_race = phase == "coalescing" &&
+            (retry == "refresh-superseded" || retry == "file-changed-during-verification");
+        if (phase == "current" || phase == "partial" || source_race)
             project_blockers.erase(root.string());
         if (phase == "blocked") {
             const auto result = state.value("last_result", Json::object());
@@ -453,7 +414,9 @@ public:
             const auto diagnostic = error.value("diagnostic", Json());
             const auto reason = validation_failure_reason(diagnostic);
             std::string message;
-            if (code == "refresh-timeout") {
+            if (const auto* advice = refresh_recovery(code)) {
+                message = advice->message;
+            } else if (code == "refresh-timeout") {
                 message = std::string("This refresh exceeded its worker deadline. The service will retry qualification automatically.") + refresh_retry_advice;
             } else if (code == "route-revision-conflict") {
                 message = "Project settings changed and require owner review. Previous index preserved. "
@@ -498,6 +461,19 @@ public:
         if (phase != "checking" && phase != "current" && phase != "partial") {
             qualified.erase(root.string());
             const auto found = residents.find(root.string());
+            // A superseded refresh has no valid selection proof. Keep an
+            // idle automatic reader parked, with all dispatch withdrawn.
+            // Only a new successful stale observation of this same head
+            // can enable selected reads again. Retire in-flight work as usual.
+            if (source_race && last.value("phase", "") == "coalescing" && !last.value("ok", true) &&
+                state.value("refresh_authority", "") == "private-bootstrap" &&
+                found != residents.end() && found->second->ready && found->second->request_id.empty() &&
+                !found->second->startup_revision && found->second->preparation.value("refresh_selection", false) &&
+                !enrollment_errors.contains(root.string())) {
+                found->second->scope = Resident::Scope::changed;
+                wake_admissions();
+                return;
+            }
             if (phase != "coalescing" || found == residents.end() ||
                 found->second->scope != Resident::Scope::selecting || !last.is_object() || !last.value("ok", false) ||
                 last.value("phase", "") != "coalescing" || project_blockers.contains(root.string()))
@@ -532,7 +508,8 @@ public:
     }
     std::vector<fs::path> reader_demand() {
         const auto expired = [&](const auto& entry) {
-            return entry.second <= Clock::now() || qualified.contains(entry.first) || !bindings.contains(entry.first);
+            return entry.second <= Clock::now() || qualified.contains(entry.first) ||
+                   (!bindings.contains(entry.first) && !preparing_projects.contains(entry.first));
         };
         std::erase_if(reader_requests, expired);
         std::erase_if(qualification_requests, expired);
@@ -541,6 +518,13 @@ public:
         // Notes can wake qualification without demanding a source reader or
         // evicting another project's reader when qualification completes.
         for (const auto& [root, until] : qualification_requests) { (void)until; roots.emplace(root); }
+        // A short-lived worker leaves no idle checkpoint. After a real read,
+        // reconcile that scope on the primary when it becomes free, without
+        // delaying the response or forcing a scan of every idle sibling.
+        if (refreshes.primary_idle()) {
+            for (const auto& [root, project] : qualified)
+                if (project.checkpoint_requested) roots.emplace(root);
+        }
         return {roots.begin(), roots.end()};
     }
 private:
@@ -907,13 +891,14 @@ private:
             }
             // A stop acknowledgement must not depend on dashboard/history size.
             if (command == "service-status") {
+                refreshes.status(value["result"]);
                 value["result"]["telemetry"] = telemetry.snapshot();
                 for (auto& project : value["result"]["telemetry"]["project_states"]) {
                     const auto& root = project.at("root").get_ref<const std::string&>();
                     const auto found = residents.find(root);
                     project["query_ready"] = found != residents.end() && found->second->current();
-                    if (active_refresh_root == root && !active_refresh_stage.empty())
-                        project["active_refresh_stage"] = active_refresh_stage;
+                    if (auto* slot = refreshes.find(root); slot && !slot->run->stage.empty())
+                        project["active_refresh_stage"] = slot->run->stage;
                     if (found != residents.end() && found->second->scope == Resident::Scope::selecting)
                         project["verified_source_selection"] = true;
                     if (project["query_ready"] == true && found->second->preparation.contains("reader_preparation"))
@@ -965,10 +950,18 @@ private:
         }
         const auto found = bindings.find(request.at("root").get<std::string>());
         if (found == bindings.end()) {
-            if (const auto error = enrollment_errors.find(request.at("root").get<std::string>());
-                error != enrollment_errors.end())
+            const auto& root = request.at("root").get_ref<const std::string&>();
+            // A request for a registered but still queued root may affect
+            // scheduling only. No binding or source authority exists yet.
+            if (command == "query" && preparing_projects.contains(root))
+                qualification_requests.try_emplace(root, client.received + std::chrono::seconds(30));
+            if (const auto error = enrollment_errors.find(root);
+                error != enrollment_errors.end()) {
+                if (const auto* advice = refresh_recovery(error->second))
+                    throw Error(error->second, advice->message);
                 throw Error(error->second, "Registered project preparation requires attention; inspect Shin Monitor.");
-            if (preparing_projects.contains(fs::path(request.at("root").get<std::string>())))
+            }
+            if (preparing_projects.contains(root))
                 throw Error("project-updating", "Registered project context is being prepared.");
             throw Error("service-project-denied", "Project was not enrolled in this service.");
         }
@@ -1089,6 +1082,12 @@ private:
         reader.last_used = Clock::now();
         client.request_id = id;
         client.resident_pending = true;
+        if (!selection && command != "status") {
+            const auto result = qualified.find(found->first);
+            if (result != qualified.end() && result->second.refresh_epoch &&
+                !refreshes.retains(result->second.refresh_epoch))
+                result->second.checkpoint_requested = true;
+        }
         if (!selection) client.deadline = client.received + std::chrono::seconds(30);
         client.admission_pending = false;
         client.method = command;
@@ -1254,8 +1253,10 @@ private:
     fs::path home, directory, executable;
     Json mcp_runtime = nullptr;
     std::string executable_id;
-    std::unique_ptr<ServiceEndpoint> endpoint;
+    // Reverse destruction order keeps the endpoint until all workers have
+    // exited, and keeps its ownership lock through endpoint removal.
     std::unique_ptr<StateStore> owner;
+    std::unique_ptr<ServiceEndpoint> endpoint;
     std::map<std::string, std::pair<std::string, std::string>> bindings;
     std::vector<std::unique_ptr<Connection>> connections;
     bool registry_mode;
@@ -1297,11 +1298,7 @@ private:
     }
     std::map<std::string, Error> resident_errors;
     std::map<std::string, Json> project_blockers;
-    std::unique_ptr<LocalWorkerProcess> refresh_process;
-    std::uint64_t refresh_epoch = 0;
-    bool retired_refresh_scope = false;
-    LocalWorkerProcess* refresh_worker = nullptr;
-    std::string active_refresh_root, active_refresh_stage;
+    LocalRefreshPool refreshes;
 };
 } // namespace
 
@@ -1384,14 +1381,16 @@ Json serve_local_projects(const LocalProjectRequest& request, const std::vector<
     };
     if (registered) {
         enrollment.read = [&] { service.retire_detached_errors(); return registered_local_projects(request.home); };
-        enrollment.report = [&](const auto& project, const auto& error) { service.enrollment_result(project, error); };
+        enrollment.report = [&](const auto& project, const auto& error, unsigned delay) {
+            service.enrollment_result(project, error, delay);
+        };
     }
-    auto result = watch_local_projects(request, roots, 0, [&] { return service.stopping || stopped(); },
+    auto result = run_local_watch_loop(request, roots, 0, [&] { return service.stopping || stopped(); },
                                       [&] { service.poll(); }, enrollment,
                                       [&](const auto& root, const auto& state) { service.project_state(root, state); },
-                                      [&](const auto& project) { return service.refresh(project, stopped); },
+                                      [&](const auto& project) { return service.admit_explicit(project, stopped); },
                                       [&] { return service.reader_demand(); }, &events,
-                                      [&](auto deadline) { service.wait(deadline); });
+                                      [&](auto deadline) { service.wait(deadline); }, &service);
     service.drain_stop_replies();
     result["command"] = "serve";
     result["service_stopped"] = true;
@@ -1415,6 +1414,27 @@ std::unique_ptr<StateStore> lock_local_service_control(const fs::path& home) {
         }
     }
     return starter;
+}
+
+Json stop_local_service(const fs::path& home) {
+    const auto control = lock_local_service_control(home);
+    LocalProjectRequest request;
+    request.command = "service-stop";
+    request.home = home;
+    auto reply = request_local_service(request);
+    // The RPC acknowledges acceptance before the service drains its workers.
+    // Serialize a local restart or profile change through that entire drain.
+    // A supervisor can replace its child independently of this control lock.
+    if (reply.value("stop_requested", false) && reply.value("supervision", "") == "unmanaged") {
+        const StateStore service(local_service_directory(home), false);
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        while (service.writer_present()) {
+            if (Clock::now() >= deadline)
+                throw Error("service-stop-timeout", "Stop was accepted but the local service still owns its lock.");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    return reply;
 }
 
 Json start_local_service(const LocalProjectRequest& input, const fs::path& executable) {

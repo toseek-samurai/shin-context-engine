@@ -124,10 +124,17 @@ checkout to satisfy source qualification. Profiles that explicitly require a
 generated start path still require it under their selected output root.
 
 Self-development scopes are declared by the
-[component profile contract](machine/shin-component-profiles-v1.json). UI work
-uses `shin-ui`: terminal, shared presentation helpers, supported Monitor sources
-and colocated fixtures. CI checks the complete eligible UI inventory as well as
-retrieval gates. Current Core source supports native Objective-C++ hosts and
+[component profile contract](machine/shin-component-profiles-v1.json).
+Use `shin-observer` for runtime implementations, `shin-observer-api` for
+public headers and `shin-observer-tests` for regression sources. CI checks
+each inventory against disk. When a runtime or test file exceeds the
+standalone profile's byte ceiling, CI also builds its source root with
+the automatic project policy. The coverage report distinguishes those
+files from the ones scanned by the standalone profile.
+
+UI work uses `shin-ui` for the terminal, shared presentation helpers,
+supported Monitor sources and colocated fixtures. CI requires direct
+coverage of every eligible UI file. Current Core source supports native Objective-C++ hosts and
 Cocoa method implementations in `.h` fragments. Arbitrary `.inc` fragments still
 require direct reads; declaring an extension is not parser support. For MCP, verify the
 exact checkout root independently: a passing self-profile does not enroll a

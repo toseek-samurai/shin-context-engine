@@ -375,7 +375,7 @@ void retirement_callback_failures_preserve_the_sibling_controller() {
         ++removals;
         throw std::runtime_error("retirement callback failure");
     };
-    enrollment.report = [&](const LocalProjectRequest& request, const std::string& error) {
+    enrollment.report = [&](const LocalProjectRequest& request, const std::string& error, unsigned) {
         check(request.root == root && error == "lifecycle-unavailable", "retirement diagnostic lost its project or cause");
         ++diagnostics;
         throw Error("storage-full", "diagnostic callback failure");

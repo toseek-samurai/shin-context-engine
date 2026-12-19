@@ -22,20 +22,20 @@ and available colors.
 [Keyboard controls and usage](cli.md#interactive-terminal-monitor) ·
 [Capture sources and reproduction](images/README.md#terminal-views)
 
-## Navigation / Навигация
+## Navigation
 
-The terminal uses four-section navigation: Overview, Projects, Activity and Settings.
+The terminal uses four-section navigation across Overview, Projects, Activity and Settings.
 
-| Section | Русский | Pages / Страницы |
-| --- | --- | --- |
-| Overview | Обзор | Project readiness and graphs / готовность проектов и графики |
-| Projects | Проекты | List and details / список и подробности |
-| Activity | Активность | Response time, Agents, Journal / Время ответов, Агенты, Журнал |
-| Settings | Настройки | General, Storage, Updates / Общие, Хранилище, Обновления |
+| Section | Pages |
+| --- | --- |
+| Overview | Project readiness and graphs |
+| Projects | Project list and details |
+| Activity | Response time, Agents, Journal |
+| Settings | General, Storage, Updates |
 
-Чтобы переключить разделы, используйте `1`–`4` или Tab / Shift-Tab.
-Страницы внутри разделов Активность и Настройки переключаются стрелками
-влево/вправо или `[` / `]`. Язык EN/RU меняется клавишей `l` без перезапуска.
+Press `1`–`4`, Tab or Shift-Tab to switch sections. Within Activity and
+Settings, use the left and right arrows or `[` and `]` to switch pages.
+Press `l` to switch between English and Russian without restarting.
 
 ## Overview
 

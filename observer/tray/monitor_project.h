@@ -276,6 +276,11 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
             if (recovery.action == RecoveryAction::profile) primary_button(tr("Review changes"), 70);
             else if (recovery.action == RecoveryAction::search) action_button(tr("Review search checks"), 120);
             else if (recovery.action == RecoveryAction::storage) action_button(tr("Storage and cleanup…"), 83);
+            else if (recovery.action == RecoveryAction::updates) {
+                action_button(tr("Updates"), update_settings);
+                ImGui::SameLine();
+                action_button(tr("Copy report"), 36, 0, !diagnostic_copy.empty());
+            }
             else if (recovery.action == RecoveryAction::folder) action_button(tr("Show project folder"), 38, 0, !diagnostic_root.empty());
             else if (!view.connected() || recovery.action == RecoveryAction::report)
                 action_button(tr("Copy report"), 36, 0, !diagnostic_copy.empty());

@@ -11,6 +11,10 @@
       "path": "profiles/shin-observer.json"
     },
     {
+      "id": "shin-observer-api",
+      "path": "profiles/shin-observer-api.json"
+    },
+    {
       "id": "shin-observer-tests",
       "path": "profiles/shin-observer-tests.json"
     },
@@ -23,6 +27,7 @@
   "federations": [],
   "evalSuites": [
     "profiles/shin-observer.json",
+    "profiles/shin-observer-api.json",
     "profiles/shin-observer-tests.json",
     "profiles/shin-ui.json"
   ],

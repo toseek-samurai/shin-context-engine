@@ -24,11 +24,20 @@
     "profile": "profiles/shin-observer.json",
     "sourceRoots": [
       "observer/src",
+      "shared/observer-protocol/src"
+    ],
+    "sourceExtensions": [".cpp", ".h", ".py", ".mm"],
+    "serverDependency": false
+  },
+  "observerApi": {
+    "profile": "profiles/shin-observer-api.json",
+    "sourceRoots": [
       "observer/include",
-      "shared/observer-protocol/src",
       "shared/observer-protocol/include"
     ],
-    "serverDependency": false
+    "sourceExtensions": [".cpp", ".h", ".py", ".mm"],
+    "runtimeOwner": "observer",
+    "releaseGateRequired": true
   },
   "routeUse": {
     "explicitProfileRequired": true,
@@ -39,7 +48,7 @@
     "Each profile uses only paths present in the package.",
     "Each profile has a neutral self-eval with required paths scoped to its component.",
     "Removing one optional component does not silently change another profile owner.",
-    "Observer runtime and regression-test profiles are both required; their union retains the original source coverage without increasing either file or byte ceilings.",
+    "Observer runtime, public interfaces and regression tests are all required. Their union retains the original source coverage within the existing per-profile file and byte ceilings.",
     "The UI profile observes every eligible source under its declared roots without raising the existing Core, Observer or test-profile limits."
   ],
   "companionBundle": "integrations/shin-development/shin-integration-bundle-v1.json",
@@ -49,6 +58,7 @@
       "observer/tests",
       "shared/observer-protocol/tests"
     ],
+    "sourceExtensions": [".cpp", ".h", ".py", ".mm"],
     "runtimeOwner": "observer",
     "releaseGateRequired": true
   },

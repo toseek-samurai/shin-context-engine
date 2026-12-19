@@ -22,7 +22,7 @@ else()
 endif()
 if(SHIN_OBSERVER_SOURCE_DISCOVERY)
     include("${SHIN_OBSERVER_ROOT}/../shared/cmake/Coordinator.cmake")
-    list(APPEND SHIN_NATIVE_SOURCES local_project local_publication local_service local_service_client local_rpc local_mcp_bridge local_registry local_profile_location
+    list(APPEND SHIN_NATIVE_SOURCES local_project local_publication local_refresh_pool local_service local_service_client local_rpc local_mcp_bridge local_registry local_profile_location
         local_telemetry local_history local_history_files local_mcp_activity local_session_analysis local_sessions local_query local_context_delivery local_changes local_worker local_worker_process
         local_identity local_status local_release local_mcp_scope local_client_setup local_client_connect local_agent_skill client_config client_config_json client_config_toml client_config_yaml model_usage model_usage_collect model_usage_registered local_coordinator)
     if(WIN32)
@@ -41,6 +41,7 @@ add_library(shin-observer-native STATIC ${SHIN_NATIVE_SOURCES})
 # this hash; changes to code that remains in a live MCP process require reload.
 set(mcp_contract_inputs src/mcp_main.cpp src/local_stdio.cpp src/local_service_client.cpp
     src/local_rpc.cpp src/local_mcp_bridge.cpp src/local_mcp_scope.cpp src/local_mcp_activity.cpp
+    src/local_refresh_recovery.h
     src/mcp_session_tools.h src/mcp_activity_tracker.h src/mcp_followups.h include/shin/observer/local_mcp_scope.h
     include/shin/observer/local_mcp_activity.h include/shin/observer/local_project.h
     include/shin/observer/local_mcp_bridge.h include/shin/observer/local_rpc.h
@@ -160,6 +161,11 @@ if(SHIN_OBSERVER_SOURCE_DISCOVERY)
     endif()
     target_link_libraries(shin-observer-native PRIVATE ${SHIN_NATIVE_SQLITE})
     if(BUILD_TESTING)
+        add_executable(shin-local-admission-retry-tests "${SHIN_OBSERVER_ROOT}/tests/local_admission_retry_test.cpp")
+        target_link_libraries(shin-local-admission-retry-tests PRIVATE shin-observer-native)
+        target_compile_options(shin-local-admission-retry-tests PRIVATE ${SHIN_NATIVE_WARNINGS})
+        add_test(NAME shin-local-admission-retry COMMAND shin-local-admission-retry-tests)
+        set_tests_properties(shin-local-admission-retry PROPERTIES TIMEOUT 15)
         add_executable(shin-local-coordinator-tests "${SHIN_OBSERVER_ROOT}/tests/local_coordinator_test.cpp")
         target_link_libraries(shin-local-coordinator-tests PRIVATE shin-observer-native)
         target_compile_options(shin-local-coordinator-tests PRIVATE ${SHIN_NATIVE_WARNINGS})

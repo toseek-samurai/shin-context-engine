@@ -11,10 +11,10 @@ interactive desktop and installation lifecycle checks remain separate proof.
 
 ## Download a preview
 
-Choose a Windows x64 package from [preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159).
+Choose a Windows x64 package from [preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160).
 
-- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.msi.sha256)
-- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/shin-desktop-2.0.5-dev.159-windows-AMD64.zip.sha256)
+- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.msi.sha256)
+- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.zip.sha256)
 
 In PowerShell, compare `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package`
 with the matching checksum before use. After upgrading,

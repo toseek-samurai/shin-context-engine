@@ -7,11 +7,10 @@ for MSI and portable-kit ownership.
 
 ## After an upgrade
 
-1. **Check indexing.** In dev.159 the v30 generator rebuilds indexes in the
-   background. Open **Projects** or run `shin-ce service-status --text` for
-   current progress. The installer can report pending projects while the
-   service finishes preparation. A `current` project with a `standby` reader
-   can take a query and warm up on demand.
+1. **Check indexing.** Shin rebuilds indexes in the background. The installer
+   records how many projects were pending when it finished. Open **Projects**
+   or run `shin-ce service-status --text` for live progress. A `current` project
+   with a `standby` reader can take a query and warm up on demand.
 2. **Reconnect running agents.** Reload the **Shin** MCP connection once
    to pick up the new adapter, including after `mcp-protocol-changed`.
    Restart a client only if it has no reconnect action.
@@ -288,19 +287,17 @@ using that host's STDIO settings.
 
 ### An existing Shin entry conflicts
 
-In dev.159, a connection with 16 saved roots can report
-`client-config-conflict` when adding another folder. A detached folder can
-still occupy a slot. Compare `shin_projects` with `shin-ce service-status --text`
-and review the agent's `--root` entries. Confirm which folders should retain
-access before removing an obsolete entry. Rebuilding the index leaves the
-agent's list unchanged.
+Compare the agent's `shin_projects` list with `shin-ce service-status --text`.
+The service registers up to 16 projects. In dev.160 a connection can save up
+to 64 approved paths within 32 KiB. A saved path does not enroll a project
+or give the agent access to a detached folder.
 
-Starting with dev.160, the agent's catalog is separate from service enrollment.
-It allows up to 64 explicit roots per connection within a 32 KiB catalog.
-Long paths can exhaust the byte budget earlier. The setup preview reports
-`client-config-limit` and preserves the file if there is insufficient room.
-The service still registers at most 16 projects. Saved permissions alone
-do not enroll a folder or make a detached project readable.
+If setup reports `client-config-limit`, it leaves the settings file unchanged.
+Long paths can fill the catalog before it reaches 64 entries. Review the
+agent's `--root` entries and confirm which folders should retain access
+before removing obsolete entries. On dev.159, a detached folder could still
+occupy one of 16 slots and cause `client-config-conflict`. Upgrade and
+reconnect Shin before retrying setup.
 
 Compare the existing executable, `--home` and all `--root` arguments with the
 installation you intend to use. If both installations are needed, create a

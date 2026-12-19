@@ -473,18 +473,24 @@ Reader readiness and completed requests wake admission
 immediately. Transitioning from cold preparation to an occupied execution slot
 also caps that phase at 500 ms. Repeated internal checks never extend a deadline.
 
-The MCP adapter runs two source operations at a time and queues two more in
-arrival order. The connection accepts eight outstanding requests in total.
-Status, project discovery and help can use the other slots immediately.
+### Parallel MCP searches
 
-- **dev.159** allows 500 ms in the adapter queue. For a search across
-  several cold projects, send queries in pairs.
-- **dev.160** allows four concurrent `shin_query` requests to
-  share a connection. Each queued query can wait up to 15 seconds for a
-  slot. Time spent waiting comes out of that query's 20-second readiness
-  budget, leaving at least five seconds for the service. Other source
-  operations retain their 500 ms queue limit. The service checks the
-  project's current access and readiness before returning evidence.
+With the dev.160 adapter, an agent can send four `shin_query` requests on
+one connection, each with its own `project`. The adapter runs two source
+operations at a time and queues two more in arrival order. Keep each
+result's `mcp_snapshot` with its project for follow-up reads. The connection
+accepts eight outstanding requests in total. Status, project discovery and
+help can use the other slots immediately.
+
+A query can wait up to 15 seconds in the adapter queue. That wait counts
+toward its 20-second readiness budget and leaves at least five seconds for
+the service. For example, after eight seconds in the queue, the service has
+up to 12 seconds to prepare the reader. Search and response time are separate.
+Other source operations keep their 500 ms queue limit.
+
+If the agent still runs the dev.159 adapter, send cold searches in pairs
+until you can [upgrade and reconnect Shin](native-client-setup.md#after-an-upgrade).
+That adapter also limits queued searches to 500 ms.
 
 Cancelled, expired and disconnected waiters release their slots. The MCP
 journal distinguishes a full adapter, a full queue and an expired wait.

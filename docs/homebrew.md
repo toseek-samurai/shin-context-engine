@@ -1,7 +1,10 @@
 # Homebrew installation
 
-The [Homebrew tap](https://github.com/toseek-samurai/homebrew-tap) pins a published
-source preview. It can lag GitHub Releases while its macOS checks run.
+The [Homebrew tap](https://github.com/toseek-samurai/homebrew-tap) automatically
+selects a published source preview and checks it on Apple Silicon and Intel.
+The [formula workflow](https://github.com/toseek-samurai/homebrew-tap/actions/workflows/sync-preview.yml)
+can finish later than the native release. Once the formula advances, run
+[`brew upgrade`](#upgrade) to update an installed copy.
 `brew info toseek-samurai/tap/shin-context-engine` shows the version Homebrew
 offers. After installation, run `"$(brew --prefix shin-context-engine)/bin/shin-ce" --version`
 to check the installed kit.
@@ -11,6 +14,7 @@ to check the installed kit.
 | [Page through JSX usages](cli.md#list-jsx-usages) | dev.157 |
 | [Trace calls and callbacks](cli.md#trace-calls-and-callbacks) | dev.158 |
 | [Check approved agent instructions on service startup](native-client-setup.md#managed-instruction-updates) | dev.159 |
+| [Send four MCP searches on one connection](cli.md#parallel-mcp-searches) | dev.160 |
 
 The project-owned tap distributes the complete macOS preview: Core, Observer,
 CLI, MCP, usage collector, Sand TUI and Shin Monitor. It builds from the pinned
@@ -110,8 +114,9 @@ the instructions for its startup mode.
   `brew services restart toseek-samurai/tap/shin-context-engine` after upgrading.
 
 Reopen any already running Monitor or TUI to load its new interface. Compatible
-MCP clients follow the stable opt path. Reconnect the integration if Shin reports
-a changed MCP contract.
+MCP clients follow the stable opt path. When upgrading to dev.160,
+[reconnect Shin once](native-client-setup.md#after-an-upgrade) in running agents
+to load the new MCP adapter.
 
 Homebrew owns package files. Monitor explains the Homebrew command instead of
 invoking the native Updater, and `shin-ce update-*`, native installation and
@@ -170,8 +175,8 @@ reviewed handover, preserving its bindings, history and publication grants.
 ## Tap maintenance
 
 The [tap repository](https://github.com/toseek-samurai/homebrew-tap) owns the
-formula and its install tests. Its **Update preview formula** workflow checks
-upstream hourly, or runs manually from main with an optional preview tag. It
+formula and its install tests. Its **Update preview formula** workflow is
+scheduled hourly and can run manually from main with an optional preview tag. It
 selects a published preview with its complete macOS qualification receipt, verifies
 the source commit, and derives the source checksum and dependency pins from that
 tag. Both Apple Silicon and Intel installation checks must pass before its own

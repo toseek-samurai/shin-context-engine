@@ -15,7 +15,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to [preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159).
+Use the assets attached to [preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -23,7 +23,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -375,9 +375,9 @@ commands for full removal. The installer keeps its removal record for recovery.
 To update through Monitor, choose **Check for updates…** from the menu bar
 icon and review the [release offer](#release-offers-in-monitor). After
 upgrading, [reconnect Shin once](native-client-setup.md#after-an-upgrade)
-in agents that were running during the update. The v30 generator in dev.159
-rebuilds registered projects in the background. Use `shin-ce service-status --text`
-to check current progress if the installer reported pending projects.
+in agents that were running during the update. Shin rebuilds each registered
+project's index in the background. The installer's pending count records the
+moment the update finished. Use `shin-ce service-status --text` for live progress.
 
 Monitor always displays its installed version, including while offline.
 The current layout keeps it in the fixed footer; previews before the new

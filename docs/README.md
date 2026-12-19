@@ -2,10 +2,10 @@
 
 ## Current preview
 
-[Download preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159)
-or read the [release notes](releases/v2.0.5-dev.159.md).
-The packages use Core **2.0.5-dev.49** and Observer, CLI and MCP **2.0.5-dev.159**.
-The desktop packages also include Monitor **2.0.5-dev.159**.
+[Download preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160)
+or read the [release notes](releases/v2.0.5-dev.160.md).
+The packages use Core **2.0.5-dev.49** and Observer, CLI and MCP **2.0.5-dev.160**.
+The desktop packages also include Monitor **2.0.5-dev.160**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -14,11 +14,16 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-**Upgrading to dev.159?** The v30 generator rebuilds registered projects in
-the background. Settings, exclusions, history and grants stay in place.
-[Reconnect Shin once](native-client-setup.md#after-an-upgrade) in running MCP
-clients. Shin also checks previously approved [Codex and Claude Code skills](native-client-setup.md#managed-instruction-updates)
-on supported installs.
+**Upgrading to dev.160?** [Reconnect Shin once](native-client-setup.md#after-an-upgrade)
+in running MCP clients to load the new adapter. Shin rebuilds indexes in the
+background and keeps registered projects, exclusions, history and agent access.
+
+- [Search across projects](cli.md#parallel-mcp-searches) with up to four
+  `shin_query` calls per connection. Two can run while two wait for a slot.
+  Queue time counts toward each query's 20-second readiness budget.
+- [Review agent access](native-client-setup.md#an-existing-shin-entry-conflicts)
+  separately from enrollment. A connection can remember up to 64 approved
+  paths within 32 KiB. The service still supports 16 registered projects.
 
 ### Finding code before a refactor
 
@@ -43,6 +48,8 @@ PostgreSQL, CI workflows and container configurations.
 
 Monitor can [connect Claude Code and install its optional skill](native-client-setup.md#claude-code).
 The same reviewed setup is available from the CLI on all three platforms.
+Shin checks previously approved [Codex and Claude Code skills](native-client-setup.md#managed-instruction-updates)
+on supported installs.
 
 The native packages use RE2-based secret scanning. A ready project can have
 [partial coverage](cli.md#project-readiness-and-coverage). Shin reports the

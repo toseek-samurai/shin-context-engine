@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Qualified dev.159 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.159)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159)
+[![Qualified dev.160 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.160)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160)
 
 **Local code and documentation context for coding agents.**
 
@@ -13,19 +13,20 @@ Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
 [Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
-[Download preview dev.159](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.159)
+[Download preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160)
 
-**Preview dev.159** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
-This preview rebuilds indexes in the background and keeps your projects, history
-and agent permissions. [Reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
-in agents that were open during the update. There is no stable release yet.
+**Preview dev.160** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
+An agent can now [search four projects at once](docs/cli.md#parallel-mcp-searches)
+over one MCP connection. Two searches run while the other two wait their turn.
+After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
+in agents that were open during the update.
 
 ## Get started on macOS
 
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.159/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -56,9 +57,9 @@ shin-monitor
 The full formula name lets Homebrew 6 and later trust just the Shin formula
 during installation. [Homebrew tap trust](docs/homebrew.md#tap-trust).
 
-The first source build can take several minutes. The tap has its own qualified
-version, which can lag native downloads. After installing, check the version
-selected by the tap with `brew info toseek-samurai/tap/shin-context-engine`.
+The first source build can take several minutes. The tap updates automatically
+after Apple Silicon and Intel checks pass, so it can lag native downloads.
+Use [`brew upgrade`](docs/homebrew.md#upgrade) to update an installed copy.
 [Homebrew setup and lifecycle](docs/homebrew.md) ·
 [Switch to Monitor updates on Apple Silicon](docs/homebrew.md#switch-to-updates-from-monitor).
 

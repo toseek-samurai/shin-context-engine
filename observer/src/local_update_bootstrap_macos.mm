@@ -92,19 +92,24 @@ Json local_updates(int argc,char** argv,const fs::path& user,const ReleaseUpdate
         auto selected=select_updater_release(parse_release_feed(fetch("https://api.github.com/repos/toseek-samurai/shin-context-engine/releases?per_page=30",kMaximumReleaseFeedBytes)),SHIN_OBSERVER_VERSION);
         const bool available=selected.value("available",false) && selected.value("version","")!=SHIN_OBSERVER_VERSION;
         if(command=="update-check") {
+            if (!available && selected.contains("reason")) {
+                selected["updater_protocol"] = 1;
+                return selected;
+            }
             if(!available)return {{"ok",true},{"available",false},{"current_version",SHIN_OBSERVER_VERSION},{"channel",selected.at("channel")},{"updater_protocol",1}};
             selected["updater_protocol"]=1;return selected;
         }
         require(available && !revision.empty() && selected.value("revision","")==revision,"update-offer-changed","The release offer changed. Check for updates again before installing.");
         char temporary[]="/tmp/shin-updater.XXXXXXXX";const auto created=::mkdtemp(temporary);
         require(created,"update-download-failed","Cannot create the private updater location.");stage=fs::canonical(created);cleanup.path=stage;
-        const auto archive=stage/updater_archive_name;
+        const auto name = selected.at("archive_name").get<std::string>();
+        const auto archive=stage/name;
         if(!observer && !monitor) std::fprintf(stderr,"%s\n",shin::ui::tr("Downloading the current updater…"));
         const auto observe=[observer,&terminal](ReleaseUpdateProgress value) { value.step=ReleaseUpdateStep::preparing;report_update(observer,value);terminal.report(value); };
         fetch(selected.at("archive_url"),updater_archive_limit,archive,observe,selected.at("bytes").get<std::uint64_t>());
         const auto bytes=read_text(archive,updater_archive_limit,true),hash=digest(bytes);
         const auto checksum=fetch(selected.at("checksum_url"),512);
-        const auto expected=hash+"  "+updater_archive_name;
+        const auto expected=hash+"  "+name;
         require(bytes.size()==selected.at("bytes") && hash==selected.at("sha256").get<std::string>() && (checksum==expected || checksum==expected+"\n"),"update-checksum-mismatch","Updater checksum mismatch; installation was not started.");
         verify_updater_archive(bytes);ensure_private_directory(stage/"payload",true);
         std::string extracted;run("/usr/bin/tar",{"-xf",archive.string(),"-C",(stage/"payload").string()},30,&extracted);
@@ -113,7 +118,8 @@ Json local_updates(int argc,char** argv,const fs::path& user,const ReleaseUpdate
         require(manifest.at("version")==selected.at("version"),"update-bootstrap-protocol","Updater version differs from its release.");
         executable=bundle/"bin/shin-updater";protocol(executable,selected.at("version"));
         const auto offer=run(executable,{"update-check","--prefix",prefix.string(),"--home",home.string()},30);
-        require(offer.value("ok",false) && offer.value("available",false) && offer.value("version","")==selected.at("version").get<std::string>() && offer.contains("revision"),
+        require(offer.value("ok",false) && offer.value("available",false) && offer.value("version","")==selected.at("version").get<std::string>() && offer.contains("revision") &&
+            offer.value("minimum_macos", "15.0") == selected.at("minimum_macos").get<std::string>(),
             "update-offer-changed","The current updater could not confirm the reviewed release.");
         arguments.push_back("--revision");arguments.push_back(offer.at("revision"));
     }

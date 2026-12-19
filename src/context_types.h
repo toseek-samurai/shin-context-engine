@@ -574,8 +574,10 @@ struct FieldMatchInput {
     bool primary = true;
     std::vector<std::string> lexical_terms;
     bool lexical_ready = false;
+    std::uint32_t byte_mask = ~std::uint32_t{0};
     std::string normalized_text;
     bool normalized_ready = false;
+    std::string ascii_probe;
 
     FieldMatchInput(std::string_view field_name,
                     std::string_view field_text,

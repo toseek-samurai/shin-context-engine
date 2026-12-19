@@ -7,6 +7,11 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      verify_macos15:
+        description: Run the exact macOS 26 archives on macOS 15 (manual branch checks only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,6 +22,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Independent of release builds. Windows uses the Linux run for shared
+  # native code and keeps its own MSVC, desktop and installer checks.
+  tsan-linux:
+    name: ThreadSanitizer (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps: &tsan-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Clang and ThreadSanitizer
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y clang-19 libclang-rt-19-dev llvm-19 cmake ninja-build ccache libssl-dev
+            echo 'CC=clang-19' >> "$GITHUB_ENV"
+            echo 'CXX=clang++-19' >> "$GITHUB_ENV"
+            echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          else
+            sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+            brew install cmake ninja ccache openssl@3 python@3.14
+            echo "CMAKE_PREFIX_PATH=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+            echo "$(brew --prefix python@3.14)/libexec/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Restore instrumented objects
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: ${{ runner.temp }}/tsan-ccache
+          key: tsan-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: tsan-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run ThreadSanitizer
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_DIR: ${{ runner.temp }}/tsan-ccache
+          CCACHE_MAXSIZE: 500M
+          CCACHE_COMPILERCHECK: content
+        run: make sanitizer-thread TSAN_BUILD_DIR="$RUNNER_TEMP/tsan"
+      - name: Upload ThreadSanitizer diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tsan-${{ runner.os }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/tsan/tsan-report.*
+            ${{ runner.temp }}/tsan/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  tsan-macos:
+    name: ThreadSanitizer (macos)
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps: *tsan-steps
+
   linux:
     name: native (${{ matrix.os }}, ${{ matrix.component }})
     permissions:
@@ -43,15 +110,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build ccache jq python3 libssl-dev
-      - name: macOS prerequisites
-        if: runner.os == 'macOS'
-        run: |
-          sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-path
-          brew install cmake ninja ccache jq openssl@3 python@3.14
-          echo "$(brew --prefix python@3.14)/libexec/bin" >> "$GITHUB_PATH"
-          echo "CMAKE_PREFIX_PATH=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
       - name: Prepare compiler cache
         timeout-minutes: 1
         id: compiler-cache
@@ -102,25 +160,12 @@ jobs:
           flags=(-G Ninja -DCMAKE_BUILD_TYPE=Release
             -DPython3_EXECUTABLE="$(command -v python3)"
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            # Hash the selected compiler itself, not Apple's /usr/bin dispatch shim.
-            flags+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
-              -DCMAKE_C_COMPILER="$(xcrun --find clang)"
-              -DCMAKE_CXX_COMPILER="$(xcrun --find clang++)")
-            if [[ '${{ matrix.component }}' == observer ]]; then
-              flags+=(-DCMAKE_OBJCXX_COMPILER="$(xcrun --find clang++)"
-                -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache)
-            fi
-          fi
           if [[ '${{ matrix.component }}' == core ]]; then
             cmake -S . -B "$RUNNER_TEMP/core" "${flags[@]}" \
-              -DSHIN_CONTEXT_BUILD_SOURCE_DISCOVERY=ON -DSHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER=ON
+              -DSHIN_CONTEXT_BUILD_SOURCE_DISCOVERY=ON -DSHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER=ON \
+              -DSHIN_CONTEXT_TEST_BENCHMARKS=ON
           else
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              flags+=(-DSHIN_OBSERVER_TRAY=ON -DSHIN_OBSERVER_LOCAL_KIT=ON)
-            else
-              flags+=(-DSHIN_OBSERVER_LINUX_KIT=ON)
-            fi
+            flags+=(-DSHIN_OBSERVER_LINUX_KIT=ON)
             cmake -S observer -B "$RUNNER_TEMP/observer" "${flags[@]}" \
               -DSHIN_OBSERVER_SOURCE_DISCOVERY=ON -DSHIN_OBSERVER_MCP=ON
           fi
@@ -216,7 +261,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15]
+        os: [macos-26]
         component: [core, observer]
     runs-on: ${{ matrix.os }}
     env:
@@ -227,20 +272,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Linux prerequisites
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build ccache jq python3 libssl-dev
       - name: macOS prerequisites
         if: runner.os == 'macOS'
         run: |
           sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
-          brew install cmake ninja ccache jq openssl@3 python@3.14
+          brew install cmake ninja ccache jq python@3.14
           echo "$(brew --prefix python@3.14)/libexec/bin" >> "$GITHUB_PATH"
-          echo "CMAKE_PREFIX_PATH=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Prepare macOS 15 runtime dependency
+        if: matrix.component == 'observer'
+        run: |
+          python3 -B tools/prepare_macos_crypto.py "$RUNNER_TEMP/shin-crypto"
+          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/shin-crypto" >> "$GITHUB_ENV"
       - name: Prepare compiler cache
         timeout-minutes: 1
         id: compiler-cache
@@ -303,10 +347,12 @@ jobs:
           fi
           if [[ '${{ matrix.component }}' == core ]]; then
             cmake -S . -B "$RUNNER_TEMP/core" "${flags[@]}" \
-              -DSHIN_CONTEXT_BUILD_SOURCE_DISCOVERY=ON -DSHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER=ON
+              -DSHIN_CONTEXT_BUILD_SOURCE_DISCOVERY=ON -DSHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER=ON \
+              -DSHIN_CONTEXT_TEST_BENCHMARKS=ON
           else
             if [[ "$RUNNER_OS" == macOS ]]; then
-              flags+=(-DSHIN_OBSERVER_TRAY=ON -DSHIN_OBSERVER_LOCAL_KIT=ON)
+              flags+=(-DSHIN_OBSERVER_TRAY=ON -DSHIN_OBSERVER_LOCAL_KIT=ON
+                -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/shin-crypto")
             fi
             cmake -S observer -B "$RUNNER_TEMP/observer" "${flags[@]}" \
               -DSHIN_OBSERVER_SOURCE_DISCOVERY=ON -DSHIN_OBSERVER_MCP=ON
@@ -400,6 +446,39 @@ jobs:
             ${{ runner.temp }}/profile-proof/*.stderr
           if-no-files-found: warn
           retention-days: 14
+
+  macos15-runtime:
+    name: Run the same kit on macOS 15
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.verify_macos15 }}
+    needs: [macos]
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the macOS 26 artifact
+        env:
+          KIT_ID: ${{ needs.macos.outputs.kit-artifact-id }}
+        run: '[[ "$KIT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.macos.outputs.kit-artifact-id }}
+          path: ${{ runner.temp }}/macos15-runtime
+          digest-mismatch: error
+      - name: Verify relocated kit and run the independent updater
+        shell: bash
+        run: |
+          [[ "$(sw_vers -productVersion)" == 15.* && "$(uname -m)" == arm64 ]]
+          cd "$RUNNER_TEMP/macos15-runtime"
+          shasum -a 256 -c ./*.zip.sha256
+          kits=(shin-local-*-macos-arm64.zip)
+          [[ "${#kits[@]}" == 1 ]]
+          python3 -B "$GITHUB_WORKSPACE/observer/tests/local_install_test.py" \
+            "$(command -v cmake)" "$PWD" 1 --archive "$PWD/${kits[0]}"
+          /usr/bin/tar -xf shin-updater-v1-macos-arm64.zip
+          ./shin-updater-v1/bin/shin-updater --protocol | python3 -c \
+            'import json, sys; assert json.load(sys.stdin)["protocol"] == 1'
 
   windows:
     permissions:
@@ -622,8 +701,8 @@ jobs:
   # Keeping the signing jobs in ci.yml preserves the publisher's workflow identity.
   attest-linux:
     name: attest-preview (linux)
-    needs: [linux]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' }}
+    needs: [linux, tsan-linux]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' && needs.tsan-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: &attestation-permissions
@@ -670,8 +749,8 @@ jobs:
 
   attest-macos:
     name: attest-preview (macos)
-    needs: [macos]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && needs.macos.result == 'success' }}
+    needs: [macos, tsan-macos]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && needs.macos.result == 'success' && needs.tsan-macos.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: *attestation-permissions
@@ -683,8 +762,8 @@ jobs:
 
   attest-windows:
     name: attest-preview (windows)
-    needs: [windows]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' }}
+    needs: [windows, tsan-linux]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' && needs.tsan-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: *attestation-permissions

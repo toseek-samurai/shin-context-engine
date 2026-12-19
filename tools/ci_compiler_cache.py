@@ -29,8 +29,8 @@ SHA = re.compile(r'[0-9a-f]{40}')
 JOBS = {
     ('linux', 'core'): 'native (ubuntu-24.04, core)',
     ('linux', 'observer'): 'native (ubuntu-24.04, observer)',
-    ('macos', 'core'): 'native (macos-15, core)',
-    ('macos', 'observer'): 'native (macos-15, observer)',
+    ('macos', 'core'): 'native (macos-26, core)',
+    ('macos', 'observer'): 'native (macos-26, observer)',
     ('windows', 'native'): 'windows (native)',
     ('windows', 'desktop'): 'windows (desktop)',
 }

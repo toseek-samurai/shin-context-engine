@@ -233,6 +233,19 @@ int check_language() try {
     assert(diagnostic_history_status(Json::object(), true) == shin::ui::tr("Previous check details unavailable"));
     const Json missing_history{{"telemetry", {{"history", {{"status", "ready"}, {"projects", Json::array()}}}}}};
     assert(Json::parse(diagnostic_summary(project, missing_history, connected_monitor(), "2.0.4")).at("retained_errors").is_null());
+    Json selecting{{"phase", "coalescing"}, {"query_ready", false}, {"query_phase", "verified-sources"},
+                   {"verified_source_selection", true}, {"active_issue", false}};
+    assert(project_state(selecting, true) == ProjectState::verified_sources);
+    assert(project_presentation(selecting, true).searchable());
+    assert(project_availability(Json::array({selecting}), true).ready == 1);
+    assert(diagnostic_overview(selecting, true).title == tr("Search available during indexing"));
+    assert(recovery_options(selecting, true).action == RecoveryAction::none);
+    assert(!project_presentation(selecting, false).searchable());
+    selecting["active_issue"] = true;
+    assert(project_state(selecting, true) == ProjectState::blocked);
+    selecting.erase("active_issue");
+    selecting["query_phase"] = "blocked";
+    assert(!project_presentation(selecting, true).searchable());
     assert(diagnostic_overview(Json{{"phase", "current"}, {"query_ready", false}, {"query_phase", "preparing"}}, true).title == shin::ui::tr("Preparing search"));
     project["query_ready"] = true;
     assert(project_state(project, true) == ProjectState::current);
@@ -339,17 +352,17 @@ int check_language() try {
     }
     for (const auto* code : {"refresh-worker-disconnected", "refresh-worker-failed", "snapshot-memory-budget-exceeded"}) {
         const bool budget = std::string_view(code) == "snapshot-memory-budget-exceeded";
-        const Json project{{"phase", "blocked"}, {"active_issue", true}, {"error_code", code},
+        const Json failed_project{{"phase", "blocked"}, {"active_issue", true}, {"error_code", code},
             {"source_coverage", {{"redacted_files", 1}}}};
-        const auto overview = diagnostic_overview(project, true);
-        const auto recovery = recovery_options(project, true);
+        const auto overview = diagnostic_overview(failed_project, true);
+        const auto recovery = recovery_options(failed_project, true);
         assert(overview.title == (budget ? expected("Index size limit", "Лимит размера индекса") :
             expected("Indexing interrupted", "Индексация прервалась")));
         assert(!overview.summary.empty() && !overview.next.empty() && recovery.next == overview.next);
         assert(recovery.action == (budget ? RecoveryAction::updates : RecoveryAction::report));
         assert(recovery.automatic == !budget);
-        assert(diagnostic_overview(project, false).title == tr("Service offline"));
-        assert(recovery_options(project, false).action == RecoveryAction::none);
+        assert(diagnostic_overview(failed_project, false).title == tr("Service offline"));
+        assert(recovery_options(failed_project, false).action == RecoveryAction::none);
     }
     for (const auto* code : {"storage-quota-exceeded", "storage-free-space-low"}) {
         const auto explanation = explain(code);

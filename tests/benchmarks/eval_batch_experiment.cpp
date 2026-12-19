@@ -248,8 +248,9 @@ void process_batch(const RuntimeOptions& options,
             if (row.is_fact) {
                 PreparedRowScope scope(row.fact);
                 for (PendingStage* stage : found->second) {
-                    MatchScore match = score_fact_match(row.fact, stage->request().prepared_term_groups,
-                                                        stage->required_group_matches());
+                    const auto& request = stage->request();
+                    MatchScore match = score_fact_match(row.fact, request.prepared_term_groups,
+                                                        stage->required_group_matches(), nullptr, request.scoring.get());
                     // Each stage result is accumulated in its awaiter-owned scratch result.
                     BriefResult& result = stage->scoring_result();
                     push_brief_fact_match(result, row.fact, match, stage->request().limit,
@@ -258,8 +259,9 @@ void process_batch(const RuntimeOptions& options,
             } else {
                 PreparedRowScope scope(row.section);
                 for (PendingStage* stage : found->second) {
-                    MatchScore match = score_section_match(row.section, stage->request().prepared_term_groups,
-                                                           stage->required_group_matches());
+                    const auto& request = stage->request();
+                    MatchScore match = score_section_match(row.section, request.prepared_term_groups,
+                                                           stage->required_group_matches(), nullptr, request.scoring.get());
                     BriefResult& result = stage->scoring_result();
                     push_brief_section_match(result, row.section, match, stage->request().per_doc_limit);
                 }

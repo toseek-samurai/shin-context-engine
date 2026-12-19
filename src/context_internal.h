@@ -4,6 +4,12 @@
 #include "authority.h"
 #include "retrieval_session.h"
 
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+#include "brief_profile.h"
+#else
+#define SHIN_BRIEF_PHASE(name) ((void)0)
+#endif
+
 namespace shin::context {
 
 double elapsed_ms_since(SteadyClock::time_point start);

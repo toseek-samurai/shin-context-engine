@@ -105,6 +105,48 @@ for admission, source verification or safety checks. Full Brief/Eval diagnostics
 separate computed and reused scores from the unchanged logical visit counters.
 The estimate describes retained scoring data, not process RSS.
 
+Brief also prepares a small exact-key plan for the same immutable query
+groups. It deduplicates raw, normalized and compact spellings using the
+indexer's signal rules. When a fresh field needs a vocabulary, the normal
+lexical extractor streams keys into a 64-bit match set. It can skip adjacent
+word pairs when none of the requested spellings contain a space. The scorer
+still verifies phrases and paths and applies the original thresholds, aliases
+and tie order. Prefix queries, more than 64 distinct eligible keys, changed
+groups and caller-owned fields use the full matcher. This limit selects an
+implementation and never drops a query term. The plan and its projected
+field vocabularies expire with the request. They contain no reusable project
+or snapshot access decision.
+
+The plan can rule out a field for one query group before matching it.
+For each of the first 64 groups it intersects the byte masks of every
+spelling of every alias. An ASCII field of at most 96 bytes can skip that
+comparison only when it lacks a required bit. ASCII case pairs share bits.
+Collisions leave the exact matcher in charge. Longer fields, non-ASCII
+fields, groups with a non-ASCII spelling and later groups bypass this filter.
+All rows still count toward the same admission and resource limits.
+
+Indexing and retrieval share word normalization. In mixed text the
+normalizer can process runs of at least 128 ASCII bytes separately at
+ASCII whitespace boundaries. Identifiers, combining marks and mixed words
+stay together through Unicode normalization and case folding. Normalized
+words are rejoined before phrase matching and adjacent key extraction.
+
+The coverage planner maps posting rows to their owning documents with
+`document-rows.json`. A forward-only simdjson reader checks the schema,
+unique keys, ordered paths, contiguous per-store ranges and totals before
+returning the typed index. The input remains bounded at 16 MiB and 65,536
+owners. A session can reuse a parsed index only for identical input bytes
+up to 1 MiB. Larger inputs are parsed on demand. No parsed owner index
+survives its retrieval session.
+
+Discovery, publication and retrieval share a 4,096-byte limit on project-relative
+UTF-8 paths. Automatic discovery applies exclusions first, then skips overlong
+files and prunes overlong directories before reading their contents. Each such
+file or subtree counts once in `project_files.overlong_paths`. A rule file may
+still govern shorter siblings. Publication rejects an overlong document owner
+from any other input, and the reader reports a specific integrity error if it
+encounters one in an existing index.
+
 Core also bounds planned section scores before normalizing large
 bodies. Complete posting groups establish a conservative membership superset.
 A section may skip full scoring only when it cannot enter ordinary/near-complete
@@ -906,10 +948,17 @@ anchors the fingerprint. The reader still hashes the complete file and
 compares the final identity, size and timestamps with the opening values.
 
 A retained snapshot can share the parsed list of directories and the
-expected exclusion digest between sessions. The reader checks the live
-rules on entry, before expanding related context and again before handing
-back the result. This includes directories where a new `.gitignore` could
-appear. On POSIX systems each pass can use one open project directory
+expected exclusion digest between sessions. Opening a session verifies
+the live rules. Each Brief checks them again at admission, even when the
+caller reuses a session. If the publication lists document relations or
+reports omitted relations, the reader rechecks the rules after primary
+retrieval and before processing that context. An empty inventory needs no
+expansion. Each public result has its own closing check. Raw executions
+are checked after evidence selection. Compact and full responses are
+checked after projection, before the caller receives any output.
+
+Every pass includes directories where a new `.gitignore` could appear.
+On POSIX systems each pass can use one open project directory
 to check for missing rules with relative paths. It repeats every lookup,
 reads existing rules through the ordinary bounded reader and verifies
 that the project path still names the opened directory. A negative result

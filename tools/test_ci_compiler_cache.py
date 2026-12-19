@@ -23,7 +23,7 @@ class CompilerCacheTests(unittest.TestCase):
         self.ident = dict(platform='macos', arch='arm64', component='observer', engine='ccache',
                           engine_version='fixture-cache', compiler_sha256='c' * 64, configuration='Release')
         self.source = dict(repository='fixture/shin', sha='a' * 40, tag='v1.2.3-dev.4',
-                           run_id=17, attempt=2, job='native (macos-15, observer)')
+                           run_id=17, attempt=2, job='native (macos-26, observer)')
         self.name = 'fixture-cache-artifact'
         self.artifact = dict(id=71, name=self.name, expired=False, size_in_bytes=512,
                              workflow_run=dict(id=17, head_sha=self.source['sha']))

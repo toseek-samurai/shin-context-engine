@@ -124,6 +124,10 @@ and safe reason code. Continue authorized work with direct sources and carry a
 persistent blocker into the handoff. Report engine misses to Shin with the
 original query and expected evidence. Maintain coverage by fixing the engine.
 
+When `verified_source_selection=true`, ask for unchanged sources during
+indexing. A `refreshing` answer with `retrieval_ready=true` is usable within
+its stated scope. Missing paths and relationships are inconclusive.
+
 A status with `state=preparing` and `query_available=true` permits the useful
 `shin_query`, even while `local_ready=false`. `project_state=qualified` with
 `reader_state=warming` identifies reader startup; `project_state=refreshing`

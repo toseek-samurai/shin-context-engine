@@ -107,6 +107,12 @@ Ctrl-D and Ctrl-C do not cancel it; the screen stays available until the native
 operation settles. Forced process termination still relies on the updater's
 durable recovery journal.
 
+The macOS compatibility check adds `minimum_macos` to an update offer.
+When only incompatible newer releases are available, `shin-ce update-check`
+returns `available=false`, `reason=update-macos-incompatible` and the minimum
+version needed for a newer release. There is no install revision in this case.
+A downloaded native image that cannot run on this Mac is refused before handoff.
+
 The native macOS kit recognizes a successful saved attempt as
 `superseded` only when an independently verified installation is newer than both
 its starting and target versions, has a different manifest, has no pending native
@@ -160,7 +166,11 @@ and source coverage when a result is empty. `whole_project_coverage=false`
 records the bound on evidence. A stylesheet or template can supply exact
 source excerpts without establishing browser or compiler behavior.
 When the service has a verified managed reader, `shin-ce status --service
---text` also shows counts of excluded entries, oversized files and binary files.
+--text` also shows counts of excluded entries, oversized files, overlong paths
+and binary files. `project_files.max_path_bytes` is 4,096 UTF-8 bytes relative
+to the project root. `project_files.overlong_paths` counts each skipped file
+or pruned directory once. Shortening that path brings it back into scope on
+the next scan if the other selection rules allow it.
 
 Text status distinguishes missing measurements from zero and preparing or
 standby readers from blocked projects. A standby project is still observed; its
@@ -208,7 +218,7 @@ From dev.142, quiet projects with a private Shin index and healthy native
 observation can go up to a minute between scheduled reconciliations. File events
 advance the scheduled check. Periodic checks cover missed notifications.
 
-During refresh, `service-status` can show
+During refresh, `service-status` can show `query_phase=verified-sources` and
 `verified_source_selection=true` while `query_ready=false`. An existing
 automatic reader may return verified unchanged excerpts and explicit file
 reads during an update. These replies carry `state=refreshing`,
@@ -216,6 +226,10 @@ reads during an update. These replies carry `state=refreshing`,
 `freshness_contract.mode=refresh-selected-sources`. They do not establish
 full search coverage. Inspect, record reads and session operations still
 require ordinary admission. The partial result expires with its snapshot.
+Monitor labels this state **Verified files**. A query or source read that loses
+its reader to an update before delivery can be admitted once more within its
+original waiting budget. Snapshot requirements and all safety checks still
+apply. The service never repeats checkpoint writes.
 
 A pending read wakes an idle project's background qualification and gets
 priority for the next available worker. The service can refresh two distinct

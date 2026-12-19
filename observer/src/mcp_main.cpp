@@ -396,7 +396,8 @@ int run(int argc, char** argv, char** environment) {
     const std::string retrieval_guidance =
         "Ask one focused question in English. Preserve exact identifiers, paths, error text and quoted literals in their original language. "
         "Answer the user in their preferred language. "
-        "Honor explicit retrieval_ready when present; otherwise a successful local_ready=true response permits retrieval. "
+        "For status, query_available=true permits shin_query even during preparation. For a returned answer, "
+        "honor retrieval_ready even if local_ready=false or state=refreshing. Otherwise use a successful local_ready=true. "
         "During refresh, verified source text can be partial. Use only returned excerpts and snapshot-bound file reads. "
         "Missing results or relationships do not establish absence. "
         "A managed project discovers eligible text throughout the selected folder regardless of its extension. "
@@ -652,6 +653,7 @@ int run(int argc, char** argv, char** environment) {
                             {"root", request.root.string()}, {"recovery", local_mcp_recovery(error.code, error.diagnostic, method)}};
                         if (error.diagnostic.value("verified_source_selection", Json()) == true) {
                             result["verified_source_selection"] = true;
+                            result["query_scope"] = "verified-unchanged-sources";
                             result["message"] = "Indexing changes. Ask shin_query once. It can return verified unchanged "
                                 "source excerpts now or wait for the new snapshot.";
                         }

@@ -31,8 +31,6 @@ bool nonnegative(const Json& value) {
     return value.is_number_integer() && value >= 0 && value <= std::numeric_limits<std::int64_t>::max();
 }
 
-bool false_value(const Json& value) { return value.is_boolean() && value == false; }
-
 bool fingerprint(const Json& value) {
     if (!value.is_string()) return false;
     const auto& text = value.get_ref<const std::string&>();

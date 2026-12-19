@@ -1,4 +1,5 @@
 #include "context_internal.h"
+#include "unicode_text.h"
 
 #include <iostream>
 
@@ -104,6 +105,26 @@ void check_normalization_bytes() {
     }
 }
 
+void check_mixed_text_normalization() {
+    // The whole-field Unicode path is the reference, including on invalid UTF-8.
+    const std::array<std::string, 8> words{
+        "Cafe\u0301Bar", "XÁbc", "API\u0301Client", "Straße", "中文", "Δelta", "🔥",
+        std::string("bad\xFF\0utf", 8)};
+    for (const auto& word : words) {
+        for (const char separator : std::string(" \t\n\r\f\v")) {
+            for (const std::size_t length : {127, 128, 129, 1024}) {
+                const auto run = std::string(length, 'A') + "Server7/new.client";
+                const std::string boundary = word + separator + run + separator + word;
+                for (const auto& text : {boundary, run + separator + boundary, boundary + separator + run,
+                         word + run + word, word + separator + std::string(length, '.') + separator + word}) {
+                    if (normalize_match_text(text) != unicode_match_text(text))
+                        throw std::runtime_error("mixed text changed Unicode matching or word boundaries");
+                }
+            }
+        }
+    }
+}
+
 void check_normalization_and_source_penalty() {
     FactRow row;
     row.title = "AlphaMarker";
@@ -189,9 +210,10 @@ int main() {
         shin::context::check_independent_groups();
         shin::context::check_normalization_and_source_penalty();
         shin::context::check_normalization_bytes();
+        shin::context::check_mixed_text_normalization();
         shin::context::check_row_vocabulary_reuse();
         shin::context::check_section_score_bounds();
-        std::cout << "retrieval scoring: 8 checks passed\n";
+        std::cout << "retrieval scoring: 9 checks passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -4,6 +4,8 @@ PYTHON ?= python3
 JQ ?= jq
 BUILD_DIR ?= build/core
 SANITIZE_BUILD_DIR ?= build/core-sanitize
+TSAN_BUILD_DIR ?= build/observer-tsan
+TSAN_CMAKE_FLAGS ?= -G Ninja
 BUILD_JOBS ?= 4
 CMAKE_FLAGS ?= -DSHIN_CONTEXT_BUILD_SOURCE_DISCOVERY=ON -DSHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER=ON
 TOOL = $(abspath $(BUILD_DIR))/shin-context
@@ -17,7 +19,7 @@ SKILL_REVISION ?=
 HERMES_HOME ?= $(HOME)/.hermes
 HERMES ?= hermes
 
-.PHONY: all core check test core-check cmake-check safety core-safety cmake-sanitize-check \
+.PHONY: all core check test core-check cmake-check safety core-safety cmake-sanitize-check sanitizer-thread \
 	tidy static-analysis-check universality-check release-contract-check portable-install-check \
 	core-release-check release-check docs-kb docs-check docs-doctor docs-eval docs-pack-eval \
 	docs-validate skill-check hermes-integration-check install-codex-skill install-hermes-integration \
@@ -34,12 +36,25 @@ check: core
 
 test core-check cmake-check: check
 
-safety:
+core-safety:
 	$(CMAKE) -S . -B "$(SANITIZE_BUILD_DIR)" -DCMAKE_BUILD_TYPE=Debug -DSHIN_ENABLE_SANITIZERS=ON $(CMAKE_FLAGS)
 	$(CMAKE) --build "$(SANITIZE_BUILD_DIR)" --parallel "$(BUILD_JOBS)"
 	$(CTEST) --test-dir "$(SANITIZE_BUILD_DIR)" --output-on-failure
 
-core-safety cmake-sanitize-check: safety
+cmake-sanitize-check: core-safety
+
+sanitizer-thread:
+	@if [ "$$(uname -s)" = Linux ] && [ -z "$$CC$$CXX" ] && \
+		command -v clang-19 >/dev/null && command -v clang++-19 >/dev/null; then \
+		export CC=clang-19 CXX=clang++-19; \
+	fi; \
+	$(CMAKE) -S observer -B "$(TSAN_BUILD_DIR)" $(TSAN_CMAKE_FLAGS) \
+		-DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-O1 -g1" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
+		-DBUILD_TESTING=ON -DSHIN_OBSERVER_SOURCE_DISCOVERY=ON -DSHIN_OBSERVER_TSAN=ON
+	$(CMAKE) --build "$(TSAN_BUILD_DIR)" --target shin-tsan-suite --parallel "$(BUILD_JOBS)"
+	$(CTEST) --test-dir "$(TSAN_BUILD_DIR)" --no-tests=error --verbose -R '^shin-tsan$$'
+
+safety: core-safety sanitizer-thread
 
 tidy: core
 	$(CMAKE) --build "$(BUILD_DIR)" --target shin-clang-tidy --parallel "$(BUILD_JOBS)"
@@ -82,8 +97,8 @@ core-perf-check: core-perf
 perf: core-perf
 perf-check: core-perf-check
 
-core-release-check: check safety static-analysis-check universality-check release-contract-check docs-validate portable-install-check core-perf-check
-release-check: core-release-check
+core-release-check: check core-safety static-analysis-check universality-check release-contract-check docs-validate portable-install-check core-perf-check
+release-check: core-release-check sanitizer-thread
 
 skill-check:
 	bash tests/integration/run_skill_contract_tests.sh "$(CURDIR)"

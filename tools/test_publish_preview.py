@@ -29,6 +29,9 @@ def fixtures(platform='macos', attempt=1, inline_attestation=False):
                status='queued', conclusion=None)
     jobs = [dict(name=name, status='completed', conclusion='success', steps=[])
             for name in sorted(publisher.MATRIX)]
+    jobs += [dict(name=f'ThreadSanitizer ({os})', status='completed', conclusion='success',
+                  steps=[dict(name='Run ThreadSanitizer', conclusion='success')])
+             for os in ('linux', 'macos')]
     for target, spec in publisher.PLATFORMS.items():
         steps = (*spec['package_steps'], spec['inline_attestation']) if inline_attestation else spec['package_steps']
         next(j for j in jobs if j['name'] == spec['package_job'])['steps'] = [
@@ -147,7 +150,7 @@ class GitHubFixture:
                 jobs = copy.deepcopy(source_jobs)
                 if self.pending_steps:
                     self.pending_steps -= 1
-                    next(j for j in jobs if j['name'] == 'native (macos-15, observer)')['steps'] = []
+                    next(j for j in jobs if j['name'] == 'native (macos-26, observer)')['steps'] = []
                 return json.dumps(dict(total_count=len(jobs), jobs=jobs))
             if '/artifacts?' in endpoint:
                 return json.dumps(dict(total_count=len(self.artifact), artifacts=self.artifact))
@@ -341,13 +344,37 @@ class Publication(unittest.TestCase):
                    lambda r,j,a: a[0]['workflow_run'].update(head_sha='c'*40),
                    lambda r,j,a: a[0].update(name='shin-local-macos-ARM64-123-2'),
                    lambda r,j,a: r['head_repository'].update(full_name='different/repo'),
-                   lambda r,j,a: j.append(copy.deepcopy(next(x for x in j if x['name']=='native (macos-15, core)'))),
-                   lambda r,j,a: next(x for x in j if x['name']=='native (macos-15, observer)')['steps'].clear()]
+                   lambda r,j,a: j.append(copy.deepcopy(next(x for x in j if x['name']=='native (macos-26, core)'))),
+                   lambda r,j,a: next(x for x in j if x['name']=='native (macos-26, observer)')['steps'].clear()]
         for change in changes:
             run, jobs, artifact = fixtures()
             change(run, jobs, artifact)
             with self.assertRaises(ValueError):
                 self.check_gate(run, jobs, artifact)
+
+    def test_race_check_is_mandatory_for_publication_and_recovery(self):
+        for platform, required in [('macos', 'macos'), ('linux', 'linux'), ('windows', 'linux')]:
+            run, jobs, _ = fixtures(platform)
+            name = f'ThreadSanitizer ({required})'
+            for job in jobs:
+                if job['name'].startswith('ThreadSanitizer (') and job['name'] != name:
+                    job.update(status='queued', conclusion=None)
+            def check(rows, **kwargs):
+                publisher.source_qualification(run, rows, REPO, SHA, 123, 1, platform=platform, **kwargs)
+            check(jobs)
+            for fault in ('absent', 'duplicate', 'running', 'failed', 'skipped', 'missing step', 'failed step'):
+                rows = copy.deepcopy(jobs)
+                gate = next(j for j in rows if j['name'] == name)
+                if fault == 'absent': rows.remove(gate)
+                if fault == 'duplicate': rows.append(gate)
+                if fault == 'running': gate.update(status='in_progress', conclusion=None)
+                if fault == 'failed': gate['conclusion'] = 'failure'
+                if fault == 'skipped': gate['steps'][0]['conclusion'] = 'skipped'
+                if fault == 'missing step': gate['steps'].clear()
+                if fault == 'failed step': gate['steps'][0]['conclusion'] = 'failure'
+                for mode in ({}, {'recover_publisher': True}, {'existing': True}):
+                    with self.subTest(platform=platform, fault=fault, mode=mode), self.assertRaises(ValueError):
+                        check(rows, **mode)
 
     def test_manual_tag_dispatch_preserves_all_publication_gates(self):
         for platform in publisher.PLATFORMS:
@@ -454,7 +481,7 @@ class Publication(unittest.TestCase):
 
     def test_gate_precedes_any_download_or_release_mutation(self):
         github = GitHubFixture()
-        next(j for j in github.jobs if j['name']=='native (macos-15, core)').update(status='in_progress', conclusion=None)
+        next(j for j in github.jobs if j['name']=='native (macos-26, core)').update(status='in_progress', conclusion=None)
         with patch.object(publisher, 'command', github.command), patch.object(publisher.subprocess, 'run', github.receipt):
             with self.assertRaises(ValueError):
                 publisher.publish(REPO, SHA, TAG, 123, 1)
@@ -483,7 +510,7 @@ class Publication(unittest.TestCase):
 
     def test_failed_package_proof_is_not_retried(self):
         github = GitHubFixture()
-        next(j for j in github.jobs if j['name'] == 'native (macos-15, observer)')['steps'][0]['conclusion'] = 'failure'
+        next(j for j in github.jobs if j['name'] == 'native (macos-26, observer)')['steps'][0]['conclusion'] = 'failure'
         with patch.object(publisher, 'command', github.command), patch.object(publisher.subprocess, 'run', github.receipt), \
                 patch.object(publisher.time, 'sleep') as sleep:
             with self.assertRaisesRegex(ValueError, 'Missing package proof'):
@@ -507,7 +534,7 @@ class Publication(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check_gate(run, jobs, artifact)
         publisher.qualification(run, jobs, artifact, REPO, SHA, 123, 1, recover_publisher=True)
-        next(j for j in jobs if j['name']=='native (macos-15, core)')['conclusion']='failure'
+        next(j for j in jobs if j['name']=='native (macos-26, core)')['conclusion']='failure'
         with self.assertRaises(ValueError):
             publisher.qualification(run, jobs, artifact, REPO, SHA, 123, 1, recover_publisher=True)
 
@@ -869,13 +896,78 @@ class Publication(unittest.TestCase):
                     self.assertEqual(publisher.publish(REPO, SHA, TAG, 123, 2, platform=platform), 'fixture-release')
                 self.assertEqual(github.payloads, {**original, receipt.name: signed_bytes})
 
-    def test_macos_zip_is_last_payload_before_platform_marker(self):
-        github = GitHubFixture()
-        self.publish_with(github)
-        names=[Path(c[-1]).name for c in github.calls if c[:3]==('gh','release','upload')]
-        self.assertEqual(names[-2:], [f'shin-local-{VERSION}-macos-arm64.zip', 'shin-preview-macos.json'])
-        self.assertTrue(all(name in names[:-2] for name in ('install.sh','shin-updater-v1-macos-arm64.zip',
-                                                         'shin-updater-v1-macos-arm64.zip.sha256')))
+    def public_release_before_macos(self, first):
+        github = GitHubFixture(platform=first)
+        self.publish_with(github, first)
+        self.assertFalse(github.state['isDraft'])
+        github.artifact += fixtures('macos')[2]
+        next(j for j in github.jobs if j['name'] == 'publish-preview (macos)').update(
+            status='in_progress', conclusion=None)
+        return github
+
+    def test_upload_requires_the_complete_qualified_inventory(self):
+        for platform in publisher.PLATFORMS:
+            names = publisher.platform_assets(platform, VERSION) | {publisher.marker_name(platform)}
+            for missing in names:
+                with self.subTest(platform=platform, missing=missing), self.assertRaisesRegex(ValueError, 'inventory'):
+                    publisher.upload_order(names - {missing}, platform, VERSION)
+
+    def test_macos_offer_never_precedes_kit_on_an_already_public_release(self):
+        kit_zip = f'shin-local-{VERSION}-macos-arm64.zip'
+        updater = 'shin-updater-v1-macos-arm64.zip'
+        marker = 'shin-preview-macos.json'
+        for first in ('linux', 'windows'):
+            with self.subTest(first=first):
+                github = self.public_release_before_macos(first)
+                previous = dict(github.payloads)
+                start = len(github.calls)
+                self.publish_with(github)
+                names = [Path(c[-1]).name for c in github.calls[start:] if c[:3] == ('gh','release','upload')]
+                visible = set()
+                for name in names:
+                    visible.add(name)
+                    if {updater, updater + '.sha256'} <= visible:
+                        self.assertTrue({kit_zip, kit_zip + '.sha256', 'install.sh'} <= visible, name)
+                self.assertEqual(names[-2:], [updater + '.sha256', marker])
+                self.assertEqual(visible, publisher.platform_assets('macos', VERSION) | {marker})
+                self.assertEqual(previous, {key: github.payloads[key] for key in previous})
+
+    def test_interrupted_macos_append_resumes_without_reuploading_the_kit(self):
+        github = self.public_release_before_macos('windows')
+        kit_zip = f'shin-local-{VERSION}-macos-arm64.zip'
+        checksum = 'shin-updater-v1-macos-arm64.zip.sha256'
+        original = github.command
+
+        def interrupt(*args, **kwargs):
+            if args[:3] == ('gh', 'release', 'upload') and Path(args[-1]).name == checksum:
+                raise subprocess.CalledProcessError(1, args, stderr='upload interrupted')
+            return original(*args, **kwargs)
+
+        with patch.object(github, 'command', interrupt), self.assertRaisesRegex(ValueError, 'upload interrupted'):
+            self.publish_with(github)
+        self.assertIn(kit_zip, github.payloads)
+        self.assertNotIn(checksum, github.payloads)
+        self.assertNotIn('shin-preview-macos.json', github.payloads)
+        start = len(github.calls)
+        self.assertEqual(self.publish_with(github), 'fixture-release')
+        uploads = [Path(c[-1]).name for c in github.calls[start:] if c[:3] == ('gh','release','upload')]
+        self.assertEqual(uploads, [checksum, 'shin-preview-macos.json'])
+
+    def test_missing_kit_checksum_on_readback_stops_the_updater_offer(self):
+        github = self.public_release_before_macos('linux')
+        kit_zip = f'shin-local-{VERSION}-macos-arm64.zip'
+        original = github.command
+
+        def drop_checksum(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[:3] == ('gh', 'release', 'upload') and Path(args[-1]).name == kit_zip:
+                github.state['assets'] = [a for a in github.state['assets'] if a['name'] != kit_zip + '.sha256']
+            return result
+
+        with patch.object(github, 'command', drop_checksum), self.assertRaisesRegex(ValueError, 'disappeared'):
+            self.publish_with(github)
+        self.assertNotIn('shin-updater-v1-macos-arm64.zip.sha256', github.payloads)
+        self.assertNotIn('shin-preview-macos.json', github.payloads)
 
     def test_changed_foreign_platform_or_receipt_is_never_accepted(self):
         for failure in ('digest', 'marker'):
@@ -931,6 +1023,26 @@ class Publication(unittest.TestCase):
                 value=copy.deepcopy(original);change(value);receipt_path.write_text(json.dumps(value))
                 with self.assertRaises(ValueError):publisher.verify_linux_assets(directory,VERSION,'2.0.5-dev.3',SHA,123,1)
 
+    def test_macos_build_runner_and_optional_runtime_check_are_distinct(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text()
+        build = workflow.split('\n  macos:\n', 1)[1].split('\n  macos15-runtime:', 1)[0]
+        self.assertIn('os: [macos-26]', build)
+        self.assertIn('tools/prepare_macos_crypto.py', build)
+        self.assertIn('-DOPENSSL_ROOT_DIR="$RUNNER_TEMP/shin-crypto"', build)
+        self.assertIn('-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0', build)
+        runtime = workflow.split('\n  macos15-runtime:\n', 1)[1].split('\n  windows:', 1)[0]
+        for required in ('inputs.verify_macos15', "github.ref_type == 'branch'", 'runs-on: macos-15',
+                         'needs.macos.outputs.kit-artifact-id', 'digest-mismatch: error',
+                         'local_install_test.py', 'shin-updater --protocol'):
+            self.assertIn(required, runtime)
+        self.assertNotIn('cmake --build', runtime)
+        self.assertNotIn('publish_preview.py', runtime)
+        run, jobs, artifacts = fixtures()
+        for job in jobs:
+            job['name'] = job['name'].replace('macos-26', 'macos-15')
+        with self.assertRaisesRegex(ValueError, 'Unqualified matrix job'):
+            publisher.qualification(run, jobs, artifacts, REPO, SHA, 123, 1)
+
     def test_workflow_publishers_have_independent_dependencies_and_one_shared_queue(self):
         root=Path(__file__).resolve().parents[1]
         text=(root/'.github/workflows/ci.yml').read_text()
@@ -968,6 +1080,15 @@ class Publication(unittest.TestCase):
         # Read only the job, matrix and step metadata used by the publisher.
         jobs = dict(re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)',
                                workflow.split('\njobs:\n', 1)[1], re.M | re.S))
+        linux = jobs['tsan-linux']
+        self.assertIn('runs-on: ubuntu-24.04', linux)
+        self.assertIn('steps: &tsan-steps', linux)
+        self.assertIn('runs-on: macos-26', jobs['tsan-macos'])
+        self.assertIn('steps: *tsan-steps', jobs['tsan-macos'])
+        step = linux.split('      - name: ' + publisher.TSAN_STEP + '\n', 1)[1].split('      - name:', 1)[0]
+        self.assertIn('run: make sanitizer-thread ', step)
+        self.assertNotIn('continue-on-error', step)
+        self.assertNotIn('if:', step)
         signing = jobs['attest-linux']
         signing_steps = dict(re.findall(r'^      - name: ([^\n]+)\n(.*?)(?=^      - |\Z)', signing, re.M | re.S))
         attestation, upload = publisher.ATTESTATION_STEPS
@@ -993,7 +1114,10 @@ class Publication(unittest.TestCase):
             block = jobs[platform]
             attestor = jobs[f'attest-{platform}']
             self.assertRegex(attestor, rf'(?m)^    name: attest-preview \({platform}\)$')
-            self.assertIn(f'needs: [{platform}]', attestor)
+            tsan = publisher.TSAN_RUNNERS[platform]
+            self.assertIn(f'needs: [{platform}, tsan-{tsan}]', attestor)
+            self.assertIn(f"needs.tsan-{tsan}.result == 'success'", attestor)
+            self.assertIn(f'name: ThreadSanitizer ({tsan})', jobs[f'tsan-{tsan}'])
             self.assertIn(f"needs.{platform}.result == 'success'", attestor)
             self.assertIn('!cancelled()', attestor)
             self.assertIn("github.event_name == 'workflow_dispatch'", attestor)

@@ -1,5 +1,7 @@
 #include "context_internal.h"
+#include "request_scoring.h"
 #include "unicode_text.h"
+#include <bit>
 #include <memory_resource>
 #ifdef SHIN_EXPERIMENT_LEXICAL_REUSE
 #include "lexical_reuse_experiment.h"
@@ -98,10 +100,6 @@ struct IndexTermHash {
 
 using IndexTermSet = std::pmr::unordered_set<std::pmr::string, IndexTermHash, std::equal_to<>>;
 
-static void insert_index_term(IndexTermSet& terms, std::string_view value) {
-    if (!terms.contains(value) && index_term_has_signal(value)) terms.emplace(value);
-}
-
 template <typename Work>
 void for_each_normalized_word(std::string_view text, Work&& work) {
     std::size_t start = 0;
@@ -120,25 +118,23 @@ void for_each_normalized_word(std::string_view text, Work&& work) {
     }
 }
 
-static void add_prepared_index_term(IndexTermSet& terms, const PreparedMatchTerm& prepared,
-                                    bool compact_alias) {
-    auto add = [&](std::string_view value) {
-        insert_index_term(terms, value);
-    };
+template<class Emit>
+static void add_prepared_index_term(const Emit& add, const PreparedMatchTerm& prepared, bool compact_alias) {
     add(prepared.raw);
     add(prepared.normalized);
     if (compact_alias) add(prepared.compact);
     for_each_normalized_word(prepared.normalized, add);
 }
 
-static void add_index_term(IndexTermSet& terms, std::string_view raw) {
+template<class Emit>
+static void add_index_term(const Emit& add, std::string_view raw) {
     const PreparedMatchTerm prepared = prepare_match_term(raw);
-    add_prepared_index_term(terms, prepared, true);
+    add_prepared_index_term(add, prepared, true);
     std::string previous;
     for_each_normalized_word(prepared.normalized, [&](std::string_view word) {
         if (!previous.empty()) {
             const auto compound = previous + std::string(word);
-            insert_index_term(terms, compound);
+            add(compound);
         }
         previous = word;
     });
@@ -146,29 +142,27 @@ static void add_index_term(IndexTermSet& terms, std::string_view raw) {
          slash = raw.find('/', slash + 1)) {
         for (const auto path_part : {raw.substr(0, slash), raw.substr(slash + 1)}) {
             const auto key = unicode_casefold(path_part);
-            insert_index_term(terms, key);
+            add(key);
         }
     }
 }
 
-static void add_index_terms_from_text(IndexTermSet& terms, std::string_view text) {
+template<class Emit>
+static void for_each_lexical_key(std::string_view text, bool pairs, const Emit& add) {
     PreparedMatchTerm prepared_text;
     if (text.size() <= 96) prepared_text = prepare_match_term(text);
     else prepared_text.normalized = normalize_match_text(text);
-    std::string previous;
-    for_each_normalized_word(prepared_text.normalized, [&](std::string_view word) {
-        if (!previous.empty()) {
-            const auto pair = previous + " " + std::string(word);
-            insert_index_term(terms, pair);
-        }
-        previous = word;
-    });
-    if (text.size() <= 96) {
-        add_prepared_index_term(terms, prepared_text, false);
-    } else {
+    if (pairs) {
+        std::string previous;
         for_each_normalized_word(prepared_text.normalized, [&](std::string_view word) {
-            insert_index_term(terms, word);
+            if (!previous.empty()) add(previous + " " + std::string(word));
+            previous = word;
         });
+    }
+    if (text.size() <= 96) {
+        add_prepared_index_term(add, prepared_text, false);
+    } else {
+        for_each_normalized_word(prepared_text.normalized, add);
     }
 
     const std::string_view view(text);
@@ -190,7 +184,7 @@ static void add_index_terms_from_text(IndexTermSet& terms, std::string_view text
             segment_needs_preparation = segment_needs_preparation || special_segment_char || camel_boundary;
         } else if (!segment_char && segment_start != std::string_view::npos) {
             if (segment_needs_preparation) {
-                add_index_term(terms, view.substr(segment_start, i - segment_start));
+                add_index_term(add, view.substr(segment_start, i - segment_start));
             }
             segment_start = std::string_view::npos;
             segment_needs_preparation = false;
@@ -204,11 +198,73 @@ std::vector<std::string> lexical_match_terms(std::string_view text, bool sorted)
     std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size());
     IndexTermSet terms{&memory};
     terms.reserve(std::clamp<std::size_t>(text.size() / 3, 32, 256));
-    add_index_terms_from_text(terms, text);
+    for_each_lexical_key(text, true, [&](std::string_view value) {
+        if (!terms.contains(value) && index_term_has_signal(value)) terms.emplace(value);
+    });
     std::vector<std::string> result;
     result.reserve(terms.size());
     for (const auto& term : terms) result.emplace_back(term);
     if (sorted) std::sort(result.begin(), result.end());
+    return result;
+}
+
+// ASCII case pairs share their low five bits. Collisions only admit extra
+// probes. Unicode folding may introduce bytes absent from the original text.
+static std::uint32_t ascii_byte_mask(std::string_view text, std::uint32_t unicode) noexcept {
+    std::uint32_t mask = 0;
+    unsigned char combined = 0;
+    for (const unsigned char c : text) {
+        mask |= std::uint32_t{1} << (c & 31);
+        combined |= c;
+    }
+    return combined >= 128 ? unicode : mask;
+}
+
+std::uint32_t FieldKeyPlan::possible_bytes(std::string_view text) noexcept {
+    // Avoid scanning long bodies up front. They may lose on field weight alone.
+    constexpr auto any = ~std::uint32_t{0};
+    return text.size() <= 96 ? ascii_byte_mask(text, any) : any;
+}
+
+void FieldKeyPlan::bind(const PreparedTermGroups& groups) {
+    // The ordinary matcher compares exactly these three spellings. Prefixes
+    // can match other keys, so they require the complete vocabulary.
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto& group = groups[i];
+        auto common = ~std::uint32_t{0};
+        for (const auto& term : group) {
+            if (term.allow_prefix) return;
+            for (const auto* spelling : {&term.raw, &term.normalized, &term.compact}) {
+                const std::string_view key = *spelling;
+                common &= ascii_byte_mask(key, 0);
+                if (!index_term_has_signal(key)) continue;
+                const auto end = keys_.begin() + count;
+                if (std::find(keys_.begin(), end, key) != end) continue;
+                if (count == keys_.size() || key.size() >= lengths_.size()) return;
+                keys_[count++] = key;
+                lengths_[key.size()] = true;
+                pairs_ |= key.find(' ') != std::string_view::npos;
+            }
+        }
+        // A match may use any alias and any of its spellings.
+        if (i < required_.size() && !group.empty()) required_[i] = common;
+    }
+    std::sort(keys_.begin(), keys_.begin() + count);
+    count_ = count; // Publish only a complete plan. Any earlier return disables it.
+}
+
+std::vector<std::string> FieldKeyPlan::matching_terms(std::string_view text) const {
+    std::uint64_t hits = 0;
+    const auto end = keys_.begin() + count_;
+    for_each_lexical_key(text, pairs_, [&](std::string_view key) {
+        if (key.size() >= lengths_.size() || !lengths_[key.size()]) return;
+        const auto it = std::lower_bound(keys_.begin(), end, key);
+        if (it != end && *it == key) hits |= std::uint64_t{1} << (it - keys_.begin());
+    });
+    std::vector<std::string> result;
+    result.reserve(std::popcount(hits));
+    for (; hits; hits &= hits - 1) result.emplace_back(keys_[std::countr_zero(hits)]);
     return result;
 }
 
@@ -224,12 +280,35 @@ bool can_prefix_complete_lookup_term(std::string_view term) {
 
 // Every lexical key preserves a contiguous sequence of the field's ASCII
 // letters/digits: normalization removes separators, but never intervening letters.
-// KMP rejects scattered-letter false positives before vocabulary construction.
-static bool could_contain_lexical_term(std::string_view text, std::string_view compact) {
+// A possible hit still needs the ordinary word, phrase or prefix matcher.
+static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view compact) {
+    const auto text = field.text;
     // The ASCII byte probe cannot prove absence after Unicode case folding or
     // canonical composition. The authoritative vocabulary handles these fields.
     if (has_non_ascii(compact)) return true;
     if (compact.empty()) return true;
+    // Reuse one folded field across query groups. Limit both scratch space
+    // and the cost of substring search on repetitive input. Longer keys or
+    // larger fields use the bounded streaming probes below.
+    if (text.size() <= kMaxSectionIndexedTextBytes && compact.size() <= 32) {
+        auto& probe = field.ascii_probe;
+        if (probe.empty()) {
+            probe.resize(text.size());
+            unsigned char combined = 0;
+            std::size_t length = 0;
+            for (const unsigned char c : text) {
+                combined |= c;
+                probe[length] = static_cast<char>(ascii_lower(c));
+                length += is_ascii_alnum(c);
+            }
+            if (combined >= 128) {
+                probe.clear();
+                return true;
+            }
+            probe.resize(length);
+        }
+        return probe.find(compact) != std::string::npos;
+    }
     if (compact.size() > 128) {
         // Long phrase queries keep the original bounded-memory conservative probe.
         std::size_t matched = 0;
@@ -260,11 +339,15 @@ static bool could_contain_lexical_term(std::string_view text, std::string_view c
 }
 
 LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTerm& term) {
+    return field_match_kind(field, term, nullptr);
+}
+
+LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTerm& term,
+                                  [[maybe_unused]] const FieldKeyPlan* plan) {
     if (field.text.empty() || term.raw.empty()) return LexicalMatchKind::none;
-    // Once this field owns its complete vocabulary, binary lookup is cheaper
-    // than rescanning its text for every later group/alias. The probes only
-    // avoid vocabulary construction; they are not additional matching rules.
-    if (!field.lexical_ready && !could_contain_lexical_term(field.text, term.compact)) return LexicalMatchKind::none;
+    // Once the field has all keys needed by this query, later groups and
+    // aliases use binary lookup. The probes only avoid building a vocabulary.
+    if (!field.lexical_ready && !could_contain_lexical_term(field, term.compact)) return LexicalMatchKind::none;
     if (!field.lexical_ready && !has_non_ascii(term.normalized) &&
         term.normalized == term.compact && index_term_has_signal(term.normalized)) {
         // ASCII case folding cannot change byte positions. Confirm a complete
@@ -295,7 +378,12 @@ LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTer
 #ifdef SHIN_EXPERIMENT_LEXICAL_REUSE
         field.lexical_terms = experiment::lexical_terms(field.text);
 #else
-        field.lexical_terms = lexical_match_terms(field.text);
+        field.lexical_terms = plan ? plan->matching_terms(field.text) : lexical_match_terms(field.text);
+#endif
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+        if (plan) ++experiment::vocabulary.projected_fields;
+        else ++experiment::vocabulary.full_fields;
+        experiment::vocabulary.retained_keys += field.lexical_terms.size();
 #endif
         field.lexical_ready = true;
     }

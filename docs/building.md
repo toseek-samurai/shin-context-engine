@@ -26,7 +26,12 @@ They require no additional runtime installation. CMake
 verifies both source archives and includes their licenses in packaged tools;
 upstream tests and utilities are excluded from the product build.
 
-macOS CI uses Xcode 26.3 on macOS 15. Local builds can use Command Line Tools
+macOS CI uses Xcode 26.3 on macOS 26. The native ARM64 archive still targets
+macOS 15.0. The [kit procedure](local-kit.md#build-the-package) prepares a
+separate Sequoia build of OpenSSL for the portable package. Ordinary development
+builds may use the host OpenSSL when targeting the host OS.
+
+Local builds can use Command Line Tools
 for Xcode 26 or newer, or a current full Xcode installation. The C++20 standard
 library must provide `std::jthread` and `std::stop_token`; an older Apple standard
 library can fail even when the compiler accepts C++20. Keep compiler and SDK
@@ -207,7 +212,9 @@ Pop-Location
 
 The root preset builds Core, source discovery and native Observer/CE/MCP tools
 under `core/Release`. Its smoke preset exercises native Core retrieval, source
-reading, publication ownership, cache reuse, Unicode and long paths. It is an
+reading, publication ownership, cache reuse, warm snapshots, scoring, source
+observation, Unicode and the 4,096-byte relative path boundary. The CI
+configuration also builds and checks the retrieval measurement drivers. It is an
 explicit subset: the full Core suite still includes POSIX shell runners whose
 Windows equivalents remain pending. No tests are removed from the Core suite.
 
@@ -251,6 +258,37 @@ Windows source-test inventories; neither requires Bash/jq.
 To publish from the GitHub interface, use **Actions → Release preview**. See the
 [maintainer release guide](releasing.md) for the three workflows and recovery.
 
+### ThreadSanitizer
+
+Run `make sanitizer-thread` on Linux or macOS. It uses Ninja and a separate
+Observer build in `build/observer-tsan`. For example, on Ubuntu 24.04 with
+the prerequisites above, use the same toolchain as CI.
+
+```sh
+sudo apt-get install -y clang-19 libclang-rt-19-dev llvm-19
+CC=clang-19 CXX=clang++-19 make sanitizer-thread
+```
+
+On Linux the Make target prefers Clang 19 when installed and neither `CC` nor
+`CXX` is set. If an older TSan runtime reports `unexpected memory mapping`,
+configure a fresh TSan directory with the toolchain above. Leave host memory
+protections enabled. On macOS use Apple Clang.
+
+Set `TSAN_BUILD_DIR` to an external build directory
+if needed. Keep it separate from release and ASan/UBSan builds. `make safety`
+runs both Core ASan/UBSan and the Observer thread check. `make release-check`
+also requires the thread check. The Core-only targets remain available.
+
+The instrumented service, embedded Core and workers exercise refresh, reader
+replacement, snapshot-bound reads, simultaneous project startup and disconnects.
+Native tests cover the coordinator, telemetry and MCP activity. Workers keep
+their restricted environment and closed stderr. Only the test build embeds a
+report destination. A report in `tsan-report.<pid>` fails the check even if
+the parent recovered. See `Testing/Temporary/LastTest.log` in the build tree.
+Release packages ship without the sanitizer runtime.
+
+### Platform checks
+
 CI qualifies standalone Core and Observer independently on Linux and macOS.
 The macOS Observer job also builds Monitor and qualifies the exact kit archive.
 Core checks in that kit exercise the embedded build configuration; they do not
@@ -266,8 +304,10 @@ it, and compares every file with the ZIP. It runs the relocated ZIP's native
 Monitor render and init/query/stop checks under a disposable standard account.
 Hosted runner elevation is never used as evidence of a supported user runtime.
 
-Each platform requires its own matching Core and Observer jobs and exact-package
-qualification before publication. A pending or failed macOS ARM job does not block
+Each platform requires matching Core, Observer, ThreadSanitizer and exact-package
+checks before publication. Linux and Windows require the Linux thread check
+for shared code. Windows-specific code still runs under native MSVC checks.
+macOS requires its own thread check. A pending or failed macOS ARM job does not block
 qualified Linux or Windows downloads. The publisher verifies that platform's
 artifacts against the same source commit, tag, run and attempt; platform receipts
 bind its exact asset hashes. Windows runtime evidence remains mandatory for its assets.

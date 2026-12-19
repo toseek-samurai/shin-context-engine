@@ -17,8 +17,8 @@ PLATFORMS = {
                   package_steps=('Exact Linux kit qualification', 'Upload qualified Linux kit'),
                   inline_attestation='Attest qualified Linux kit',
                   artifact='shin-terminal-linux-X64'),
-    'macos': dict(jobs={'native (macos-15, core)', 'native (macos-15, observer)'},
-                  package_job='native (macos-15, observer)',
+    'macos': dict(jobs={'native (macos-26, core)', 'native (macos-26, observer)'},
+                  package_job='native (macos-26, observer)',
                   package_steps=('Exact macOS kit qualification', 'Upload qualified macOS kit'),
                   inline_attestation='Attest qualified macOS kit',
                   artifact='shin-local-macos-ARM64'),
@@ -29,7 +29,12 @@ PLATFORMS = {
                     artifact='shin-desktop-windows-X64'),
 }
 MATRIX = set().union(*(spec['jobs'] for spec in PLATFORMS.values()))
+# The Linux run exercises shared code for Windows. A native Mac run is
+# required only for Mac publication, including recovery of an earlier attempt.
+TSAN_RUNNERS = {'linux': 'linux', 'windows': 'linux', 'macos': 'macos'}
+TSAN_STEP = 'Run ThreadSanitizer'
 ATTESTATION_STEPS = ('Attest qualified kit', 'Upload attested kit')
+MACOS_UPDATER = 'shin-updater-v1-macos-arm64.zip'
 VERSION = r'(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-dev\.(?:0|[1-9][0-9]{0,8})'
 
 
@@ -48,6 +53,13 @@ def require_steps(job, names):
         if not matches or (len(matches) == 1 and matches[0]['conclusion'] is None):
             raise PackageProofPending(f'Package proof metadata is pending: {name}')
         require(len(matches) == 1 and matches[0]['conclusion'] == 'success', f'Missing package proof: {name}')
+
+
+def successful_job(jobs, name):
+    matches = [job for job in jobs if job['name'] == name]
+    require(len(matches) == 1 and matches[0]['status'] == 'completed'
+            and matches[0]['conclusion'] == 'success', f'Unqualified matrix job: {name}')
+    return matches[0]
 
 
 def source_qualification(run, jobs, repo, sha, run_id, attempt, recover_publisher=False,
@@ -73,11 +85,10 @@ def source_qualification(run, jobs, repo, sha, run_id, attempt, recover_publishe
                 (recover_publisher and publisher['status'] == 'completed'
                  and publisher['conclusion'] == 'failure'), 'Platform publisher is not eligible')
     spec = PLATFORMS[platform]
-    for name in spec['jobs']:
-        matches = [job for job in jobs if job['name'] == name]
-        require(len(matches) == 1 and matches[0]['status'] == 'completed'
-                and matches[0]['conclusion'] == 'success', f'Unqualified matrix job: {name}')
-    job = next(job for job in jobs if job['name'] == spec['package_job'])
+    matrix = {name: successful_job(jobs, name) for name in spec['jobs']}
+    tsan = successful_job(jobs, f'ThreadSanitizer ({TSAN_RUNNERS[platform]})')
+    require_steps(tsan, (TSAN_STEP,))
+    job = matrix[spec['package_job']]
     require_steps(job, spec['package_steps'])
     attestors = [row for row in jobs if row['name'] == f'attest-preview ({platform})']
     if attestors:
@@ -158,7 +169,7 @@ def verify_windows_assets(directory, version, core, sha, run_id, attempt):
 
 def verify_assets(directory, version, core):
     name = f'shin-local-{version}-macos-arm64.zip'
-    require({p.name for p in directory.iterdir()} == {name, name + '.sha256', 'install.sh', 'shin-updater-v1-macos-arm64.zip', 'shin-updater-v1-macos-arm64.zip.sha256'},
+    require({p.name for p in directory.iterdir()} == platform_assets('macos', version),
             'Expected the qualified kit, updater, both checksums and installer')
     archive = directory / name
     require(archive.stat().st_size <= 128 * 1024 * 1024, 'Archive exceeds the release bound')
@@ -178,7 +189,7 @@ def verify_assets(directory, version, core):
             value = kit.read(info)
             require(len(value) == row['size'] and hashlib.sha256(value).hexdigest() == row['sha256'],
                     'Kit manifest hash mismatch')
-    updater_name = 'shin-updater-v1-macos-arm64.zip'
+    updater_name = MACOS_UPDATER
     updater = directory / updater_name
     updater_hash = hashlib.sha256(updater.read_bytes()).hexdigest()
     require(updater.stat().st_size <= 64 * 1024 * 1024 and
@@ -270,11 +281,17 @@ def mutation(*args):
     return ''
 
 
+def macos_payload_order(version):
+    # Another platform may have made the tag public already. Installed launchers
+    # offer an update as soon as the updater ZIP and its checksum are visible.
+    # Confirm the full kit first, then complete that pair.
+    kit = f'shin-local-{version}-macos-arm64.zip'
+    return ['install.sh', kit + '.sha256', MACOS_UPDATER, kit, MACOS_UPDATER + '.sha256']
+
+
 def platform_assets(platform, version):
     if platform == 'macos':
-        name = f'shin-local-{version}-macos-arm64.zip'
-        return {name, name + '.sha256', 'install.sh',
-                'shin-updater-v1-macos-arm64.zip', 'shin-updater-v1-macos-arm64.zip.sha256'}
+        return set(macos_payload_order(version))
     if platform == 'windows':
         stem = f'shin-desktop-{version}-windows-AMD64'
         return {stem + suffix for suffix in ('.zip', '.zip.sha256', '.msi', '.msi.sha256')} | {'windows-qualification.json'}
@@ -410,15 +427,10 @@ def signed_package(directory, repo, sha, version, core, platform, run_id, attemp
 
 
 def upload_order(names, platform, version):
-    # A release can already be public for another platform. Upload the macOS
-    # kit ZIP last: existing clients must not see its ZIP+checksum pair before
-    # the independent updater and installer are present. The marker follows it.
-    order = sorted(names - {marker_name(platform)})
-    if platform == 'macos':
-        archive = f'shin-local-{version}-macos-arm64.zip'
-        order.remove(archive)
-        order.append(archive)
-    return order + [marker_name(platform)]
+    marker = marker_name(platform)
+    require(names == platform_assets(platform, version) | {marker}, 'Unexpected platform upload inventory')
+    payload = macos_payload_order(version) if platform == 'macos' else sorted(names - {marker})
+    return payload + [marker]
 
 
 def publish(repo, sha, tag, run_id, attempt, source_root=None, recover_publisher=False, platform='macos'):
@@ -556,8 +568,10 @@ def publish(repo, sha, tag, run_id, attempt, source_root=None, recover_publisher
             current = receipt()
             require(current is not None and current['isPrerelease'], 'Release disappeared during upload')
             release_matches(current, sha, allowed, complete=False)
-            uploaded = {a['name'] for a in current['assets']}
-            require(name in uploaded, f'Upload did not confirm completion: {failure or "CLI returned success"}')
+            observed = {a['name'] for a in current['assets']}
+            require(name in observed, f'Upload did not confirm completion: {failure or "CLI returned success"}')
+            require(uploaded <= observed, 'Previously confirmed release assets disappeared during upload')
+            uploaded = observed
         gate(platform, run_id, attempt, artifact_required=artifact_required)
         current = receipt()
         release_matches(current, sha, allowed, complete=False)

@@ -1,3 +1,4 @@
+#include "shin/observer/macos_compatibility.h"
 #include "shin/observer/local_updates.h"
 #include "shin/observer/updater_bundle.h"
 #include "shin/observer/observer.h"
@@ -24,11 +25,12 @@ bool release_is_newer(const std::string& candidate, const std::string& current) 
 }
 namespace {
 Json select_release(const Json& releases, const std::string& current, bool updater, bool windows = false,
-                    bool transfer = false) {
+                    bool transfer = false, MacOSVersion host = macos_preview_floor) {
     const auto installed=version(current);
     require(installed.has_value() && releases.is_array() && releases.size() <= 30);
     Json result{{"ok",true},{"current_version",current},{"available",false},{"channel",(*installed)[3] == 2 ? "stable" : "preview"}};
     auto newest=*installed;
+    std::optional<MacOSVersion> blocked;
     for (const auto& release:releases) {
         try {
             if (!release.is_object() || release.at("draft").get<bool>()) continue;
@@ -40,8 +42,10 @@ Json select_release(const Json& releases, const std::string& current, bool updat
                 ((*installed)[3]==2 && (*next)[3]!=2)) continue;
             const auto page="https://github.com/toseek-samurai/shin-context-engine/releases/tag/"+tag;
             if (release.at("html_url")!=page || !release.at("assets").is_array() || release.at("assets").size()>20) continue;
-            const auto name=updater ? std::string(updater_archive_name) : windows ?
-                "shin-desktop-"+tag.substr(1)+"-windows-AMD64.msi" : "shin-local-"+tag.substr(1)+"-macos-arm64.zip";
+            const auto mac = windows ? std::optional<MacOSAsset>{}
+                                     : macos_asset(release.at("assets"), tag.substr(1), updater);
+            if (!windows && !mac) continue;
+            const auto name = windows ? "shin-desktop-"+tag.substr(1)+"-windows-AMD64.msi" : mac->name;
             const auto download="https://github.com/toseek-samurai/shin-context-engine/releases/download/"+tag+"/";
             Json archive,checksum;
             bool duplicate=false;
@@ -77,22 +81,40 @@ Json select_release(const Json& releases, const std::string& current, bool updat
                     !zip.at("size").get<std::uint64_t>() || zip.at("size").get<std::uint64_t>()>128U*1024*1024 ||
                     !zip_checksum.at("size").get<std::uint64_t>() || zip_checksum.at("size").get<std::uint64_t>()>512) continue;
             }
+            if (mac && mac->minimum > host) {
+                if (*next > *installed && (!blocked || mac->minimum < *blocked)) blocked = mac->minimum;
+                continue;
+            }
+            if (mac) result["minimum_macos"] = macos_version_text(mac->minimum);
             newest=*next;
             result.update({{"available",true},{"version",tag.substr(1)},{"release_url",page},{"archive_url",download+name},
                 {"checksum_url",download+name+".sha256"},{"archive_name",name},{"sha256",hash.substr(7)},{"bytes",bytes}});
         } catch (const Json::exception&) { continue; }
+    }
+    if (blocked && newest == *installed && (!transfer || !result.value("available", false))) {
+        return {{"ok",true},{"available",false},{"current_version",current},{"channel",result.at("channel")},
+                {"reason","update-macos-incompatible"},{"minimum_macos",macos_version_text(*blocked)}};
     }
     if (result.at("available")==true) result["revision"]=digest(result.dump());
     return result;
 }
 } // namespace
 Json parse_release_feed(const std::string& text) { return parse_json(text, kMaximumReleaseFeedBytes); }
-Json select_local_release(const Json& releases, const std::string& current) { return select_release(releases, current, false); }
+Json select_macos_release(const Json& releases, const std::string& current,
+                          MacOSPayload payload, const MacOSVersion& host) {
+    return select_release(releases, current, payload == MacOSPayload::updater, false,
+                          payload == MacOSPayload::homebrew_transition, host);
+}
+Json select_local_release(const Json& releases, const std::string& current) {
+    return select_macos_release(releases, current, MacOSPayload::kit, macos_system_version());
+}
 Json select_homebrew_transition_release(const Json& releases, const std::string& current) {
-    return select_release(releases, current, false, false, true);
+    return select_macos_release(releases, current, MacOSPayload::homebrew_transition, macos_system_version());
 }
 Json select_windows_release(const Json& releases, const std::string& current) { return select_release(releases, current, false, true); }
-Json select_updater_release(const Json& releases, const std::string& current) { return select_release(releases, current, true); }
+Json select_updater_release(const Json& releases, const std::string& current) {
+    return select_macos_release(releases, current, MacOSPayload::updater, macos_system_version());
+}
 void verify_release_listing(const std::string& listing,const std::string& release) {
     require(version(release).has_value() && listing.size()<=256U*1024);
     const std::string root="shin-local-"+release+"-macos-arm64";

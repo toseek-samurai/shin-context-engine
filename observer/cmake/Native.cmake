@@ -24,7 +24,7 @@ if(SHIN_OBSERVER_SOURCE_DISCOVERY)
     include("${SHIN_OBSERVER_ROOT}/../shared/cmake/Coordinator.cmake")
     list(APPEND SHIN_NATIVE_SOURCES local_project local_publication local_refresh_pool local_service local_service_client local_rpc local_mcp_bridge local_registry local_profile_location
         local_telemetry local_history local_history_files local_mcp_activity local_session_analysis local_sessions local_query local_context_delivery local_changes local_worker local_worker_process
-        local_identity local_status local_release local_mcp_scope local_client_setup local_client_connect local_agent_skill client_config client_config_json client_config_toml client_config_yaml model_usage model_usage_collect model_usage_registered local_coordinator)
+        local_identity local_status local_release macos_compatibility local_mcp_scope local_client_setup local_client_connect local_agent_skill client_config client_config_json client_config_toml client_config_yaml model_usage model_usage_collect model_usage_registered local_coordinator)
     if(WIN32)
         list(APPEND SHIN_NATIVE_SOURCES local_service_windows local_worker_windows local_installation_unmanaged local_scm_windows local_scm_host_windows windows_setup)
     else()
@@ -286,11 +286,12 @@ if(SHIN_OBSERVER_SOURCE_DISCOVERY)
             add_executable(shin-update-recovery-tests "${SHIN_OBSERVER_ROOT}/tests/update_recovery_test.mm")
             target_compile_options(shin-update-recovery-tests PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic)
             target_link_libraries(shin-update-recovery-tests PRIVATE shin-observer-native "-framework Foundation")
+            add_executable(shin-updater-fixture "${SHIN_OBSERVER_ROOT}/tests/updater_fixture.cpp")
             add_executable(shin-updater-bootstrap-tests "${SHIN_OBSERVER_ROOT}/tests/updater_bootstrap_test.mm")
             target_compile_options(shin-updater-bootstrap-tests PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic)
             target_link_libraries(shin-updater-bootstrap-tests PRIVATE shin-observer-native "-framework Foundation")
             add_test(NAME shin-updater-bootstrap COMMAND ${Python3_EXECUTABLE} -B
-                "${SHIN_OBSERVER_ROOT}/tests/updater_bootstrap_test.py" $<TARGET_FILE:shin-updater-bootstrap-tests> ${SHIN_OBSERVER_VERSION})
+                "${SHIN_OBSERVER_ROOT}/tests/updater_bootstrap_test.py" $<TARGET_FILE:shin-updater-bootstrap-tests> ${SHIN_OBSERVER_VERSION} $<TARGET_FILE:shin-updater-fixture>)
             set_tests_properties(shin-updater-bootstrap PROPERTIES TIMEOUT 60)
             add_executable(shin-update-window-tests "${SHIN_OBSERVER_ROOT}/ui/update_window_test.mm"
                 "${SHIN_OBSERVER_ROOT}/ui/update_window_macos.mm")

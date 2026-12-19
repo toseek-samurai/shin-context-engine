@@ -1,3 +1,4 @@
+#include "shin/observer/macos_compatibility.h"
 #include "shin/observer/local_updates.h"
 #include "shin/observer/updater_bundle.h"
 #include <iostream>
@@ -15,6 +16,54 @@ Json release(const std::string& version,bool preview=true) {
         {{"name",name},{"state","uploaded"},{"size",1000},{"digest","sha256:"+std::string(64,'a')},{"browser_download_url",base+"download/"+tag+"/"+name}},
         {{"name",name+".sha256"},{"state","uploaded"},{"size",110},{"browser_download_url",base+"download/"+tag+"/"+name+".sha256"}}
     })}};
+}
+void macos_release_selection() {
+    const auto current = "2.0.5-dev.16";
+    const auto make = [](const std::string& version, const std::string& suffix) {
+        auto item = release(version);
+        auto& assets = item["assets"];
+        for (const auto* stem : {"shin-local-", "shin-updater-v1-"}) {
+            const auto base = std::string(stem) + (stem == std::string("shin-local-") ? version + "-" : "");
+            for (std::size_t i = 0; i < 2; ++i) {
+                auto asset = assets[i];
+                const auto name = base + "macos-arm64" + suffix + ".zip" + (i ? ".sha256" : "");
+                asset["name"] = name;
+                asset["browser_download_url"] = "https://github.com/toseek-samurai/shin-context-engine/releases/download/v" +
+                    version + "/" + name;
+                if (base.starts_with("shin-local-")) assets[i] = asset;
+                else assets.push_back(asset);
+            }
+        }
+        return item;
+    };
+    const auto regular = make("2.0.5-dev.17", "");
+    const auto future = make("2.0.5-dev.18", "-min26.1.2");
+    for (auto kind : {MacOSPayload::kit, MacOSPayload::updater, MacOSPayload::homebrew_transition}) {
+        const auto select = [&](Json feed, MacOSVersion host) {
+            return select_macos_release(feed, current, kind, host);
+        };
+        const auto blocked = select(Json::array({future}), {26, 1, 1});
+        check(!blocked.at("available") && blocked.at("reason") == "update-macos-incompatible" &&
+              blocked.at("minimum_macos") == "26.1.2" && !blocked.contains("revision"), "incompatible offer");
+        const auto old = select(Json::array({regular, future}), {15, 0, 0});
+        check(old.at("version") == "2.0.5-dev.17" && old.at("minimum_macos") == "15.0", "compatible fallback");
+        check(select(Json::array({future, regular}), {15, 7, 1}) == old, "fallback depends on release order");
+        check(!select(Json::array({regular}), {14, 7, 0}).at("available"), "legacy kit offered below baseline");
+        const auto next = select(Json::array({regular, future}), {26, 1, 2});
+        check(next.at("version") == "2.0.5-dev.18" && next.at("minimum_macos") == "26.1.2" &&
+              next.at("archive_name").get<std::string>().ends_with("-min26.1.2.zip"), "exact minimum rejected");
+        const auto renamed = select(Json::array({make("2.0.5-dev.18", "-min26.0")}), {26, 1, 2});
+        check(renamed.at("revision") != next.at("revision"), "changed minimum retained approval");
+        for (const auto* bad : {"-min", "-min26", "-min15.0", "-min26.0.0", "-min026.1",
+                                "-min26.256", "-min26.a", "-min26.0/other", "-min26.0.1.2"}) {
+            const auto invalid = select(Json::array({make("2.0.5-dev.18", bad)}), {26, 1, 2});
+            check(!invalid.at("available") && !invalid.contains("reason"), "malformed minimum accepted");
+        }
+        auto mismatch = future;
+        const auto legacy = make("2.0.5-dev.18", "");
+        for (int i = 2; i < 4; ++i) mismatch["assets"][i] = legacy.at("assets").at(i);
+        check(!select(Json::array({mismatch}), {26, 1, 2}).at("available"), "mixed kit/updater floors");
+    }
 }
 void refused(Json r){check(!select_local_release(Json::array({r}),"2.0.5-dev.16").at("available"),"unsafe release offered");}
 Json windows_release(const std::string& version) {
@@ -54,6 +103,7 @@ void windows_release_selection() {
 }
 int main()try {
     windows_release_selection();
+    macos_release_selection();
     auto a=release("2.0.5-dev.17"),b=release("2.0.5-dev.100");
     const auto selected=select_local_release(Json::array({a,b,release("2.0.5-dev.9")}),"2.0.5-dev.16");
     check(selected.at("version")=="2.0.5-dev.100","lexical version sorting");

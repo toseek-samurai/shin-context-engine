@@ -4,6 +4,12 @@
 
 namespace shin::context {
 
+// Published paths use project-relative UTF-8 bytes on every platform.
+inline constexpr std::size_t kMaxProjectPathBytes = 4096;
+inline bool project_path_too_long(std::string_view path) noexcept {
+    return path.size() > kMaxProjectPathBytes;
+}
+
 std::string read_project_text(const fs::path& root, const std::string& path, std::size_t maximum_bytes);
 ProjectIgnoreBinding published_project_exclusions(const Profile& profile, const Json& manifest);
 void require_project_exclusions(const fs::path& root, const ProjectIgnoreBinding& expected);
@@ -14,6 +20,7 @@ bool automatic_project_event_relevant(const fs::path& root, const std::string& r
 
 struct ProjectFileCounts {
     std::size_t excluded_entries = 0, binary_files = 0, oversized_files = 0;
+    std::size_t overlong_paths = 0;
 };
 
 class ProjectExclusions;

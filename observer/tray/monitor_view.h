@@ -399,6 +399,7 @@ Icon state_icon(shin::ui::ProjectState state) {
     using shin::ui::ProjectState;
     switch (state) {
     case ProjectState::current: return Icon::current;
+    case ProjectState::verified_sources: return Icon::details;
     case ProjectState::checking: return Icon::checking;
     case ProjectState::pending: return Icon::pending;
     case ProjectState::recovering: return Icon::recovering;
@@ -412,6 +413,7 @@ Icon state_icon(shin::ui::ProjectState state) {
 
 ImVec4 project_color(shin::ui::ProjectState state, const Json& project) {
     if (state == shin::ui::ProjectState::blocked) return red;
+    if (state == shin::ui::ProjectState::verified_sources) return blue;
     if (state == shin::ui::ProjectState::checking || state == shin::ui::ProjectState::recovering ||
         (state == shin::ui::ProjectState::pending && shin::ui::text_field(project, "query_phase") == "preparing")) return blue;
     if (state == shin::ui::ProjectState::pending) return amber;
@@ -1205,7 +1207,8 @@ void render_projects(const ViewState& view, const Json& telemetry, const Json& h
         const bool partial = presentation.partial;
         const bool available_context = presentation.searchable();
         const bool warning = available_context && presentation.advisory();
-        const auto state_label = partial || warning || !available_context ? overview.title :
+        const auto state_label = state == shin::ui::ProjectState::verified_sources ? std::string(shin::ui::tr("Verified files")) :
+            partial || warning || !available_context ? overview.title :
             state == shin::ui::ProjectState::standby ? std::string(shin::ui::tr("Ready on demand")) : std::string(shin::ui::tr("Ready to use"));
         const auto color = available_context && (partial || warning) ? amber : project_color(state, project);
         const auto received = view.connection.last_response();

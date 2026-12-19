@@ -1,4 +1,5 @@
 #include "field_preparation_experiment.h"
+#include "field_payload.h"
 
 #include <algorithm>
 #include <list>
@@ -87,15 +88,6 @@ std::size_t row_payload(const FactRow& row) {
         strings_payload(row.identifier_terms) + string_payload(row.evidence_kind) +
         string_payload(row.verification_level) + string_payload(row.symbol_name) +
         string_payload(row.span_hash) + string_payload(row.range_origin);
-}
-std::size_t fields_payload(const std::vector<FieldMatchInput>& fields) {
-    std::size_t bytes = fields.capacity() * sizeof(FieldMatchInput);
-    for (const auto& field : fields) {
-        bytes += field.lexical_terms.capacity() * sizeof(std::string);
-        for (const auto& term : field.lexical_terms) bytes += string_payload(term);
-        bytes += string_payload(field.normalized_text);
-    }
-    return bytes;
 }
 void erase_entry(const std::shared_ptr<FieldPreparationState>& owner,
                  std::list<std::shared_ptr<FieldPreparationEntry>>::iterator it, bool eviction) noexcept {

@@ -143,6 +143,7 @@ ProjectIgnoreBinding published_project_exclusions(const Profile& profile, const 
 }
 
 void require_project_exclusions(const fs::path& root, const ProjectIgnoreBinding& expected) {
+    SHIN_BRIEF_PHASE(exclusions);
     if (!expected.current(root))
         throw_index_error("project-exclusions-changed", "The selected project exclusions changed. Refresh the index.");
 }
@@ -160,6 +161,7 @@ bool ProjectFiles::contains(const std::string& path) const {
 }
 
 std::string ProjectFiles::link_status(const std::string& path) const {
+    if (project_path_too_long(path)) return "outside-scope";
     if (path == "." || contains(path)) return "ok";
     const auto relative = fs::path(path).lexically_normal();
     if (!safe_project_path(path) || relative.generic_string() != path) return "outside-scope";
@@ -184,7 +186,7 @@ std::string ProjectFiles::link_status(const std::string& path) const {
 bool observed_link_exists(bool automatic, const fs::path& root, const std::string& relative) {
     if (!automatic) return fs::exists(root / relative);
     if (relative == ".") return true;
-    if (!safe_project_path(relative)) return false;
+    if (project_path_too_long(relative) || !safe_project_path(relative)) return false;
     fs::path path = root;
     fs::file_status status;
     for (const auto& component : fs::path(relative)) {
@@ -201,6 +203,7 @@ bool observed_link_exists(bool automatic, const fs::path& root, const std::strin
 Json ProjectFiles::summary() const {
     return {{"selection", "automatic-project-text"}, {"exclusion_revision", exclusions.revision},
             {"excluded_entries", omissions.excluded_entries}, {"oversized_files", omissions.oversized_files},
+            {"overlong_paths", omissions.overlong_paths}, {"max_path_bytes", kMaxProjectPathBytes},
             {"binary_files", omissions.binary_files}};
 }
 
@@ -209,6 +212,8 @@ bool automatic_project_event_relevant(const fs::path& root, const std::string& r
     if (!safe_project_path(relative)) return false;
     const fs::path path(relative);
     const bool git_control = to_lower(path.filename().string()) == ".gitignore";
+    // A rule file can govern shorter siblings even when its own name is too long.
+    if (!git_control && project_path_too_long(relative)) return false;
     fs::path parent;
     for (const auto& component : path) {
         parent /= component;
@@ -273,6 +278,11 @@ ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, co
             if (decision.excluded && !(directory && rules->may_include_below(relative, decision))) {
                 it.disable_recursion_pending();
                 ++inventory.omissions.excluded_entries;
+            } else if (project_path_too_long(relative)) {
+                // No descendant can fit. Count a skipped subtree once, before
+                // reading any payload or spending a slot in the file budget.
+                it.disable_recursion_pending();
+                ++inventory.omissions.overlong_paths;
             } else if (directory) {
                 if (!decision.git_ignored) rules->enter_directory(relative);
                 parents.push_back(decision);

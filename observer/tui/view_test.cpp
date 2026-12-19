@@ -47,6 +47,11 @@ int main() {
         const auto update_text = render(update_snapshot, update_view);
         require(update_text.find("Fixture-15 — worktree-not-current") != std::string::npos &&
             update_text.find("Fixture-16") == std::string::npos);
+        update_snapshot.updates.phase = tui::UpdatePhase::current;
+        update_snapshot.updates.offer = {{"available", false}, {"reason", "update-macos-incompatible"}, {"minimum_macos", "26.1"}};
+        const auto incompatible = render(update_snapshot, update_view);
+        require(incompatible.find("Minimum macOS version 26.1") != std::string::npos &&
+                incompatible.find("Shin is up to date") == std::string::npos);
         tui::Snapshot snapshot;
         snapshot.connected = true; snapshot.received = tui::Clock::now(); snapshot.error.clear();
         snapshot.service = {{"command", "service-status"}, {"service_running", true},

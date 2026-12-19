@@ -1,11 +1,11 @@
 #include "shin/observer/local_history_files.h"
 #include <sqlite3.h>
+#include <mutex>
 #ifdef _WIN32
 #include "shin/windows/file.h"
 #include <windows.h>
 #include <chrono>
 #include <map>
-#include <mutex>
 #include <thread>
 #else
 #include <cerrno>
@@ -151,6 +151,19 @@ public:
 #endif
 };
 LocalHistoryFiles::LocalHistoryFiles(const fs::path& directory) {
+    // History and MCP activity open independent databases on different
+    // threads. Finish SQLite's process-wide setup before either first open
+    // (or VFS registration). A failed attempt still allows a later retry.
+    static std::once_flag sqlite_ready;
+    std::call_once(sqlite_ready, [] {
+        require(sqlite3_initialize() == SQLITE_OK, "history-sql-init-failed");
+#ifndef _WIN32
+        // The Unix VFS otherwise sets its process ID lazily in both
+        // xOpen and xRandomness, even after sqlite3_initialize succeeds.
+        unsigned char unused;
+        sqlite3_randomness(1, &unused);
+#endif
+    });
     try { impl_ = std::make_unique<Impl>(directory); }
     catch (const Error&) { throw; }
     catch (const std::exception&) { throw Error("history-file-unsafe", "Local history files are unavailable or unsafe."); }

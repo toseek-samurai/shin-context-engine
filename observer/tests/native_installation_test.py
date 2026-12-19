@@ -8,10 +8,12 @@ import os
 import select
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import tempfile
 import time
 from agent_skill_fixture import previous_instructions
+from macos_image_fixture import future_macos
 
 parser = argparse.ArgumentParser()
 parser.add_argument('cmake')
@@ -96,6 +98,33 @@ with tempfile.TemporaryDirectory(prefix='shin-ins-', dir='/tmp') as temporary:
     alias.symlink_to(asset)
     call(*command, error='installation-extra-file')
     alias.unlink()
+
+    # Both the app and its dependency must be checked before starting a
+    # candidate or reserving an installation. Keep all inventory hashes valid.
+    def reject_incompatible_kit():
+        candidate = work / 'incompatible kit'
+        shutil.copytree(source, candidate)
+        manifest_path = candidate / 'shin-kit.json'
+        manifest_bytes = manifest_path.read_bytes()
+        for binary in [candidate / 'Shin Monitor.app/Contents/MacOS/Shin Monitor', *candidate.rglob('*.dylib')]:
+            original = binary.read_bytes()
+            changed = future_macos(original)
+            manifest = json.loads(manifest_bytes)
+            row = next(row for row in manifest['files'] if row['path'] == str(binary.relative_to(candidate)))
+            row['sha256'] = hashlib.sha256(changed).hexdigest()
+            try:
+                binary.write_bytes(changed)
+                manifest_path.write_text(json.dumps(manifest))
+                call('install-local', '--kit', candidate, *command[1:], executable=source / 'bin/shin-updater',
+                     error='update-macos-incompatible')
+                assert not prefix.exists() and not data.exists()
+            finally:
+                binary.write_bytes(original)
+                manifest_path.write_bytes(manifest_bytes)
+
+        shutil.rmtree(candidate)
+
+    reject_incompatible_kit()
 
     # Never adopt a pre-existing prefix or a pre-existing project data home.
     prefix.mkdir(parents=True)

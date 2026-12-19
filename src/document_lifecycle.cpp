@@ -128,10 +128,16 @@ Json prepare_document_lifecycle(GeneratedRows& rows) {
     return {{"policy", "declared-document-relations-v1"}, {"relations", std::move(relations)}, {"omitted", omitted}};
 }
 
-BriefResult supplement_document_lifecycle(const RuntimeOptions& options, const QueryRequest& request,
+BriefResult supplement_document_lifecycle(const RetrievalSession& session, const QueryRequest& request,
                                          const Json& manifest, BriefResult result) {
+    SHIN_BRIEF_PHASE(lifecycle);
     if (!manifest.contains("document_lifecycle")) return result;
     const auto& lifecycle = manifest.at("document_lifecycle");
+    if (lifecycle.at("relations").empty() && lifecycle.value("omitted", 0) == 0) return result;
+    // The primary search may have taken time. Recheck live exclusions before
+    // interpreting related evidence or looking up any additional document.
+    session.verify_project_exclusions();
+    const auto& options = session.options();
     const auto selection = select_brief_evidence(result, request.limit, request.per_doc_limit, request.allowed_evidence_types, true);
     std::set<std::string> paths;
     for (const auto& hit : selection.sections) paths.insert(hit.section.path);

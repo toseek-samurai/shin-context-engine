@@ -1,3 +1,4 @@
+#include "shin/observer/macos_compatibility.h"
 #include "shin/observer/updater_bundle.h"
 #include "shin/observer/observer.h"
 #include <algorithm>
@@ -80,6 +81,10 @@ Json verify_updater_bundle(const fs::path& root, bool inside_kit) try {
         regular(root/path);
         const auto bytes = read_text(root/path,64U*1024*1024,false);
         require(bytes.size() == size && digest(bytes) == hash && (!row["executable"].get<bool>() || ::access((root/path).c_str(),X_OK) == 0));
+#ifdef __APPLE__
+        if (name == "bin/shin-updater" || path.extension() == ".dylib")
+            verify_macos_image(bytes, path.extension() == ".dylib", macos_system_version());
+#endif
     }
     require(files.contains("bin/shin-updater"));
     if (!inside_kit) {

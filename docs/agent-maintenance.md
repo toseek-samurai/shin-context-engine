@@ -176,7 +176,9 @@ install/reinstall tests isolated from existing native kits and enrolled projects
 ## Verification
 
 Build with CMake and run the relevant CTest suite. For shared changes, include
-companion tests. `make release-check` also runs sanitizer, static analysis,
+companion tests. For concurrency changes run [`make sanitizer-thread`](building.md#threadsanitizer)
+on Linux or macOS. Check worker reports even when a request succeeded.
+`make release-check` requires separate ASan/UBSan and TSan builds, static analysis,
 contract, profile ownership, performance and portable installation checks.
 Set `CONTEXT_OUT` explicitly to an external unmanaged directory for targets that
 build the self index. Report missing prerequisites and failures without skips or

@@ -288,6 +288,8 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
         result.erase("watch");
         result.erase("project_files");
         result["state"] = "refreshing";
+        result["verified_source_selection"] = true;
+        result["query_scope"] = "verified-unchanged-sources";
         result["local_ready"] = false;
         result["retrieval_ready"] = true;
         result["next_action"] = "use-verified-sources-only";

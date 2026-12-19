@@ -309,6 +309,7 @@ static Json make_brief_json(const RuntimeOptions& options,
                             int source_count,
                             const BriefExecution& execution,
                             BriefProjection projection) {
+    SHIN_BRIEF_PHASE(projection);
     if (projection == BriefProjection::compact) {
         return make_compact_brief_json(options, request, index_mode, freshness, execution);
     }
@@ -996,6 +997,7 @@ static BriefRetrievalDecision brief_retrieval_decision(const BriefResult& retrie
 
 static BriefExecution make_brief_execution(const QueryRequest& request,
                                             BriefResult retrieval) {
+    SHIN_BRIEF_PHASE(selection);
     BriefExecution execution;
     execution.decision = brief_retrieval_decision(retrieval);
     execution.retrieval = std::move(retrieval);
@@ -1035,17 +1037,37 @@ static BriefExecution make_brief_execution(const QueryRequest& request,
     return execution;
 }
 
+static QueryRequest scoped_brief_request(const RetrievalSession& session, const QueryRequest& request) {
+    if (request.require_current) require_current_index_or_throw(session.freshness());
+    auto scoped = request;
+    scoped.scoring = std::make_shared<RequestScoring>(scoped.prepared_term_groups);
+    return scoped;
+}
+
+static BriefExecution finish_session_brief(const RetrievalSession& session, const QueryRequest& request,
+                                           const Json& manifest, BriefResult&& hits) {
+    auto result = supplement_document_lifecycle(session, request, manifest, std::move(hits));
+    auto execution = make_brief_execution(request, std::move(result));
+    execution.retrieval.query_plan["scoring_work"] = request.scoring->metrics();
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+    experiment::record_brief_plan(execution.retrieval);
+#endif
+    return execution;
+}
+
 #ifdef SHIN_EXPERIMENT_EVAL_BATCH
 std::vector<BriefExecution> experiment::batch_brief_executions(
         const RetrievalSession& session, const std::vector<QueryRequest>& requests) {
-    for (const auto& request : requests)
-        if (request.require_current) require_current_index_or_throw(session.freshness());
-    auto results = run_brief_tasks(session.options(), requests, &session.manifest(), eval_batch_enabled());
+    // Decoded rows may be shared across a batch. Score reuse belongs to one query.
+    std::vector<QueryRequest> scoped;
+    scoped.reserve(requests.size());
+    for (const auto& request : requests) scoped.push_back(scoped_brief_request(session, request));
+    const auto& manifest = session.manifest();
+    auto results = run_brief_tasks(session.options(), scoped, &manifest, eval_batch_enabled());
     std::vector<BriefExecution> executions;
     executions.reserve(requests.size());
     for (std::size_t i = 0; i < requests.size(); ++i)
-        executions.push_back(make_brief_execution(requests[i], supplement_document_lifecycle(session.options(),
-            requests[i], session.manifest(), std::move(results.at(i)))));
+        executions.push_back(finish_session_brief(session, scoped[i], manifest, std::move(results.at(i))));
     session.verify_project_exclusions();
     return executions;
 }
@@ -1071,20 +1093,24 @@ static int run_brief_from_index(const RuntimeOptions& options,
     return 0;
 }
 
+// Keep the intermediate execution private. Each public entry point verifies
+// exclusions again after its own final transformation, just before returning.
+static BriefExecution collect_session_brief(const RetrievalSession& session, const QueryRequest& request) {
+    auto scoped = scoped_brief_request(session, request);
+    const auto& manifest = session.manifest(); // Live admission, even on a reused session.
+    auto hits = collect_brief_from_index_with_fallback(session.options(), scoped, &manifest);
+    return finish_session_brief(session, scoped, manifest, std::move(hits));
+}
+
 BriefExecution RetrievalSession::brief_execution(const QueryRequest& request) const {
-    if (request.require_current) require_current_index_or_throw(freshness_);
-    auto scoped = request;
-    scoped.scoring = std::make_shared<RequestScoring>(scoped.prepared_term_groups);
-    auto execution = make_brief_execution(scoped, supplement_document_lifecycle(options_, scoped, manifest(),
-                                collect_brief_from_index_with_fallback(options_, scoped, &manifest())));
-    execution.retrieval.query_plan["scoring_work"] = scoped.scoring->metrics();
+    auto execution = collect_session_brief(*this, request);
     verify_project_exclusions();
     return execution;
 }
 
 Json RetrievalSession::brief(const QueryRequest& request, BriefProjection projection) const {
     auto output = make_brief_json(options_, request, "generated-index", freshness_, freshness_.source_count,
-                           brief_execution(request), projection);
+                           collect_session_brief(*this, request), projection);
     verify_project_exclusions();
     return output;
 }

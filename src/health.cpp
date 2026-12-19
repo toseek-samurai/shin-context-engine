@@ -1204,8 +1204,8 @@ static void scan_doctor_source_secrets(const RuntimeOptions& options, DoctorResu
             if (!line.empty() && line.back() == '\r') {
                 line.pop_back();
             }
-            const SecretScanHit hit = detect_secret_like_text(line);
-            if (!hit.found) {
+            const SecretScanHit line_hit = detect_secret_like_text(line);
+            if (!line_hit.found) {
                 continue;
             }
             ++result.counts.secret_findings;
@@ -1217,7 +1217,7 @@ static void scan_doctor_source_secrets(const RuntimeOptions& options, DoctorResu
                              path,
                              line_number,
                              "Potential secret-like source content detected by built-in scanner: " +
-                                 hit.kind + ". Value redacted.");
+                                 line_hit.kind + ". Value redacted.");
             if (findings_in_file >= kMaxSecretFindingsPerFile) {
                 add_doctor_issue(result.issues,
                                  result.counts,

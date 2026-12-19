@@ -1,3 +1,4 @@
+#include "shin/observer/macos_compatibility.h"
 #include "shin/observer/local_installation.h"
 #include "shin/observer/local_client_setup.h"
 #include "shin/observer/local_package.h"
@@ -137,17 +138,26 @@ void inventory(const fs::path& prefix, const Json& kit, bool installed) {
         }
     }
 }
-void verify_files(const fs::path& prefix, const Json& kit, bool installed, bool allow_missing = false) {
+enum class Verification { existing, removal, candidate };
+void verify_files(const fs::path& prefix, const Json& kit, bool installed,
+                  Verification purpose = Verification::existing) {
     inventory(prefix, kit, installed);
     for (const auto& file : kit.at("files")) {
         const auto path = prefix / file.at("path").get<std::string>();
-        if (allow_missing && !present(path)) continue;
+        if (purpose == Verification::removal && !present(path)) continue;
         regular_file(path);
         require(!file.at("executable").get<bool>() || (::access(path.c_str(), X_OK) == 0),
             "installation-file-changed", "A kit executable is no longer executable.");
         const auto bytes = read_text(path, max_file, false);
         require(bytes.size() == file.at("size") && file.at("sha256") == digest(bytes),
             "installation-file-changed", "Kit content differs from its manifest; no installed files were replaced.");
+#ifdef __APPLE__
+        // Do not gate status, rollback or removal on the target OS of a damaged
+        // installation. Check new inputs before the installer takes ownership.
+        if (purpose == Verification::candidate && (path.extension() == ".dylib" || path.parent_path() == prefix / "bin" ||
+                          path.parent_path() == prefix / "Shin Monitor.app/Contents/MacOS"))
+            verify_macos_image(bytes, path.extension() == ".dylib", macos_system_version());
+#endif
     }
 }
 void verify_record_locations(const fs::path& prefix, const Json& value, bool retiring_data = false) {
@@ -592,7 +602,7 @@ void verify_update_payload(const fs::path& path, const Json& kit, const Json& re
     }
     if (check != UpdatePayloadCheck::receipt_checked && (!removing || present(path / marker_name)))
         require(parse_json(read_text(path / marker_name, kMaximumStateBytes, true)) == receipt, changed, message);
-    verify_files(path, kit, true, removing);
+    verify_files(path, kit, true, removing ? Verification::removal : Verification::existing);
 }
 bool clear_previous(Json& state, StateStore& store, const fs::path& stage) {
     if (!state.contains("previous")) {
@@ -738,7 +748,7 @@ Json update_kit(const fs::path& source, const fs::path& prefix, const fs::path& 
     const auto kit = manifest(source);
     require(kit.at("version") == SHIN_OBSERVER_VERSION && kit.at("core_version") == SHIN_VERSION,
         "installation-version-mismatch", "Run update from the same complete new kit.");
-    verify_files(source, kit, present(source / marker_name));
+    verify_files(source, kit, present(source / marker_name), Verification::candidate);
     const auto hash = digest(read_text(source / manifest_name, kMaximumStateBytes, false));
     if (!saved || saved->at("phase") == "adopting") {
         require(adopt, "installation-not-owned", "Use explicit --adopt-existing with the verified legacy prefix, home and command directory.");
@@ -944,7 +954,7 @@ std::unique_ptr<LocalInstallationGuard> lock_local_installation(const fs::path& 
 
 Json verify_local_kit(const fs::path& path) {
     const auto kit = manifest(path);
-    verify_files(path, kit, false);
+    verify_files(path, kit, false, Verification::candidate);
     return kit;
 }
 #ifdef __APPLE__
@@ -1191,7 +1201,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
                 require(validate_manifest(parse_json(bytes)) == state.at("kit"), "installation-manifest-changed",
                     "Installation inventory differs from the verified manifest.");
             }
-            verify_files(prefix, state.at("kit"), true, state.at("phase") == "removing");
+            verify_files(prefix, state.at("kit"), true, state.at("phase") == "removing" ? Verification::removal : Verification::existing);
         } else require(state.at("phase") == "removing", "installation-missing", "Installed kit is missing.");
         if (command == "installation") {
             links(receipt, false, false);
@@ -1285,7 +1295,7 @@ static Json local_installation_command(const std::string& command, int argc, cha
     const auto kit = manifest(source);
     require(kit.at("version") == SHIN_OBSERVER_VERSION && kit.at("core_version") == SHIN_VERSION,
         "installation-version-mismatch", "Install using the shin-ce executable from this same kit.");
-    verify_files(source, kit, present(source / marker_name));
+    verify_files(source, kit, present(source / marker_name), Verification::candidate);
     const auto manifest_bytes = read_text(source / manifest_name, kMaximumStateBytes, false);
     const auto manifest_hash = digest(manifest_bytes);
     if (saved && saved->at("phase") == "installed") {

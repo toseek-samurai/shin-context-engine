@@ -191,8 +191,8 @@
     "packEval": "make docs-pack-eval",
     "perf": "make perf",
     "perfCheck": "make perf-check",
-    "sanitize": "make sanitize",
-    "leaks": "make leaks",
+    "sanitize": "make core-safety",
+    "threadSanitizer": "make sanitizer-thread",
     "safety": "make safety",
     "test": "make test",
     "version": "make version",
@@ -1130,8 +1130,8 @@
     "budgetFile": "docs/machine/shin-context-engine-perf-budgets.json",
     "coreGateOutput": "build/perf/core/gate.json",
     "gateSemantics": "The portable Core gate measures the public self profile and bounded Agent Context Pack. Local p50 ceilings are regression guards for declared workloads, not external SLOs.",
-    "sanitizeOutputDir": "build/sanitize",
-    "leaksOutputDir": "build/leaks",
+    "sanitizeOutputDir": "build/core-sanitize",
+    "threadSanitizerOutputDir": "build/observer-tsan",
     "benchMetrics": [
       "build_no_write",
       "search_generated_index",
@@ -1223,7 +1223,7 @@
     "safetyGates": [
       "ASan",
       "UBSan",
-      "Apple leaks --atExit against a separately signed debuggable binary copy; the release binary is never mutated"
+      "TSan on Linux and macOS in a separate Observer build with embedded Core"
     ]
   },
   "healthContract": {

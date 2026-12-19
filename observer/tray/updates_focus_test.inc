@@ -339,6 +339,14 @@ int native_update_tests(int argc, char** argv) {
             update_require(app.updateScreen==UpdateScreen::resultReady && app.updateInstallButton.hidden,
                 "pending native recovery allowed a new offer");
             [app useCheckStatus:Json()];
+            [app checkForUpdates:nil];
+            [app reply:{{"ok", true}, {"available", false}, {"reason", "update-macos-incompatible"},
+                        {"minimum_macos", "26.1"}} failure:nil];
+            update_require(app.updateScreen == UpdateScreen::current && app.updateInstallButton.hidden &&
+                [app.updateTitle.stringValue isEqualToString:ui_text("This update requires a newer macOS")] &&
+                [app.updateDetail.stringValue containsString:@"26.1"] && release_update_version.empty(),
+                "an incompatible release showed an install action, stale badge or incorrect minimum");
+            save_update_window(app, output, "requires-macos");
             [app checkForUpdates:nil]; [app reply:{{"ok", true}, {"available", false}} failure:nil];
             save_update_window(app, output, "current");
             [app checkForUpdates:nil]; [app reply:{{"ok", false}} failure:@"offline"];

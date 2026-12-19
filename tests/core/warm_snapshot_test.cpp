@@ -1,8 +1,10 @@
 #include "agent_context_pack.h"
 #include "context_internal.h"
+#include "document_lifecycle.h"
 #include "generated_io.h"
 #include "generated_row_decoder.h"
 #include "generated_snapshot.h"
+#include "project_files.h"
 #include "retrieval_session.h"
 #include "snapshot_verification.h"
 
@@ -217,6 +219,49 @@ Json brief_result_digest(const BriefResult& result) {
         {"runbooks", facts(result.runbooks)},
         {"facts", facts(result.facts)}
     };
+}
+
+void assert_live_brief_exclusions(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    RuntimeOptions options = make_fixture_options(temporary.path());
+    options.profile.automatic_project_files = true;
+    options.profile.source_fact_roots = {"."};
+    options.profile.source_fact_extensions.clear();
+    write_text(options.root / "README.md", "# Example\n");
+    write_text(options.root / "docs/old.md", "# Retention\n\nStatus: accepted\n\nKeep entries for 90 days.\n");
+    write_text(options.root / "docs/new.md",
+               "# Current policy\n\nStatus: accepted\n\nSupersedes: [Retention](old.md)\n\nKeep entries for 30 days.\n");
+    const auto rules = options.root / ".shinignore";
+    write_text(rules, "docs/tmp.md\n");
+    publish_generation(options);
+    const auto snapshot = GeneratedSnapshot::load(options);
+    const RetrievalSession memory(snapshot, false);
+    const RetrievalSession disk(options, RetrievalSessionOpenMode::verified_snapshot);
+    const auto request = query(options, {"docs/old.md"});
+    const auto baseline = memory.brief(request, BriefProjection::compact);
+    expect(!baseline.at("document_lifecycle").at("relations").empty(), "missing replacement fixture");
+
+    // A rule can appear after initial selection but before expansion. Use the
+    // same admitted manifest and hits so a new session cannot hide the race.
+    const auto& manifest = memory.manifest();
+    auto hits = collect_brief_from_index_with_fallback(memory.options(), request, &manifest);
+    const auto nested = options.root / "docs/.gitignore";
+    write_text(nested, "new.md\n");
+    expect_cli_error([&] { supplement_document_lifecycle(memory, request, manifest, std::move(hits)); },
+                     "project-exclusions-changed", "related document admission");
+    fs::remove(nested);
+    expect_equal(baseline, memory.brief(request, BriefProjection::compact), "restored nested rules");
+
+    const auto timestamp = fs::last_write_time(rules);
+    write_text(rules, "docs/old.md\n");
+    fs::last_write_time(rules, timestamp);
+    for (const auto* session : {&memory, &disk}) {
+        expect_cli_error([&] { session->brief_execution(request); }, "project-exclusions-changed", "raw Brief");
+        for (auto projection : {BriefProjection::full, BriefProjection::compact})
+            expect_cli_error([&] { session->brief(request, projection); }, "project-exclusions-changed", "projected Brief");
+    }
+    write_text(rules, "docs/tmp.md\n");
+    expect_equal(baseline, disk.brief(request, BriefProjection::compact), "restored root rules");
 }
 
 void assert_disk_memory_parity(const RuntimeOptions& options,
@@ -528,6 +573,28 @@ void assert_lexical_word_match_equivalence() {
            "scattered letters are not lexical evidence");
     expect(!absent.lexical_ready, "impossible single-word field built a complete vocabulary");
 
+    // Successive groups share the probe. A possible match across punctuation
+    // is only a hint, and case folding can introduce ASCII from Unicode.
+    FieldMatchInput shared("summary", "HTTPServer alpha / beta", 20, true);
+    expect(field_match_kind(shared, prepare_match_term("absent")) == LexicalMatchKind::none &&
+           field_match_kind(shared, prepare_match_term("server")) == LexicalMatchKind::exact &&
+           field_match_kind(shared, prepare_match_term("serveralpha")) == LexicalMatchKind::none,
+           "reused compact probe changed lexical boundaries");
+    FieldMatchInput folded("summary", "Straße", 20, true);
+    expect(field_match_kind(folded, prepare_match_term("strasse")) == LexicalMatchKind::exact,
+           "ASCII prefilter discarded Unicode case folding");
+    for (const std::size_t size : {kMaxSectionIndexedTextBytes, kMaxSectionIndexedTextBytes + 1}) {
+        const std::string field_text = std::string(size - 34, '.') + " " + std::string(33, 'A');
+        FieldMatchInput field("summary", field_text, 20, true);
+        for (std::size_t length : {32, 33}) {
+            const auto term = prepare_match_term(std::string(length - 1, 'a') + 'b');
+            expect(field_match_kind(field, term) == LexicalMatchKind::none && !field.lexical_ready,
+                   "probe boundary built a vocabulary on an impossible match");
+        }
+        expect(field_match_kind(field, prepare_match_term(std::string(33, 'a'))) == LexicalMatchKind::exact,
+               "streaming fallback lost the final complete word");
+    }
+
     for (const auto& [text, word] : std::vector<std::pair<std::string, std::string>>{
             {"OpenAPI Contract", "openapi"}, {"Read JSON safely", "json"},
             {"alphaBeta", "beta"}, {"HTTPServer", "http"}, {"HTTPServer", "server"},
@@ -622,6 +689,30 @@ void assert_lexical_word_match_equivalence() {
     }
 }
 
+void assert_document_owner_path_limit(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    auto options = make_fixture_options(temporary.path());
+    GeneratedRows rows;
+    auto& path = rows.sections.emplace_back().path;
+    // A multibyte suffix makes a character-count check fail this test.
+    for (int i = 0; i < 20; ++i) path += std::string(199, 'd') + "/";
+    path += std::string(91, 'a') + "\xc3\xa9.md";
+    expect(path.size() == 4096, "invalid boundary fixture");
+    const auto file = options.out_root / kGeneratedDir / "document-rows.json";
+    write_text(file, render_document_row_index(rows));
+    const auto parse = [&] { (void)filter_document_coverage_candidates(options, {}, 0, {}); };
+    parse();
+    path.insert(path.size() - 3, "b");
+    expect_cli_error([&] { (void)render_document_row_index(rows); }, "index-too-large",
+                     "publishing an overlong owner");
+    auto invalid = Json::parse(read_file(file));
+    invalid["owners"][0]["path"] = path;
+    write_text(file, invalid.dump());
+    expect_cli_error(parse, "index-corrupt", "reading an overlong owner");
+    expect(!automatic_project_event_relevant(options.root, path, false), "unindexable file triggered refresh");
+    expect(ProjectFiles{}.link_status(path) == "outside-scope", "unindexable link reported as broken");
+}
+
 void assert_document_row_reuse(const fs::path& parent) {
     TempDirectory temporary(parent);
     auto options = make_fixture_options(temporary.path());
@@ -650,6 +741,46 @@ void assert_document_row_reuse(const fs::path& parent) {
     write_text(path, "{\"owners\":[");
     expect_cli_error(lookup, "index-corrupt", "malformed document cache bytes");
     write_text(path, original); lookup();
+    const auto valid = Json::parse(original);
+    const auto reject = [&](const std::string& bytes, const char* reason) {
+        write_text(path, bytes);
+        expect_cli_error(lookup, "index-corrupt", reason);
+        write_text(path, original);
+        lookup();
+    };
+    reject(original + "{}", "trailing document metadata");
+    reject("{\"owners\":[]," + original.substr(1), "duplicate owner list");
+    reject("{\"totals\":{}," + original.substr(1), "duplicate totals");
+    const auto duplicate = [&](const std::string& key, const std::string& field) {
+        auto bytes = original;
+        bytes.insert(bytes.find(key), field);
+        reject(bytes, "duplicate nested field in document row index");
+    };
+    duplicate("\"path\":", "\"p\\u0061th\":\"unrelated.md\",");
+    duplicate("\"sections\":[", "\"sections\":[0,1],");
+    auto damaged = valid;
+    for (const auto& bad : Json::array({-1, 0.5, false, nullptr, "0", 2147483648LL, Json::array({0})})) {
+        damaged = valid;
+        damaged["owners"][0]["sections"] = Json::array({bad, 1});
+        reject(damaged.dump(), "invalid document row offset");
+    }
+    damaged = valid;
+    damaged["totals"].erase("contracts");
+    reject(damaged.dump(), "missing document row total");
+    damaged = valid;
+    damaged["owners"][0].erase("path");
+    reject(damaged.dump(), "missing document owner path");
+    damaged = valid;
+    damaged["owners"][1]["path"] = valid.at("owners").at(0).at("path");
+    reject(damaged.dump(), "unsorted document owners");
+    // Nested metadata may precede the schema, and escape sequences are valid
+    // in both paths and keys. The file bytes remain the cache identity.
+    auto reordered = std::string("{\"totals\":") + valid.at("totals").dump() +
+        ",\"schema_version\":" + valid.at("schema_version").dump() +
+        ",\"own\\u0065rs\":" + valid.at("owners").dump() + "}\n";
+    write_text(path, reordered);
+    lookup();
+    write_text(path, original);
     const auto snapshot = GeneratedSnapshot::load(options);
     expect(!snapshot->options().lexical_manifest_cache && !snapshot->options().document_row_index_cache,
            "resident snapshot retained operation-owned parsing caches");
@@ -848,6 +979,7 @@ void assert_carry_forward_selection(const fs::path& parent) {
 }
 
 int run_warm_snapshot_test(const fs::path& temporary_parent) {
+    assert_document_owner_path_limit(temporary_parent);
     assert_document_row_reuse(temporary_parent);
     assert_lexical_word_match_equivalence();
     assert_section_publication(temporary_parent);
@@ -897,6 +1029,7 @@ int run_warm_snapshot_test(const fs::path& temporary_parent) {
     expect(!snapshot->file(options.out_root / kGeneratedDir / "manifest.json").empty(),
            "snapshot omitted the manifest");
 
+    assert_live_brief_exclusions(temporary_parent);
     assert_disk_memory_parity(options, snapshot);
     assert_independent_cursors(options, snapshot);
     assert_snapshot_survives_missing_artifacts(options, snapshot);

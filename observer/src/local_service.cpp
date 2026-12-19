@@ -69,7 +69,7 @@ public:
     bool metric_recorded = false, done = false, stop_reply = false, reply_sent = false;
     bool capacity_refusal = false;
     bool resident_pending = false, admission_pending = false, waited_for_resident = false, diagnostic = false;
-    bool selection_attempted = false, request_counted = false;
+    bool selection_attempted = false, request_counted = false, reader_retry = false;
     bool selecting() const { return resident_pending && selection_attempted && !executed; }
     // A selection which supplied no evidence keeps its FIFO position and
     // original admission deadline. Never replay a delivered request.
@@ -747,6 +747,22 @@ private:
                                 client->executed = true;
                                 if (!client->request_counted) ++telemetry.requests;
                             }
+                            // A read-only request can lose its reader between the
+                            // admission check and the final freshness fence. No
+                            // result was delivered. Re-admit once, with the same
+                            // snapshot, FIFO position, capacity and deadline.
+                            if (!client->reader_retry && !client->selection_attempted &&
+                                (client->method == "query" || client->method == "read") &&
+                                response.value("ok", Json()) == false && !response.contains("result") &&
+                                response.contains("error") && response.at("error").is_object() &&
+                                response.at("error").value("code", Json()) == "project-updating" &&
+                                frame.at("reusable") == false && Clock::now() < client->admission_deadline &&
+                                waiting_requests() < waiting_limit) {
+                                client->reader_retry = true;
+                                client->deadline = client->admission_deadline;
+                                client->await_generation();
+                                continue;
+                            }
                             auto delivered = response;
                             if (delivered.contains("result") && delivered.at("result").contains("work_performed")) {
                                 delivered["result"]["work_performed"]["resident_cache_hit"] = !client->waited_for_resident;
@@ -899,14 +915,17 @@ private:
                     project["query_ready"] = found != residents.end() && found->second->current();
                     if (auto* slot = refreshes.find(root); slot && !slot->run->stage.empty())
                         project["active_refresh_stage"] = slot->run->stage;
-                    if (found != residents.end() && found->second->scope == Resident::Scope::selecting)
-                        project["verified_source_selection"] = true;
+                    const bool selecting = found != residents.end() && found->second->ready &&
+                        found->second->scope == Resident::Scope::selecting && !project_blockers.contains(root) &&
+                        !enrollment_errors.contains(root);
+                    if (selecting) project["verified_source_selection"] = true;
                     if (project["query_ready"] == true && found->second->preparation.contains("reader_preparation"))
                         project["reader_preparation"] = found->second->preparation.at("reader_preparation");
                     const auto selected = qualified.find(root);
                     if (selected != qualified.end() && !selected->second.source_coverage.is_null())
                         project["source_coverage"] = selected->second.source_coverage;
                     project["query_phase"] = project.at("query_ready") == true ? "ready" :
+                        selecting ? "verified-sources" :
                         (found == residents.end() && qualified.contains(root) ? "standby" : "preparing");
                     const auto error = resident_errors.find(root);
                     project["query_error_code"] = error == resident_errors.end() ? "" : error->second.code;

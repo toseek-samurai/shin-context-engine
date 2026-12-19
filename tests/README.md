@@ -141,6 +141,59 @@ latter has its own CTest result so storage latency cannot consume the time
 reserved for search, graph and cache assertions. Both Windows smoke presets
 include both checks.
 
+### Measuring document retrieval
+
+Core CI enables `SHIN_CONTEXT_TEST_BENCHMARKS`. The `shin-context-benchmark-smoke`
+test compares compact answer hashes, checks peak memory and exercises the
+prepared field estimate with an allocated ASCII probe. To run it locally,
+configure with `-DSHIN_CONTEXT_TEST_BENCHMARKS=ON`, build the default targets
+and run `ctest -R '^shin-context-benchmark-smoke$'` in the build directory.
+
+Use a Release Core build and a disposable, already generated index. With one
+English question per line, run both drivers on the same snapshot and in the
+same question order.
+
+```sh
+cmake --build "$BUILD_DIR" --target shin-brief-bench shin-brief-profile
+for driver in shin-brief-bench shin-brief-profile; do
+  "$BUILD_DIR/$driver" "$ROOT" "$CONTEXT_OUT" "$PROFILE_DIR" "$PROFILE" \
+    < "$QUESTIONS" > "$REPORT_DIR/$driver.jsonl"
+done
+```
+
+Each driver loads one verified snapshot, then opens a retrieval session per
+question. It uses the same compact Brief limits as the local service, four
+records with at most two per document. Compare `ordinal`, `snapshot`,
+`evidence_count` and `compact_hash` before interpreting the timings.
+The output omits question and evidence text. Keep reports private.
+
+Use `shin-brief-bench` for latency and peak process RSS. `total_ms` includes
+session setup, query preparation and the compact Brief. Loading the snapshot,
+hashing the result, source retrieval, service readiness and transport are
+outside that interval. Peak RSS includes setup and all preceding questions.
+On Windows this is the process peak working set. Both Brief drivers emit
+`null` if the OS cannot supply a measurement.
+
+Use `shin-brief-profile` for attribution only. Its extra timers count calls
+and exclusive wall time for candidate lookup, owner metadata, row decoding,
+field scoring, evidence selection, document lifecycle, projection and
+exclusion checks. The opening exclusion check belongs to `session_ms`.
+For automatic projects, `phases.exclusions.calls` counts the two checks
+inside Brief at admission and return, plus a third when the manifest
+lists document relations or reports omitted ones. Compare the route and
+the answer with the baseline even when this count changes.
+Uninstrumented work and timer overhead remain in `other_ms`. The `plan`
+field lists attempted routes in order, fallback use, candidate visits and
+score computations and reuses. Rejected attempts still count. `vocabulary`
+reports how many fields built a projected or full vocabulary and the total
+number of keys materialized in those fields. Direct matches and rejections
+that avoid vocabulary construction do not count. `field_work.eligible_pairs`
+counts field and query group pairs after the score bounds. Subtract
+`field_work.byte_mask_rejections` to obtain the number sent to the lexical
+matcher. These counts measure work inside a row. They do not change row
+visits or the candidate budget. The measurements contain no field values.
+Neither driver assesses live project readiness or evaluates an agent's answer.
+
 ### Native Windows checks
 
 Configure and build with the [Windows presets](../docs/building.md#native-windows-development-builds).

@@ -1417,14 +1417,13 @@ int run_search(const RuntimeOptions& options, const std::vector<std::string>& ar
     return run_search_from_sources(options, request);
 }
 
-std::string normalize_match_text(std::string_view text) {
+static std::string normalize_ascii_words(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 8);
     bool previous_space = true;
     for (std::size_t index = 0; index < text.size(); ++index) {
         const char raw = text[index];
         const unsigned char c = static_cast<unsigned char>(raw);
-        if (c >= 128) return unicode_match_text(text);
         if (identifier_word_boundary(text, index) && !previous_space) {
             out.push_back(' ');
             previous_space = true;
@@ -1439,6 +1438,39 @@ std::string normalize_match_text(std::string_view text) {
     }
     // The loop emits only ASCII words and single spaces, with no leading space.
     if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::string normalize_match_text(std::string_view text) {
+    if (!has_non_ascii(text)) return normalize_ascii_words(text);
+    // ASCII whitespace separates words in both matchers. Keep entire mixed
+    // words together, including combining marks and acronym lookahead.
+    // Only split out substantial ASCII runs to amortize the extra calls.
+    constexpr std::size_t min_run = 128;
+    if (text.size() < min_run) return unicode_match_text(text);
+    std::string out;
+    const auto append = [&](const std::string& words) {
+        if (words.empty()) return;
+        if (!out.empty()) out += ' ';
+        out += words;
+    };
+    std::size_t pending = 0;
+    for (std::size_t at = 0; at < text.size();) {
+        while (at < text.size() && static_cast<unsigned char>(text[at]) >= 128) ++at;
+        auto first = at;
+        while (at < text.size() && static_cast<unsigned char>(text[at]) < 128) ++at;
+        if (at - first < min_run) continue;
+        auto last = at;
+        if (first != 0) while (first < last && !is_ascii_space(text[first])) ++first;
+        if (last != text.size()) while (last > first && !is_ascii_space(text[last - 1])) --last;
+        if (last - first < min_run) continue;
+        if (pending == 0) out.reserve(text.size());
+        if (first > pending) append(unicode_match_text(text.substr(pending, first - pending)));
+        append(normalize_ascii_words(text.substr(first, last - first)));
+        pending = last;
+    }
+    if (pending == 0) return unicode_match_text(text);
+    if (pending < text.size()) append(unicode_match_text(text.substr(pending)));
     return out;
 }
 
@@ -1489,11 +1521,11 @@ PreparedTermGroups prepare_term_groups(const std::vector<std::vector<std::string
 }
 
 static int score_field_group(FieldMatchInput& field, const PreparedTermGroup& group,
-                             bool single_query_group) {
+                             bool single_query_group, const FieldKeyPlan* plan = nullptr) {
     bool prefix = false;
     int best_exact_score = 0;
     for (const auto& term : group) {
-        const auto kind = field_match_kind(field, term);
+        const auto kind = field_match_kind(field, term, plan);
         if (kind == LexicalMatchKind::exact) {
             if (field.name != "identifier_references") return field.score;
             if (!field.normalized_ready) {
@@ -1517,19 +1549,24 @@ static int score_field_group(FieldMatchInput& field, const PreparedTermGroup& gr
 
 static MatchScore score_fields(std::vector<FieldMatchInput>& fields,
                                const PreparedTermGroups& term_groups,
-                               int required_group_matches) {
+                               int required_group_matches, const FieldKeyPlan* plan = nullptr) {
+    SHIN_BRIEF_PHASE(score);
     // Visit the highest score bounds first so strong identifier evidence can
     // make a long summary irrelevant. Keep original positions for effective
     // ties: prefixes score one even when their nominal bounds differ.
     std::vector<std::size_t> order;
     order.reserve(fields.size());
-    for (std::size_t i = 0; i < fields.size(); ++i) order.push_back(i);
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        order.push_back(i);
+        if (plan) fields[i].byte_mask = FieldKeyPlan::possible_bytes(fields[i].text);
+    }
     std::sort(order.begin(), order.end(), [&](auto left, auto right) {
         return fields[left].score != fields[right].score ? fields[left].score > fields[right].score : left < right;
     });
     MatchScore match;
     for (std::size_t group_index = 0; group_index < term_groups.size(); ++group_index) {
         const PreparedTermGroup& group = term_groups[group_index];
+        const auto required_bytes = plan ? plan->required_bytes(group_index) : 0;
         FieldMatchInput* best_primary = nullptr;
         int best_primary_score = 0;
         std::size_t best_primary_index = 0;
@@ -1543,7 +1580,13 @@ static MatchScore score_fields(std::vector<FieldMatchInput>& fields,
             // A bound equal to the best effective score may still win an
             // original-order tie. Primary and booster winners stay independent.
             if (field.score < best_score || (field.score == best_score && index >= best_index)) continue;
-            const int field_score = score_field_group(field, group, term_groups.size() == 1);
+            const bool impossible = (field.byte_mask & required_bytes) != required_bytes;
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::vocabulary.field_group_pairs;
+            experiment::vocabulary.byte_mask_rejections += impossible;
+#endif
+            if (impossible) continue;
+            const int field_score = score_field_group(field, group, term_groups.size() == 1, plan);
             if (field_score <= 0) {
                 continue;
             }
@@ -1646,6 +1689,12 @@ MatchScore score_section_match(const SectionRow& section,
                                std::vector<FieldMatchInput>* prepared_fields,
                                RequestScoring* scoring) {
     if (scoring) return scoring->section(section, term_groups, required_group_matches, prepared_fields);
+    return score_uncached(section, term_groups, required_group_matches, prepared_fields, nullptr);
+}
+
+MatchScore score_uncached(const SectionRow& section, const PreparedTermGroups& term_groups,
+                          int required_group_matches, std::vector<FieldMatchInput>* prepared_fields,
+                          [[maybe_unused]] const FieldKeyPlan* plan) {
 #ifdef SHIN_EXPERIMENT_AGGREGATE_RECOVERY
     experiment::record_aggregate_score();
 #endif
@@ -1666,7 +1715,7 @@ MatchScore score_section_match(const SectionRow& section,
     match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches);
 #else
     auto fields = section_match_fields(section);
-    match = score_fields(fields, term_groups, required_group_matches);
+    match = score_fields(fields, term_groups, required_group_matches, plan);
 #endif
     }
     apply_section_match_weights(match, section);
@@ -1679,6 +1728,12 @@ MatchScore score_fact_match(const FactRow& fact,
                             std::vector<FieldMatchInput>* prepared_fields,
                             RequestScoring* scoring) {
     if (scoring) return scoring->fact(fact, term_groups, required_group_matches, prepared_fields);
+    return score_uncached(fact, term_groups, required_group_matches, prepared_fields, nullptr);
+}
+
+MatchScore score_uncached(const FactRow& fact, const PreparedTermGroups& term_groups,
+                          int required_group_matches, std::vector<FieldMatchInput>* prepared_fields,
+                          [[maybe_unused]] const FieldKeyPlan* plan) {
 #ifdef SHIN_EXPERIMENT_AGGREGATE_RECOVERY
     experiment::record_aggregate_score();
 #endif
@@ -1699,7 +1754,7 @@ MatchScore score_fact_match(const FactRow& fact,
     match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches);
 #else
     auto fields = fact_match_fields(fact);
-    match = score_fields(fields, term_groups, required_group_matches);
+    match = score_fields(fields, term_groups, required_group_matches, plan);
 #endif
     }
     if (match.total <= 0) {

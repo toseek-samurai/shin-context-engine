@@ -8,6 +8,13 @@ endif()
 
 set(SHIN_PROJECT_VERSION "${CMAKE_MATCH_1}")
 project(ShinContextEngine VERSION "${SHIN_PROJECT_VERSION}" LANGUAGES C CXX)
+# Apple's linker can resolve static archives without repeating them.
+if(APPLE AND POLICY CMP0156)
+    cmake_policy(SET CMP0156 NEW)
+    if(POLICY CMP0179)
+        cmake_policy(SET CMP0179 NEW)
+    endif()
+endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/shared/cmake/WindowsBuild.cmake")
 
 include(GNUInstallDirs)
@@ -36,6 +43,7 @@ endif()
 # Source-tree consumers can set SHIN_CONTEXT_BUILD_CLI=OFF, call add_subdirectory()
 # for this root, then link their target to shin-context-core without an install step.
 option(SHIN_CONTEXT_BUILD_CLI "Build the shin-context CLI executable and its CTest suite" ON)
+option(SHIN_CONTEXT_TEST_BENCHMARKS "Build and smoke-test the retrieval measurement drivers" OFF)
 option(SHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER "Build the optional offline semantic source exporter" OFF)
 option(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY "Build the explicit native source-candidate provider (SQLite FTS5)" ${WIN32})
 
@@ -441,6 +449,10 @@ if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_windows_core_smoke.py
                 $<TARGET_FILE:shin-context> ${CMAKE_CURRENT_SOURCE_DIR}/profiles)
         set_tests_properties(shin-context-windows-smoke PROPERTIES TIMEOUT 90)
+        add_test(NAME shin-context-windows-long-paths
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_windows_long_paths.py
+                $<TARGET_FILE:shin-context>)
+        set_tests_properties(shin-context-windows-long-paths PROPERTIES TIMEOUT 60)
     endif()
     if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
         add_test(NAME shin-context-transfer
@@ -716,6 +728,17 @@ if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)
     target_compile_definitions(shin-lexical-reuse-bench PRIVATE SHIN_EXPERIMENT_LEXICAL_REUSE=1)
     target_link_libraries(shin-lexical-reuse-bench PRIVATE shin-context-core)
     target_compile_options(shin-lexical-reuse-bench PRIVATE ${SHIN_CXX_WARNINGS})
+    # Compare latency with the normal Core. Use the second driver for attribution only.
+    add_executable(shin-brief-bench EXCLUDE_FROM_ALL tests/benchmarks/brief_bench.cpp)
+    add_executable(shin-brief-profile EXCLUDE_FROM_ALL tests/benchmarks/brief_bench.cpp
+        src/commands.cpp src/document_candidates.cpp src/document_lifecycle.cpp src/index.cpp
+        src/lexical_matching.cpp src/project_files.cpp src/retrieval.cpp)
+    target_compile_definitions(shin-brief-profile PRIVATE SHIN_EXPERIMENT_BRIEF_PROFILE=1)
+    target_include_directories(shin-brief-profile PRIVATE tests/benchmarks)
+    foreach(driver IN ITEMS shin-brief-bench shin-brief-profile)
+        target_link_libraries(${driver} PRIVATE shin-context-core)
+        target_compile_options(${driver} PRIVATE ${SHIN_CXX_WARNINGS})
+    endforeach()
     add_executable(shin-field-preparation-bench EXCLUDE_FROM_ALL
         tests/benchmarks/field_preparation_bench.cpp tests/benchmarks/field_preparation_experiment.cpp src/retrieval.cpp)
     target_include_directories(shin-field-preparation-bench PRIVATE tests/benchmarks)
@@ -728,6 +751,15 @@ if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)
     target_compile_definitions(shin-row-batch-bench PRIVATE SHIN_EXPERIMENT_ROW_BATCH=1)
     target_link_libraries(shin-row-batch-bench PRIVATE shin-context-core)
     target_compile_options(shin-row-batch-bench PRIVATE ${SHIN_CXX_WARNINGS})
+    if(SHIN_CONTEXT_TEST_BENCHMARKS)
+        add_custom_target(shin-benchmark-checks ALL DEPENDS
+            shin-brief-bench shin-brief-profile shin-row-batch-bench shin-field-preparation-bench)
+        add_test(NAME shin-context-benchmark-smoke
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmarks/test_brief_bench.py
+                $<TARGET_FILE:shin-context> $<TARGET_FILE:shin-brief-bench>
+                $<TARGET_FILE:shin-brief-profile> $<TARGET_FILE:shin-row-batch-bench>)
+        set_tests_properties(shin-context-benchmark-smoke PROPERTIES TIMEOUT 60)
+    endif()
     add_executable(shin-eval-batch-oracle EXCLUDE_FROM_ALL tests/benchmarks/eval_batch_oracle.cpp)
     target_link_libraries(shin-eval-batch-oracle PRIVATE shin-context-core)
     target_compile_options(shin-eval-batch-oracle PRIVATE ${SHIN_CXX_WARNINGS})
@@ -926,5 +958,9 @@ if(WIN32 AND BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI AND SHIN_CONTEXT_BUILD_SOU
     add_custom_target(shin-windows-ci-core DEPENDS
         shin-context shin-source-discovery shin-source-discovery-tests shin-windows-file-tests
         shin-publisher-ownership-tests shin-qualified-query-tests shin-source-read-tests
-        shin-generated-row-decoder-tests)
+        shin-generated-row-decoder-tests shin-warm-snapshot-tests shin-source-observation-tests
+        shin-retrieval-scoring-tests shin-request-scoring-tests)
+    if(TARGET shin-benchmark-checks)
+        add_dependencies(shin-windows-ci-core shin-benchmark-checks)
+    endif()
 endif()

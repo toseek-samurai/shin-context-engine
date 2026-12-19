@@ -320,6 +320,11 @@ NSString* update_failure_text(const Json& result, NSString* failure) {
             return update_failure_text(result.at("result"), nil);
         const auto error = result.find("error");
         if (error != result.end() && error->is_object()) {
+            if (error->value("code", Json()) == "update-macos-incompatible")
+                return ui_text("This update requires a newer macOS");
+            if (error->value("code", Json()) == "update-macos-image-invalid" ||
+                error->value("code", Json()) == "update-macos-version-unknown")
+                return ui_text("Cannot verify compatibility with this Mac. The current installation is unchanged.");
             if (error->value("code", Json()) == "update-offer-changed")
                 return ui_text("The release offer changed. Check for updates again before installing.");
             if (error->value("code", Json()) == "update-monitor-open")

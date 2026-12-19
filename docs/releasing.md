@@ -22,11 +22,45 @@ creating a tag.
 
 The preparation run then starts **Build, test and publish** for that exact tag.
 Its green preparation step means the platform checks have started, not that all
-downloads are ready. Each platform publishes after its own Core, Observer and
-exact-package gates pass. Missing macOS runners do not block qualified Windows or
+downloads are ready. Each platform publishes after its Core, Observer,
+ThreadSanitizer and exact-package gates pass. Missing macOS runners do not block qualified Windows or
 Linux downloads. Monitor offers an update only when its platform's assets are ready.
 Download links in maintained guides stay on a fully published preview until they
 are explicitly refreshed.
+
+When an existing preview is already public, each new asset is visible immediately.
+Installed macOS launchers offer an update once the standalone Updater ZIP and its
+checksum are both available. The publisher confirms the installer, the Updater ZIP
+and both kit files before uploading the **Updater checksum**. The signed platform
+receipt follows last. If a previously confirmed file disappears during upload,
+publication stops. Recovery rechecks the qualified files and adds only missing ones.
+
+The [ThreadSanitizer checks](building.md#threadsanitizer) run alongside the
+ordinary builds on pull requests, manual runs and preview tags. macOS requires
+the macOS job. Linux and Windows require the Linux job covering shared code.
+Both attestation and the publisher require a successful check. Recovery verifies
+the job and test step for the selected run and attempt. A failed or missing
+check blocks publication. Inspect the job diagnostics and rerun failed jobs
+for an infrastructure failure. Source fixes need a new preview.
+
+### Verify the macOS deployment target
+
+The macOS 26 build checks every shipped executable and dylib against the
+macOS 15.0 baseline, including the independent Updater. To exercise the
+same archives on Sequoia, dispatch **Build, test and publish** on a branch
+with `verify_macos15` enabled. The optional macOS 15 job takes the exact
+artifact ID from that run, checks both ZIPs, tests the relocated kit and
+runs the standalone updater protocol. It never rebuilds the kit. Regular
+tag publication does not depend on an additional macOS 15 runner.
+
+Keep the original macOS archive names reserved for deployment targets up to
+15.0. Older launchers select by those names. Before raising the minimum, use
+distinct names for **both** archives and checksums, change the installer and
+publisher together, and verify selection with an older launcher. The new
+reader recognizes a `-min26.0` suffix immediately before `.zip` as a macOS
+26.0 requirement. The publisher continues to emit only the 15.0 names.
+
+### Retry a preview
 
 If preparation created the tag but failed to start CI, start **Release preview**
 again from main with Notes empty. With no new commits it resumes the same tag,

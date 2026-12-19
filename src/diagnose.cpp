@@ -68,10 +68,11 @@ DiagnoseRequest parse_diagnose_request(const Profile& profile,
         }
         const std::string& raw_path = args[++index];
         const std::string normalized = fs::path(raw_path).lexically_normal().generic_string();
-        if (raw_path.size() > 4096 || !profile_relative_path_valid(raw_path) ||
+        if (project_path_too_long(raw_path) || !profile_relative_path_valid(raw_path) ||
             normalized != raw_path) {
             throw_usage_error("invalid-expected-path",
-                              "Expected path must be a canonical safe repository-relative path no longer than 4096 bytes.");
+                              "Expected path must be a canonical safe repository-relative path no longer than " +
+                              std::to_string(kMaxProjectPathBytes) + " bytes.");
         }
         expected_path = raw_path;
     }

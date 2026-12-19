@@ -26,7 +26,7 @@ cmake, build, complete_kit = args.cmake, args.build, args.complete == '1'
 
 def verify_macos_dependencies(prefix):
     programs = [prefix / 'bin' / name for name in
-                ['shin-context', 'shin-observer', 'shin-ce', 'shin-mcp', 'shin-usage']]
+                ['shin-context', 'shin-observer', 'shin-ce', 'shin-mcp', 'shin-usage', 'shin-updater']]
     app = prefix / 'Shin Monitor.app'
     version = json.loads(subprocess.run([str(prefix / 'bin/shin-ce'), '--version'],
         check=True, capture_output=True, text=True, timeout=10).stdout)['version']

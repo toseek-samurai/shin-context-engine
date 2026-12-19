@@ -1626,6 +1626,34 @@ class LexicalRetrievalTests(unittest.TestCase):
                 self.assertEqual(result["error"]["code"], "index-corrupt")
                 self.assertEqual(index_path.read_text(), serialized)
 
+    def test_document_owner_limits_are_inclusive(self):
+        query = "alpha beta gamma delta epsilon zeta eta theta"
+        self.document("left.md", "# Left\n\nalpha beta gamma delta.\n")
+        self.document("right.md", "# Right\n\nepsilon zeta eta theta.\n")
+        self.invoke("build")
+        path = self.out / "docs/kb/generated/document-rows.json"
+        original = path.read_bytes()
+        data = json.loads(original)
+        # Owners without ranges add no rows to the posting lists.
+        data["owners"].extend({"path": f"zzdocs/{i:06d}.md"}
+                              for i in range(65536 - len(data["owners"])))
+        at_count = json.dumps(data).encode()
+        data["owners"].append({"path": "zzlast.md"})
+        at_bytes = original.ljust(16 * 1024 * 1024)
+        for name, payload, accepted in (
+            ("owner limit", at_count, True),
+            ("extra owner", json.dumps(data).encode(), False),
+            ("byte limit", at_bytes, True),
+            ("extra byte", at_bytes + b" ", False),
+        ):
+            with self.subTest(boundary=name):
+                path.write_bytes(payload)
+                result = self.invoke("brief", query, expected=0 if accepted else 1)
+                if accepted:
+                    self.assertTrue(result["ok"])
+                else:
+                    self.assertEqual(result["error"]["code"], "index-corrupt")
+
 
 if __name__ == "__main__":
     unittest.main()

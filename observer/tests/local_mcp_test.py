@@ -605,6 +605,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual(query['project_files']['selection'], 'automatic-project-text')
         self.assertGreaterEqual(query['project_files']['excluded_entries'], 1)
         self.assertEqual(query['project_files']['oversized_files'], 0)
+        self.assertEqual(query['project_files']['overlong_paths'], 0)
+        self.assertEqual(query['project_files']['max_path_bytes'], 4096)
         self.assertEqual(query['project_files']['binary_files'], 0)
         activity = self.raw('service-status')['result']['telemetry']['activity']
         self.assertGreaterEqual(activity['calls']['status'], 1)
@@ -2118,6 +2120,10 @@ class McpTests(unittest.TestCase):
             self.assertNotIn(secret, json.dumps(result))
             status = self.tool(client, 'shin_status', {'project': project}, timeout=2)
             self.assertTrue(status['verified_source_selection'])
+            self.assertTrue(status['query_available'])
+            self.assertEqual(status['next_action'], 'shin_query')
+            self.assertEqual(status['query_scope'], 'verified-unchanged-sources')
+            self.assertEqual(result['query_scope'], status['query_scope'])
             self.assertEqual(status['state'], 'preparing')
             self.assertNotIn('mcp_snapshot', status)
             follow = {'project': project, 'path': 'unchanged.js', 'snapshot': result['mcp_snapshot'],

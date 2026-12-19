@@ -3,8 +3,9 @@
 
 #ifdef _WIN32
 #include "shin/windows/file.h"
-#endif
-#ifndef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <sys/resource.h>
 #endif
 
@@ -17,7 +18,9 @@ double elapsed_ms_since(SteadyClock::time_point start) {
 
 std::uint64_t process_peak_rss_bytes() noexcept {
 #ifdef _WIN32
-    return 0;
+    PROCESS_MEMORY_COUNTERS usage{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &usage, static_cast<DWORD>(sizeof(usage)))) return 0;
+    return static_cast<std::uint64_t>(usage.PeakWorkingSetSize);
 #else
     rusage usage{};
     if (getrusage(RUSAGE_SELF, &usage) != 0 || usage.ru_maxrss <= 0) {

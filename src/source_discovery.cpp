@@ -50,6 +50,7 @@ Json source_discovery_scope(const Profile& profile) {
     };
     bounded(profile.source_fact_roots, "roots", 16, 1024);
     if (profile.automatic_project_files) {
+        result["max_path_bytes"] = kMaxProjectPathBytes;
         result["extensions"] = Json::array();
         result["omitted_extensions"] = 0;
     } else bounded(profile.source_fact_extensions, "extensions", 64, 2048);

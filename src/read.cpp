@@ -3,6 +3,7 @@
 #include "generated_io.h"
 #include "generated_row_decoder.h"
 #include "generated_snapshot.h"
+#include "project_files.h"
 #include "session_contract.h"
 #include "source_read.h"
 
@@ -63,7 +64,7 @@ ReadRequest parse_read_request(std::string_view input) {
     for (const Json& id : ids) {
         if (!id.is_string()) throw_usage_error("source-read-invalid-id", "Record identifiers must be strings.");
         const auto text = id.get<std::string>();
-        if (text.empty() || text.size() > (request.whole_files ? 4096 : 1024) || std::any_of(text.begin(), text.end(), [](unsigned char c) {
+        if (text.empty() || text.size() > (request.whole_files ? kMaxProjectPathBytes : 1024) || std::any_of(text.begin(), text.end(), [](unsigned char c) {
                 return c < 32 || c == 127;
             }))
             throw_usage_error("source-read-invalid-id", "Source selectors require bounded non-control text.");

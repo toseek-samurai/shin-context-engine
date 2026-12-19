@@ -56,7 +56,9 @@ bool active_issue(const Json& project) {
 
 ProjectState project_state(const Json& project, bool connected) {
     if (!connected) return ProjectState::offline;
-    if (active_issue(project)) return ProjectState::blocked;
+    if (active_issue(project) || field(project, "query_phase") == "blocked") return ProjectState::blocked;
+    if (field(project, "phase") == "stopped") return ProjectState::stopped;
+    if (field(project, "verified_source_selection") == true) return ProjectState::verified_sources;
     if (field(project, "recovering") == true) return ProjectState::recovering;
     const auto& query_phase = field(project, "query_phase");
     if (query_phase == "standby") return ProjectState::standby;
@@ -68,7 +70,6 @@ ProjectState project_state(const Json& project, bool connected) {
         return ProjectState::pending;
     if (phase == "checking") return ProjectState::checking;
     if (phase == "current") return ProjectState::current;
-    if (phase == "stopped") return ProjectState::stopped;
     return ProjectState::unknown;
 }
 
@@ -80,6 +81,7 @@ const char* project_state_name(ProjectState state) {
     case ProjectState::recovering: return "recovering";
     case ProjectState::blocked: return "blocked";
     case ProjectState::current: return "ready";
+    case ProjectState::verified_sources: return "verified";
     case ProjectState::standby: return "standby";
     case ProjectState::stopped: return "stopped";
     default: return "unknown";
@@ -117,8 +119,13 @@ std::string local_status_text(const Json& status) {
         return out.str();
     }
     if (field(status, "command") != "service-status") {
+        const bool limited = field(status, "verified_source_selection") == true ||
+            (field(status, "retrieval_ready") == true && field(status, "local_ready") == false);
+        const auto& ready = field(status, "retrieval_ready");
+        const bool searchable = ready.is_boolean() ? ready == true : field(status, "local_ready") == true;
         out << "Shin project: " << label(field(status, "root")) << '\n'
-            << "Search: " << (field(status, "local_ready") == true ? "ready" : "not ready")
+            << "Search: " << (limited ? "verified sources only" : searchable ? "ready" :
+                field(status, "query_available") == true ? "preparing on request" : "not ready")
             << " | State: " << label(field(status, "state")) << '\n';
         const auto& quality = field(status, "project_quality");
         if (quality.is_string()) out << "Project checks: " << label(quality) << '\n';
@@ -126,6 +133,7 @@ std::string local_status_text(const Json& status) {
         if (field(files, "selection") == "automatic-project-text")
             out << "Excluded entries: " << number(field(files, "excluded_entries"))
                 << " | Oversized files: " << number(field(files, "oversized_files"))
+                << " | Overlong paths: " << number(field(files, "overlong_paths"))
                 << " | Binary files: " << number(field(files, "binary_files")) << '\n';
         if (quality_warning(status))
             out << "Search warning: some checks missed expected evidence; verified current context remains available.\n";
@@ -187,6 +195,8 @@ std::string local_status_text(const Json& status) {
         const auto state = project_state(row, connected);
         out << std::left << std::setw(11) << project_state_name(state) << std::setw(15) << observation_name(row)
             << std::setw(13) << (number(field(row, "last_check_age_ms"), 1000) + " s") << label(root) << '\n';
+        if (state == ProjectState::verified_sources)
+            out << "  Search covers verified unchanged files while indexing continues.\n";
         if (state == ProjectState::blocked) out << "  Issue: " << label(field(row, "error_code")) << '\n';
         if (state == ProjectState::current || state == ProjectState::standby) {
             if (partial_coverage(row)) out << "  Coverage: partial\n";

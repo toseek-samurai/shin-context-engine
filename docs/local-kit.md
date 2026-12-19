@@ -564,7 +564,15 @@ Python 3.11+, Bash, and jq are needed for the checks.
 For a macOS 15-compatible archive, OpenSSL must also support macOS 15. A newer
 Homebrew library can require the build host's newer OS; setting the application's
 deployment target does not retarget that library. Select a matching development
-prefix with `OPENSSL_ROOT_DIR` before building the kit.
+prefix with `OPENSSL_ROOT_DIR` and `CMAKE_PREFIX_PATH` in a fresh build tree.
+The local kit configuration rejects a dylib that requires a newer OS.
+
+On an Apple Silicon build host with Homebrew, the command below fetches the
+Sequoia bottle into an isolated cache, checks its deployment target and
+relocates the extracted development library to a new directory. It leaves
+installed Homebrew packages alone. Keep the prefix until the build, tests and
+packaging are complete. To reuse a compatible development prefix, set
+`crypto` to its path and skip the first two commands.
 CMake downloads pinned dependencies with checked hashes, including FTXUI 7.0.3
 (MIT) for the terminal monitor. FTXUI is linked statically; users need no
 additional terminal UI library. Its license ships under
@@ -574,7 +582,10 @@ It is linked statically; its license and supplemental notices ship under
 `share/shin-observer/licenses/libuv/`. No separate runtime installation is needed.
 
 ```sh
+crypto="$(mktemp -d)/openssl"
+python3 -B tools/prepare_macos_crypto.py "$crypto"
 cmake -S observer -B /tmp/shin-observer-kit \
+  -DOPENSSL_ROOT_DIR="$crypto" -DCMAKE_PREFIX_PATH="$crypto" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
   -DSHIN_OBSERVER_SOURCE_DISCOVERY=ON \
@@ -693,6 +704,13 @@ installation receives stable releases only. Drafts, incomplete uploads, releases
 without a matching macOS ARM64 ZIP/checksum pair and invalid asset URLs are not
 offered. The badge and panel footer lead to a review showing the version and
 release notes. Nothing is installed until **Download and install** is selected.
+
+In builds with the macOS compatibility check, Monitor and the terminal show
+the minimum system version if every newer release requires a newer macOS.
+The existing kit remains usable. If a compatible intermediate release exists,
+Shin offers the newest compatible release. The downloaded updater and the kit
+are checked independently, including their bundled libraries. These checks
+need no developer tools on the user's Mac.
 
 The helper rechecks the exact reviewed offer, waits for Monitor to close, downloads
 the archive over HTTPS and verifies its byte count, GitHub SHA-256 digest, checksum

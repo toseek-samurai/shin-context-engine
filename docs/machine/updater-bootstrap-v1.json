@@ -7,6 +7,12 @@
     "shin-updater-v1-macos-arm64.zip",
     "shin-updater-v1-macos-arm64.zip.sha256"
   ],
+  "macosCompatibility": {
+    "baseline": "15.0",
+    "assetNames": "An unqualified macos-arm64 ZIP name is reserved for a macOS 15.0 compatible binary. A higher floor requires the same -minMAJOR.MINOR[.PATCH] suffix before .zip on the kit and updater assets, including their checksum names. ZIP contents and bootstrap ABI stay unchanged.",
+    "selection": "Read the host macOS version, reject conflicting or malformed floors, and select the newest compatible release in the allowed channel. When only newer incompatible versions exist, return available=false, reason=update-macos-incompatible and minimum_macos without an install revision.",
+    "images": "Verify thin arm64 Mach-O deployment targets from the hashed image bytes before native execution or replacement. The host does not need Xcode. Keep checksums, protocol, approved revision, inventory and recovery checks."
+  },
   "envelope": {
     "root": "shin-updater-v1",
     "manifest": "shin-updater.json",
@@ -58,7 +64,7 @@
     "rollback": "Restore the verified previous kit and its saved binding without rewriting project files. The previous policy determines readiness under that kit. Resume an interrupted rollback from the installation journal.",
     "refusals": "Changed project or workspace identity, lost grants, unsafe exclusions, integrity failures and resource limits keep their typed refusals. Installation cannot approve new project access."
   },
-  "publication": "The guarded publisher requires the exact qualified kit, separate updater, both checksums and installer. Updater bytes must match the updater inventory embedded in that exact kit.",
+  "publication": "The guarded publisher requires the exact qualified kit, separate updater, both checksums and installer. Updater bytes must match the updater inventory embedded in that exact kit. Confirm the installer, kit ZIP, kit checksum and updater ZIP before uploading the updater checksum that makes the offer visible to installed launchers. Upload the platform receipt last.",
   "previewTrust": "GitHub HTTPS plus GitHub asset digest and SHA-256 checksum. No independent publisher signature or Developer ID/notarization is claimed.",
   "recoveryCommands": {
     "status": "update-status reports a verified outcome, can_retry/can_resume, and a revision binding the saved attempt to the exact receipt bytes used to verify the native installation.",

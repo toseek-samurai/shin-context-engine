@@ -1,6 +1,7 @@
 #include "context_internal.h"
 #include "generated_snapshot.h"
 #include "generated_row_decoder.h"
+#include "project_files.h"
 #include "source_relations.h"
 
 namespace shin::context {
@@ -10,7 +11,7 @@ constexpr std::size_t kMaxRelationInputs = 200000;
 constexpr std::uintmax_t kMaxGraphBytes = 64U * 1024U * 1024U;
 
 bool relative_source_path(const std::string& path) {
-    if (path.empty() || path.size() > 4096 || path.find('\\') != std::string::npos ||
+    if (path.empty() || project_path_too_long(path) || path.find('\\') != std::string::npos ||
         path.find(':') != std::string::npos ||
         std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
         return false;
@@ -28,7 +29,7 @@ void require_relation_budget(std::size_t size) {
 }
 
 void require_relation_fields(const LinkRow& link) {
-    if (link.path.size() > 4096 || link.target.size() > 4096 || link.resolved_path.size() > 4096 ||
+    if (project_path_too_long(link.path) || link.target.size() > 4096 || project_path_too_long(link.resolved_path) ||
         link.text.size() > 4096 || link.line < 1) {
         throw CliError("source-relations-limit", "resource", "Source relation fields exceed their bounded contract.",
                        1, false, "Narrow or correct the source relation target before publication.");
@@ -199,8 +200,8 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         require_relation_budget(graph.links.size() + 1);
         LinkRow link = decode_generated_link_row(line);
         if (source_relation_kind(link.kind) &&
-            (link.line < 1 || link.path.size() > 4096 || link.target.size() > 4096 ||
-             link.text.size() > 4096 || link.resolved_path.size() > 4096)) {
+            (link.line < 1 || project_path_too_long(link.path) || link.target.size() > 4096 ||
+             link.text.size() > 4096 || project_path_too_long(link.resolved_path))) {
             throw_index_error("index-corrupt", "Generated relation has an invalid path or line bound.");
         }
         static_assert(kMaxRelationInputs <= UINT32_MAX);

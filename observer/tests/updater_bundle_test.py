@@ -18,7 +18,7 @@ def run(*args, ok=True):
 
 with tempfile.TemporaryDirectory(prefix='shin-updater-envelope-') as folder:
     base=Path(folder).resolve(); root=base/'shin-updater-v1'; (root/'bin').mkdir(parents=True,mode=0o700);root.chmod(0o700)
-    payload=b'independent updater fixture'
+    payload=check.read_bytes() if sys.platform=='darwin' else b'independent updater fixture'
     binary=root/'bin/shin-updater'; binary.write_bytes(payload);binary.chmod(0o755)
     manifest={'schema_version':'shin.updater.v1','protocol':1,'version':'2.0.5-dev.99','files':[
         {'path':'bin/shin-updater','sha256':hashlib.sha256(payload).hexdigest(),'size':len(payload),'executable':True}]}

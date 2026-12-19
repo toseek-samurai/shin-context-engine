@@ -1,4 +1,5 @@
 #include "context_internal.h"
+#include "field_payload.h"
 #include "profile_quality.h"
 #include "row_batch_experiment.h"
 
@@ -12,7 +13,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <sys/resource.h>
 #include <tuple>
 #include <type_traits>
 
@@ -90,15 +90,6 @@ std::size_t row_payload(const FactRow& r) {
         strings_payload(r.topics) + strings_payload(r.identifier_terms) + string_payload(r.evidence_kind) +
         string_payload(r.verification_level) + string_payload(r.symbol_name) + string_payload(r.span_hash) +
         string_payload(r.range_origin);
-}
-std::size_t fields_payload(const std::vector<FieldMatchInput>& fields) {
-    std::size_t size = fields.capacity() * sizeof(FieldMatchInput);
-    for (const auto& field : fields) {
-        size += field.lexical_terms.capacity() * sizeof(std::string);
-        for (const auto& term : field.lexical_terms) size += string_payload(term);
-        size += field.normalized_text.capacity() + 1;
-    }
-    return size;
 }
 std::string store_name(Store store) {
     switch (store) {
@@ -509,8 +500,21 @@ void verify_scopes() {
     }
 }
 
+void verify_probe_accounting() {
+    const std::string body(14000, 'x');
+    std::vector<FieldMatchInput> fields{{"summary", body, 20, true}};
+    auto& field = fields.front();
+    const auto before = fields_payload(fields);
+    const auto initial_capacity = field.ascii_probe.capacity();
+    require(field_match_kind(field, prepare_match_term("missing")) == LexicalMatchKind::none &&
+            !field.lexical_ready && field.ascii_probe.size() == body.size(), "ASCII probe fixture failed");
+    require(fields_payload(fields) == before + field.ascii_probe.capacity() - initial_capacity,
+            "prepared field estimate omitted the ASCII probe");
+}
+
 int benchmark(int argc, char** argv) {
     verify_scopes();
+    verify_probe_accounting();
     if (argc == 1) {
         std::cout << Json({{"ok", true}, {"synthetic", true}, {"schedule_batch_sizes", {1, 4, 8}}}).dump() << '\n';
         return 0;
@@ -579,12 +583,7 @@ int benchmark(int argc, char** argv) {
             }
         }
     }
-    struct rusage usage{}; const bool have_rss = getrusage(RUSAGE_SELF, &usage) == 0;
-#if defined(__APPLE__)
-    const std::uint64_t peak_rss_bytes = have_rss ? static_cast<std::uint64_t>(usage.ru_maxrss) : 0;
-#else
-    const std::uint64_t peak_rss_bytes = have_rss ? static_cast<std::uint64_t>(usage.ru_maxrss) * 1024ULL : 0;
-#endif
+    const auto peak_rss_bytes = process_peak_rss_bytes();
     Json batch_json = Json::array();
     for (const auto& batch : batches) batch_json.push_back({{"first_query_index", batch.first},
         {"query_count", batch.query_indices.size()}, {"rows", batch.candidates.discovered_row_count}, {"pairs", batch.pairs},
@@ -595,7 +594,7 @@ int benchmark(int argc, char** argv) {
         {"row_query_pairs", pairs}, {"max_field_working_bytes_estimate", max_field_working_bytes}, {"candidate_discovery_ms", candidate_discovery_ms},
         {"union_ms", union_ms}, {"baseline", baseline},
         {"candidate", candidate}, {"batches", batch_json},
-        {"process_peak_rss_bytes", have_rss ? Json(peak_rss_bytes) : Json(nullptr)},
+        {"process_peak_rss_bytes", peak_rss_bytes ? Json(peak_rss_bytes) : Json(nullptr)},
         {"boundary", "Optional scorer-stage experiment only. Strict and relaxed indexed candidate sets are independent hypothetical stages, not adaptive retrieval routes. Rows stream in sorted windows of at most 256 per query batch, each with a 32 MiB payload ceiling. Rowpool estimate counts row object and owned string/vector capacities, not allocator/container overhead. No full-Brief quality, refresh speedup, or installed-runtime claim."}};
     std::cout << result.dump(2) << '\n';
     return 0;

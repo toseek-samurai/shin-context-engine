@@ -606,6 +606,17 @@ class LocalServiceTests(unittest.TestCase):
         self.assertIn('qualification-doctor', sibling['preparation']['reader_preparation']['phase_ms'])
         self.assertNotIn('live_qualification', json.dumps(initial))
         self.assertNotIn('startup_proof', json.dumps(initial))
+        # Force the timed-out refresh onto the primary worker. Starting both
+        # watches at once can otherwise keep the primary on the idle sibling
+        # and time out only a disposable second worker. In that case there is
+        # no lost checkpoint to recover. Wait for both real idle checks before
+        # advancing just the edited watch with its filesystem event.
+        watched = {sibling_id, hashlib.sha256(str(self.root).encode()).hexdigest()}
+        def both_idle(state):
+            hits = {row['project_id'] for row in state['telemetry']['refresh_diagnostics']
+                    if row['work'].get('idle_checkpoint_hit')}
+            return not state['refresh_workers'] and watched <= hits
+        self.wait_service_state(both_idle, timeout=10)
         workspace = fixtures.LocalProjectTests.workspace(self)
         (self.root / 'limits.js').write_text('export function readLimit() { return 73; }\n')
         deadline = time.monotonic() + 5
@@ -682,7 +693,38 @@ class LocalServiceTests(unittest.TestCase):
         self.assertFalse(resumed['work']['idle_checkpoint_hit'])
         self.assertIn('final-verification', resumed['phases'])
         self.assertNotIn('qualification-doctor', resumed['phases'])
+        reread = self.raw('query', query='readLimit', root=other)
+        self.assertTrue(reread['ok'], reread)
+        self.assertEqual(reread['result']['snapshot_id'], sibling_reply['result']['snapshot_id'])
         self.assertTrue(self.run_ce('query', 'readLimit', '--service')['ok'])
+
+    def test_unchanged_policy_event_retains_one_query_and_snapshot(self):
+        # The worker may notice this event after the refresh process has
+        # already verified the same bytes. The caller makes only one request.
+        rules = self.root / '.shinignore'
+        rules.touch()
+        self.start()
+        initial = self.raw('query', query='readLimit')
+        self.assertTrue(initial['ok'], initial)
+        snapshot = initial['result']['snapshot_id']
+        state = self.raw('service-status')['result']
+        first = state['telemetry']['project_states'][0]['ticks']
+        rules.touch()
+        def checked(status):
+            project = status['telemetry']['project_states'][0]
+            return project['ticks'] > first and project.get('query_ready')
+        self.wait_service_state(checked)
+        request = 'reader-event-recheck'
+        answer = self.raw('query', request_id=request, query='readLimit')
+        self.assertTrue(answer['ok'], answer)
+        self.assertEqual(answer['result']['snapshot_id'], snapshot)
+        self.assertIn('return 7;', answer['result']['source_context'])
+        recent = self.raw('service-status')['result']['telemetry']['request_metrics']['recent']
+        request_hash = hashlib.sha256(request.encode()).hexdigest()
+        matched = [row for row in recent if row['request_id'] == request_hash]
+        self.assertEqual(len(matched), 1, recent)
+        self.assertEqual(matched[0]['error_code'], '')
+        self.assertEqual(matched[0]['stage'], 'execution')
 
     def test_unchanged_sources_during_automatic_refresh(self):
         stable = self.root / 'stable.js'
@@ -698,6 +740,9 @@ class LocalServiceTests(unittest.TestCase):
                 for p in s['telemetry']['project_states']), timeout=10)
             self.assertFalse(status['qualified_projects'])
             self.assertFalse(status['resident_projects'][0]['ready'])
+            project = next(p for p in status['telemetry']['project_states'] if p.get('verified_source_selection'))
+            self.assertEqual(project['query_phase'], 'verified-sources')
+            self.assertFalse(project['query_ready'])
             result = self.raw('query', query='vintageOak')
             self.assertTrue(result['ok'], result)
             selected = result['result']

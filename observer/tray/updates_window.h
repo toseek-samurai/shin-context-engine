@@ -147,7 +147,14 @@
     case UpdateScreen::offer:
         title = ui_text("A Shin update is available");
         detail = ui_text("Monitor will close while the updater installs the new version, then reopen. Projects, settings and history stay in place. Compatible MCP connections resume automatically; older integrations may need one reconnection."); break;
-    case UpdateScreen::current: title = ui_text("Shin is up to date"); break;
+    case UpdateScreen::current:
+        if (_updateOffer.value("reason", "") == "update-macos-incompatible") {
+            title = ui_text("This update requires a newer macOS");
+            detail = [NSString stringWithFormat:@"%@ %@. %@", ui_text("Minimum macOS version"),
+                diagnostic_text_content(_updateOffer.value("minimum_macos", "")),
+                ui_text("You can keep using the installed version of Shin.")];
+        } else title = ui_text("Shin is up to date");
+        break;
     case UpdateScreen::checkFailed:
         title = ui_text("Could not check for updates");
         detail = ui_text("GitHub is unavailable, the release is incomplete, or this is not an owned installation. Shin continues to work offline. Try again later."); break;

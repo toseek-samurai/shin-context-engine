@@ -104,6 +104,7 @@ inline const char* state_text(ProjectState state) {
     case ProjectState::recovering: return shin::ui::tr("Recovering index");
     case ProjectState::blocked: return shin::ui::tr("Update blocked");
     case ProjectState::current: return shin::ui::tr("Current");
+    case ProjectState::verified_sources: return shin::ui::tr("Verified files");
     case ProjectState::standby: return shin::ui::tr("On demand");
     case ProjectState::stopped: return shin::ui::tr("Observation stopped");
     default: return shin::ui::tr("Unknown state");
@@ -206,7 +207,7 @@ struct ProjectPresentation {
     std::uint64_t documentation_warnings;
     bool status_updating = false;
 
-    bool searchable() const { return state == ProjectState::current || state == ProjectState::standby; }
+    bool searchable() const { return state == ProjectState::current || state == ProjectState::standby || state == ProjectState::verified_sources; }
     bool advisory() const { return search_warning || documentation_warnings != 0; }
     bool notice() const { return state != ProjectState::blocked && (partial || advisory()); }
     int attention_priority() const {
@@ -295,6 +296,10 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
             shin::ui::tr("Fix the links when convenient. Shin will clear the warning automatically."), ProjectAdvisory::documentation};
     switch (state) {
     case ProjectState::offline: return {shin::ui::tr("Service offline"), shin::ui::tr("Previous data was retained but is not currently verified."), shin::ui::tr("Waiting for a fresh service response.")};
+    case ProjectState::verified_sources:
+        return {tr("Search available during indexing"),
+                tr("Shin can search verified unchanged files. New files, edits and relationships may be missing."),
+                tr("Ask a question now. Shin checks changes in the background.")};
     case ProjectState::current: return {shin::ui::tr("Context is current"), shin::ui::tr("Checks passed. Shin is ready to answer project queries."), shin::ui::tr("No action needed.")};
     case ProjectState::standby: return {shin::ui::tr("Ready on demand"), shin::ui::tr("Files are observed. Search is not using memory right now."), shin::ui::tr("Search data will load on request.")};
     case ProjectState::checking: return {shin::ui::tr("Checking changes"), shin::ui::tr("Shin is comparing files with the latest context version."), shin::ui::tr("The check will finish automatically.")};
@@ -371,6 +376,7 @@ inline RecoveryOptions recovery_options(const Json& project, bool connected) {
     auto code = error_code(project, "error_code");
     if (code.empty() && active_issue(project)) code = historical_code(project);
     const auto overview = diagnostic_overview(project, true);
+    if (state == ProjectState::verified_sources) return {};
     if (state == ProjectState::blocked && code == "snapshot-memory-budget-exceeded")
         return {false, RecoveryAction::updates, tr("Updates"), overview.next};
     if (state == ProjectState::blocked && (code == "refresh-worker-disconnected" || code == "refresh-worker-failed"))

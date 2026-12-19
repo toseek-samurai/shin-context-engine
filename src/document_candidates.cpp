@@ -1,5 +1,7 @@
 #include "context_internal.h"
 #include "generated_snapshot.h"
+#include "project_files.h"
+#include "simdjson/simdjson.h"
 #include <mutex>
 
 namespace shin::context {
@@ -36,88 +38,102 @@ std::shared_ptr<DocumentRowIndexCache> make_document_row_index_cache() {
 }
 
 namespace {
-OwnerIndex parse_owner_index(const std::string& bytes) {
-    std::size_t owner_values = 0;
-    std::size_t range_values = 0;
-    // Reject oversized or deeply nested metadata before constructing its full DOM.
-    const auto guard = [&](int depth, Json::parse_event_t event, Json& value) {
-        using Event = Json::parse_event_t;
-        if (depth > 4) throw_index_error("index-corrupt", "Document row index is too deeply nested.");
-        if (depth == 2 && (event == Event::object_start || event == Event::array_start || event == Event::value) &&
-            ++owner_values > kMaxOwnerDocuments + 16) {
-            throw_index_error("index-corrupt", "Document row index has too many owners.");
+using StoreCounts = std::array<int, kStores.size()>;
+
+std::size_t store_slot(std::string_view key, std::array<bool, kStores.size()>& seen) {
+    const auto match = std::find(kStores.begin(), kStores.end(), key);
+    if (match == kStores.end()) throw_index_error("index-corrupt", "Unknown document row store.");
+    const auto slot = static_cast<std::size_t>(match - kStores.begin());
+    if (seen[slot]) throw_index_error("index-corrupt", "Duplicate document row store.");
+    seen[slot] = true;
+    return slot;
+}
+
+int row_offset(simdjson::ondemand::value value) {
+    const auto offset = value.get_int64().value();
+    if (offset < 0 || offset > std::numeric_limits<int>::max())
+        throw_index_error("index-corrupt", "Document row offset is out of range.");
+    return static_cast<int>(offset);
+}
+
+void append_owner(simdjson::ondemand::object owner, OwnerIndex& index, StoreCounts& next) {
+    if (index.documents >= kMaxOwnerDocuments)
+        throw_index_error("index-corrupt", "Document row index has too many owners.");
+    std::optional<std::string_view> path;
+    std::array<bool, kStores.size()> seen{};
+    for (simdjson::ondemand::field field : owner) {
+        const auto key = field.unescaped_key().value();
+        if (key == "path") {
+            if (path) throw_index_error("index-corrupt", "Duplicate document row path.");
+            path = field.value().get_string().value();
+            continue;
         }
-        if (event == Event::key) {
-            const auto& key = value.get_ref<const std::string&>();
-            const bool store = std::find(kStores.begin(), kStores.end(), key) != kStores.end();
-            const bool allowed = (depth == 1 && (key == "schema_version" || key == "owners" || key == "totals")) ||
-                                 (depth == 2 && store) || (depth == 3 && (store || key == "path"));
-            if (!allowed) throw_index_error("index-corrupt", "Document row index contains an unknown field.");
+        const auto store = store_slot(key, seen);
+        std::array<int, 2> range{};
+        std::size_t count = 0;
+        for (auto number : field.value().get_array()) {
+            if (count == range.size()) throw_index_error("index-corrupt", "Invalid document row range.");
+            range[count++] = row_offset(number.value());
         }
-        if (event == Event::array_start && depth == 3) range_values = 0;
-        if (event == Event::value && depth == 4 && ++range_values > 2) {
-            throw_index_error("index-corrupt", "Document row range contains too many values.");
-        }
-        if (event == Event::value && depth == 3 && value.is_string() &&
-            value.get_ref<const std::string&>().size() > 4096) {
-            throw_index_error("index-corrupt", "Document row path exceeds its byte bound.");
-        }
-        return true;
-    };
-    Json value;
-    try {
-        value = Json::parse(bytes, guard);
-    } catch (const Json::exception&) {
-        throw_index_error("index-corrupt", "Document row index is not valid JSON.");
+        if (count != range.size() || range[0] != next[store] || range[1] <= range[0])
+            throw_index_error("index-corrupt", "Document row ranges are not contiguous.");
+        index.stores[store].push_back({range[0], range[1], index.documents});
+        next[store] = range[1];
     }
-    if (!value.is_object() || !value.contains("schema_version") || !value["schema_version"].is_string() ||
-        value["schema_version"].get_ref<const std::string&>() != kOwnerIndexSchema ||
-        !value.contains("owners") || !value["owners"].is_array() ||
-        value["owners"].size() > kMaxOwnerDocuments ||
-        !value.contains("totals") || !value["totals"].is_object()) {
-        throw_index_error("index-corrupt", "Invalid document row index envelope.");
-    }
+    if (path && project_path_too_long(*path))
+        throw_index_error("index-corrupt", "Document row owner path exceeds " +
+                          std::to_string(kMaxProjectPathBytes) + " bytes.");
+    if (!path || (!index.paths.empty() && *path <= index.paths.back()))
+        throw_index_error("index-corrupt", "Document row owners are missing or unordered.");
+    // Paths are the only strings retained past the parser lifetime.
+    index.paths.emplace_back(*path);
+    if (!profile_relative_path_valid(index.paths.back()))
+        throw_index_error("index-corrupt", "Document row owner path is not canonical.");
+    ++index.documents;
+}
+
+// Consume every field at its expected depth. Do not build a second, generic
+// JSON tree or keep a large parser alive after the request.
+OwnerIndex parse_owner_index(std::string& bytes) try {
+    simdjson::ondemand::parser parser;
+    // The mutable-string overload reserves padding without changing the
+    // bytes used for the session's exact cache comparison.
+    auto doc = parser.iterate(bytes).value();
     OwnerIndex result;
-    std::string previous_path;
-    std::array<int, kStores.size()> next{};
-    for (const auto& owner : value["owners"]) {
-        if (!owner.is_object() || !owner.contains("path") || !owner["path"].is_string()) {
-            throw_index_error("index-corrupt", "Document row owner has no path.");
-        }
-        const auto path = owner.value("path", "");
-        if (!profile_relative_path_valid(path) || (!previous_path.empty() && path <= previous_path)) {
-            throw_index_error("index-corrupt", "Document row owners are not canonical and ordered.");
-        }
-        previous_path = path;
-        result.paths.push_back(path);
-        for (std::size_t store = 0; store < kStores.size(); ++store) {
-            const auto range = owner.find(kStores[store]);
-            if (range == owner.end()) continue;
-            if (!range->is_array() || range->size() != 2 ||
-                !(*range)[0].is_number_integer() || !(*range)[1].is_number_integer()) {
-                throw_index_error("index-corrupt", "Invalid document row range.");
+    StoreCounts next{}, totals{};
+    bool schema_seen = false, owners_seen = false, totals_seen = false;
+    for (simdjson::ondemand::field field : doc.get_object()) {
+        const auto key = field.unescaped_key().value();
+        if (key == "schema_version" && !schema_seen) {
+            schema_seen = field.value().get_string().value() == kOwnerIndexSchema;
+            if (!schema_seen) throw_index_error("index-corrupt", "Unknown document row index schema.");
+        } else if (key == "owners" && !owners_seen) {
+            owners_seen = true;
+            for (auto owner : field.value().get_array())
+                append_owner(owner.get_object().value(), result, next);
+        } else if (key == "totals" && !totals_seen) {
+            totals_seen = true;
+            std::array<bool, kStores.size()> seen{};
+            for (simdjson::ondemand::field entry : field.value().get_object()) {
+                const auto store = store_slot(entry.unescaped_key().value(), seen);
+                totals[store] = row_offset(entry.value());
             }
-            const auto begin = (*range)[0].get<std::int64_t>();
-            const auto end = (*range)[1].get<std::int64_t>();
-            if (begin != next[store] || end <= begin || end > std::numeric_limits<int>::max()) {
-                throw_index_error("index-corrupt", "Document row ranges are not contiguous.");
-            }
-            result.stores[store].push_back({static_cast<int>(begin), static_cast<int>(end), result.documents});
-            next[store] = static_cast<int>(end);
-        }
-        ++result.documents;
-    }
-    for (std::size_t store = 0; store < kStores.size(); ++store) {
-        const auto count = value["totals"].find(kStores[store]);
-        if (count == value["totals"].end() || !count->is_number_integer() ||
-            count->get<std::int64_t>() != next[store]) {
-            throw_index_error("index-corrupt", "Document row totals do not match their ranges.");
+            if (std::find(seen.begin(), seen.end(), false) != seen.end())
+                throw_index_error("index-corrupt", "Missing document row totals.");
+        } else {
+            throw_index_error("index-corrupt", "Unknown or duplicate document row index field.");
         }
     }
+    if (!schema_seen || !owners_seen || !totals_seen || !doc.at_end())
+        throw_index_error("index-corrupt", "Invalid document row index envelope.");
+    if (totals != next) throw_index_error("index-corrupt", "Document row totals do not match their ranges.");
     return result;
+} catch (const simdjson::simdjson_error&) {
+    throw_index_error("index-corrupt", "Document row index is not valid for its schema.");
 }
 
 std::shared_ptr<const OwnerIndex> read_owner_index(const RuntimeOptions& options) {
+    SHIN_BRIEF_PHASE(owners);
     const auto file = options.out_root / kGeneratedDir / "document-rows.json";
     GeneratedInput input(options, file);
     if (!input) throw_index_error("index-corrupt", "Document row index is missing.");
@@ -196,6 +212,9 @@ std::string render_document_row_index(const GeneratedRows& rows) {
     const auto append = [&](std::string_view store, const auto& records) {
         totals[store] = records.size();
         for (std::size_t id = 0; id < records.size(); ++id) {
+            if (project_path_too_long(records[id].path))
+                throw_index_error("index-too-large", "Cannot publish a document row owner path longer than " +
+                                  std::to_string(kMaxProjectPathBytes) + " bytes.");
             auto& owner = owners[records[id].path];
             owner["path"] = records[id].path;
             auto& range = owner[store];

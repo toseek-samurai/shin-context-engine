@@ -1,4 +1,5 @@
 #include "context_internal.h"
+#include "project_files.h"
 #include "source_relations.h"
 
 #include <tuple>
@@ -202,7 +203,7 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
 }
 
 void validate_inspect_path(const std::string& path) {
-    if (path.size() > 4096 || !profile_relative_path_valid(path) ||
+    if (project_path_too_long(path) || !profile_relative_path_valid(path) ||
         fs::path(path).lexically_normal().generic_string() != path ||
         std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
         throw_usage_error("invalid-inspect-path", "inspect requires one canonical repository-relative file path.");

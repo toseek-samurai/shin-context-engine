@@ -1023,6 +1023,7 @@ static void for_each_snapshot_line(const RuntimeOptions& options, const fs::path
 }
 
 SectionRow parse_section_row(const std::string& line) {
+    SHIN_BRIEF_PHASE(decode);
     return decode_generated_section_row(line);
 }
 
@@ -1035,14 +1036,17 @@ LinkRow parse_link_row(const std::string& line) {
 }
 
 FactRow parse_generated_fact_row(const std::string& line) {
+    SHIN_BRIEF_PHASE(decode);
     return decode_generated_fact_row(line);
 }
 
 FactRow parse_decision_as_fact_row(const std::string& line) {
+    SHIN_BRIEF_PHASE(decode);
     return decode_generated_decision_row(line);
 }
 
 FactRow parse_typed_reference_as_fact_row(const std::string& line) {
+    SHIN_BRIEF_PHASE(decode);
     return decode_generated_typed_reference_row(line);
 }
 
@@ -1455,6 +1459,7 @@ static void select_candidate_ids_by_group(std::set<int>& target,
 }
 
 CandidateRows select_generated_group_candidates(const std::vector<CandidateRows>& groups, int required) {
+    SHIN_BRIEF_PHASE(candidates);
     CandidateRows candidates;
     if (groups.empty() || std::any_of(groups.begin(), groups.end(), [](const auto& group) {
             return !group.from_terms_index || !group.term_index_coverage_complete;
@@ -1532,6 +1537,7 @@ static CandidateRows load_candidate_rows_from_terms_index(const RuntimeOptions& 
 CandidateRows load_generated_query_candidates(const RuntimeOptions& options,
                                                const PreparedTermGroups& term_groups,
                                                int required_group_matches) {
+    SHIN_BRIEF_PHASE(candidates);
     const fs::path generated_root = options.out_root / kGeneratedDir;
     const fs::path manifest_path = generated_root / "manifest.json";
     if (!generated_file_exists(options, manifest_path)) {
@@ -1543,6 +1549,7 @@ CandidateRows load_generated_query_candidates(const RuntimeOptions& options,
 std::vector<CandidateRows> load_generated_query_group_candidates(
     const RuntimeOptions& options,
     const PreparedTermGroups& term_groups) {
+    SHIN_BRIEF_PHASE(candidates);
     const fs::path generated_root = options.out_root / kGeneratedDir;
     const fs::path manifest_path = generated_root / "manifest.json";
     if (!generated_file_exists(options, manifest_path)) {

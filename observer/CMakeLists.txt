@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
 project(ShinObserver LANGUAGES C CXX)
+# Apple's linker can resolve static archives without repeating them.
+if(APPLE AND POLICY CMP0156)
+    cmake_policy(SET CMP0156 NEW)
+    if(POLICY CMP0179)
+        cmake_policy(SET CMP0179 NEW)
+    endif()
+endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/../shared/cmake/WindowsBuild.cmake")
 if(NOT DEFINED CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD LESS 20)
     set(CMAKE_CXX_STANDARD 20)
@@ -40,11 +47,18 @@ if(SHIN_OBSERVER_SANITIZERS AND SHIN_OBSERVER_TSAN)
     message(FATAL_ERROR "Choose either ASan/UBSan or TSan")
 endif()
 if(SHIN_OBSERVER_TSAN)
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" OR
+            NOT CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
+        message(FATAL_ERROR "Observer ThreadSanitizer requires Clang or GCC on Linux or macOS")
+    endif()
     add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
     add_link_options(-fsanitize=thread)
 endif()
 set(SHIN_OBSERVER_HOMEBREW_PREFIX "" CACHE PATH "Stable Homebrew opt prefix for the managed package")
 if(SHIN_OBSERVER_HOMEBREW_PREFIX)
+    if(SHIN_OBSERVER_TSAN)
+        message(FATAL_ERROR "ThreadSanitizer requires a separate build outside the Homebrew package")
+    endif()
     if(WIN32 OR SHIN_OBSERVER_LOCAL_KIT OR SHIN_OBSERVER_WINDOWS_KIT)
         message(FATAL_ERROR "Homebrew owns its macOS/Linux payload; native kit packaging must be disabled")
     endif()
@@ -104,6 +118,8 @@ if(BUILD_TESTING AND SHIN_OBSERVER_SOURCE_DISCOVERY)
     add_test(NAME shin-local-refresh-race-harness COMMAND ${Python3_EXECUTABLE} -B
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_run_refresh_race_tests.py)
     set_tests_properties(shin-local-refresh-race-harness PROPERTIES TIMEOUT 10)
+    add_test(NAME shin-tsan-harness COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_run_tsan.py)
     add_test(NAME shin-codex-skill
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_skill_test.py $<TARGET_FILE:shin-ce>)
     set_tests_properties(shin-codex-skill PROPERTIES TIMEOUT 120)
@@ -313,6 +329,25 @@ if(BUILD_TESTING AND NOT WIN32)
     target_link_libraries(shin-observer-outbox-tests PRIVATE shin-observer-native)
     target_compile_options(shin-observer-outbox-tests PRIVATE -Wall -Wextra -Wpedantic -Wmissing-declarations)
     add_test(NAME shin-observer-outbox COMMAND shin-observer-outbox-tests)
+endif()
+
+if(SHIN_OBSERVER_TSAN AND BUILD_TESTING AND SHIN_OBSERVER_SOURCE_DISCOVERY)
+    # Subprocesses intentionally start with an empty environment and no stderr.
+    # Keep their report destination in the instrumented executable only.
+    target_sources(shin-ce PRIVATE tests/tsan_options.cpp)
+    target_compile_definitions(shin-ce PRIVATE SHIN_TSAN_LOG="${CMAKE_CURRENT_BINARY_DIR}/tsan-report")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Keep line information while staying within the normal 128 MiB
+        # executable identity limit used during project setup and refresh.
+        target_link_options(shin-ce PRIVATE "LINKER:--compress-debug-sections=zlib")
+    endif()
+    add_custom_target(shin-tsan-suite DEPENDS shin-ce shin-local-coordinator-tests
+        shin-local-telemetry-tests shin-local-mcp-activity-tests)
+    add_test(NAME shin-tsan
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tsan.py
+        ${CMAKE_CURRENT_BINARY_DIR} $<TARGET_FILE:shin-ce> $<TARGET_FILE:shin-local-coordinator-tests>
+        $<TARGET_FILE:shin-local-telemetry-tests> $<TARGET_FILE:shin-local-mcp-activity-tests>)
+    set_tests_properties(shin-tsan PROPERTIES TIMEOUT 480 RUN_SERIAL TRUE)
 endif()
 
 include(cmake/McpRuntime.cmake)

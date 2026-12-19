@@ -80,7 +80,7 @@ Line project_status(const Json& row, bool connected) {
         return {"! " + std::string(ui::tr(project_state_name(state))), Tone::warning};
     const auto tone = state == ProjectState::current ? Tone::good : state == ProjectState::blocked ? Tone::error :
         state == ProjectState::standby || state == ProjectState::stopped ? Tone::idle :
-        state == ProjectState::checking || state == ProjectState::pending || state == ProjectState::recovering ? Tone::info : Tone::muted;
+        state == ProjectState::checking || state == ProjectState::pending || state == ProjectState::verified_sources || state == ProjectState::recovering ? Tone::info : Tone::muted;
     const char* symbol = state == ProjectState::current ? "● " : state == ProjectState::blocked ? "× " :
         state == ProjectState::standby || state == ProjectState::stopped ? "○ " :
         tone == Tone::info ? "↻ " : "? ";
@@ -169,7 +169,13 @@ std::vector<Line> lines(const Snapshot& snapshot, State& state) {
             out.push_back({shin::ui::tr("Check for a newer complete release or review the last update result.")});
             out.push_back({shin::ui::tr("GitHub receives a normal HTTPS request. No project content is sent.")});
         } else if (update.phase == UpdatePhase::checking) out.push_back({shin::ui::tr("Checking for updates…"), Tone::info});
-        else if (update.phase == UpdatePhase::current) out.push_back({shin::ui::tr("Shin is up to date"), Tone::good});
+        else if (update.phase == UpdatePhase::current) {
+            if (field(update.offer, "reason") == "update-macos-incompatible") {
+                out.push_back({shin::ui::tr("This update requires a newer macOS"), Tone::warning});
+                out.push_back({std::string(shin::ui::tr("Minimum macOS version")) + " " + text(field(update.offer, "minimum_macos"))});
+                out.push_back({shin::ui::tr("You can keep using the installed version of Shin.")});
+            } else out.push_back({shin::ui::tr("Shin is up to date"), Tone::good});
+        }
         else if (update.phase == UpdatePhase::offer) {
             out.push_back({shin::ui::tr("A Shin update is available"), Tone::good});
             out.push_back({text(field(update.offer, "current_version")) + " -> " + text(field(update.offer, "version")), Tone::heading});

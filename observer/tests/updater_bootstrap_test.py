@@ -7,8 +7,13 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from macos_image_fixture import future_macos
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+from publish_preview import marker_name, platform_assets, upload_order
 
 tool=Path(sys.argv[1]);version=sys.argv[2]
+entrypoint=Path(sys.argv[3]).read_bytes()
 with tempfile.TemporaryDirectory(prefix='shin-bootstrap-handoff-') as folder:
     base=Path(folder).resolve();prefix=base/'owned kit';home=base/'history';fixtures=base/'transport'
     for path in [prefix,home,fixtures]:path.mkdir(mode=0o700)
@@ -22,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='shin-bootstrap-handoff-') as folder:
         assert (result.returncode==0)==ok,(result.stdout,result.stderr)
         return json.loads(result.stdout or result.stderr)
     call()
-    def package(protocol=1):
+    def package(protocol=1, image=entrypoint, suffix=''):
         # A newly fetched executable speaks the stable protocol but invents no
         # real installation: it records the exact received prefix and revision.
         script=f'''#!/bin/sh
@@ -48,12 +53,13 @@ update-install)
 esac
 '''.encode()
         manifest={'schema_version':'shin.updater.v1','protocol':1,'version':'9.0.0','files':[
-            {'path':'bin/shin-updater','size':len(script),'sha256':hashlib.sha256(script).hexdigest(),'executable':True}]}
+            {'path':'bin/shin-updater','size':len(image),'sha256':hashlib.sha256(image).hexdigest(),'executable':True},
+            {'path':'bin/fixture.sh','size':len(script),'sha256':hashlib.sha256(script).hexdigest(),'executable':False}]}
         with zipfile.ZipFile(fixtures/'updater.zip','w',compression=zipfile.ZIP_DEFLATED) as z:
-            for name,payload,mode in [('bin/shin-updater',script,0o100755),('shin-updater.json',json.dumps(manifest).encode(),0o100644)]:
+            for name,payload,mode in [('bin/shin-updater',image,0o100755),('bin/fixture.sh',script,0o100644),('shin-updater.json',json.dumps(manifest).encode(),0o100644)]:
                 entry=zipfile.ZipInfo('shin-updater-v1/'+name);entry.create_system=3;entry.external_attr=mode<<16;z.writestr(entry,payload)
         digest=hashlib.sha256((fixtures/'updater.zip').read_bytes()).hexdigest()
-        name='shin-updater-v1-macos-arm64.zip';url='https://github.com/toseek-samurai/shin-context-engine/releases/'
+        name='shin-updater-v1-macos-arm64'+suffix+'.zip';url='https://github.com/toseek-samurai/shin-context-engine/releases/'
         (fixtures/'updater.sha256').write_text(f'{digest}  {name}\n')
         release={'draft':False,'prerelease':False,'tag_name':'v9.0.0','html_url':url+'tag/v9.0.0','assets':[
             {'name':name,'state':'uploaded','digest':'sha256:'+digest,'size':(fixtures/'updater.zip').stat().st_size,'browser_download_url':url+'download/v9.0.0/'+name},
@@ -62,6 +68,47 @@ esac
         feed=json.dumps([release])
         assert 256*1024 < len(feed.encode()) < 1024*1024
         (fixtures/'feed.json').write_text(feed)
+    def check_public_append():
+        # Another platform has already published the tag. Replay the publisher's
+        # actual order against the native bootstrap after every upload.
+        package()
+        feed = fixtures / 'feed.json'
+        release, = json.loads(feed.read_text())
+        target = release['tag_name'][1:]
+        payload = platform_assets('macos', target)
+        updater = {row['name']: row for row in release['assets']}
+        release['assets'] = [{'name': 'linux-qualification.json', 'state': 'uploaded'}]
+        visible = set()
+        for name in upload_order(payload | {marker_name('macos')}, 'macos', target):
+            visible.add(name)
+            release['assets'].append(updater.get(name, {
+                'name': name, 'size': 128, 'state': 'uploaded', 'digest': 'sha256:' + 'a' * 64,
+                'browser_download_url': release['html_url'].replace('/tag/', '/download/') + '/' + name,
+            }))
+            feed.write_text(json.dumps([release]))
+            offer = call('update-check')
+            assert offer['available'] == (payload <= visible), (name, offer)
+            if offer['available']:
+                assert offer['version'] == target and offer['revision']
+            else:
+                assert 'revision' not in offer
+
+    check_public_append()
+    package(suffix='-min99.0')
+    blocked=call('update-check')
+    assert not blocked['available'] and blocked['reason']=='update-macos-incompatible'
+    assert blocked['minimum_macos']=='99.0' and 'revision' not in blocked
+    package(image=b'not a native executable')
+    offered=call('update-check')
+    assert call('update-install','--revision',offered['revision'],ok=False)['code']=='update-macos-image-invalid'
+    assert not (prefix/'delegated').exists()
+    # Keep the download, checksum and manifest consistent. Only the actual
+    # deployment target of the Mach-O executable should refuse this handoff.
+    package(image=future_macos(entrypoint))
+    offered=call('update-check')
+    refused=call('update-install','--revision',offered['revision'],ok=False)
+    assert refused['code']=='update-macos-incompatible' and '99.0' in refused['message'],refused
+    assert not (prefix/'delegated').exists() and not list(home.iterdir())
     package()
     current=json.loads((fixtures/'feed.json').read_text())
     current[0]['tag_name']='v'+version;current[0]['html_url']=current[0]['html_url'].replace('v9.0.0','v'+version)

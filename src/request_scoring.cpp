@@ -63,6 +63,7 @@ RequestScoring::RequestScoring(const PreparedTermGroups& groups, std::size_t bud
     }
     if (charge.bytes() < budget_) {
         groups_ = groups;
+        key_plan_.bind(groups_);
         groups_admitted_ = true;
         retained_bytes_ = charge.bytes();
     }
@@ -72,14 +73,13 @@ template<class Row>
 MatchScore RequestScoring::score(const Row& row, const PreparedTermGroups& groups,
                                int required, std::vector<FieldMatchInput>* fields) {
     ++calls_;
-    const auto compute = [&](int threshold) {
+    const auto compute = [&](int threshold, const FieldKeyPlan* plan) {
         ++computed_;
-        if constexpr (std::is_same_v<Row, SectionRow>) return score_section_match(row, groups, threshold, fields);
-        else return score_fact_match(row, groups, threshold, fields);
+        return score_uncached(row, groups, threshold, fields, plan);
     };
     if (fields || !groups_admitted_ || groups != groups_) {
         ++bypassed_;
-        return compute(required);
+        return compute(required, nullptr);
     }
     auto& entries = [&]() -> auto& {
         if constexpr (std::is_same_v<Row, SectionRow>) return sections_;
@@ -91,7 +91,7 @@ MatchScore RequestScoring::score(const Row& row, const PreparedTermGroups& group
     }
     // Compute complete group evidence once. The caller's required threshold is
     // applied afterwards, including zero-score/group-provenance behavior.
-    auto result = compute(1);
+    auto result = compute(1, key_plan_.enabled() ? &key_plan_ : nullptr);
     if (sections_.size() + facts_.size() < entry_limit_) {
         const auto available = budget_ - retained_bytes_;
         Charge charge(available);

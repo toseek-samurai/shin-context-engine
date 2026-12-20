@@ -2,10 +2,10 @@
 
 ## Current preview
 
-[Download preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163)
-or read the [release notes](releases/v2.0.5-dev.163.md).
-The packages use Core **2.0.5-dev.49** and Observer, CLI and MCP **2.0.5-dev.163**.
-The desktop packages also include Monitor **2.0.5-dev.163**.
+[Download preview dev.165](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.165)
+or read the [release notes](releases/v2.0.5-dev.165.md).
+The packages use Core **2.0.5-dev.50** and Observer, CLI and MCP **2.0.5-dev.165**.
+The desktop packages also include Monitor **2.0.5-dev.165**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -14,7 +14,7 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-**Upgrading to dev.163?** [Reconnect Shin once](native-client-setup.md#after-an-upgrade)
+**After upgrading**, [reconnect Shin once](native-client-setup.md#after-an-upgrade)
 in running MCP clients to load the new adapter. Shin rebuilds indexes in the
 background and keeps registered projects, exclusions, history and agent access.
 
@@ -30,6 +30,10 @@ background and keeps registered projects, exclusions, history and agent access.
 
 ### Finding code before a refactor
 
+- Ask about a specific method, such as “Where does `WeatherStation.measure`
+  read altitude?” Shin can show the operation and a second excerpt with the
+  caller's arguments. [Check the source ranges](cli.md#inspect-evidence)
+  to see how much of each method is visible.
 - [Review change impact](native-client-setup.md#review-change-impact) with a
   file-scoped question such as “Who calls saveEntry in src/orders.ts?”
   Calls, imports and callbacks are separate observations. Check
@@ -91,8 +95,8 @@ Activity navigation.
 [Settings and updates](images/README.md#settings-and-updates) ·
 [Terminal gallery](tui.md)
 
-The screenshots show the dev.164 preview build with sample projects. Check for
-desktop updates in **About Shin**. In dev.163 use **Settings → Updates**.
+Check for desktop updates in **About Shin**. In the terminal, press `u`
+to open **Settings → Updates**.
 
 ## Capabilities by platform
 

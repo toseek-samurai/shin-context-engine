@@ -60,8 +60,7 @@ separately when the service status response shortens their history.
 ## Projects
 
 Availability and source coverage have separate columns. A project can be
-searchable with partial coverage. In dev.164, `ready` includes readers
-that load on demand. The dev.163 release labels those readers `standby`.
+searchable with partial coverage. `ready` includes readers that load on demand.
 A `!` in the Search column flags a search or documentation warning.
 Use arrows or `j`/`k` to select a row, then Enter to see the reason.
 

@@ -15,7 +15,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to [preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163).
+Use the assets attached to [preview dev.165](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.165).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -23,7 +23,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -134,21 +134,19 @@ and search time for the selected period, followed by project readiness. Select
 a project for its search history, agent access and any next step. Use
 **Project settings** for access, exclusions, storage, reports or disconnection.
 The journal can show all projects or just the selected project. Request timing
-and agent tokens are available there. In dev.164, **Settings** groups
+and agent tokens are available there. **Settings** groups
 language and compact view under **Appearance**. Select a row under **System settings**
 to manage login startup, storage or history recording. **About Shin** shows
 component versions, installation ownership and [updates](#release-offers-in-monitor).
 Use the back arrow to return to the project you were viewing.
 Agent setup keeps custom paths under **Advanced agent settings**.
 
-In dev.164, **Ready** covers both states that dev.163 called **Ready to use**
-and **Ready on demand**. Shin loads an idle reader into memory when you ask
-a question. **Verified files**
-means the project is updating and only checked, unchanged files are available.
+**Ready** means Shin can accept queries. It loads an idle reader into memory
+when you ask a question. **Verified files** means the project is updating
+and only checked, unchanged files are available.
 [Read about partial answers](native-client-setup.md#queries-during-preparation-and-refresh).
 
-In dev.163, the project chart starts empty after a service restart. In dev.164,
-it shows up to 24 recent searches per project from the last seven days when
+The project chart shows up to 24 recent searches from the last seven days when
 saved history is available. Diagnostic queries are counted separately. If saved
 history is unavailable, the chart labels the sample from the current run.
 Open **Project log** for individual calls.
@@ -394,10 +392,9 @@ project's index in the background. The installer's pending count records the
 moment the update finished. Use `shin-ce service-status --text` for live progress.
 
 Open **About Shin** in the footer to see the installed version, including while
-offline. In dev.164, select **Check for updates** here. A dot on **About Shin**
+offline. Select **Check for updates** here. A dot on **About Shin**
 indicates an available release. Select **Review update** to see the offer before
-installing. **Last update** opens the saved result of a previous attempt. The
-dev.163 preview keeps those actions under **Settings → Updates**.
+installing. **Last update** opens the saved result of a previous attempt.
 
 For a manual update, download and verify the new complete kit, then extract it
 outside the installed folder. Close Monitor and run the **new kit's** executable.

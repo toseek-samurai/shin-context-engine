@@ -11,10 +11,10 @@ interactive desktop and installation lifecycle checks remain separate proof.
 
 ## Download a preview
 
-Choose a Windows x64 package from [preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163).
+Choose a Windows x64 package from [preview dev.165](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.165).
 
-- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.msi.sha256)
-- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.zip.sha256)
+- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/shin-desktop-2.0.5-dev.165-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/shin-desktop-2.0.5-dev.165-windows-AMD64.msi.sha256)
+- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/shin-desktop-2.0.5-dev.165-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/shin-desktop-2.0.5-dev.165-windows-AMD64.zip.sha256)
 
 In PowerShell, compare `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package`
 with the matching checksum before use. After upgrading,
@@ -72,7 +72,7 @@ keeps the shared Sand presentation inside its native desktop frame. Native windo
 and keyboard tests complement the render checks; they do not substitute for
 interactive accessibility and multiple-display verification.
 
-In dev.163, both **Ready to use** and **Ready on demand** accept queries.
+**Ready** means Shin can accept queries, including when the reader loads on demand.
 **Verified files** means the service can search unchanged sources during
 indexing. See [what is available during refresh](native-client-setup.md#queries-during-preparation-and-refresh).
 
@@ -80,7 +80,6 @@ indexing. See [what is available during refresh](native-client-setup.md#queries-
 
 Select a folder in **Projects** to see [search times and agent access](images/monitor-windows-project.png).
 Open **Settings** in the footer to change language, compact view or startup preferences.
-The dev.164 preview build uses **Ready** for both warm and on-demand readers.
 These samples come from the native Windows desktop renderer at 100% scaling.
 
 <p align="center">
@@ -95,10 +94,9 @@ These samples come from the native Windows desktop renderer at 100% scaling.
 
 ### Windows Monitor update screen
 
-In dev.164, open **About Shin → Check for updates**. The result appears
+Open **About Shin → Check for updates**. The result appears
 on the same page. Select **Review update** to open the installer options, or
-**Last update** for the result of the previous attempt. In dev.163 use
-**Settings → Updates → Check for updates…**. Both versions also offer a check
+**Last update** for the result of the previous attempt. You can also check
 from the notification-area menu. A complete newer release offers
 **Download and install** and **Release notes**. **Technical details** provides
 the checksum link. Setup and update pages stay visible when focus moves to

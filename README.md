@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Qualified dev.163 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.163)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.165)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/50655797241)
 
 **Local code and documentation context for coding agents.**
 
@@ -13,31 +13,30 @@ snapshot to inspect the matching source. One MCP connection can
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-[Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
-[Download preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163)
+**[Download preview 2.0.5-dev.165](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.165)** ·
+[Release notes](docs/releases/v2.0.5-dev.165.md) · [Documentation](docs/README.md) ·
+[Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
   <a href="docs/images/monitor-overview.png"><img src="docs/images/monitor-overview.png" width="366" align="top" alt="Shin Monitor on macOS showing memory, requests and mean search time over the last hour"></a> &ensp;
   <a href="docs/images/monitor-project.png"><img src="docs/images/monitor-project.png" width="373" align="top" alt="Project analytics showing the last 24 search times, errors and which agents have access"></a>
 </p>
 
-macOS Monitor · dev.164 preview build · Sample data.
+macOS Monitor with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
-**Preview dev.163** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
-While Shin updates an index, your agent can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
-when the previous reader is still available. Results are marked as partial.
-New files, edits and callers may be missing until indexing finishes.
-After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
-in agents that were open during the update.
+**What's new in search** — Ask “Where does `WeatherStation.measure` read
+altitude?” and Shin can show the operation inside the method. When the
+answer spans two methods in the same file, a second excerpt can show
+the arguments passed by the caller.
 
 ## Get started on macOS
 
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -108,7 +107,14 @@ and watches additions, edits, moves and removals. An optional root `.shinignore`
 can hide more paths or include a specific Git-ignored file. Setup requires no
 project profile, adoption marker or evaluation cases. A new kit rebuilds
 previously registered folders under these rules and keeps their
-agent connections and history. Indexes live in the private data home.
+agent access and history. Indexes live in the private data home.
+After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
+in agents that were open during the update.
+
+During indexing, agents can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
+when the previous reader is available. Shin marks these results as partial.
+New files, edits and callers may be missing until indexing finishes.
+
 [Setup, startup and recovery](docs/local-kit.md) · [Inspect and read evidence](docs/cli.md#inspect-evidence).
 
 ### Before a refactor
@@ -140,8 +146,7 @@ area and a full desktop window.
 - **Settings** groups language, compact view, startup, storage and history recording. On
   native macOS it also lets you [review and remove the kit or its data](docs/local-kit.md#remove-shin-from-monitor).
 - **About Shin** shows the installed version, service and Core versions, release notes and licenses.
-  In dev.164, check for updates here and open **Last update** to review the previous installation.
-  The dev.163 desktop preview still uses **Settings → Updates**.
+  Check for updates here or open **Last update** to review the previous installation.
 
 Preparation, partial coverage and search quality have separate explanations.
 A search warning can coexist with available verified context; a safety or

@@ -121,14 +121,14 @@ The project folder stays separate from that home. A source build does not
 install the commands, replace another kit or enable login startup. In WSL, use
 a UTF-8 interactive terminal such as Windows Terminal. The Linux route has no
 native desktop Monitor. A prebuilt Ubuntu 24.04 x86_64 terminal archive is also
-available from [preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163).
-Download [the terminal archive](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-terminal-2.0.5-dev.163-linux-x86_64.tar.gz)
-and [its checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-terminal-2.0.5-dev.163-linux-x86_64.tar.gz.sha256)
+available from [preview dev.165](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.165).
+Download [the terminal archive](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/shin-terminal-2.0.5-dev.165-linux-x86_64.tar.gz)
+and [its checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/shin-terminal-2.0.5-dev.165-linux-x86_64.tar.gz.sha256)
 into the same directory. Verify the archive before extracting it.
 
 ```sh
-sha256sum -c shin-terminal-2.0.5-dev.163-linux-x86_64.tar.gz.sha256 &&
-  tar -xzf shin-terminal-2.0.5-dev.163-linux-x86_64.tar.gz
+sha256sum -c shin-terminal-2.0.5-dev.165-linux-x86_64.tar.gz.sha256 &&
+  tar -xzf shin-terminal-2.0.5-dev.165-linux-x86_64.tar.gz
 ```
 
 The TUI's Updates guidance links to Releases; there is no automatic Linux installer.

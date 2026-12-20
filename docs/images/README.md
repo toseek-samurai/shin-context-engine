@@ -4,8 +4,8 @@
 [Terminal](#terminal-views) · [Reproduce the captures](#reproduce-the-captures)
 
 These screenshots show the multilingual interface in the [dev.164 preview build](../releases/v2.0.5-dev.164.md),
-captured on 2026-12-20 with Core `2.0.5-dev.49`. In dev.163, desktop update checks
-are under **Settings → Updates**. All projects, paths, requests, measurements
+captured on 2026-12-20 with Core `2.0.5-dev.49`. For current downloads, see
+[the latest preview](../README.md#current-preview). All projects, paths, requests, measurements
 and update offers are synthetic.
 
 ## macOS Monitor

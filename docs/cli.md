@@ -57,8 +57,7 @@ service run. Hourly memory buckets appear as individual points.
 Since dev.141, the UI retrieves saved chart measurements separately when a
 large service status response shortens its history.
 
-In the [current terminal screenshots](tui.md#projects), `ready` covers warm and
-on-demand readers. The dev.163 release displays these states separately.
+In the [Projects tab](tui.md#projects), `ready` covers warm and on-demand readers.
 A `!` marks a search or documentation warning. Partial source coverage has
 its own column. Press Enter to see the cause, the next step and any paths
 with hidden lines.
@@ -177,8 +176,8 @@ the next scan if the other selection rules allow it.
 
 Text status distinguishes missing measurements from zero and preparing or
 standby readers from blocked projects. A standby project is still observed; its
-search reader warms when needed. Monitor in dev.164 shows **Ready** for
-both **Ready to use** and **Ready on demand** in dev.163. The first request
+search reader warms when needed. Monitor shows **Ready** for both warm
+and on-demand readers. The first request
 can take longer when the reader loads on demand. **Verified files** means that search
 coverage is temporarily limited while indexing continues.
 

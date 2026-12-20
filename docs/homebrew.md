@@ -127,7 +127,7 @@ publication authority before serving new evidence.
 
 With the dev.150 formula or later on Apple Silicon, right-click the Shin menu
 bar icon and choose **Check for updates… → Switch to Monitor updates…**.
-In dev.164, **About Shin → Update with Homebrew** opens the same options.
+Starting with dev.164, **About Shin → Update with Homebrew** opens the same options.
 Confirm the switch to a published native kit of the same or a newer version.
 Monitor shows progress, transfers the existing data directory and reopens once
 the native installation is ready. Your projects, access settings and history

@@ -34,11 +34,11 @@ shin-ce stats
 ```
 
 The four-section navigation described here is included in preview dev.66 and
-later. Sand, graphs and EN/RU remain supported.
+later. The multilingual terminal interface uses the Sand theme and line charts.
 
 The Sand dashboard is included in preview dev.39 and later; Sessions arrived in
 dev.45. Updates and the graph improvements below are included in dev.49 and later.
-See the [native screen gallery](tui.md), including EN/RU and compact layouts.
+See the [native screen gallery](tui.md), including compact layouts.
 
 For a portable kit, pass `--home /absolute/path/to/private-data`. An installed
 kit uses its recorded home. The monitor reconnects automatically when the
@@ -56,10 +56,12 @@ and TUI join memory points only when adjacent minute buckets identify the same
 service run. Hourly memory buckets appear as individual points.
 Since dev.141, the UI retrieves saved chart measurements separately when a
 large service status response shortens its history.
-Colors, symbols and text distinguish ready, on-demand, preparing and blocked
-search. A `!` next to a ready or on-demand status marks a search or documentation
-warning. Partial source coverage has its own column. Enter opens the cause,
-next step and any reported paths with hidden lines.
+
+In the [current terminal screenshots](tui.md#projects), `ready` covers warm and
+on-demand readers. The dev.163 release displays these states separately.
+A `!` marks a search or documentation warning. Partial source coverage has
+its own column. Press Enter to see the cause, the next step and any paths
+with hidden lines.
 
 Project details also explain nonblocking documentation warnings.
 The managed service keeps serving verified context when local links are
@@ -89,6 +91,7 @@ coverage. Test directories follow the same rules.
 | Updates: `r`, `v` | Check public releases; read the saved update result |
 | Updates: `i`, then `y` / `n` | Review installation; explicitly confirm / cancel (`Esc` also cancels) |
 | Updates: `a` | Acknowledge a verified saved result using its exact revision |
+| `l` | Change the interface language |
 | `?`, `q` | Keyboard help; quit |
 | Ctrl-L | Redraw the screen |
 
@@ -174,9 +177,9 @@ the next scan if the other selection rules allow it.
 
 Text status distinguishes missing measurements from zero and preparing or
 standby readers from blocked projects. A standby project is still observed; its
-search reader warms when needed. In the dev.163 Monitor, **Ready to use**
-and **Ready on demand** both mean you can ask a question. The second can
-take longer on the first request. **Verified files** means that search
+search reader warms when needed. Monitor in dev.164 shows **Ready** for
+both **Ready to use** and **Ready on demand** in dev.163. The first request
+can take longer when the reader loads on demand. **Verified files** means that search
 coverage is temporarily limited while indexing continues.
 
 For a managed project, `project_quality=automatic` identifies the kit's checks
@@ -278,13 +281,13 @@ The TUI shares Monitor's project-state and request-timing calculations. It uses
 native service status for observations and the existing read-only storage
 inventory command. JSON remains available for automation.
 
-Monitor and stats support English and Russian. Monitor's language selector uses
-System, English or Russian and applies immediately without restarting. Stats follows `LC_ALL`, then
-`LC_MESSAGES`, then `LANG`; unsupported languages fall back to English. Override
-with `shin-ce stats --language en` or `--language ru`, or press `l` to switch for
-the current terminal session. Russian text requires a UTF-8 terminal locale.
-This choice affects display text only: command
-names, JSON fields, error codes and stored data keep their existing format.
+Monitor and `shin-ce stats` are multilingual. Open **Settings → Language**
+in Monitor and select **System** to follow the operating system. In the terminal,
+press `l` to switch languages for the current session. Automatic selection
+checks `LC_ALL`, then `LC_MESSAGES`, then `LANG`. Use a UTF-8 terminal locale.
+Run `shin-ce --help` for the accepted `--language` values.
+Language selection affects display text only. Command names, JSON fields,
+error codes and stored data keep their existing format.
 
 ## Inspect evidence
 
@@ -536,7 +539,7 @@ Open **Journal** in Monitor for all projects, or **Project log** inside a projec
 to filter its recorded calls. Rows show local time, outcome and recorded duration,
 with project and caller information where available. Select a row for its
 session ID, reported model and available session details. **What is recorded?**
-opens the coverage notes. See the [EN/RU native screenshots](images/README.md).
+opens the coverage notes. See the [native screenshots](images/README.md).
 
 The desktop journal shows up to **eight sessions × six recent events = 48 events**,
 including host markers and MCP calls. Its count and ceiling appear above the

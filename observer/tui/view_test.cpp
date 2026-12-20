@@ -80,7 +80,7 @@ int main() {
         shin::ui::set_language(shin::ui::Language::en);
         tui::State state; state.tab = 1;
         auto value = render(snapshot, state);
-        require(value.find("[partial]") != std::string::npos && value.find("standby") != std::string::npos && value.find("blocked") != std::string::npos);
+        require(value.find("[partial]") != std::string::npos && value.find("standby") == std::string::npos && value.find("ready") != std::string::npos && value.find("blocked") != std::string::npos);
         require(value.find("[search warning]") != std::string::npos);
         tui::select_project(snapshot, state, 1); require(state.project == "/example/b");
         std::swap(snapshot.service["telemetry"]["project_states"][0], snapshot.service["telemetry"]["project_states"][1]);

@@ -180,8 +180,9 @@ void platform_action(int code) {
         break;
     case 62: [NSApp sendAction:@selector(chooseTimingTraffic:) to:NSApp.delegate from:nil]; break;
     case 66: [NSApp sendAction:@selector(chooseTimingScope:) to:NSApp.delegate from:nil]; break;
-    case 110: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(checkForUpdates:) to:NSApp.delegate from:nil]; }); break;
-    case 111: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(showLastUpdateResult:) to:NSApp.delegate from:nil]; }); break;
+    case about: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(refreshAboutReceipt:) to:NSApp.delegate from:nil]; }); break;
+    case check_updates: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(checkAboutUpdates:) to:NSApp.delegate from:nil]; }); break;
+    case last_update_result: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(showLastUpdateResult:) to:NSApp.delegate from:nil]; }); break;
     case 112: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(openLoginSettings:) to:NSApp.delegate from:nil]; }); break;
     case 116: dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(showAgentSetup:) to:NSApp.delegate from:nil]; }); break;
     case remove_shin:
@@ -195,7 +196,7 @@ void platform_action(int code) {
         if (address) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:address]];
         break;
     }
-    case 86:
+    case review_update:
         dispatch_async(dispatch_get_main_queue(), ^{ [NSApp sendAction:@selector(showUpdateOffer:) to:NSApp.delegate from:nil]; });
         break;
     case 85:
@@ -214,10 +215,13 @@ id<MTLTexture> brand_texture;
 
 void load_icons(id<MTLDevice> device) {
     const std::array names{@"checkmark.circle", @"arrow.triangle.2.circlepath", @"clock",
-        @"wrench.and.screwdriver", @"exclamationmark.triangle", @"moon.zzz",
+        @"wrench.and.screwdriver", @"exclamationmark.triangle",
         @"pause.circle", @"wifi.slash", @"questionmark.circle", @"clock.arrow.circlepath",
         @"arrow.left.arrow.right", @"memorychip", @"doc.on.doc", @"folder", @"chevron.left", @"doc.text.magnifyingglass", @"ellipsis",
-        @"gearshape", @"info.circle"};
+        @"gearshape", @"info.circle", @"globe", @"text.justify", @"power", @"internaldrive",
+        @"trash", @"book", @"chevron.left.forwardslash.chevron.right", @"arrow.up.right",
+        @"chevron.right", @"chevron.down", @"arrow.down.to.line"};
+    static_assert(names.size() == static_cast<std::size_t>(Icon::count));
     constexpr std::size_t pixels = 48;
     for (std::size_t i = 0; i < names.size(); ++i) {
         NSImage* image = [NSImage imageWithSystemSymbolName:names[i] accessibilityDescription:nil];
@@ -252,26 +256,27 @@ void load_icons(id<MTLDevice> device) {
 #endif
     CGImageSourceRef source = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr) : nullptr;
     if (!source) return;
+    constexpr std::size_t brandPixels = 120; // 60 pt on a Retina display, one bounded texture.
     NSDictionary* options = @{(__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
-        (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize:@64,
+        (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize:@(brandPixels),
         (__bridge NSString*)kCGImageSourceShouldCacheImmediately:@YES};
     CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
     CFRelease(source);
     if (!image) return;
-    std::array<unsigned char, 64 * 64 * 4> bytes{};
+    std::array<unsigned char, brandPixels * brandPixels * 4> bytes{};
     auto space = CGColorSpaceCreateDeviceRGB();
-    auto bitmap = CGBitmapContextCreate(bytes.data(), 64, 64, 8, 64 * 4, space,
+    auto bitmap = CGBitmapContextCreate(bytes.data(), brandPixels, brandPixels, 8, brandPixels * 4, space,
         static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(space);
     if (bitmap) {
-        CGContextDrawImage(bitmap, CGRectMake(0, 0, 64, 64), image);
+        CGContextDrawImage(bitmap, CGRectMake(0, 0, brandPixels, brandPixels), image);
         CGContextRelease(bitmap);
         for (std::size_t p = 0; p < bytes.size(); p += 4) bytes[p] = bytes[p + 1] = bytes[p + 2] = 255;
         auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-            width:64 height:64 mipmapped:NO];
+            width:brandPixels height:brandPixels mipmapped:NO];
         descriptor.usage = MTLTextureUsageShaderRead;
         brand_texture = [device newTextureWithDescriptor:descriptor];
-        [brand_texture replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:bytes.data() bytesPerRow:64 * 4];
+        [brand_texture replaceRegion:MTLRegionMake2D(0, 0, brandPixels, brandPixels) mipmapLevel:0 withBytes:bytes.data() bytesPerRow:brandPixels * 4];
     }
     CGImageRelease(image);
 }
@@ -541,6 +546,8 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 @property(nonatomic, strong) NSButton* updateReviewButton;
 @property(nonatomic, strong) NSButton* updateResumeButton;
 @property(nonatomic, strong) NSDate* lastUpdateCheck;
+@property(nonatomic) NSUInteger aboutReceiptEpoch;
+@property(nonatomic) BOOL aboutReceiptLoading;
 @property(nonatomic, strong) NSDate* nextUpdateCheck;
 @property(nonatomic) BOOL installedApplication;
 @property(nonatomic) BOOL removingInstallation;
@@ -555,6 +562,9 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 - (void)showUpdateOffer:(id)sender;
 - (void)presentUpdateOffer;
 - (void)beginUpdateCheck:(BOOL)manual;
+- (void)beginUpdateCheck:(BOOL)manual fromAbout:(BOOL)fromAbout;
+- (void)checkAboutUpdates:(id)sender;
+- (void)refreshAboutReceipt:(id)sender;
 - (void)toggleAutomaticUpdates:(id)sender;
 - (void)showUpdateResult;
 - (void)showHomebrewTransitionResult;
@@ -624,6 +634,18 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
 @end
 
 namespace {
+ReceiptStatus native_receipt_status(const Json& result) {
+    if (!result.is_object()) return ReceiptStatus::unknown;
+    if (result.value("updater_active", Json()) == true) return ReceiptStatus::active;
+    if (result.value("native_recovery_pending", Json()) == true) return ReceiptStatus::review;
+    const auto outcome = result.value("outcome", result.value("phase", Json()));
+    if (outcome == "installed" && result.value("ok", Json()) == true &&
+        result.value("installation_verified", Json()) == true) return ReceiptStatus::installed;
+    if (outcome == "superseded") return ReceiptStatus::previous;
+    if (outcome == "idle" || outcome == "reviewed") return ReceiptStatus::none;
+    return outcome.is_string() ? ReceiptStatus::review : ReceiptStatus::unknown;
+}
+
 bool platform_offers_native_removal() {
     id delegate = NSApp.delegate;
     return [delegate isKindOfClass:ShinApp.class] && ((ShinApp*)delegate).installedApplication &&
@@ -1612,7 +1634,8 @@ bool platform_offers_native_removal() {
     }
     NSView* view = self.content.view;
     const auto bottom = control->origin.y + control->size.y;
-    const NSPoint anchor = NSMakePoint(control->origin.x, view.isFlipped ? bottom : view.bounds.size.height - bottom);
+    const NSPoint anchor = NSMakePoint(std::max(control->origin.x, control->origin.x + control->size.x - 128.0f),
+        view.isFlipped ? bottom : view.bounds.size.height - bottom);
     [menu popUpMenuPositioningItem:nil atLocation:anchor inView:view];
 }
 - (void)chooseTimingTraffic:(id)sender {

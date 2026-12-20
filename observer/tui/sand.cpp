@@ -385,11 +385,11 @@ ftxui::Element sand_view(const Snapshot& snapshot, State& state, int columns, in
     header.push_back(vbox(std::move(body)) | yframe | size(HEIGHT, EQUAL, available));
     header.push_back(separator() | (monochrome ? nothing : color(paint.colors.rule_ink)));
     const auto hint = snapshot.updates.installing() ? ui::tr("Update in progress. Keep this terminal open; quitting is available after it finishes.") :
-        columns < 80 ? ui::tr("1-4 Tab  [ ] pages  L EN/RU  ? help  q quit") :
-        state.tab == 6 ? ui::tr("r check  i install  y/n confirm/cancel  v result  L EN/RU  q quit") :
-        state.tab == 0 ? ui::tr("Enter details  g metric  h period  L EN/RU  ? help  q quit") :
-        state.tab == 2 ? ui::tr("t recent/history  f traffic  j/k scroll  L EN/RU  q quit") :
-        state.tab == 4 ? ui::tr("p usage project  j/k scroll  L EN/RU  ? help  q quit") :
+        columns < 80 ? ui::tr("1-4 Tab  [ ] pages  L language  ? help  q quit") :
+        state.tab == 6 ? ui::tr("r check  i install  y/n confirm/cancel  v result  L language  q quit") :
+        state.tab == 0 ? ui::tr("Enter details  g metric  h period  L language  ? help  q quit") :
+        state.tab == 2 ? ui::tr("t recent/history  f traffic  j/k scroll  L language  q quit") :
+        state.tab == 4 ? ui::tr("p usage project  j/k scroll  L language  ? help  q quit") :
         ui::tr("1-4 Tab  [ ] pages  j/k scroll  r refresh  ? help  q quit");
     header.push_back(paint.label(hint, Tone::muted));
     auto result = vbox(std::move(header)) | size(WIDTH, EQUAL, paint.columns) |

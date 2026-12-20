@@ -870,10 +870,11 @@ private:
         client.parent_request_id = request.value("parent_request_id", "");
         client.snapshot = request.at("snapshot").get<std::string>();
         if (command == "service-status" && request.contains("status_projection")) {
+            const bool with_searches = request.at("status_projection") == "project-charts";
             auto value = reply(id);
             value["ok"] = true;
             value["result"] = {{"ok", true}, {"instance_id", instance_id},
-                {"telemetry", {{"history", telemetry.retained_chart_history()}}}};
+                {"telemetry", {{"history", telemetry.retained_chart_history(with_searches)}}}};
             bound_local_service_status(value["result"]);
             client.output = value.dump() + '\n';
             return;

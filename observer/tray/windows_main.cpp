@@ -49,6 +49,7 @@ bool compact = false, modal = false, test_mode = false, preview_mode = false;
 bool updates_page = false;
 float test_dpi_scale = 1.0f;
 void open_updates(bool check=true);
+void check_about_updates();
 bool management_page = false;
 void open_management(int code);
 void show_panel();
@@ -138,7 +139,8 @@ void show_report() {
 }
 void platform_action(int code) {
     if (code == 80 || code == 83 || code == 84 || code == 85 || code == 116 || code == 112) { open_management(code); return; }
-    if (code == 111 || code == 110 || code == 86) { open_updates(code!=111); return; }
+    if (code == check_updates) { check_about_updates(); return; }
+    if (code == last_update_result || code == review_update) { open_updates(code == review_update); return; }
     if (code == 39) { show_report(); return; }
     if (code == compact_view) { compact = !compact; settings["compact"] = compact; save_settings(); show_panel(); return; }
     if (code == open_release_notes || code == open_repository || code == open_licenses ||
@@ -194,9 +196,10 @@ void platform_action(int code) {
 }
 void draw_icon(Icon icon, ImVec2 origin, float size, ImVec4 color) {
     // Windows' own MDL2 icon font, not a second hand-drawn icon set.
-    constexpr std::array<unsigned, static_cast<std::size_t>(Icon::count)> glyphs{
-        0xe73e,0xe72c,0xe823,0xe90f,0xe7ba,0xe708,0xe769,0xeb55,0xe897,0xe81c,0xe8ab,0xe964,0xe8c8,0xe8b7,0xe76b,0xe9d9,0xe712,
-        0xe713,0xe946};
+    constexpr auto glyphs = std::to_array<unsigned>({
+        0xe73e,0xe72c,0xe823,0xe90f,0xe7ba,0xe769,0xeb55,0xe897,0xe81c,0xe8ab,0xe964,0xe8c8,0xe8b7,0xe76b,0xe9d9,0xe712,
+        0xe713,0xe946,0xe774,0xe8e4,0xe7e8,0xeda2,0xe74d,0xe736,0xe943,0xe8a7,0xe76c,0xe70d,0xe896});
+    static_assert(glyphs.size() == static_cast<std::size_t>(Icon::count));
     const unsigned cp = glyphs.at(static_cast<std::size_t>(icon));
     const char text[]{static_cast<char>(0xe0 | (cp >> 12)), static_cast<char>(0x80 | ((cp >> 6) & 63)), static_cast<char>(0x80 | (cp & 63)), 0};
     ImGui::GetWindowDrawList()->AddText(symbols, size, origin, ImGui::GetColorU32(color), text);
@@ -462,11 +465,11 @@ void check_action_ids() {
     if (seen.empty()) throw std::runtime_error("Monitor actions did not expose their actual ImGui IDs.");
 }
 
-std::set<int> reachable_settings_actions(const ViewState& state, ImVec2 size,bool automatic=false) {
+std::set<int> reachable_panel_actions(const ViewState& state, ImVec2 size,bool automatic=false) {
     std::set<int> reachable;
     const auto collect = [&] {
         check_action_bounds(size);check_action_ids();
-        for(const auto& action:ui_actions) if(!action.informational) reachable.insert(action.chart);
+        for(const auto& action:ui_actions) if(action.enabled && !action.informational) reachable.insert(action.chart);
     };
     SendMessageW(panel,WM_SETFOCUS,0,0);
     SendMessageW(panel,WM_MOUSEMOVE,0,MAKELPARAM(static_cast<int>(size.x/2),static_cast<int>(size.y/2)));
@@ -649,12 +652,19 @@ void check_update_worker() {
     const auto offer = await_result(check);
     if (!pending || calls != 1 || offer.state != WindowsUpdateState::offer || offer.offer.value("version", "") != "2.0.5-dev.999")
         throw std::runtime_error("Windows update worker lost its pending or reviewed state.");
+    present_windows_check(offer);
+    if (release_update_version != "2.0.5-dev.999") throw std::runtime_error("Missing About offer.");
     WindowsReleaseCheck current([] { return Json{{"ok", true}, {"available", false}}; });
     current.check();
     if (await_result(current).state != WindowsUpdateState::current) throw std::runtime_error("Windows update worker lost current state.");
+    present_windows_check(current.snapshot());
+    if (release_check_state != ReleaseCheck::current || !release_update_version.empty()) throw std::runtime_error("Stale About offer.");
     WindowsReleaseCheck failed([]() -> Json { throw Error("update-check-failed", "Synthetic offline response."); });
     failed.check();
     if (await_result(failed).state != WindowsUpdateState::failed) throw std::runtime_error("Windows update worker lost failure state.");
+    present_windows_check(failed.snapshot());
+    if (release_check_state != ReleaseCheck::failed) throw std::runtime_error("Missing About retry.");
+    release_check_state=ReleaseCheck::idle;
 }
 
 unsigned check_update_launch_errors() {
@@ -677,16 +687,35 @@ void management_and_dpi_test(const fs::path& output,const ViewState& state) {
         SetWindowPos(panel,nullptr,0,0,static_cast<int>(520*scale),static_cast<int>(680*scale),SWP_NOZORDER|SWP_NOACTIVATE);
         for(int frame=0;frame<3;++frame) render_frame(state);
         check_action_bounds({520,680});
-        auto tab=std::find_if(ui_actions.begin(),ui_actions.end(),[](const auto& action){return action.chart==13;});
-        if(tab==ui_actions.end()) throw std::runtime_error("DPI Settings tab missing.");
-        const auto x=static_cast<int>((tab->origin.x+tab->size.x/2)*scale),y=static_cast<int>((tab->origin.y+tab->size.y/2)*scale);
-        SendMessageW(panel,WM_SETFOCUS,0,0);SendMessageW(panel,WM_MOUSEMOVE,0,MAKELPARAM(x,y));
-        SendMessageW(panel,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,y));
-        for(int frame=0;frame<2;++frame) render_frame(state);
-        SendMessageW(panel,WM_LBUTTONUP,0,MAKELPARAM(x,y));
-        for(int frame=0;frame<2;++frame) render_frame(state);
+        const auto click = [&](int code) {
+            const auto item=std::find_if(ui_actions.begin(),ui_actions.end(),[code](const auto& action){
+                return action.chart==code && action.enabled && !action.informational;
+            });
+            if(item==ui_actions.end()) throw std::runtime_error("Missing DPI action: "+std::to_string(code));
+            const auto x=static_cast<int>((item->origin.x+item->size.x/2)*scale);
+            const auto y=static_cast<int>((item->origin.y+item->size.y/2)*scale);
+            SendMessageW(panel,WM_SETFOCUS,0,0);SendMessageW(panel,WM_MOUSEMOVE,0,MAKELPARAM(x,y));
+            SendMessageW(panel,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,y));
+            for(int frame=0;frame<2;++frame) render_frame(state);
+            SendMessageW(panel,WM_LBUTTONUP,0,MAKELPARAM(x,y));
+            for(int frame=0;frame<3;++frame) render_frame(state);
+        };
+        click(13);
         if(dashboard_view!=3) throw std::runtime_error("DPI physical click did not activate Settings.");
         save_frame(output/("dpi-"+std::to_string(static_cast<int>(scale*100))+".png"));
+        click(history_settings);
+        if(settings_view!=SettingsPage::history) throw std::runtime_error("History row did not open its page.");
+        click(back_to_settings);
+        if(settings_view!=SettingsPage::overview) throw std::runtime_error("History lost its parent page.");
+        click(about);
+        release_check=std::make_unique<WindowsReleaseCheck>([] { return Json{{"ok",true},{"available",false}}; });
+        click(check_updates);
+        if(dashboard_view!=4 || updates_page || release_check->snapshot().state==WindowsUpdateState::idle)
+            throw std::runtime_error("Check did not start inline in About.");
+        release_check.reset();
+        release_check_state=ReleaseCheck::idle;
+        click(back_from_utility);
+        if(dashboard_view!=0) throw std::runtime_error("About lost the original page.");
     }
     test_dpi_scale=1;
     const auto language=shin::ui::language();management.root="C:\\Projects\\Synthetic";
@@ -714,7 +743,7 @@ void desktop_size_test(const fs::path& output,const ViewState& state) {
     unsigned cases=0;
     for(float scale:{1.0f,1.5f,2.0f}) for(bool compact_size:{false,true}) {
         test_dpi_scale=scale;compact=compact_size;
-        for(const auto language:{shin::ui::Language::en,shin::ui::Language::ru}) for(const int view:{0,1,3,2}) {
+        for(const auto language:{shin::ui::Language::en,shin::ui::Language::ru}) for(const int view:{0,1,3,2,4}) {
             shin::ui::set_language(language);dashboard_view=view;selected.clear();monitor_motion=MonitorMotion{};
             const int width=static_cast<int>((compact_size?480:720)*scale),height=static_cast<int>(560*scale);
             SetWindowPos(panel,nullptr,0,0,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
@@ -747,6 +776,11 @@ void documentation_main_views(ViewState state,const fs::path& output) {
             {"activity_age_ms",120000+i*60000},{"last_check_age_ms",14000},{"last_success_age_ms",14000}});
         telemetry["project_states"].push_back(project);
     }
+    state.agent_access_root=telemetry["project_states"].front().at("root").get<std::string>();
+    state.agent_access=std::make_shared<Json>(Json::array({
+        {{"label","Codex"},{"access_state","configured"}},
+        {{"label","Claude Code"},{"access_state","not-configured"}}
+    }));
     auto& history=telemetry["history"];
     constexpr std::int64_t captured=1792756800000;
     history["captured_at_ms"]=captured;history["oldest_at_ms"]=captured-3600000;
@@ -754,21 +788,41 @@ void documentation_main_views(ViewState state,const fs::path& output) {
     history["projects"]=Json::array({{{"id","shin"},{"requests",120},{"errors",0},{"unobserved",0}},
         {{"id","ledger"},{"requests",41},{"errors",0},{"unobserved",0}},
         {{"id","beacon"},{"requests",25},{"errors",0},{"unobserved",0}}});
+    auto searches=Json::array();
+    double total_ms=0;
     for(int minute=0;minute<=60;++minute) {
         const double rss=(174+minute*.7+(minute>35?17:0)+(minute%7<3?2:0))*1048576;
         const bool missing=minute>=24 && minute<=27;
         const double latency=26+(minute%9)*1.4+(minute==36?24:0);
+        if(minute>=36 && minute<60) {
+            searches.push_back(Json::array({captured-(60-minute)*60000,latency,false}));
+            total_ms+=latency;
+        }
+        if(minute==60) telemetry["samples"]=Json::array({{{"elapsed_ms",3600000},{"rss_bytes",rss},{"workers",0}}});
         history["minute_timeline"].push_back(Json::array({captured-(60-minute)*60000,
             3+(minute<60 && minute%20==0?1:0),0,0,latency*10,10,
             missing?Json(nullptr):Json(rss),missing?Json(nullptr):Json(rss),missing?0:30,1,
             minute<45?"run-a":"run-b"}));
     }
-    SetWindowPos(panel,nullptr,0,0,520,680,SWP_NOZORDER|SWP_NOACTIVATE);
-    const std::pair<int,const char*> views[]{{0,"overview"},{1,"projects"},{3,"settings"}};
+    history["project_searches"]=Json::array({{{"id","shin"},{"searches",searches.size()},{"errors",0},
+        {"diagnostic",0},{"mean_ms",total_ms/searches.size()},{"recent",std::move(searches)}}});
+    history["project_searches_truncated"]=false;
+    struct Capture { int view; const char* name; const char* project=""; bool offer=false; };
+    const Capture views[]{{0,"overview"},{1,"projects"},{1,"project-analytics","shin"},
+        {3,"settings"},{4,"about"},{4,"update","",true}};
+    settings_view=SettingsPage::overview;
+    last_installation=ReceiptStatus::installed;
     for(const auto language:{shin::ui::Language::en,shin::ui::Language::ru}) {
         apply_language_preference(language==shin::ui::Language::ru?2:1);history_hours=1;selected.clear();project_page=0;
-        for(const auto& [view,name]:views) {
+        for(const auto& [view,name,project,offer]:views) {
             dashboard_view=view;monitor_motion=MonitorMotion{};
+            selected=project;
+            release_update_version=offer?"2.0.5-dev.999":"";
+            SetWindowPos(panel,nullptr,0,0,520,680,SWP_NOZORDER|SWP_NOACTIVATE);
+            // Give charts the full desktop layout and fit shorter pages to their content.
+            // Keep the same sizing mode from the settling frames through capture.
+            const auto height=view==0 || !selected.empty() ? 580 : static_cast<int>(render_frame(state,true));
+            SetWindowPos(panel,nullptr,0,0,520,height,SWP_NOZORDER|SWP_NOACTIVATE);
             SendMessageW(panel,WM_MOUSEMOVE,0,MAKELPARAM(-100,-100));
             for(int frame=0;frame<8;++frame) {
                 render_frame(state);
@@ -776,12 +830,17 @@ void documentation_main_views(ViewState state,const fs::path& output) {
             }
             RECT client{};GetClientRect(panel,&client);
             const ImVec2 size{static_cast<float>(client.right),static_cast<float>(client.bottom)};
-            render_frame(state,true);
-            if(view==3) (void)reachable_settings_actions(state,size,true);
+            render_frame(state);
+            if(view==3 || view==4) {
+                const auto actions=reachable_panel_actions(state,size);
+                if(view==4 && (actions.contains(review_update)!=offer || actions.contains(check_updates)==offer))
+                    throw std::runtime_error("About did not switch from checking to reviewing the offer.");
+            }
             check_action_bounds(size);check_action_ids();
             save_frame(output/(std::string("monitor-")+name+(language==shin::ui::Language::ru?"-ru.png":"-en.png")));
         }
     }
+    release_update_version.clear();
     apply_language_preference(previous_preference);shin::ui::set_language(previous_language);selected.clear();dashboard_view=0;
 }
 
@@ -789,7 +848,7 @@ ViewState synthetic_view() {
     ViewState state;
     const Json project{{"id","shin"},{"name","Shin Context Engine"},{"root","C:\\Projects\\Shin"},
         {"phase","current"},{"active_issue",false},{"error_code",""},{"publications",12},{"preparations",12},{"last_tick_ms",42},{"authority","local"},{"query_ready",true}};
-    state.data={{"version",SHIN_OBSERVER_VERSION},{"registry_error",""},{"enrollment_errors",Json::object()},
+    state.data={{"version",SHIN_OBSERVER_VERSION},{"core_version",SHIN_VERSION},{"registry_error",""},{"enrollment_errors",Json::object()},
         {"query_workers",0},{"telemetry",{{"project_states",Json::array({project})},{"history",{{"status","ready"}}}}}};
     state.connection.received(Clock::now());
     return state;
@@ -804,7 +863,7 @@ int render_test(const fs::path& output, bool shell) {
     unsigned cold_frames=0;
     unsigned documentation_frames=0;
     unsigned update_frames=0;
-    const std::pair<int,int> views[]{{0,0},{1,0},{2,0},{2,1},{2,2},{3,0}};
+    const std::pair<int,int> views[]{{0,0},{1,0},{2,0},{2,1},{2,2},{3,0},{4,0}};
     for(const auto size: {ImVec2{520,680},ImVec2{620,810},ImVec2{400,560},ImVec2{448,620},ImVec2{432,460},ImVec2{360,440},ImVec2{280,340},ImVec2{280,240}}) {
         SetWindowPos(panel,nullptr,0,0,static_cast<int>(size.x),static_cast<int>(size.y),SWP_NOZORDER|SWP_NOACTIVATE);
         // No successful reply has ever arrived: different from a disconnected
@@ -823,10 +882,16 @@ int render_test(const fs::path& output, bool shell) {
             for(int frame=0;frame<3;++frame) render_frame(state);
             check_action_bounds(size);
             check_action_ids();
-            if(view==3 && size.y>=440) {
-                const auto reachable=reachable_settings_actions(state,size);
-                for(const int id:std::array<int,6>{83,112,choose_language,compact_view,update_settings,history_settings}) if(!reachable.contains(id))
+            if(view==3) {
+                const auto reachable=reachable_panel_actions(state,size);
+                for(const int id:std::array<int,6>{83,112,choose_language,compact_view,history_settings,back_from_utility}) if(!reachable.contains(id))
                     throw std::runtime_error("Settings action is unreachable: "+std::to_string(id));
+                if(reachable.contains(check_updates) || reachable.contains(review_update) || reachable.contains(last_update_result))
+                    throw std::runtime_error("Settings duplicated About update actions.");
+            } else if(view==4) {
+                const auto reachable=reachable_panel_actions(state,size);
+                for(const int id:{check_updates,last_update_result,copy_version_details,open_release_notes,open_repository,open_licenses,back_from_utility})
+                    if(!reachable.contains(id)) throw std::runtime_error("About action is unreachable: "+std::to_string(id));
             }
             save_frame(output/(std::to_string(++frames)+".png"));
         }
@@ -995,10 +1060,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
                     if(!release_check) release_check=std::make_unique<WindowsReleaseCheck>();
                     release_check->check();update_due=Clock::now()+std::chrono::hours(6);
                 }
-                if(release_check) {
-                    const auto update=release_check->snapshot();
-                    release_update_version=update.state==WindowsUpdateState::offer ? update.offer.value("version","") : "";
-                }
+                if (release_check) present_windows_check(release_check->snapshot());
+                last_installation = windows_receipt_status(windows_update_result);
                 if(desktop_renderable()) {
                     render_frame(preview_mode?synthetic_view():monitor->snapshot());
                     checked(swap_chain->Present(1,0),shin::ui::tr("Monitor graphics device was lost."));

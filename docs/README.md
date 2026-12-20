@@ -84,8 +84,15 @@ The macOS menu bar panel uses the dark Sand palette, 14 px body text and a
 standard width of 520 px. Short pages fit their contents up to 680 px and longer
 views scroll. Windows provides a notification-area quick panel and a resizable
 desktop Monitor that remembers its placement. The terminal uses Sand with
-Activity navigation. The [native screenshot gallery](images/README.md) records
-the version and environment for each capture.
+Activity navigation.
+
+[macOS screenshots](images/README.md#macos-monitor) ·
+[Windows screenshots](images/README.md#windows-monitor) ·
+[Settings and updates](images/README.md#settings-and-updates) ·
+[Terminal gallery](tui.md)
+
+The screenshots show the dev.164 preview build with sample projects. Check for
+desktop updates in **About Shin**. In dev.163 use **Settings → Updates**.
 
 ## Capabilities by platform
 
@@ -95,8 +102,8 @@ dashboard does not imply that every platform has the same setup and update tools
 | Capability | macOS native kit | macOS Homebrew | Linux / WSL2 terminal tools | Windows x64 ZIP / MSI |
 | --- | --- | --- | --- | --- |
 | Core, local Observer, CLI and MCP | Yes | Yes | Yes | Yes |
-| Dark Sand desktop Monitor, EN/RU | Overview, Projects, Journal, Settings, About | Overview, Projects, Journal, Settings, About | No native desktop host | Overview, Projects, Journal, Settings, About |
-| TUI `shin-ce stats`, line charts and EN/RU | Yes | Yes | Yes | Not implemented |
+| Multilingual desktop Monitor with the Sand theme | Overview, Projects, Journal, Settings, About | Overview, Projects, Journal, Settings, About | No native desktop host | Overview, Projects, Journal, Settings, About |
+| Multilingual TUI with line charts (`shin-ce stats`) | Yes | Yes | Yes | Not implemented |
 | Add a project from Monitor | Yes | Yes | Use CLI | Yes |
 | Automatic MCP client configuration | Reviewed CLI / Monitor setup | Reviewed CLI / Monitor setup | Reviewed CLI setup | Reviewed CLI / Monitor setup |
 | Automatic agent token-history collection | Codex, OpenCode, Hermes | Codex, OpenCode, Hermes | Codex, OpenCode, Hermes | Codex, OpenCode, Hermes |
@@ -114,7 +121,7 @@ The native binary kit targets **macOS 15+ on Apple Silicon**. Homebrew builds th
 complete application from source. Its separate installation workflow checks
 Apple Silicon and Intel before advancing the formula. Linux/WSL2 currently
 offers the published Ubuntu 24.04 x86_64 terminal archive or source builds. The
-archive includes Core, Observer, CLI, MCP, usage collection and the EN/RU TUI; it
+archive includes Core, Observer, CLI, MCP, usage collection and the multilingual TUI. It
 requires glibc 2.39+, libstdc++6 and OpenSSL 3. SQLite 3.54.1 is included
 statically. The archive has no Linux desktop host, OS service installer or automatic updater. See
 [Linux and WSL2 tools](building.md#linux-and-wsl2-terminal-tools).

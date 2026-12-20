@@ -36,6 +36,9 @@
 
 void check_update_offer_actions() {
     const auto prior_version = release_update_version;
+    const auto prior_check = release_check_state;
+    const auto prior_receipt = last_installation;
+    const auto prior_minimum = minimum_update_macos;
     auto require = [](bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); };
     ManualUpdateOfferHarness* manual = [ManualUpdateOfferHarness new];
     [manual seedOldOffer];
@@ -67,6 +70,46 @@ void check_update_offer_actions() {
     require(automatic.checks == 0 && automatic.presentations == 0,
             "automatic checks lost their coalescing interval");
 
+    UpdateOfferHarness* inlineCheck = [UpdateOfferHarness new];
+    [inlineCheck seedOldOffer];
+    [inlineCheck checkAboutUpdates:nil];
+    [inlineCheck checkAboutUpdates:nil];
+    require(inlineCheck.checks == 1 && inlineCheck.pendingCheck && release_check_state == ReleaseCheck::checking,
+            "About did not start a single fresh check");
+    const auto finish = [&](Json result, NSString* failure = nil) {
+        auto reply = inlineCheck.pendingCheck;
+        require(reply != nil, "About lost the pending check");
+        inlineCheck.pendingCheck = nil;
+        reply(result, failure);
+        require(!inlineCheck.presentations, "About opened an update window without explicit review");
+    };
+    finish({{"ok", true}, {"available", true}, {"version", "2.0.5-dev.999"}});
+    require(release_update_version == "2.0.5-dev.999" && monitor_link(open_release_notes).ends_with("/v2.0.5-dev.999"),
+            "About lost the new offer or displayed old release notes");
+    [inlineCheck checkAboutUpdates:nil];
+    finish(Json::object(), @"offline");
+    require(release_update_version.empty() && release_check_state == ReleaseCheck::failed,
+            "About left a stale update actionable after a failed check");
+    [inlineCheck checkAboutUpdates:nil];
+    finish({{"ok", true}, {"available", false}, {"reason", "update-macos-incompatible"}, {"minimum_macos","26.0"}});
+    require(release_check_state == ReleaseCheck::incompatible && minimum_update_macos == "26.0",
+            "About confused an incompatible release with an up-to-date installation");
+    [inlineCheck checkAboutUpdates:nil];
+    finish({{"ok", true}, {"available", false}, {"version", SHIN_OBSERVER_VERSION}});
+    require(release_update_version.empty() && release_check_state == ReleaseCheck::current &&
+            monitor_link(open_release_notes).ends_with(std::string("/v") + SHIN_OBSERVER_VERSION),
+            "About retained old release metadata");
+    Json receipt{{"phase", "installed"}, {"ok", true}};
+    require(native_receipt_status(receipt) != ReceiptStatus::installed, "About trusted an unverified receipt");
+    receipt["installation_verified"] = true;
+    require(native_receipt_status(receipt) == ReceiptStatus::installed, "Verified installation missing from About");
+    receipt["outcome"] = "superseded";
+    require(native_receipt_status(receipt) == ReceiptStatus::previous, "About claimed success for an older kit");
+    receipt["native_recovery_pending"] = true;
+    require(native_receipt_status(receipt) == ReceiptStatus::review, "About hid pending recovery");
+    receipt["updater_active"] = true;
+    require(native_receipt_status(receipt) == ReceiptStatus::active, "About hid the active updater");
+
     const Json changed{{"error", {{"code", "update-offer-changed"}, {"message", "old diagnostic"}}}};
     NSString* expected_changed = shin::ui::language() == shin::ui::Language::ru
         ? @"Предложение обновления изменилось. Перед установкой проверьте обновления снова."
@@ -83,4 +126,7 @@ void check_update_offer_actions() {
     require([update_failure_text({{"result", {{"error", {{"message", "project qualification refused"}}}}}}, nil)
         isEqualToString:@"project qualification refused"], "nested native refusal was hidden");
     release_update_version = prior_version;
+    release_check_state = prior_check;
+    last_installation = prior_receipt;
+    minimum_update_macos = prior_minimum;
 }

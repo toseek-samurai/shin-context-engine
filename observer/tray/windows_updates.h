@@ -78,6 +78,19 @@ private:
 std::unique_ptr<WindowsReleaseCheck> release_check;
 bool windows_update_details_open = false;
 
+void present_windows_check(const WindowsUpdateSnapshot& result) {
+    release_update_version = result.state == WindowsUpdateState::offer ? result.offer.value("version", "") : "";
+    release_check_state = result.state == WindowsUpdateState::checking ? ReleaseCheck::checking :
+        result.state == WindowsUpdateState::failed ? ReleaseCheck::failed :
+        result.state == WindowsUpdateState::current ? ReleaseCheck::current : ReleaseCheck::idle;
+}
+
+void check_about_updates() {
+    if (!release_check) release_check = std::make_unique<WindowsReleaseCheck>();
+    release_check->check();
+    present_windows_check(release_check->snapshot());
+}
+
 void open_updates(bool check) {
     updates_page = true; management_page = false;
     if (!release_check) release_check = std::make_unique<WindowsReleaseCheck>();
@@ -106,6 +119,16 @@ void open_update_link(const Json& offer, const char* field) {
     const auto url = wide(offer.at(field).get<std::string>());
     if (reinterpret_cast<INT_PTR>(ShellExecuteW(panel, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
         MessageBoxW(panel, wide(shin::ui::tr("Cannot open the release in your browser.")).c_str(), L"Shin", MB_OK | MB_ICONWARNING);
+}
+
+ReceiptStatus windows_receipt_status(const windows_update::UpdateResult& result) {
+    if (result.needs_review) return ReceiptStatus::review;
+    if (result.active) return ReceiptStatus::active;
+    if (result.receipt.empty()) return ReceiptStatus::none;
+    const auto phase = result.receipt.value("phase", Json());
+    if (phase == "completed") return ReceiptStatus::installed;
+    if (phase == "acknowledged") return ReceiptStatus::previous;
+    return ReceiptStatus::unknown;
 }
 
 windows_update::UpdateResult windows_update_result;

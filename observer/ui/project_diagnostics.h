@@ -103,9 +103,9 @@ inline const char* state_text(ProjectState state) {
     case ProjectState::pending: return shin::ui::tr("Waiting for update");
     case ProjectState::recovering: return shin::ui::tr("Recovering index");
     case ProjectState::blocked: return shin::ui::tr("Update blocked");
-    case ProjectState::current: return shin::ui::tr("Current");
+    case ProjectState::current:
+    case ProjectState::standby: return tr("Ready");
     case ProjectState::verified_sources: return shin::ui::tr("Verified files");
-    case ProjectState::standby: return shin::ui::tr("On demand");
     case ProjectState::stopped: return shin::ui::tr("Observation stopped");
     default: return shin::ui::tr("Unknown state");
     }
@@ -300,8 +300,10 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
         return {tr("Search available during indexing"),
                 tr("Shin can search verified unchanged files. New files, edits and relationships may be missing."),
                 tr("Ask a question now. Shin checks changes in the background.")};
-    case ProjectState::current: return {shin::ui::tr("Context is current"), shin::ui::tr("Checks passed. Shin is ready to answer project queries."), shin::ui::tr("No action needed.")};
-    case ProjectState::standby: return {shin::ui::tr("Ready on demand"), shin::ui::tr("Files are observed. Search is not using memory right now."), shin::ui::tr("Search data will load on request.")};
+    case ProjectState::current:
+        return {state_text(state), tr("Checks passed. Shin is ready to answer project queries."), tr("No action needed.")};
+    case ProjectState::standby:
+        return {state_text(state), tr("Shin watches this folder. The first search may take a little longer."), tr("No action needed.")};
     case ProjectState::checking: return {shin::ui::tr("Checking changes"), shin::ui::tr("Shin is comparing files with the latest context version."), shin::ui::tr("The check will finish automatically.")};
     case ProjectState::pending:
         if (text_field(project, "phase") == "current" && text_field(project, "query_phase") == "preparing")

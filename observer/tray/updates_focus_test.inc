@@ -403,7 +403,7 @@ int native_update_tests(int argc, char** argv) {
             };
             advanceFrames();
             dashboard_view = 1;
-            auto tabClick = [&](int code) {
+            auto tabClick = [&](int code, int target = -1) {
                 MTKView* metal = (MTKView*)app.content.view;
                 if (app.popover.shown) {
                     auto frame = metal.window.frame;
@@ -428,7 +428,7 @@ int native_update_tests(int argc, char** argv) {
                         context:nil eventNumber:1 clickCount:1 pressure:1] atStart:NO];
                 const auto failure = std::string(app.popover.shown ? "popup" : "standalone") +
                     " ignored pointer navigation to " + std::to_string(code);
-                try { await_update_ui([&] { return dashboard_view == code - 10; }, failure.c_str()); }
+                try { await_update_ui([&] { return dashboard_view == (target < 0 ? code - 10 : target); }, failure.c_str()); }
                 catch (...) {
                     const auto& io = ImGui::GetIO();
                     std::cerr << "Input state: paused=" << metal.paused << " popup=" << app.popover.shown
@@ -440,7 +440,7 @@ int native_update_tests(int argc, char** argv) {
                     throw;
                 }
             };
-            tabClick(10); tabClick(13); tabClick(11);
+            tabClick(10); tabClick(13); tabClick(about); tabClick(back_from_utility, 0); tabClick(11);
             await_update_ui([&] { return app.popover.contentSize.height < monitor_panel_height_limit - 50; },
                 "short project page kept the maximum popup height");
             tabClick(12);
@@ -473,7 +473,9 @@ int native_update_tests(int argc, char** argv) {
             [app.updateWindow close];
             [app applicationShouldHandleReopen:NSApp hasVisibleWindows:NO];
             await_update_ui([&] { return app.popover.shown; }, "update review prevented popup reopening");
-            advanceFrames(); tabClick(13); tabClick(11);
+            advanceFrames();
+            const int returnView = dashboard_view;
+            tabClick(13); tabClick(back_from_utility, returnView); tabClick(11);
             // No direct draw calls: detect the stale-frame failure even while
             // paused=false, with a period of idle native rendering between clicks.
             phase = "idle";

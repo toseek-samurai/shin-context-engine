@@ -238,9 +238,13 @@ def main():
         assert (kit / 'share/shin-observer/licenses/imgui/LICENSE.txt').is_file()
         run([kit / 'bin/shin-tray.exe', '--render-headless-test' if args.headless_render else '--render-test', base / 'renders'])
         rendered = json.loads((base / 'renders/result.json').read_text())
-        # Eight sizes: six views, online/offline, and EN/RU warning list/details.
+        # Eight sizes: seven views including About, online/offline, and EN/RU warning list/details.
         # Updates also cover expanded details at each of the six taller sizes.
-        assert rendered['frames'] == 96 and rendered['cold_frames'] == 48, rendered
+        assert rendered['frames'] == 112 and rendered['cold_frames'] == 56, rendered
+        assert rendered['dpi_physical_clicks'] and rendered['dpi_scales'] == [100, 150, 200], rendered
+        for page in ('settings', 'about', 'update', 'project-analytics'):
+            for language in ('en', 'ru'):
+                assert (base / f'renders/monitor-{page}-{language}.png').is_file()
         assert rendered['documentation_frames'] == 32, rendered
         assert rendered['update_frames'] == 124 and rendered['update_launch_attempts'] == 3, rendered
         assert rendered['shell_integration'] is (not args.headless_render)

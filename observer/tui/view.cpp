@@ -29,8 +29,11 @@ std::string number(const Json& value, double divisor = 1) {
 std::string mean(const ui::TimingMean& value) { return value.value() ? number(*value.value(), 1.0) + " ms" : shin::ui::tr("unknown"); }
 const Json& projects(const Snapshot& snapshot) { return field(field(snapshot.service, "telemetry"), "project_states"); }
 std::string key(const Json& project) { return text(field(project, "root")); }
+const char* display_state(ui::ProjectState state) {
+    return ui::tr(project_state_name(state == ui::ProjectState::standby ? ui::ProjectState::current : state));
+}
 std::string state_name(const Json& row, bool connected) {
-    return ui::tr(project_state_name(project_state(row, connected)));
+    return display_state(project_state(row, connected));
 }
 }
 
@@ -77,14 +80,15 @@ Line project_status(const Json& row, bool connected) {
     const auto presentation = ui::project_presentation(row, connected);
     const auto state = presentation.state;
     if (presentation.searchable() && presentation.advisory())
-        return {"! " + std::string(ui::tr(project_state_name(state))), Tone::warning};
-    const auto tone = state == ProjectState::current ? Tone::good : state == ProjectState::blocked ? Tone::error :
-        state == ProjectState::standby || state == ProjectState::stopped ? Tone::idle :
+        return {"! " + std::string(display_state(state)), Tone::warning};
+    const bool ready = state == ProjectState::current || state == ProjectState::standby;
+    const auto tone = ready ? Tone::good : state == ProjectState::blocked ? Tone::error :
+        state == ProjectState::stopped ? Tone::idle :
         state == ProjectState::checking || state == ProjectState::pending || state == ProjectState::verified_sources || state == ProjectState::recovering ? Tone::info : Tone::muted;
-    const char* symbol = state == ProjectState::current ? "● " : state == ProjectState::blocked ? "× " :
-        state == ProjectState::standby || state == ProjectState::stopped ? "○ " :
+    const char* symbol = ready ? "● " : state == ProjectState::blocked ? "× " :
+        state == ProjectState::stopped ? "○ " :
         tone == Tone::info ? "↻ " : "? ";
-    return {std::string(symbol) + ui::tr(project_state_name(state)), tone};
+    return {std::string(symbol) + display_state(state), tone};
 }
 
 std::string terminal_text(std::string_view input, int columns, bool pad) {
@@ -139,13 +143,13 @@ std::vector<Line> lines(const Snapshot& snapshot, State& state) {
         {shin::ui::tr("r                         Refresh (storage is refreshed on demand)")},
         {shin::ui::tr("g / h                     Chart metric / Live, 1 h, 24 h")},
         {shin::ui::tr("Mouse                     Select tabs, metrics, periods and projects")},
-        {shin::ui::tr("? / Ctrl-L                Help / redraw screen")}, {shin::ui::tr("q / Ctrl-C                Quit")}, {shin::ui::tr("l                         Switch English / Russian")}, {},
+        {shin::ui::tr("? / Ctrl-L                Help / redraw screen")}, {shin::ui::tr("q / Ctrl-C                Quit")}, {shin::ui::tr("l                         Change language")}, {},
         {shin::ui::tr("Monitoring does not start services, enroll projects or collect usage. Updates require explicit confirmation.")},
         {shin::ui::tr("Service observations are not new source audits or answer-quality scores.")}};
     if (state.tab == 7) return {
         {shin::ui::tr("General"), Tone::heading},
         {std::string(shin::ui::tr("Language")) + ": " + (ui::language() == ui::Language::ru ? "Русский" : "English")},
-        {shin::ui::tr("l                         Switch English / Russian")}, {},
+        {shin::ui::tr("l                         Change language")}, {},
         {shin::ui::tr("Project connections"), Tone::heading},
         {shin::ui::tr("Use the installed CLI to connect projects and manage the background service.")},
         {"shin-ce project-add --root PATH"}, {},

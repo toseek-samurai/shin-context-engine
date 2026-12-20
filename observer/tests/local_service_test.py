@@ -1494,6 +1494,55 @@ class LocalServiceTests(unittest.TestCase):
         self.assertTrue(self.run_ce('query', 'readLimit', '--service')['ok'])
         self.assertEqual(path.read_bytes(), original)
 
+    def test_project_charts_keep_sparse_searches_across_restarts(self):
+        child = self.start()
+        self.history()
+        self.run_ce('service-stop')
+        child.communicate(timeout=15)
+        now = int(time.time() * 1000)
+        project = hashlib.sha256(str(self.root).encode()).hexdigest()
+        other = hashlib.sha256(b'busy').hexdigest()
+        with closing(sqlite3.connect(self.endpoint.parent / 'history/telemetry.sqlite')) as db, db:
+            db.executemany("INSERT INTO events(run,at_ms,kind,project,method,purpose,service_duration,outcome) "
+                           "VALUES('previous',?,'request',?,?,?,?,?)", [
+                (now - 8 * 86400000, project, 'query', 'unclassified', 888, 'response-ready'),
+                (now - 6 * 86400000, project, 'query', 'unclassified', 20, 'response-ready'),
+                (now - 3 * 86400000, project, 'query', 'unclassified', None, 'unobserved'),
+                (now - 3600000, project, 'query', 'unclassified', 80, 'response-error'),
+                (now - 60000, project, 'query', 'diagnostic', 1900, 'response-ready'),
+                (now - 30000, project, 'read', 'unclassified', 777, 'response-ready'),
+                (now + 86400000, project, 'query', 'unclassified', 999, 'response-ready'),
+                *((now - 1000, other, 'query', 'unclassified', i, 'response-ready') for i in range(100))])
+            db.executemany("INSERT INTO events(run,at_ms,kind,project,method,service_duration,outcome) "
+                           "VALUES('previous',?,'request',?,'query',?,'response-ready')",
+                           [(now - i * 60000, hashlib.sha256(str(n).encode()).hexdigest(), 23.123456789 + i)
+                            for n in range(14) for i in range(24)])
+        self.start()
+        history = self.history()
+        self.assertNotIn('project_searches', history)
+        overview = self.raw('service-status', status_projection='retained-charts')
+        self.assertNotIn('project_searches', overview['result']['telemetry']['history'])
+
+        def chart_rows():
+            detail = self.raw('service-status', status_projection='project-charts')['result']
+            self.assertLessEqual(len(json.dumps(detail, separators=(',', ':')).encode()), 60 * 1024)
+            self.assertNotIn(str(self.root), json.dumps(detail))
+            history = detail['telemetry']['history']
+            self.assertFalse(history['project_searches_truncated'])
+            return {row['id']: row for row in history['project_searches']}
+
+        projects = chart_rows()
+        self.assertEqual(len(projects), 16)
+        self.assertEqual(projects[project], {'id': project, 'searches': 3, 'errors': 1, 'diagnostic': 1,
+            'mean_ms': 50, 'recent': [[now - 6 * 86400000, 20, False], [now - 3 * 86400000, None, False],
+                                      [now - 3600000, 80, True]]})
+        self.assertEqual(projects[other]['searches'], 100)
+        self.assertEqual([point[1] for point in projects[other]['recent']], list(range(76, 100)))
+        self.assertEqual(self.raw('status', status_projection='project-charts')['error']['code'], 'service-request-invalid')
+        self.run_ce('query', 'readLimit', '--service')
+        self.history(lambda h: any(row['id'] == project and row['requests'] == 6 for row in h.get('projects', [])))
+        self.assertEqual(chart_rows()[project]['searches'], 4)
+
     def test_large_history_status_is_drained_and_stop_ack_stays_small(self):
         for i in range(3):
             root = self.base / (f'other-{i}-' + 'long-name-' * 20)

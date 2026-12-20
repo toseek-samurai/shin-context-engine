@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
         if (argc == 2) capture(result, argv[1], "overview-en");
         require(render(snapshot, state, 80, 24).hits.project_count == 5, "compact dashboard hides projects unnecessarily");
         state.tab = 1; result = render(snapshot, state);
-        require(result.plain.find("blocked") != std::string::npos && result.plain.find("standby") != std::string::npos, "project states hidden");
+        require(result.plain.find("blocked") != std::string::npos && result.plain.find("standby") == std::string::npos && result.plain.find("ready") != std::string::npos, "project states hidden");
         auto advisory_snapshot = snapshot;
         auto& advisory_projects = advisory_snapshot.service["telemetry"]["project_states"];
         advisory_projects[0]["documentation_warnings"] = 2;
@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
                 return start != std::string::npos && compact.plain.substr(start, compact.plain.find('\n', start) - start).find(status) != std::string::npos;
             };
             require(row_has("shin-context-engine", std::string("! ") + tr("ready")) &&
-                row_has("docs-portal", std::string("! ") + tr("standby")) &&
+                row_has("docs-portal", std::string("! ") + tr("ready")) &&
                 row_has("atlas-workspace", std::string("● ") + tr("ready")), "compact monochrome table lost or overstated a project warning");
             auto detail = state;
             detail.project = "/workspace/shin-context-engine";

@@ -1,4 +1,4 @@
-#include "../ui/request_timing.h"
+#include "../ui/project_search_history.h"
 #include "../ui/service_activity.h"
 #include <cassert>
 #include <iostream>
@@ -6,16 +6,47 @@
 int main() try {
     using nlohmann::json;
     using shin::ui::request_timing;
-    json mixed{{"request_metrics", {{"recent", json::array({
-        {{"project_id", "chosen"}, {"method", "query"}},
-        {{"project_id", "other"}, {"method", "query"}}, {{"method", "query"}}})}, {"recent_truncated", true}}},
-        {"history", {{"status", "ready"}, {"request_cohorts", json::array({json::array({"chosen"}), json::array({"other"})})}}}};
-    const auto scoped = shin::ui::project_request_telemetry(mixed, "chosen");
-    assert(scoped["request_metrics"]["recent"].size() == 1);
-    assert(scoped["history"]["request_cohorts"].size() == 1);
-    assert(scoped["request_metrics"]["recent_truncated"] == true);
-    assert(shin::ui::project_request_telemetry(mixed, "")["request_metrics"]["recent"].empty());
-    assert(shin::ui::project_request_telemetry(nullptr, "chosen").empty());
+    using shin::ui::project_search_history;
+    json mixed{{"uptime_ms", 10000}, {"request_metrics", {{"recent", json::array({
+        {{"project_id", "chosen"}, {"method", "query"}, {"elapsed_ms", 9800}, {"service_duration_ms", 10}},
+        {{"project_id", "other"}, {"method", "query"}}, {{"method", "query"}},
+        {{"project_id", "chosen"}, {"method", "query"}, {"stage", "admission"}},
+        {{"project_id", "chosen"}, {"method", "query"}, {"purpose", "diagnostic"}},
+        {{"project_id", "chosen"}, {"method", "read"}}})}, {"recent_truncated", true}}},
+        {"history", {{"status", "ready"}, {"request_cohorts_truncated", true}}}};
+    const auto live = project_search_history(mixed, "chosen");
+    assert(live.available && live.partial && !live.retained && live.searches == 1 && live.diagnostic == 1);
+    assert(live.recent.size() == 1 && live.recent[0].age_ms == 200 && live.mean_ms == 10);
+    assert(!project_search_history(mixed, "absent").available);
+    assert(!project_search_history(mixed, "").available);
+    assert(!project_search_history(nullptr, "chosen").available);
+    auto& saved = mixed["history"];
+    saved["captured_at_ms"] = 86400000;
+    saved["project_searches_truncated"] = false;
+    saved["project_searches"] = json::array({
+        {{"id", "other"}, {"searches", 0}, {"errors", 0}, {"diagnostic", 2}, {"recent", json::array()}},
+        {{"id", "chosen"}, {"searches", 3}, {"errors", 1}, {"diagnostic", 7}, {"mean_ms", 110},
+         {"recent", json::array({json::array({0, 20, false}), json::array({60000, nullptr, true}),
+                                 json::array({86399900, 200, false})})}}});
+    const auto history = project_search_history(mixed, "chosen");
+    assert(history.available && history.retained && !history.partial && history.searches == 3 && history.errors == 1);
+    assert(history.diagnostic == 7 && history.mean_ms == 110 && history.recent.size() == 3);
+    assert(history.recent[0].age_ms == 86400000 && history.recent[2].age_ms == 100);
+    assert(history.recent[1].error && !history.recent[1].ms && history.recent[2].ms == 200);
+    assert(project_search_history(mixed, "other").searches == 0);
+    assert(project_search_history(mixed, "absent").available);
+    saved["project_searches_truncated"] = true;
+    assert(!project_search_history(mixed, "absent").available);
+    assert(project_search_history(mixed, "chosen").available);
+    auto& selected = saved["project_searches"][1];
+    selected["recent"][2][0] = 86400001;
+    assert(!project_search_history(mixed, "chosen").available);
+    selected["recent"][2][0] = 1;
+    assert(!project_search_history(mixed, "chosen").available);
+    selected["recent"] = json::array();
+    assert(!project_search_history(mixed, "chosen").available);
+    saved["status"] = "unavailable";
+    assert(!project_search_history(mixed, "chosen").retained);
     assert(shin::ui::service_activity_lines(json::object()).empty());
     json activity{{"activity", {{"schema_version","shin.service-activity.v1"},
         {"calls",{{"query",2},{"inspect",1},{"read",3},{"status",4}}},

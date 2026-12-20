@@ -28,7 +28,7 @@ public:
     void open_history(const fs::path& directory, const fs::path& mcp_directory = {});
     void close_history();
     Json snapshot() const;
-    Json retained_chart_history() const;
+    Json retained_chart_history(bool include_project_searches) const;
     std::uint64_t requests = 0;
     std::uint64_t admission_rejections = 0;
 private:

@@ -1161,11 +1161,18 @@ platform support; `third_party/` holds vendored dependencies. `profiles/` select
 source scope, and `docs/machine/` holds versioned contracts.
 
 Observer's local status module determines project readiness for CLI, Monitor and
-TUI. `ui/` owns the shared timing and usage presentation and the compiled EN/RU
+TUI. `ui/` owns the shared timing and usage presentation and the compiled multilingual
 catalog. `tray/` adapts these results to macOS and Windows and `tui/` adapts them
 to the terminal. Both desktop hosts use the same native review and apply
 operation for selected agent settings. Language preferences never change
 protocol fields or project data.
+
+When a project is open, Monitor can request the `project-charts` projection of
+`service-status`. The history worker keeps at most 24 recent search samples
+per project and counts diagnostic queries separately. Monitor combines this
+reply with the main status only when the service instance and history capture
+time match. Otherwise it keeps the original status and labels any chart drawn
+from the current run.
 
 One-shot and resident queries share the context delivery module. It owns source
 view projection, response fields and delivery summaries. The bounded renderer

@@ -114,10 +114,9 @@ Open the menu bar application:
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
-Monitor supports English and Russian. Use **Settings → Language**;
-it applies immediately, including open native windows and menus. System
-uses the operating system language, with English as fallback. Translations are
-compiled into the kit and need no downloads.
+Monitor is multilingual. Use **Settings → Language** to change the interface
+immediately, including open windows and menus. Choose **System** to follow
+the operating system language. The kit includes all translations.
 
 Click the Shin icon in the menu bar. The update indicator
 stays inside the same square icon. macOS can still hide menu-bar extras when
@@ -135,19 +134,24 @@ and search time for the selected period, followed by project readiness. Select
 a project for its search history, agent access and any next step. Use
 **Project settings** for access, exclusions, storage, reports or disconnection.
 The journal can show all projects or just the selected project. Request timing
-and agent tokens are available there. Settings provides language, login startup,
-storage and updates. About shows component versions and installation ownership.
+and agent tokens are available there. In dev.164, **Settings** groups
+language and compact view under **Appearance**. Select a row under **System settings**
+to manage login startup, storage or history recording. **About Shin** shows
+component versions, installation ownership and [updates](#release-offers-in-monitor).
+Use the back arrow to return to the project you were viewing.
 Agent setup keeps custom paths under **Advanced agent settings**.
 
-In dev.163, **Ready to use** and **Ready on demand** both accept searches.
-Shin loads an idle reader into memory when you ask a question. **Verified files**
+In dev.164, **Ready** covers both states that dev.163 called **Ready to use**
+and **Ready on demand**. Shin loads an idle reader into memory when you ask
+a question. **Verified files**
 means the project is updating and only checked, unchanged files are available.
 [Read about partial answers](native-client-setup.md#queries-during-preparation-and-refresh).
 
-The project page can show totals from retained history alongside a chart of
-recent searches from this service run. After a restart the chart starts empty.
-A gap longer than one minute leaves separate points. Open **Project log** for
-individual calls.
+In dev.163, the project chart starts empty after a service restart. In dev.164,
+it shows up to 24 recent searches per project from the last seven days when
+saved history is available. Diagnostic queries are counted separately. If saved
+history is unavailable, the chart labels the sample from the current run.
+Open **Project log** for individual calls.
 
 The installed native-kit Monitor registers itself with macOS Login Items
 on its first launch. Use **Launch Monitor at login** in its app or
@@ -182,7 +186,7 @@ and counters refresh every five minutes. Missing or unreadable client history is
 reported as incomplete, not as proof of zero usage. Storage inspection happens on demand;
 management and cleanup remain explicit CLI commands.
 Click a metric or press `g` to change its graph; `h` cycles Live, one hour and
-24 hours. `L` switches EN/RU immediately. An 80-column terminal uses a compact
+24 hours. Press `l` to change the display language. An 80-column terminal uses a compact
 layout; project readiness and partial coverage remain distinct.
 
 The installer refuses an unowned destination, conflicting command links, or an
@@ -389,10 +393,11 @@ in agents that were running during the update. Shin rebuilds each registered
 project's index in the background. The installer's pending count records the
 moment the update finished. Use `shin-ce service-status --text` for live progress.
 
-Monitor always displays its installed version, including while offline.
-The current layout keeps it in the fixed footer; previews before the new
-navigation show it beneath the panel title. An available newer version appears separately in
-the update offer.
+Open **About Shin** in the footer to see the installed version, including while
+offline. In dev.164, select **Check for updates** here. A dot on **About Shin**
+indicates an available release. Select **Review update** to see the offer before
+installing. **Last update** opens the saved result of a previous attempt. The
+dev.163 preview keeps those actions under **Settings → Updates**.
 
 For a manual update, download and verify the new complete kit, then extract it
 outside the installed folder. Close Monitor and run the **new kit's** executable.
@@ -468,7 +473,7 @@ an explicit degraded baseline, not a transient failure or target readiness.
 Cold admission can verify retained partial context without a saved limit
 observation; the first controller check preserves its admitted partial result.
 
-Monitor's project list shows the visible range and total in EN/RU. A short final
+Monitor's project list shows the visible range and total. A short final
 page does not mean the remaining projects were removed.
 
 Startup keeps a 60-second no-progress budget while admitting registered projects.
@@ -736,7 +741,7 @@ Download and staging percentages use real byte counts. Project compatibility and
 readiness checks show completed/total project counts. Service shutdown, kit swap,
 startup, final confirmation and rollback each have their own status. Work without
 a measurable total uses an indeterminate indicator, not an estimated overall
-percentage. The window uses Monitor's selected EN/RU language and does not offer
+percentage. The window uses Monitor's selected language and does not offer
 cancellation once the native operation has started. CLI updates show the same
 stages on a terminal, in the language selected by LC_ALL/LC_MESSAGES/LANG. stdout
 retains the JSON result; `--progress` enables readable stderr output in redirected

@@ -143,7 +143,7 @@ The Linux packaging route produces
 `shin-terminal-VERSION-linux-x86_64.tar.gz`, its checksum and
 `linux-qualification.json`. This is an Ubuntu 24.04 x86_64/glibc 2.39+ archive,
 with system `libc6`, `libstdc++6`, OpenSSL 3 (`libssl3t64`). SQLite is included statically.
-It contains Core, Observer, CLI, MCP, usage collection and the EN/RU terminal
+It contains Core, Observer, CLI, MCP, usage collection and the multilingual terminal
 monitor. It does not contain a desktop host, a service-manager installer or an
 automatic updater. Other Linux distributions and CPU architectures need their
 own qualification.

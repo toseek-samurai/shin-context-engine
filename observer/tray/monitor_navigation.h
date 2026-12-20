@@ -11,13 +11,13 @@ enum MonitorAction : int {
     copy_version_details = 166, open_release_notes = 167, open_repository = 168, open_licenses = 169,
     back_to_project = 170, back_to_project_settings = 171, open_exclusion_guide = 172,
     open_homebrew_guide = 173, journal_back = 174, compact_view = 175,
-    update_settings = 176, history_settings = 177, back_to_settings = 178, back_from_journal_entry = 179,
+    about_updates = 176, history_settings = 177, back_to_settings = 178, back_from_journal_entry = 179,
     open_project_list = 180, choose_language = 181, journal_session_details = 182, open_journal_record = 183,
-    remove_shin = 184
+    remove_shin = 184, check_updates = 110, last_update_result = 111, review_update = 86
 };
 enum class ProjectPage { overview, settings, exclusions, disconnect };
 ProjectPage project_view = ProjectPage::overview;
-enum class SettingsPage { overview, updates, history };
+enum class SettingsPage { overview, history };
 SettingsPage settings_view = SettingsPage::overview;
 int utility_return_view = 0;
 std::string journal_project, version_details;
@@ -31,7 +31,9 @@ bool version_details_copied = false;
 std::string monitor_link(int code) {
     const std::string repository = "https://github.com/toseek-samurai/shin-context-engine";
     switch (code) {
-    case open_release_notes: return repository + "/releases/tag/v" + SHIN_OBSERVER_VERSION;
+    case open_release_notes:
+        return repository + "/releases/tag/v" + (release_update_version.empty() ?
+            std::string(SHIN_OBSERVER_VERSION) : release_update_version);
     case open_licenses: return repository + "/blob/main/THIRD_PARTY.md";
     case open_exclusion_guide: return repository + "/blob/main/docs/local-kit.md#project-text-and-exclusions";
     case open_homebrew_guide: return repository + "/blob/main/docs/homebrew.md#upgrade";
@@ -65,21 +67,25 @@ void select_project(const std::string& id) {
 void activate(int code, const std::string& target = {}) {
     if (code == -1 && dashboard_view == 1 && !target.empty()) select_project(target);
     else if (code == open_project_list) activate(11);
+    else if (code == about_updates) activate(about);
     else if (code >= 10 && code <= about) {
         if (dashboard_view <= 1) utility_return_view = dashboard_view;
         dashboard_view = code - 10;
         if (code == 11) { selected.clear(); project_view = ProjectPage::overview; diagnostic_history_first = diagnostic_details_open = false; }
         if (code == 12) { journal_project.clear(); journal_entry.reset(); activity_view = 2; timing_open = false; }
         if (code == 13) settings_view = SettingsPage::overview;
-        if (code == about) version_details_copied = false;
-        platform_save_view(std::min(dashboard_view, 3));
+        if (code == about) {
+            version_details_copied = false;
+#ifdef __APPLE__
+            platform_action(about);
+#endif
+        }
+        platform_save_view(code == about ? utility_return_view : dashboard_view);
     } else if (code == back_from_utility || code == journal_back) {
         dashboard_view = utility_return_view;
         platform_save_view(dashboard_view);
-    } else if (code == update_settings || code == history_settings || code == back_to_settings) {
-        if (code == update_settings && dashboard_view != 3) activate(13);
-        settings_view = code == update_settings ? SettingsPage::updates :
-            code == history_settings ? SettingsPage::history : SettingsPage::overview;
+    } else if (code == history_settings || code == back_to_settings) {
+        settings_view = code == history_settings ? SettingsPage::history : SettingsPage::overview;
     } else if (code == project_settings || code == back_to_project_settings) {
         project_view = ProjectPage::settings;
     } else if (code == project_exclusions) {
@@ -146,8 +152,9 @@ void activate(int code, const std::string& target = {}) {
         bool expected = false;
         if (project_management_busy.compare_exchange_strong(expected, true)) platform_action(code);
     } else if ((code == 39 && selected == diagnostic_project && !diagnostic_report_text.empty()) ||
-        code == 40 || code == 43 || code == 44 || code == 62 || code == 66 || code == 83 || code == 84 || code == 85 || code == 86 ||
-        (code >= 110 && code <= 112) || code == 116 || code == remove_shin) platform_action(code);
+        code == 40 || code == 43 || code == 44 || code == 62 || code == 66 || code == 83 || code == 84 || code == 85 ||
+        code == review_update || code == check_updates || code == last_update_result ||
+        code == 112 || code == 116 || code == remove_shin) platform_action(code);
 }
 
 void complete_panel_disconnect(std::uint64_t ticket, const Json& result, std::string failure = {}) {

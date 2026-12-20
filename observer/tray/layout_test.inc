@@ -254,9 +254,9 @@ int main(int argc, char** argv) {
             unsigned rendered = 0;
             for (const auto maximum_size : {ImVec2{520, 680}, ImVec2{620, 810}, ImVec2{400, 560}, ImVec2{448, 620}, ImVec2{432, 460}, ImVec2{360, 440}, ImVec2{280, 340}, ImVec2{280, 240}}) {
                 if (fit_test && maximum_size.x != 520) continue;
-                for (const auto* scenario : {"project-analytics", "project-analytics-empty", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "redacted-lines", "profile-partial", "blocked", "worker-lost", "index-limit", "secret-blocked", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
+                for (const auto* scenario : {"project-analytics", "project-analytics-single", "project-analytics-empty", "project-analytics-verified", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "redacted-lines", "profile-partial", "blocked", "worker-lost", "index-limit", "secret-blocked", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
                      "projection-partial", "timing-live-partial", "timing-live", "timing-retained", "timing-missing", "timing-offline", "timing-empty", "timing-partial",
-                     "overview", "overview-hourly", "overview-warning", "overview-warning-short", "search-warning", "search-warning-details", "search-warning-invalid", "search-warning-opened", "settings", "settings-history", "about", "project-settings", "project-disconnect", "language-live-en", "language-live-ru", "language-live-auto", "sessions", "sessions-project", "sessions-partial", "sessions-full", "sessions-full-end", "sessions-empty", "sessions-notes", "sessions-details", "sessions-reorder-back", "sessions-unavailable", "sessions-omitted", "models", "models-partial", "models-stale", "models-details", "route-review", "profile-review", "profile-review-loading", "profile-review-error",
+                     "overview", "overview-hourly", "overview-warning", "overview-warning-short", "search-warning", "search-warning-details", "search-warning-invalid", "search-warning-opened", "settings", "settings-history", "about", "about-current", "about-checking", "about-error", "project-settings", "project-disconnect", "language-live-en", "language-live-ru", "language-live-auto", "sessions", "sessions-project", "sessions-partial", "sessions-full", "sessions-full-end", "sessions-empty", "sessions-notes", "sessions-details", "sessions-reorder-back", "sessions-unavailable", "sessions-omitted", "models", "models-partial", "models-stale", "models-details", "route-review", "profile-review", "profile-review-loading", "profile-review-error",
                      "profile-review-stale", "profile-review-waiting", "profile-review-success", "profile-review-partial", "profile-review-failed", "profile-review-disabled"}) {
                     const std::string kind = scenario;
                     if (!fit_test && kind == "overview-warning-short") continue;
@@ -269,8 +269,16 @@ int main(int argc, char** argv) {
                     if (kind == "overview-warning-short") size.y = 280;
                     if (fit_test && kind == "overview") size.y = 280;
                     Json project = base;
+                    if (kind == "project-analytics-verified") {
+                        project["verified_source_selection"] = true;
+                        project["query_phase"] = "verified-sources";
+                        project["query_ready"] = false;
+                    }
                     if (kind == "documentation-warning") project["documentation_warnings"] = 1;
-                    release_update_version=kind=="update" ? "2.0.5-dev.18" : "";
+                    release_update_version = kind == "update" ? "2.0.5-dev.999" : "";
+                    release_check_state = kind == "about-checking" ? ReleaseCheck::checking :
+                        kind == "about-current" ? ReleaseCheck::current : kind == "about-error" ? ReleaseCheck::failed : ReleaseCheck::idle;
+                    last_installation = kind == "about-error" ? ReceiptStatus::review : ReceiptStatus::installed;
                     apply_language_preference(initial_language == shin::ui::Language::ru ? 2 : 1);
 
                     profile_review_open = kind.starts_with("profile-review-") || kind == "profile-review";
@@ -278,9 +286,8 @@ int main(int argc, char** argv) {
                     timing_open = kind.starts_with("timing-");
                     dashboard_view = kind.starts_with("overview") ? 0 :
                         timing_open || kind.starts_with("models") || kind.starts_with("sessions") ? 2 :
-                        kind == "about" ? 4 : kind.starts_with("settings") || kind == "update" ? 3 : 1;
-                    settings_view = kind == "update" ? SettingsPage::updates :
-                        kind == "settings-history" ? SettingsPage::history : SettingsPage::overview;
+                        kind.starts_with("about") || kind == "update" ? 4 : kind.starts_with("settings") ? 3 : 1;
+                    settings_view = kind == "settings-history" ? SettingsPage::history : SettingsPage::overview;
                     project_view = kind == "project-settings" ? ProjectPage::settings :
                         kind == "project-disconnect" ? ProjectPage::disconnect : ProjectPage::overview;
                     journal_entry.reset();
@@ -505,16 +512,20 @@ int main(int argc, char** argv) {
                     }
                     if (kind.starts_with("project-analytics")) {
                         auto& telemetry = view.data["telemetry"];
-                        auto& recent = telemetry["request_metrics"]["recent"];
-                        recent = Json::array();
-                        if (kind != "project-analytics-empty") {
-                            for (int i = 0; i < 32; ++i)
-                                recent.push_back({{"project_id", "fixture"}, {"method", i % 5 == 0 ? "read" : i % 7 == 0 ? "inspect" : "query"},
-                                    {"elapsed_ms", i * 2000}, {"duration_ms", 12 + i % 9},
-                                    {"service_duration_ms", 40 + (i % 9) * 7 + (i == 12 ? 240 : 0)}, {"outcome", "response-ready"}});
-                            telemetry["history"]["request_cohorts"] = Json::array({
-                                Json::array({"fixture", "query", "unclassified", "warm", 1240, 2, 1240, 72, 320, 18, 64, 2, 5, 8, 3, 2, 1240, 1240, 1240, 1240, 1240, 1240})});
-                        } else telemetry["history"]["request_cohorts"] = Json::array();
+                        auto& history = telemetry["history"];
+                        constexpr std::int64_t end = 1792920000000LL;
+                        history["captured_at_ms"] = end;
+                        history["project_searches_truncated"] = false;
+                        auto recent = Json::array();
+                        const int count = kind == "project-analytics-empty" ? 0 : kind == "project-analytics-single" ? 1 : 24;
+                        constexpr std::array times{40, 56, 37, 92, 72, 54, 81, 205, 113, 78, 59, 62,
+                                                   74, 115, 104, 149, 89, 66, 72, 55, 38, 63, 52, 46};
+                        for (int i = 0; i < count; ++i)
+                            recent.push_back(Json::array({end - 5400000LL - (count - 1 - i) * 14400000LL,
+                                times.at(static_cast<std::size_t>(i)), i == 7}));
+                        history["project_searches"] = Json::array({{{"id", "fixture"},
+                            {"searches", count > 1 ? 86 : count}, {"errors", count > 1 ? 2 : 0}, {"diagnostic", 3},
+                            {"mean_ms", count > 1 ? 92 : 40}, {"recent", std::move(recent)}}});
                     }
                     selected = kind.starts_with("projects") || kind == "project-states" ? "" : "fixture";
                     project_page = kind == "projects-last-page" ? 100 : 0;
@@ -532,9 +543,10 @@ int main(int argc, char** argv) {
                     auto texture = [device newTextureWithDescriptor:descriptor];
                     auto* retained_context = ImGui::GetCurrentContext();
                     const int live_preference = kind == "language-live-en" ? 1 : kind == "language-live-ru" ? 2 : 0;
-                    std::set<int> reachable_settings;
+                    const bool check_actions = kind == "settings" || dashboard_view == 4;
+                    std::set<int> reachable_actions;
                     UiAction first_journal_action{};
-                    const int frames = kind == "settings" ? 18 : kind == "overview-warning-short" ? 12 :
+                    const int frames = check_actions ? 18 : kind == "overview-warning-short" ? 12 :
                         test_journal_input ? 10 : fit_test ? 8 : 3;
                     for (int frame = 0; frame < frames; ++frame) {
                         // Begin on the real short first-run page, then deliver
@@ -582,8 +594,9 @@ int main(int argc, char** argv) {
                         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
                         pass.colorAttachments[0].clearColor = MTLClearColorMake(.09, .10, .11, 1);
                         auto& io = ImGui::GetIO(); io.DisplaySize = size; io.DisplayFramebufferScale = {2, 2}; io.DeltaTime = 1.0f / 20;
-                        if (kind == "settings") {
-                            io.AddMousePosEvent(size.x / 2, size.y - 65);
+                        if (check_actions) {
+                            if (frame < 16) io.AddMousePosEvent(size.x / 2, size.y - 65);
+                            else io.AddMousePosEvent(-100, -100);
                             if (frame >= 3 && frame < 14) io.AddMouseWheelEvent(0, -1);
                             if (frame == 14) io.AddMouseWheelEvent(0, 1000);
                         } else if (kind == "models-details" && frame > 0) {
@@ -618,8 +631,8 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("synthetic mouse down did not reach the journal control");
                         if (kind == "overview-warning-short" && frame == 2 && preferred >= 400)
                             throw std::runtime_error("warning regression fixture did not establish a short baseline");
-                        if (kind == "settings") for (const auto& action : ui_actions)
-                            if (action.enabled && !action.informational) reachable_settings.insert(action.chart);
+                        if (check_actions) for (const auto& action : ui_actions)
+                            if (action.enabled && !action.informational) reachable_actions.insert(action.chart);
                         ImGui::Render();
                         auto command = [queue commandBuffer];
                         auto encoder = [command renderCommandEncoderWithDescriptor:pass];
@@ -679,7 +692,7 @@ int main(int argc, char** argv) {
                                 return item.chart == code && item.enabled;
                             });
                         };
-                        if (!available(36) || available(update_settings) != (kind == "index-limit") || available(38))
+                        if (!available(36) || available(about_updates) != (kind == "index-limit") || available(38))
                             throw std::runtime_error("incorrect project recovery controls: " + context);
                     }
                     if (kind == "route-review") {
@@ -724,11 +737,11 @@ int main(int argc, char** argv) {
                         if (setup == ui_actions.end()) throw std::runtime_error("fresh user cannot open setup without a service");
                     }
                     if (kind == "update") {
-                        if (std::none_of(ui_actions.begin(),ui_actions.end(),[](const auto& a){return a.chart==86 && a.enabled;}))
+                        if (std::none_of(ui_actions.begin(),ui_actions.end(),[](const auto& a){return a.chart==review_update && a.enabled;}))
                             throw std::runtime_error("release offer is not actionable");
                         if (std::none_of(ui_actions.begin(), ui_actions.end(), [](const auto& action) {
-                            return action.chart == 13 && action.label.find(shin::ui::tr("Update available")) != std::string::npos;
-                        })) throw std::runtime_error("Settings does not disclose the update indication");
+                            return action.chart == about && action.label.find(shin::ui::tr("Update available")) != std::string::npos;
+                        })) throw std::runtime_error("About does not disclose the update indication");
                     }
                     if (kind.starts_with("sessions") && size.y >= 440) {
                         const auto has = [&](const char* key) { return std::any_of(ui_actions.begin(),ui_actions.end(),[&](const auto& action) {
@@ -781,7 +794,7 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("diagnostic text overlaps footer: " + context + " " + action.label);
                         if (timing_open && action.chart >= 60 && action.chart <= 69 && action.origin.y + action.size.y > size.y - 34)
                             throw std::runtime_error("timing content overlaps footer: " + context + " " + action.label);
-                        if (action.chart >= 90 && !(action.chart == 110 && action.label == shin::ui::tr("Updates")) && action.origin.y + action.size.y > size.y - 39 + .5f)
+                        if (action.chart >= 90 && action.origin.y + action.size.y > size.y - 39 + .5f)
                             throw std::runtime_error("session content overlaps footer: " + context + " " + action.label);
                     }
                     if (kind == "projects") {
@@ -802,10 +815,20 @@ int main(int argc, char** argv) {
                             last == ui_actions.end() || first != ui_actions.end())
                             throw std::runtime_error("last project page hides its total or rows: " + context);
                     }
-                    if (kind == "settings" && size.y >= 440) {
-                        for (const int id : std::array<int, 7>{83, 112, choose_language, compact_view, update_settings, history_settings, remove_shin})
-                            if (!reachable_settings.contains(id))
+                    if (kind == "settings") {
+                        for (const int id : std::array<int, 7>{83, 112, choose_language, compact_view, back_from_utility, history_settings, remove_shin})
+                            if (!reachable_actions.contains(id))
                                 throw std::runtime_error("settings action unreachable: " + context + " " + std::to_string(id));
+                        if (reachable_actions.contains(check_updates) || reachable_actions.contains(review_update) || reachable_actions.contains(last_update_result))
+                            throw std::runtime_error("settings duplicated About update actions: " + context);
+                    }
+                    if (dashboard_view == 4) {
+                        for (const int id : {last_update_result, copy_version_details, open_release_notes, open_repository, open_licenses, back_from_utility})
+                            if (!reachable_actions.contains(id))
+                                throw std::runtime_error("About action unreachable: " + context + " " + std::to_string(id));
+                        if (reachable_actions.contains(check_updates) != (kind != "about-checking" && kind != "update") ||
+                            reachable_actions.contains(review_update) != (kind == "update"))
+                            throw std::runtime_error("wrong About update action: " + context);
                     }
                     if (kind == "overview-warning" && size.y >= 440) {
                         const auto attention = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& action) { return action.chart == 121; });
@@ -919,9 +942,12 @@ int main(int argc, char** argv) {
             complete_panel_disconnect(first->ticket, {{"ok", true}});
             if (!project_disconnection.pending_for("a", "/fixture/a") || project_disconnection.result())
                 throw std::runtime_error("a stale detach ticket replaced the pending request");
-            activate(update_settings);
-            if (dashboard_view != 3 || settings_view != SettingsPage::updates || selected != "b")
-                throw std::runtime_error("update action did not open settings from the selected project");
+            activate(about_updates);
+            if (dashboard_view != 4 || selected != "b")
+                throw std::runtime_error("update action did not open About from the selected project");
+            activate(back_from_utility);
+            if (dashboard_view != 1 || selected != "b" || project_view != ProjectPage::disconnect)
+                throw std::runtime_error("About lost the return page of the selected project");
             dashboard_view = 3;
             settings_view = SettingsPage::history;
             complete_panel_disconnect(second->ticket, {{"ok", true}});

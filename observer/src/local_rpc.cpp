@@ -112,7 +112,7 @@ void validate_request(const Json& value) {
         catch (const shin::context::CliError& error) { throw Error(error.code(), error.what()); }
     }
     if (value.contains("status_projection") && (command != "service-status" ||
-        value.at("status_projection") != "retained-charts"))
+        (value.at("status_projection") != "retained-charts" && value.at("status_projection") != "project-charts")))
         throw Error("service-request-invalid", "The retained chart projection is available for service status only.");
     if (value.contains("mcp_runtime")) {
         const auto& runtime = value.at("mcp_runtime");

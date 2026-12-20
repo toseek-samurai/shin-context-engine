@@ -16,6 +16,15 @@ inference API. Your coding agent keeps its own model and workflow.
 [Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
 [Download preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163)
 
+<p align="center">
+  <a href="docs/images/monitor-overview.png"><img src="docs/images/monitor-overview.png" width="366" align="top" alt="Shin Monitor on macOS showing memory, requests and mean search time over the last hour"></a> &ensp;
+  <a href="docs/images/monitor-project.png"><img src="docs/images/monitor-project.png" width="373" align="top" alt="Project analytics showing the last 24 search times, errors and which agents have access"></a>
+</p>
+
+macOS Monitor · dev.164 preview build · Sample data.
+[Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
+[Full screenshot gallery](docs/images/README.md)
+
 **Preview dev.163** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
 While Shin updates an index, your agent can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
 when the previous reader is still available. Results are marked as partial.
@@ -118,19 +127,21 @@ static references. Dynamic dispatch and runtime behavior still need verification
 
 ## See your project's state
 
-Monitor uses dark **Sand**, with English and Russian. macOS opens a menu bar
-popup. Windows has a notification-area quick panel and a full desktop Monitor.
-The macOS screenshots use the dev.142 renderer.
-
-<img src="docs/images/monitor-overview.png" width="520" alt="Shin Overview shows line charts for memory, requests and search time, with project availability below">
+Monitor has a multilingual interface in the dark **Sand** theme. On macOS,
+open it from the menu bar. Windows offers a quick panel in the notification
+area and a full desktop window.
 
 - **Overview** shows project availability and charts for memory, requests and
   search time. Select a period to inspect the last hour, day or week.
-- **Projects** shows availability, search analytics and agent access for each folder. Project settings groups exclusions, storage and disconnection.
-- **Journal** lists recorded calls across projects or for the selected project. Agent tokens have their own view.
-- **Settings** groups language, startup, updates, storage and history recording. On
+- **Projects** shows search history and agent access for each folder. Open
+  **Project settings** to manage exclusions, inspect storage or disconnect the folder.
+- **Journal** lists up to 48 recent calls and client events. Select a row to
+  inspect its session and outcome. [What is recorded](docs/cli.md#sessions-and-optional-recovery-notes-dev45).
+- **Settings** groups language, compact view, startup, storage and history recording. On
   native macOS it also lets you [review and remove the kit or its data](docs/local-kit.md#remove-shin-from-monitor).
-  **About Shin** shows the kit and component versions.
+- **About Shin** shows the installed version, service and Core versions, release notes and licenses.
+  In dev.164, check for updates here and open **Last update** to review the previous installation.
+  The dev.163 desktop preview still uses **Settings → Updates**.
 
 Preparation, partial coverage and search quality have separate explanations.
 A search warning can coexist with available verified context; a safety or
@@ -138,19 +149,16 @@ freshness failure can block retrieval. The project view explains the next step.
 [Availability, coverage and quality](GLOSSARY.md).
 
 <details>
-<summary>Project analytics and journal</summary>
+<summary>See the macOS Journal and Windows About page</summary>
 
-<img src="docs/images/monitor-project.png" width="520" alt="Project details show search totals, response times, errors and agent access">
+<p align="center">
+  <a href="docs/images/monitor-sessions.png"><img src="docs/images/monitor-sessions.png" width="370" align="top" alt="macOS Journal showing calls by time, project, agent, duration and outcome"></a> &ensp;
+  <a href="docs/images/monitor-windows-about.png"><img src="docs/images/monitor-windows-about.png" width="370" align="top" alt="Windows About Shin with update check, previous installation result and component versions"></a>
+</p>
 
-<img src="docs/images/monitor-sessions.png" width="520" alt="Journal lists synthetic MCP calls by time with project, agent, duration and outcome">
-
-The journal displays up to 48 recent calls and explicit client events. Select a
-row for its session and available details. [What is recorded](docs/cli.md#sessions-and-optional-recovery-notes-dev45).
+[Settings and updates](docs/images/README.md#settings-and-updates) · [Windows setup](docs/windows-desktop.md)
 
 </details>
-
-Screenshots use synthetic projects and measurements. [Native EN/RU gallery and capture versions](docs/images/README.md) ·
-[Windows setup and earlier screenshots](docs/windows-desktop.md).
 
 ## Also in your terminal
 
@@ -162,7 +170,7 @@ shin-ce stats
 
 The macOS/Linux terminal monitor uses the same project-state and timing
 calculations. Navigate **Overview**, **Projects**, **Activity** and **Settings**
-with Tab or 1–4; press `?` for help and `l` to switch EN/RU.
+with Tab or 1–4. Press `?` for help and `l` to change the interface language.
 Native macOS update review and progress are under Settings / Updates.
 
 [Terminal screen gallery](docs/tui.md) · [CLI guide](docs/cli.md).

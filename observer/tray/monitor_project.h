@@ -1,76 +1,102 @@
 #pragma once
 
+void render_search_series(const std::vector<shin::ui::ProjectSearchSample>& samples, bool connected) {
+    using shin::ui::tr;
+    const auto detail = [](const shin::ui::ProjectSearchSample& sample) {
+        auto value = sample.ms ? number(*sample.ms, tr("ms")) : std::string(tr("Not measured"));
+        if (sample.error) value += std::string(" · ") + tr("Search error");
+        if (sample.age_ms) value += " · " + shin::ui::age_text(sample.age_ms);
+        return value;
+    };
+    const auto measured = std::count_if(samples.begin(), samples.end(), [](const auto& s) { return s.ms.has_value(); });
+    if (measured == 0) {
+        ImGui::TextColored(muted, "%s", tr("No search measurements yet"));
+        return;
+    }
+    const auto& last = *std::find_if(samples.rbegin(), samples.rend(), [](const auto& s) { return s.ms.has_value(); });
+    ImGui::PushStyleColor(ImGuiCol_Text, last.error ? amber : ink);
+    ImGui::TextWrapped("%s  %s", tr("Latest measurement"), detail(last).c_str());
+    ImGui::PopStyleColor();
+    if (measured == 1) return;
+
+    // Equal spacing represents consecutive searches, not elapsed time. A
+    // missing measurement leaves a gap even if both neighbours were timed.
+    ImGui::PushFont(nullptr, 13);
+    ImGui::PushStyleColor(ImGuiCol_Text, muted);
+    ImGui::TextWrapped(tr("Response times · oldest to newest (%zu)"), samples.size());
+    ImGui::PopStyleColor();
+    const auto origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x, height = layout_height() < 565 ? 51.0f : 72.0f;
+    double peak = 1;
+    for (const auto& sample : samples) peak = std::max(peak, sample.ms.value_or(0));
+    const auto label = number(peak, tr("ms"));
+    const float left = origin.x + ImGui::CalcTextSize(label.c_str()).x + 10;
+    const float step = std::max(1.0f, origin.x + width - 5 - left) / static_cast<float>(samples.size() - 1);
+    const float top = origin.y + 8, bottom = origin.y + height - 9;
+    const auto tint = connected ? blue : muted;
+    auto* draw = ImGui::GetWindowDrawList();
+    for (float y : {top, (top + bottom) / 2, bottom})
+        draw->AddLineH(left, origin.x + width, y, ImGui::GetColorU32(rule));
+    draw->AddText({origin.x, top - 7}, ImGui::GetColorU32(muted), label.c_str());
+    draw->AddText({origin.x, bottom - 7}, ImGui::GetColorU32(muted), "0");
+    ImVec2 previous{};
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const auto& sample = samples[i];
+        if (!sample.ms) continue;
+        const ImVec2 point{left + step * static_cast<float>(i), bottom - static_cast<float>(*sample.ms / peak) * (bottom - top)};
+        if (i && samples[i - 1].ms) {
+            draw->AddQuadFilled(previous, point, {point.x, bottom}, {previous.x, bottom}, alpha_color(tint, .10f));
+            draw->AddLine(previous, point, ImGui::GetColorU32(tint), 1.8f);
+        }
+        draw->AddCircleFilled(point, i + 1 == samples.size() ? 3.5f : 2.4f, ImGui::GetColorU32(sample.error ? amber : tint));
+        previous = point;
+    }
+    ImGui::Dummy({width, height});
+    if (ImGui::IsItemHovered()) {
+        const auto x = std::clamp((ImGui::GetIO().MousePos.x - left) / step, 0.0f, static_cast<float>(samples.size() - 1));
+        const auto index = static_cast<std::size_t>(std::round(x));
+        draw->AddLineV(left + step * static_cast<float>(index), top, bottom, alpha_color(muted, .6f));
+        ImGui::SetTooltip("#%zu · %s", index + 1, detail(samples[index]).c_str());
+    }
+    ImGui::PopFont();
+}
+
 void render_project_analytics(const ViewState& view, const Json& project, const Json& telemetry) {
-    const auto scoped = shin::ui::project_request_telemetry(telemetry, project.at("id").get<std::string>());
-    const auto history = scoped.find("history");
-    const bool retained = history != scoped.end() && history->value("status", "") == "ready";
-    const auto summary = shin::ui::request_timing(scoped, retained, 0);
-    const bool known = summary.available && !summary.invalid && (summary.requests || !summary.truncated);
+    using shin::ui::tr;
+    const auto summary = shin::ui::project_search_history(telemetry, project.at("id").get_ref<const std::string&>());
     const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    const auto log = shin::ui::tr("Project log");
-    heading(shin::ui::tr("Project search"));
+    const auto log = tr("Project log");
+    heading(tr("Project search"));
     if (ImGui::GetContentRegionAvail().x > 250)
         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4, right - ImGui::CalcTextSize(log).x - 20));
     action_button(log, project_journal);
     ImGui::PushFont(nullptr, 13);
-    ImGui::TextColored(muted, "%s", shin::ui::tr(retained ? "Searches · retained history" : "Searches · this run"));
     if (!view.connected()) ImGui::TextColored(view.connection.updating() ? blue : amber, "%s",
         shin::ui::service_connection_label(view.connection));
-    if (summary.truncated || summary.invalid) ImGui::TextWrapped("%s", shin::ui::tr("Only part of the request history is available."));
+    if (summary.available) {
+        ImGui::TextColored(muted, "%s", summary.retained ? tr("Saved searches · up to 7 days") : tr("Recent searches · this run"));
+        if (summary.diagnostic) {
+            if (ImGui::GetContentRegionAvail().x > 410) ImGui::SameLine();
+            ImGui::TextColored(muted, tr("Diagnostics excluded: %llu"), static_cast<unsigned long long>(summary.diagnostic));
+        }
+    }
+    if (summary.partial) ImGui::TextWrapped("%s", tr("Only part of the request history is available."));
     ImGui::PopFont();
+    if (!summary.available || !summary.searches) {
+        ImGui::TextWrapped("%s", summary.available ? tr("No searches in this period. Reads and other calls appear in the project log.") :
+            tr("Search history is unavailable."));
+        return;
+    }
     if (ImGui::BeginTable("project-metrics", 3, ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();
         ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(raised));
-        metric(shin::ui::tr("Searches"), known ? std::to_string(summary.requests) : "—", ink, 20);
-        ImGui::TableNextColumn(); metric(shin::ui::tr("Search errors"), known ? std::to_string(summary.errors) : "—", summary.errors ? amber : ink, 20);
-        ImGui::TableNextColumn(); metric(shin::ui::tr("Mean response"), summary.service.value() ? number(*summary.service.value(), shin::ui::tr("ms")) : "—", ink, 20);
+        metric(tr("Searches"), std::to_string(summary.searches), ink, 20);
+        ImGui::TableNextColumn(); metric(tr("Search errors"), std::to_string(summary.errors), summary.errors ? amber : ink, 20);
+        ImGui::TableNextColumn(); metric(tr("Mean response"), summary.mean_ms ? number(*summary.mean_ms, tr("ms")) : "—", ink, 20);
         ImGui::EndTable();
     }
     ImGui::Spacing();
-    heading(shin::ui::tr("Recent search response time"));
-    const auto recent = scoped.value("request_metrics", Json::object()).value("recent", Json::array());
-    const auto origin = ImGui::GetCursorScreenPos();
-    const float width = ImGui::GetContentRegionAvail().x, height = layout_height() < 565 ? 49.0f : 68.0f;
-    auto* draw = ImGui::GetWindowDrawList();
-    double maximum = 1, end = 0, first = 0;
-    std::size_t observations = 0;
-    for (const auto& row : recent) {
-        if (row.value("method", "") != "query" || !row.value("elapsed_ms", Json()).is_number()) continue;
-        shin::ui::TimingMean sample; sample.add(row.value("service_duration_ms", Json()));
-        if (!sample.value()) continue;
-        const auto at = row.at("elapsed_ms").get<double>();
-        if (!observations++) first = at;
-        end = at; maximum = std::max(maximum, *sample.value() * 1.15);
-    }
-    for (int line = 0; line < 3; ++line)
-        draw->AddLineH(origin.x, origin.x + width, origin.y + static_cast<float>(line) * height / 2.0f,
-            ImGui::GetColorU32(rule));
-    ImVec2 previous{};
-    double previous_at = 0;
-    bool connected_point = false;
-    const double span = std::max(60000.0, end - first);
-    for (const auto& row : recent) {
-        if (row.value("method", "") != "query") continue;
-        shin::ui::TimingMean sample; sample.add(row.value("service_duration_ms", Json()));
-        if (!sample.value() || !row.value("elapsed_ms", Json()).is_number()) { connected_point = false; continue; }
-        const double at = row.at("elapsed_ms").get<double>();
-        const ImVec2 point{origin.x + 2 + static_cast<float>((at - end + span) / span) * std::max(1.0f, width - 4),
-            origin.y + height - static_cast<float>(*sample.value() / maximum) * (height - 16)};
-        const auto color = ImGui::GetColorU32(view.connected() ? blue : muted);
-        if (connected_point && at >= previous_at && at - previous_at <= 60000) {
-            draw->AddQuadFilled(previous, point, {point.x, origin.y + height}, {previous.x, origin.y + height}, alpha_color(blue, .08f));
-            draw->AddLine(previous, point, color, 1.8f);
-        }
-        draw->AddCircleFilled(point, 2.5f, row.value("outcome", "") == "response-error" ? ImGui::GetColorU32(amber) : color);
-        previous = point; previous_at = at; connected_point = true;
-    }
-    if (observations) draw->AddText(origin, ImGui::GetColorU32(muted), number(maximum, shin::ui::tr("ms")).c_str());
-    else draw->AddText({origin.x + 4, origin.y + 30}, ImGui::GetColorU32(muted), shin::ui::tr("No search measurements yet"));
-    ImGui::Dummy({width, height + 4});
-    ImGui::PushFont(nullptr, 13);
-    if (observations) ImGui::TextColored(muted, shin::ui::tr("%.0f s · samples: %zu"), (end - first) / 1000, observations);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", shin::ui::tr("Recent requests from this run. Gaps have no measurements."));
-    ImGui::PopFont();
+    render_search_series(summary.recent, view.connected());
 }
 
 void render_project_settings(const ViewState& view, const std::string& name, const std::string& root) {
@@ -235,8 +261,9 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
     ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4, width - settings_width));
     action_button(settings_label, project_settings);
     const bool searchable = presentation.searchable();
-    const auto state_label = searchable && !partial_coverage ? std::string(tr("Search available")) : overview.title;
-    const auto tint = searchable ? green : project_color(state, project);
+    const bool refreshing = state == ProjectState::verified_sources;
+    const auto state_label = refreshing ? std::string(state_text(state)) : overview.title;
+    const auto tint = searchable && (advisory || partial_coverage) ? amber : project_color(state, project);
     page_title(name.c_str());
     const float state_width = ImGui::CalcTextSize(state_label.c_str()).x;
     if (width >= 360 && ImGui::CalcTextSize(name.c_str()).x * 1.55f + state_width + 24 < width)
@@ -268,7 +295,7 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
         return;
     }
 
-    if (!searchable || advisory || partial_coverage) {
+    if (!searchable || refreshing || advisory || partial_coverage) {
         const auto origin = ImGui::GetCursorScreenPos();
         ImGui::BeginGroup();
         ImGui::Indent(8);
@@ -277,7 +304,7 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
             else if (recovery.action == RecoveryAction::search) action_button(tr("Review search checks"), 120);
             else if (recovery.action == RecoveryAction::storage) action_button(tr("Storage and cleanup…"), 83);
             else if (recovery.action == RecoveryAction::updates) {
-                action_button(tr("Updates"), update_settings);
+                action_button(tr("Updates"), about_updates);
                 ImGui::SameLine();
                 action_button(tr("Copy report"), 36, 0, !diagnostic_copy.empty());
             }

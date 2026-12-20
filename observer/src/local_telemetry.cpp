@@ -70,6 +70,7 @@ void bound_local_service_status(Json& status) {
             Detail{"/history/refresh_aggregates", false, "/history/refresh_aggregates_truncated"},
             Detail{"/history/admission_cohorts", true, "/history/admission_cohorts_truncated"},
             Detail{"/history/request_cohorts", true, "/history/request_cohorts_truncated"},
+            Detail{"/history/project_searches", true, "/history/project_searches_truncated"},
             Detail{"/history/timeline", false, nullptr},
             Detail{"/history/minute_timeline", false, nullptr},
             Detail{"/mcp_activity/session_rows", true, "/mcp_activity/sessions_truncated"},
@@ -461,14 +462,8 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
     if (history) history->append("refresh", row);
 }
 
-Json LocalTelemetry::retained_chart_history() const {
-    if (!history) return {{"status", "disabled"}};
-    auto saved = history->snapshot();
-    Json result{{"status", saved.at("status")}};
-    if (result.at("status") == "ready")
-        for (const auto* key : {"captured_at_ms", "minute_timeline", "timeline"})
-            result[key] = std::move(saved.at(key));
-    return result;
+Json LocalTelemetry::retained_chart_history(bool include_project_searches) const {
+    return history ? history->chart_snapshot(include_project_searches) : Json{{"status", "disabled"}};
 }
 
 Json LocalTelemetry::snapshot() const {

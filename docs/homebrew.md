@@ -43,7 +43,7 @@ shin-monitor
 ```
 
 `shin-monitor` opens the tray application. `shin-ce stats` opens the terminal
-monitor. Both interfaces support English and Russian. Use Monitor's project setup
+monitor. Both interfaces are multilingual. Use Monitor's project setup
 to select detected agents and connect them, or follow the
 [CLI connection procedure](native-client-setup.md#automatic-setup).
 Existing agent settings are preserved by the native review/apply flow.
@@ -127,6 +127,7 @@ publication authority before serving new evidence.
 
 With the dev.150 formula or later on Apple Silicon, right-click the Shin menu
 bar icon and choose **Check for updates… → Switch to Monitor updates…**.
+In dev.164, **About Shin → Update with Homebrew** opens the same options.
 Confirm the switch to a published native kit of the same or a newer version.
 Monitor shows progress, transfers the existing data directory and reopens once
 the native installation is ready. Your projects, access settings and history

@@ -32,7 +32,7 @@ for connection review and manual integrations.
 | Core and retrieval | Shared indexing, source discovery and snapshot-bound reads. Hosted smoke checks cover a selected native subset of the Core suite. |
 | Observer, CLI and MCP | Native processes and authenticated named pipes; project work runs with unelevated user tokens and explicit root authority. |
 | Storage and workers | Owner-private ACLs, Windows file identities, atomic replacement and bounded Job Objects. UNC paths and reparse traversal are refused. |
-| Monitor | Win32/DX11 tray host, Sand, EN/RU, Overview and Projects tabs, Journal, Settings and About in the footer, and per-monitor DPI awareness with matching logical input. |
+| Monitor | Win32/DX11 tray host, multilingual Sand interface, Overview and Projects tabs, Journal, Settings and About in the footer, and per-monitor DPI awareness with matching logical input. |
 | Setup and management | Reviewed agent connections, project actions, storage management and Windows Startup Apps access. |
 | Usage | Automatic collection from readable supported Codex, OpenCode and Hermes history; missing sources remain visibly unavailable or partial. |
 | Updates | Automatic or manual release checks; confirmed MSI download/verification, normal UAC, project preparation and retained results. |
@@ -76,39 +76,49 @@ In dev.163, both **Ready to use** and **Ready on demand** accept queries.
 **Verified files** means the service can search unchanged sources during
 indexing. See [what is available during refresh](native-client-setup.md#queries-during-preparation-and-refresh).
 
-### Earlier Sand screenshots
+### Windows Monitor screenshots
 
-The dev.98 captures below show the Sand palette and earlier tray layout.
-Current desktop navigation is shared with the [macOS Monitor](images/README.md#macos-monitor).
+Select a folder in **Projects** to see [search times and agent access](images/monitor-windows-project.png).
+Open **Settings** in the footer to change language, compact view or startup preferences.
+The dev.164 preview build uses **Ready** for both warm and on-demand readers.
+These samples come from the native Windows desktop renderer at 100% scaling.
 
-<p>
-  <img src="images/monitor-windows-overview.png" width="400" alt="Windows Sand Overview rendered by the native Win32/DX11 Monitor with synthetic data">
-  <img src="images/monitor-windows-projects.png" width="400" alt="Windows Sand Projects with readable state labels and compact controls">
+<p align="center">
+  <a href="images/monitor-windows-projects.png"><img src="images/monitor-windows-projects.png" width="370" align="top" alt="Windows Projects with the Add project button and search availability for three folders"></a> &ensp;
+  <a href="images/monitor-windows-settings.png"><img src="images/monitor-windows-settings.png" width="370" align="top" alt="Windows Settings with language, compact view, startup apps, storage and recording history"></a>
 </p>
 
-These captures come from the published dev.98 ZIP's native Windows render test
-in a signed-in session at 100% render scaling with synthetic data. See
-[Windows Settings](images/monitor-windows-settings.png),
-[Russian Overview](images/monitor-windows-overview-ru.png),
-[Russian Projects](images/monitor-windows-projects-ru.png),
-[Russian Settings](images/monitor-windows-settings-ru.png), and
-[capture sources and reproduction](images/README.md#windows-monitor).
+[Windows screenshot gallery](images/README.md#windows-monitor) ·
+[Project analytics in Russian](images/monitor-windows-project-ru.png) ·
+[Settings in Russian](images/monitor-windows-settings-ru.png) ·
+[Capture procedure](images/README.md#windows-capture)
 
 ### Windows Monitor update screen
 
-Open **Settings → Updates → Check for updates…**, or use the notification-area menu.
-The check runs in the background and shows the running version and the
-checking/current/available/error state. A complete newer release offers
+In dev.164, open **About Shin → Check for updates**. The result appears
+on the same page. Select **Review update** to open the installer options, or
+**Last update** for the result of the previous attempt. In dev.163 use
+**Settings → Updates → Check for updates…**. Both versions also offer a check
+from the notification-area menu. A complete newer release offers
 **Download and install** and **Release notes**. **Technical details** provides
 the checksum link. Setup and update pages stay visible when focus moves to
 another application.
+
+<p align="center">
+  <a href="images/monitor-windows-about.png"><img src="images/monitor-windows-about.png" width="370" align="top" alt="About Shin on Windows with Check for updates and the last installation result"></a> &ensp;
+  <a href="images/monitor-windows-update.png"><img src="images/monitor-windows-update.png" width="370" align="top" alt="A simulated offer adds Review update and a dot beside About Shin"></a>
+</p>
+
+The offer is fictional. [About Shin in Russian](images/monitor-windows-about-ru.png) ·
+[Update offer in Russian](images/monitor-windows-update-ru.png).
 
 Checks read public GitHub release metadata over HTTPS without account credentials
 or project data. Existing version/channel rules apply; stable installations do
 not receive development previews. Offers require exact repository URLs, complete
 ZIP/MSI and checksum assets, bounded sizes and valid SHA-256 metadata. A failed
-check does not stop Shin. The Settings opt-out disables automatic checks;
-installation always requires confirmation and Windows UAC.
+check does not stop Shin. Clear **Automatically check for updates** on the
+update screen to disable scheduled checks. Installation requires confirmation
+and Windows UAC.
 
 ### Recover an update from dev.77 or earlier
 
@@ -192,7 +202,7 @@ No project data is changed by SYSTEM during the MSI transaction.
   native checks cover physical clicks at 100%, 150% and 200%; mixed-monitor moves
   and interactive accessibility remain separate checks.
 - Update checks run after startup and every six hours, with an opt-out and manual
-  entry points in Settings and the tray menu. Checks use public metadata only.
+  entry points in Monitor and the tray menu. Checks use public metadata only.
   **Download and install** requires confirmation, copies the installed helper to
   private staging, rechecks the exact offer, downloads and verifies the MSI and
   checksum, then closes only the initiating Monitor and invokes Windows Installer

@@ -1,5 +1,6 @@
 #include "shin/observer/local_history.h"
 #include "shin/observer/local_history_files.h"
+#include "shin/observer/local_registry.h"
 #include "shin/observer/local_service_platform.h"
 #include "shin/observer/observer.h"
 #include "local_refresh_stages.h"
@@ -7,10 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <thread>
 
 namespace shin::observer {
@@ -57,6 +61,52 @@ std::int64_t scalar(sqlite3* db, const char* sql) {
 std::string column(sqlite3_stmt* stmt, int index) {
     const auto* value = sqlite3_column_text(stmt, index);
     return value ? reinterpret_cast<const char*>(value) : "";
+}
+
+// Read on the history worker. Keep one bounded series per project so a busy
+// neighbour cannot displace a quiet project's timings from the chart.
+Json search_charts(sqlite3* db, std::int64_t now) {
+    struct Series {
+        std::size_t searches = 0, errors = 0, diagnostic = 0, measured = 0;
+        double total_ms = 0;
+        Json recent = Json::array();
+    };
+    std::map<std::string, Series> series;
+    bool truncated = false;
+    auto rows = prepare(db, "SELECT project,at_ms,service_duration,outcome='response-error',purpose='diagnostic' "
+        "FROM events WHERE kind='request' AND method='query' AND at_ms>=?1 AND at_ms<=?2 "
+        "ORDER BY at_ms DESC,id DESC");
+    require_sql(db, sqlite3_bind_int64(rows.get(), 1, now - retention_ms) == SQLITE_OK &&
+        sqlite3_bind_int64(rows.get(), 2, now) == SQLITE_OK);
+    int rc;
+    while ((rc = sqlite3_step(rows.get())) == SQLITE_ROW) {
+        const auto id = column(rows.get(), 0);
+        if (id.empty() || id.size() > 96) continue;
+        if (series.size() == kLocalServiceProjectLimit && !series.contains(id)) {
+            truncated = true; // Older, detached projects can still have history.
+            continue;
+        }
+        auto& item = series[id];
+        if (sqlite3_column_int(rows.get(), 4)) { ++item.diagnostic; continue; }
+        const bool error = sqlite3_column_int(rows.get(), 3) != 0;
+        ++item.searches;
+        if (error) ++item.errors;
+        const auto type = sqlite3_column_type(rows.get(), 2);
+        const double ms = sqlite3_column_double(rows.get(), 2);
+        const bool measured = (type == SQLITE_FLOAT || type == SQLITE_INTEGER) && std::isfinite(ms) && ms >= 0 && ms <= 60000;
+        if (measured) { ++item.measured; item.total_ms += ms; }
+        if (item.recent.size() < 24)
+            item.recent.push_back(Json::array({sqlite3_column_int64(rows.get(), 1), measured ? Json(ms) : Json(nullptr), error}));
+    }
+    require_sql(db, rc == SQLITE_DONE);
+    Json result{{"project_searches", Json::array()}, {"project_searches_truncated", truncated}};
+    for (auto& [id, item] : series) {
+        std::reverse(item.recent.begin(), item.recent.end());
+        result["project_searches"].push_back({{"id", id}, {"searches", item.searches}, {"errors", item.errors},
+            {"diagnostic", item.diagnostic}, {"mean_ms", item.measured ? Json(item.total_ms / static_cast<double>(item.measured)) : Json(nullptr)},
+            {"recent", std::move(item.recent)}});
+    }
+    return result;
 }
 } // namespace
 
@@ -125,6 +175,16 @@ public:
         result["retry_pending"] = retry_pending;
         result["recovery_attempts"] = recovery_attempts;
         result["recoveries"] = recoveries;
+        return result;
+    }
+    Json chart_snapshot(bool include_project_searches) const {
+        std::lock_guard lock(mutex);
+        Json result{{"status", cached.at("status")}};
+        if (result.at("status") == "ready") {
+            for (const auto* key : {"captured_at_ms", "minute_timeline", "timeline"})
+                result[key] = cached.at(key);
+            if (include_project_searches) result.update(cached_searches);
+        }
         return result;
     }
 private:
@@ -357,6 +417,8 @@ private:
                     execute(raw, "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-1024; PRAGMA max_page_count=8192;");
                     require(scalar(raw, "PRAGMA page_size") == 4096 && scalar(raw, "PRAGMA max_page_count") == 8192, "history-size-policy");
 
+                    std::int64_t last_capture = 0;
+                    bool rebuild_searches = true;
                     for (;;) {
                         files.check();
                         std::deque<Json> batch;
@@ -380,6 +442,7 @@ private:
                             "sleep_sum=sleep_sum+excluded.sleep_sum,sleep_samples=sleep_samples+excluded.sleep_samples,"
                             "active_max=CASE WHEN excluded.active_samples=0 THEN active_max WHEN active_max IS NULL OR excluded.active_max>active_max THEN excluded.active_max ELSE active_max END");
                         for (const auto& row : batch) {
+                            if (row.at("kind") == "request" && row.at("method") == "query") rebuild_searches = true;
                             bind_text(insert.get(), 1, run_id);
                             require_sql(raw, sqlite3_bind_int64(insert.get(), 2, row.at("at_ms").get<std::int64_t>()) == SQLITE_OK);
                             int position = 3;
@@ -428,12 +491,14 @@ private:
                         const auto now = now_ms();
                         auto age = prepare(raw, "DELETE FROM events WHERE at_ms<?1");
                         require_sql(raw, sqlite3_bind_int64(age.get(), 1, now - retention_ms) == SQLITE_OK && sqlite3_step(age.get()) == SQLITE_DONE);
+                        if (sqlite3_changes(raw)) rebuild_searches = true;
                         batch_pruned += static_cast<std::uint64_t>(sqlite3_changes(raw));
                         for (const auto& [kind, limit] : std::array<std::pair<const char*, int>, 4>{{
                              {"request", 10000}, {"admission", 1000}, {"event", 4000}, {"sample", 3000}}}) {
                             auto cap = prepare(raw, "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE kind=?1 ORDER BY id DESC LIMIT -1 OFFSET ?2)");
                             bind_text(cap.get(), 1, kind);
                             require_sql(raw, sqlite3_bind_int(cap.get(), 2, limit) == SQLITE_OK && sqlite3_step(cap.get()) == SQLITE_DONE);
+                            if (std::string_view(kind) == "request" && sqlite3_changes(raw)) rebuild_searches = true;
                             batch_pruned += static_cast<std::uint64_t>(sqlite3_changes(raw));
                         }
                         for (const auto* sql : {
@@ -462,10 +527,17 @@ private:
                         }
                         execute(raw, "PRAGMA incremental_vacuum(32)");
                         auto summary = summarize(raw, now);
+                        // Memory samples and idle file checks do not change query history.
+                        // Recheck the time window on clock rollback or future-dated rows.
+                        if (now < last_capture) rebuild_searches = true;
+                        auto searches = rebuild_searches ? search_charts(raw, now) : Json();
+                        last_capture = now;
+                        rebuild_searches = summary.at("future_rows").get<std::int64_t>() != 0;
                         files.check();
                         {
                             std::unique_lock lock(mutex);
                             cached = std::move(summary);
+                            if (!searches.is_null()) cached_searches = std::move(searches);
                             if (retry_pending) { ++recoveries; retry_pending = false; }
                             retry_delay = std::chrono::seconds(2);
                             in_flight = 0;
@@ -516,6 +588,7 @@ private:
     std::uint64_t recovery_attempts = 0, recoveries = 0, unconfirmed = 0;
     std::chrono::seconds retry_delay{2};
     Json cached{{"schema_version", "shin.local-history.v1"}, {"status", "starting"}, {"error_code", ""}};
+    Json cached_searches = Json::object();
     std::jthread worker;
 };
 
@@ -523,4 +596,5 @@ LocalHistory::LocalHistory(fs::path directory) : impl(std::make_unique<Impl>(std
 LocalHistory::~LocalHistory() = default;
 void LocalHistory::append(const std::string& kind, const Json& row) { impl->append(kind, row); }
 Json LocalHistory::snapshot() const { return impl->snapshot(); }
+Json LocalHistory::chart_snapshot(bool include_project_searches) const { return impl->chart_snapshot(include_project_searches); }
 } // namespace shin::observer

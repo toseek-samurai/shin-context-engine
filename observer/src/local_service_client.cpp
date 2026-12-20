@@ -5,6 +5,7 @@
 #include "shin/observer/local_telemetry.h"
 #include "local_sessions.h"
 #include <chrono>
+#include <string_view>
 
 namespace shin::observer {
 using Clock = std::chrono::steady_clock;
@@ -17,7 +18,7 @@ void require_not_cancelled(const ServiceCancelled& cancelled) {
 }
 Json exchange_local_request(const LocalProjectRequest& request, const std::function<bool()>& cancelled,
                             const std::string& observer_version, const std::string& core_version,
-                            const VerifiedMcpRuntime* mcp_runtime = nullptr, bool retained_charts = false) {
+                            const VerifiedMcpRuntime* mcp_runtime = nullptr, std::string_view projection = {}) {
     const auto started = Clock::now();
     require_not_cancelled(cancelled);
     const auto deadline = Clock::now() + std::chrono::seconds(35);
@@ -40,7 +41,7 @@ Json exchange_local_request(const LocalProjectRequest& request, const std::funct
     if (!request.inspect_symbol.empty()) input["symbol"] = request.inspect_symbol;
     if (!request.inspect_cursor.empty()) input["cursor"] = request.inspect_cursor;
     if (request.diagnostic) input["diagnostic"] = true;
-    if (retained_charts) input["status_projection"] = "retained-charts";
+    if (!projection.empty()) input["status_projection"] = projection;
     if (request.command == "status" && !request.wait_for_ready) input["wait_for_ready"] = false;
     if (request.readiness_wait_ms) input["readiness_wait_ms"] = request.readiness_wait_ms;
     if (!request.session_id.empty()) input["session_id"] = request.session_id;
@@ -66,7 +67,8 @@ Json exchange_local_request(const LocalProjectRequest& request, const std::funct
 Json request_local_service(const LocalProjectRequest& request, const std::function<bool()>& cancelled) {
     return exchange_local_request(request, cancelled, SHIN_OBSERVER_VERSION, SHIN_VERSION);
 }
-Json request_local_monitor_status(const fs::path& home, const std::function<bool()>& cancelled) {
+Json request_local_monitor_status(const fs::path& home, const std::function<bool()>& cancelled,
+                                  bool include_project_searches) {
     LocalProjectRequest request;
     request.home = home;
     request.command = "service-status";
@@ -75,17 +77,26 @@ Json request_local_monitor_status(const fs::path& home, const std::function<bool
     auto& omitted = telemetry.at("projection").at("omitted_rows");
     constexpr auto minute_path = "/history/minute_timeline";
     constexpr auto hour_path = "/history/timeline";
-    if (!omitted.contains(minute_path) && !omitted.contains(hour_path)) return result;
+    const bool needs_timeline = omitted.contains(minute_path) || omitted.contains(hour_path);
+    if (!needs_timeline && (!include_project_searches || telemetry.at("history").at("status") != "ready"))
+        return result;
 
     try {
-        auto detail = exchange_local_request(request, cancelled, SHIN_OBSERVER_VERSION, SHIN_VERSION, nullptr, true);
+        auto detail = exchange_local_request(request, cancelled, SHIN_OBSERVER_VERSION, SHIN_VERSION, nullptr,
+                                             include_project_searches ? "project-charts" : "retained-charts");
         const auto& chart_projection = detail.at("telemetry").at("projection").at("omitted_rows");
         auto& charts = detail.at("telemetry").at("history");
         auto& history = telemetry.at("history");
         // Only combine the two projections of the same captured history.
         if (detail.at("instance_id") != result.at("instance_id") || charts.at("status") != "ready" ||
-            charts.at("captured_at_ms") != history.at("captured_at_ms") ||
-            chart_projection.contains(minute_path) || chart_projection.contains(hour_path))
+            charts.at("captured_at_ms") != history.at("captured_at_ms"))
+            return result;
+        if (include_project_searches && charts.contains("project_searches") &&
+            charts.at("project_searches").is_array() && charts.at("project_searches").size() <= 16) {
+            history["project_searches_truncated"] = charts.at("project_searches_truncated");
+            history["project_searches"] = std::move(charts.at("project_searches"));
+        }
+        if (!needs_timeline || chart_projection.contains(minute_path) || chart_projection.contains(hour_path))
             return result;
         auto& minutes = charts.at("minute_timeline");
         auto& hours = charts.at("timeline");

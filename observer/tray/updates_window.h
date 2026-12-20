@@ -264,12 +264,15 @@
     }
     const auto offered = _reviewedUpdateOffer;
     _updateResult = Json::object();
+    ++self.aboutReceiptEpoch;
+    last_installation = ReceiptStatus::active;
     self.updateActionBusy = YES; self.updateScreen = UpdateScreen::starting;
     [self renderUpdateWindow];
     [self setUpdatePending:YES];
     [self runCLI:@"update-install" arguments:@[@"--ui-version", diagnostic_text_content(offered.at("version").get<std::string>()), @"--revision", diagnostic_text_content(offered.at("revision").get<std::string>()), @"--wait-pid", [NSString stringWithFormat:@"%d", getpid()], @"--ui-language", shin::ui::language() == shin::ui::Language::ru ? @"ru" : @"en"] completion:^(Json result, NSString* failure) {
         release_project_operation(); self.updateActionBusy = NO;
         [self setUpdatePending:NO];
+        last_installation = ReceiptStatus::unknown;
         const auto error = result.is_object() ? result.value("error", Json()) : Json();
         if (error.is_object() && error.value("code", Json()) == "update-offer-changed") {
             _updateOffer = Json::object(); release_update_version.clear(); self.lastUpdateCheck = nil;
@@ -359,7 +362,29 @@ static Json homebrew_transition_result(NSString* home) {
             forType:NSPasteboardTypeString];
     }
 }
+- (void)refreshAboutReceipt:(id)sender {
+    (void)sender;
+    if (dashboard_view != 4 || !self.installedApplication || monitor_homebrew() ||
+        self.updateActionBusy || self.aboutReceiptLoading) return;
+    const auto epoch = ++self.aboutReceiptEpoch;
+    self.aboutReceiptLoading = YES;
+    last_installation = ReceiptStatus::unknown;
+    [self runCLI:@"update-status" arguments:@[] completion:^(Json result, NSString* failure) {
+        self.aboutReceiptLoading = NO;
+        if (epoch != self.aboutReceiptEpoch || self.updateActionBusy) return;
+        last_installation = failure ? ReceiptStatus::unknown : native_receipt_status(result);
+    }];
+}
+- (void)checkAboutUpdates:(id)sender {
+    (void)sender;
+    // Homebrew owns its commands and opt-in transfer. A native check stays
+    // in the popover until the user chooses to review an actual release.
+    [self beginUpdateCheck:monitor_homebrew() fromAbout:YES];
+}
 - (void)beginUpdateCheck:(BOOL)manual {
+    [self beginUpdateCheck:manual fromAbout:NO];
+}
+- (void)beginUpdateCheck:(BOOL)manual fromAbout:(BOOL)fromAbout {
     if (shin::observer::homebrew_managed()) {
         if (manual) {
             NSAlert* alert = [NSAlert new];
@@ -392,23 +417,30 @@ static Json homebrew_transition_result(NSString* home) {
     if (self.updateChecking || self.updateActionBusy) return;
     // Explicit review always fetches the current offer. A manual request during
     // a background check promotes that same request into this visible review.
-    if (!manual && self.lastUpdateCheck && -self.lastUpdateCheck.timeIntervalSinceNow < 60) return;
+    if (!manual && !fromAbout && self.lastUpdateCheck && -self.lastUpdateCheck.timeIntervalSinceNow < 60) return;
     if (!manual) self.updateCheckEpoch = 0;
     self.updateChecking = YES; self.lastUpdateCheck = NSDate.date;
+    release_check_state = ReleaseCheck::checking;
     self.nextUpdateCheck = [NSDate dateWithTimeIntervalSinceNow:6 * 3600];
     [self runCLI:@"update-check" arguments:@[] completion:^(Json result, NSString* failure) {
         self.updateChecking = NO;
         const bool visibleReview = self.updateCheckEpoch && self.updateCheckEpoch == self.updateWindowEpoch;
         self.updateCheckEpoch = 0;
         if (!failure && result.value("ok", false)) {
-            _updateOffer = result; release_update_version = result.value("version", "");
+            _updateOffer = result;
+            release_update_version = result.value("available", false) ? result.value("version", "") : "";
+            minimum_update_macos = result.value("minimum_macos", "");
+            release_check_state = result.value("reason", "") == "update-macos-incompatible" ?
+                ReleaseCheck::incompatible : release_update_version.empty() ? ReleaseCheck::current : ReleaseCheck::idle;
             if (visibleReview) {
                 if (result.value("available", false)) {
                     const auto epoch = self.updateWindowEpoch;
+                    ++self.aboutReceiptEpoch;
                     self.updateChecking = YES;
                     [self runCLI:@"update-status" arguments:@[] completion:^(Json saved, NSString* problem) {
                         self.updateChecking = NO;
                         if (epoch != self.updateWindowEpoch && self.updateScreen != UpdateScreen::checking) return;
+                        last_installation = problem ? ReceiptStatus::unknown : native_receipt_status(saved);
                         if (problem || !shin::observer::update_result_allows_offer(saved)) {
                             _updateResult = saved;
                             if (problem) _updateResult = {{"ok", false}, {"error", {{"message", problem.UTF8String}}}};
@@ -418,7 +450,11 @@ static Json homebrew_transition_result(NSString* home) {
                 }
                 else { self.updateScreen = UpdateScreen::current; [self renderUpdateWindow]; }
             }
-        } else if (visibleReview) { self.updateScreen = UpdateScreen::checkFailed; [self renderUpdateWindow]; }
+        } else {
+            release_check_state = ReleaseCheck::failed;
+            release_update_version.clear();
+            if (visibleReview) { self.updateScreen = UpdateScreen::checkFailed; [self renderUpdateWindow]; }
+        }
     }];
 }
 - (void)toggleAutomaticUpdates:(id)sender {
@@ -433,11 +469,13 @@ static Json homebrew_transition_result(NSString* home) {
     if (shin::observer::homebrew_managed()) { [self beginUpdateCheck:YES]; return; }
     [self showUpdateWindow];
     if (self.updateActionBusy || self.updateScreen == UpdateScreen::resultLoading) return;
+    ++self.aboutReceiptEpoch;
     [self setUpdatePending:NO];
     const auto epoch = ++self.updateWindowEpoch;
     self.updateScreen = UpdateScreen::resultLoading; [self renderUpdateWindow];
     [self runCLI:@"update-status" arguments:@[] completion:^(Json result, NSString* failure) {
         if (epoch != self.updateWindowEpoch) return;
+        last_installation = failure ? ReceiptStatus::unknown : native_receipt_status(result);
         _updateResult = result;
         self.updateScreen = UpdateScreen::resultReady;
         if (failure) _updateResult = {{"ok", false}, {"error", failure.UTF8String ? failure.UTF8String : ""}};
@@ -461,7 +499,11 @@ static Json homebrew_transition_result(NSString* home) {
         if (problem || !acknowledged.value("ok", false)) {
             self.updateScreen = UpdateScreen::acknowledgeFailed;
             self.updateFailure = update_failure_text(acknowledged, problem);
-        } else { _updateResult = acknowledged; self.updateScreen = UpdateScreen::resultReady; }
+        } else {
+            _updateResult = acknowledged;
+            last_installation = native_receipt_status(acknowledged);
+            self.updateScreen = UpdateScreen::resultReady;
+        }
         [self renderUpdateWindow];
         if (self.updateScreen == UpdateScreen::acknowledgeFailed && self.updateWindow.visible && !self.updateWindow.miniaturized)
             [self showUpdateWindow];
@@ -482,12 +524,15 @@ static Json homebrew_transition_result(NSString* home) {
     const auto version = _updateResult.value("version", "");
     if (revision.empty() || version.empty()) { release_project_operation(); return; }
     _reviewedUpdateOffer = {{"version", version}, {"current_version", _updateResult.value("current_version", std::string(SHIN_OBSERVER_VERSION))}};
+    ++self.aboutReceiptEpoch;
+    last_installation = ReceiptStatus::active;
     self.updateActionBusy = YES; self.updateScreen = UpdateScreen::starting;
     [self renderUpdateWindow]; [self setUpdatePending:YES];
     [self runCLI:@"update-resume" arguments:@[@"--revision", diagnostic_text_content(revision), @"--ui-version", diagnostic_text_content(version),
         @"--wait-pid", [NSString stringWithFormat:@"%d", getpid()], @"--ui-language",
         shin::ui::language() == shin::ui::Language::ru ? @"ru" : @"en"] completion:^(Json result, NSString* failure) {
         release_project_operation(); self.updateActionBusy = NO; [self setUpdatePending:NO];
+        last_installation = ReceiptStatus::unknown;
         _updateResult = result; self.updateFailure = failure;
         if (failure) _updateResult = {{"ok", false}, {"error", {{"message", failure.UTF8String}}}};
         self.updateScreen = UpdateScreen::resultReady; [self renderUpdateWindow];

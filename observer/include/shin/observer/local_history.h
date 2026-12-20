@@ -12,6 +12,7 @@ public:
     LocalHistory& operator=(const LocalHistory&) = delete;
     void append(const std::string& kind, const Json& row);
     Json snapshot() const;
+    Json chart_snapshot(bool include_project_searches) const;
 private:
     class Impl;
     std::unique_ptr<Impl> impl;

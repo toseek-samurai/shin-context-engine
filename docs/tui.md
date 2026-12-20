@@ -15,9 +15,9 @@ and Settings. Left/Right or `[` / `]` selects a page in Activity or Settings; ea
 section remembers its last page. Changing a page cancels pending update
 confirmation, while an installation already in progress continues.
 
-The dev.142 FTXUI renderer produced these images with synthetic projects,
-paths, activity, timings and update offers. Your terminal controls the font
-and available colors.
+These screenshots show the multilingual FTXUI interface in the dev.164 preview build.
+Projects, paths, activity, timings and update offers are synthetic. Your
+terminal controls the font and available colors.
 
 [Keyboard controls and usage](cli.md#interactive-terminal-monitor) ·
 [Capture sources and reproduction](images/README.md#terminal-views)
@@ -35,7 +35,7 @@ The terminal uses four-section navigation across Overview, Projects, Activity an
 
 Press `1`–`4`, Tab or Shift-Tab to switch sections. Within Activity and
 Settings, use the left and right arrows or `[` and `]` to switch pages.
-Press `l` to switch between English and Russian without restarting.
+Press `l` to change languages without restarting.
 
 ## Overview
 
@@ -60,11 +60,12 @@ separately when the service status response shortens their history.
 ## Projects
 
 Availability and source coverage have separate columns. A project can be
-searchable with partial coverage. Preparing and on-demand readers have their own
-states. A `!` in the Search column flags a search or documentation warning.
+searchable with partial coverage. In dev.164, `ready` includes readers
+that load on demand. The dev.163 release labels those readers `standby`.
+A `!` in the Search column flags a search or documentation warning.
 Use arrows or `j`/`k` to select a row, then Enter to see the reason.
 
-![Compact project list with warnings on ready and on-demand projects and separate coverage](images/tui-projects.svg)
+![Compact project list with warnings on ready projects and a separate coverage column](images/tui-projects.svg)
 
 ## Project details
 
@@ -113,8 +114,9 @@ token history. Missing session or model labels remain unknown; see the
 
 ![General settings with a labeled language action](images/tui-settings.svg)
 
-General contains the language action and connection guidance. Press `l` to change the current terminal session immediately, or launch with
-`--language en` / `--language ru`. Automatic selection follows the terminal locale.
+General contains the language control and connection guidance. Press `l` to change
+the display language for this session. Use `--language auto` at startup to
+follow the terminal locale.
 
 ![The same overview rendered in Russian](images/tui-overview-ru.svg)
 

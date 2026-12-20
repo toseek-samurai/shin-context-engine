@@ -81,7 +81,7 @@ void documentation_warning_overview() {
         partial["source_coverage"] = {{"reason", "source-observation-limited"}};
         assert(diagnostic_overview(partial, true).title == tr("Context partially available"));
         project["documentation_warnings"] = 0;
-        assert(diagnostic_overview(project, true).title == tr(std::string(query_phase) == "standby" ? "Ready on demand" : "Context is current"));
+        assert(diagnostic_overview(project, true).title == tr("Ready"));
         assert(Json::parse(diagnostic_summary(project, Json::object(), connected_monitor(), "2.0.5")).at("documentation_warnings") == 0);
     }
 }
@@ -249,7 +249,7 @@ int check_language() try {
     assert(diagnostic_overview(Json{{"phase", "current"}, {"query_ready", false}, {"query_phase", "preparing"}}, true).title == shin::ui::tr("Preparing search"));
     project["query_ready"] = true;
     assert(project_state(project, true) == ProjectState::current);
-    assert(diagnostic_overview(project, true).title == shin::ui::tr("Context is current"));
+    assert(diagnostic_overview(project, true).title == shin::ui::tr("Ready"));
     project["source_coverage"] = {{"state", "partial"}, {"redacted_files", 1}};
     assert(diagnostic_overview(project, true).title == shin::ui::tr("Partial source coverage"));
     assert(diagnostic_overview(project, false).title == shin::ui::tr("Service offline"));
@@ -258,7 +258,10 @@ int check_language() try {
     assert(project_state(project, true) == ProjectState::pending);
     project["query_phase"] = "standby";
     assert(project_state(project, true) == ProjectState::standby);
-    assert(diagnostic_overview(project, true).title == shin::ui::tr("Ready on demand"));
+    assert(std::string(state_text(ProjectState::standby)) == state_text(ProjectState::current));
+    assert(std::string(state_text(ProjectState::standby)) == expected("Ready", "Готов"));
+    assert(std::string(state_text(ProjectState::verified_sources)) != state_text(ProjectState::current));
+    assert(diagnostic_overview(project, true).title == shin::ui::tr("Ready"));
     project.erase("query_phase");
     project["active_issue"] = true;
     assert(project_state(project, true) == ProjectState::blocked);
@@ -286,7 +289,7 @@ int check_language() try {
     project["active_issue"] = false;
     project["query_ready"] = true;
     project["query_phase"] = "ready";
-    assert(diagnostic_overview(project, true).title == shin::ui::tr("Context is current"));
+    assert(diagnostic_overview(project, true).title == shin::ui::tr("Ready"));
     project["active_issue"] = true;
     project["validation_diagnostic"]["gates"][0]["cases"] = Json::array();
     project["validation_diagnostic"]["gates"][0]["reasons"] = Json::array({"SENTINEL/private-path", "broken-local-link"});

@@ -11,10 +11,10 @@ interactive desktop and installation lifecycle checks remain separate proof.
 
 ## Download a preview
 
-Choose a Windows x64 package from [preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160).
+Choose a Windows x64 package from [preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163).
 
-- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.msi.sha256)
-- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/shin-desktop-2.0.5-dev.160-windows-AMD64.zip.sha256)
+- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.msi.sha256)
+- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/shin-desktop-2.0.5-dev.163-windows-AMD64.zip.sha256)
 
 In PowerShell, compare `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package`
 with the matching checksum before use. After upgrading,
@@ -71,6 +71,10 @@ The quick panel uses standard Win32 text and button controls. The full Monitor
 keeps the shared Sand presentation inside its native desktop frame. Native window
 and keyboard tests complement the render checks; they do not substitute for
 interactive accessibility and multiple-display verification.
+
+In dev.163, both **Ready to use** and **Ready on demand** accept queries.
+**Verified files** means the service can search unchanged sources during
+indexing. See [what is available during refresh](native-client-setup.md#queries-during-preparation-and-refresh).
 
 ### Earlier Sand screenshots
 

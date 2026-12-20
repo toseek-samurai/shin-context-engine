@@ -1,23 +1,25 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Qualified dev.160 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.160)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160)
+[![Qualified dev.163 downloads](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.163)](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163)
 
 **Local code and documentation context for coding agents.**
 
 Shin indexes your project, watches for changes and gives your agent focused
 source evidence through **MCP or a native CLI**. Use it to find unfamiliar code,
 understand a contract or gather context across projects. Follow the result's
-snapshot to inspect the matching source.
+snapshot to inspect the matching source. One MCP connection can
+[search up to four projects at once](docs/cli.md#parallel-mcp-searches).
 
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
 [Documentation](docs/README.md) · [Connect your agent](docs/native-client-setup.md) ·
-[Download preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160)
+[Download preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163)
 
-**Preview dev.160** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
-An agent can now [search four projects at once](docs/cli.md#parallel-mcp-searches)
-over one MCP connection. Two searches run while the other two wait their turn.
+**Preview dev.163** is available for [macOS, Windows and Linux](docs/README.md#current-preview).
+While Shin updates an index, your agent can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
+when the previous reader is still available. Results are marked as partial.
+New files, edits and callers may be missing until indexing finishes.
 After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
 in agents that were open during the update.
 
@@ -26,7 +28,7 @@ in agents that were open during the update.
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 

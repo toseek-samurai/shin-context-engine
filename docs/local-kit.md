@@ -15,7 +15,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to [preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160).
+Use the assets attached to [preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -23,7 +23,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.160/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.163/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -128,7 +128,7 @@ stays attached to its popover; it does not detach into a standalone window or
 add a Dock icon. If the menu bar is crowded, hold Command and drag the Shin
 icon to a visible position. An explicit Quit exits Monitor.
 
-The dev.136 Sand panel has **Overview** and **Projects** tabs with **Journal**,
+The Sand panel has **Overview** and **Projects** tabs with **Journal**,
 **Settings** and **About Shin** in the footer. Short pages fit their contents.
 Longer pages scroll within the panel. Overview shows service memory, requests
 and search time for the selected period, followed by project readiness. Select
@@ -138,6 +138,16 @@ The journal can show all projects or just the selected project. Request timing
 and agent tokens are available there. Settings provides language, login startup,
 storage and updates. About shows component versions and installation ownership.
 Agent setup keeps custom paths under **Advanced agent settings**.
+
+In dev.163, **Ready to use** and **Ready on demand** both accept searches.
+Shin loads an idle reader into memory when you ask a question. **Verified files**
+means the project is updating and only checked, unchanged files are available.
+[Read about partial answers](native-client-setup.md#queries-during-preparation-and-refresh).
+
+The project page can show totals from retained history alongside a chart of
+recent searches from this service run. After a restart the chart starts empty.
+A gap longer than one minute leaves separate points. Open **Project log** for
+individual calls.
 
 The installed native-kit Monitor registers itself with macOS Login Items
 on its first launch. Use **Launch Monitor at login** in its app or

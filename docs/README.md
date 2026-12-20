@@ -2,10 +2,10 @@
 
 ## Current preview
 
-[Download preview dev.160](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.160)
-or read the [release notes](releases/v2.0.5-dev.160.md).
-The packages use Core **2.0.5-dev.49** and Observer, CLI and MCP **2.0.5-dev.160**.
-The desktop packages also include Monitor **2.0.5-dev.160**.
+[Download preview dev.163](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.163)
+or read the [release notes](releases/v2.0.5-dev.163.md).
+The packages use Core **2.0.5-dev.49** and Observer, CLI and MCP **2.0.5-dev.163**.
+The desktop packages also include Monitor **2.0.5-dev.163**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -14,10 +14,13 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-**Upgrading to dev.160?** [Reconnect Shin once](native-client-setup.md#after-an-upgrade)
+**Upgrading to dev.163?** [Reconnect Shin once](native-client-setup.md#after-an-upgrade)
 in running MCP clients to load the new adapter. Shin rebuilds indexes in the
 background and keeps registered projects, exclusions, history and agent access.
 
+- [Keep working during indexing](native-client-setup.md#queries-during-preparation-and-refresh).
+  **Verified files** means an agent can search unchanged source files that
+  Shin has checked again. A first build still needs a qualified index.
 - [Search across projects](cli.md#parallel-mcp-searches) with up to four
   `shin_query` calls per connection. Two can run while two wait for a slot.
   Queue time counts toward each query's 20-second readiness budget.

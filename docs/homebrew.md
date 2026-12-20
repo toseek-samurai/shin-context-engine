@@ -114,7 +114,7 @@ the instructions for its startup mode.
   `brew services restart toseek-samurai/tap/shin-context-engine` after upgrading.
 
 Reopen any already running Monitor or TUI to load its new interface. Compatible
-MCP clients follow the stable opt path. When upgrading to dev.160,
+MCP clients follow the stable opt path. After an adapter change,
 [reconnect Shin once](native-client-setup.md#after-an-upgrade) in running agents
 to load the new MCP adapter.
 

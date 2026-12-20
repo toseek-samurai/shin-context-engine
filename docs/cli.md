@@ -174,7 +174,10 @@ the next scan if the other selection rules allow it.
 
 Text status distinguishes missing measurements from zero and preparing or
 standby readers from blocked projects. A standby project is still observed; its
-search reader warms when needed.
+search reader warms when needed. In the dev.163 Monitor, **Ready to use**
+and **Ready on demand** both mean you can ask a question. The second can
+take longer on the first request. **Verified files** means that search
+coverage is temporarily limited while indexing continues.
 
 For a managed project, `project_quality=automatic` identifies the kit's checks
 and `readiness_scope=automatic-project-files` identifies the selected folder.
@@ -450,6 +453,10 @@ stop source observation. `project_state=refreshing` with
 `reader_state=waiting-for-qualification` means current context still needs
 background qualification. Neither state calls for re-enrollment or profile edits.
 
+If `verified_source_selection=true`, the service can already search
+unchanged files. Check [what a partial answer covers](native-client-setup.md#queries-during-preparation-and-refresh)
+before drawing conclusions about missing code.
+
 When `query_available=true`, submit the useful `shin_query` once, even if
 `local_ready=false`: it waits up to 20 seconds for preparation inside the existing
 service and transport deadlines. Cancellation ends that wait. A client-supplied MCP progress
@@ -489,7 +496,7 @@ also caps that phase at 500 ms. Repeated internal checks never extend a deadline
 
 ### Parallel MCP searches
 
-With the dev.160 adapter, an agent can send four `shin_query` requests on
+Starting with dev.160, an agent can send four `shin_query` requests on
 one connection, each with its own `project`. The adapter runs two source
 operations at a time and queues two more in arrival order. Keep each
 result's `mcp_snapshot` with its project for follow-up reads. The connection

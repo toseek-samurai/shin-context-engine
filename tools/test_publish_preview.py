@@ -1085,6 +1085,9 @@ class Publication(unittest.TestCase):
         self.assertIn('steps: &tsan-steps', linux)
         self.assertIn('runs-on: macos-26', jobs['tsan-macos'])
         self.assertIn('steps: *tsan-steps', jobs['tsan-macos'])
+        self.assertIn('DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer', jobs['tsan-macos'])
+        self.assertNotIn('xcode-select --switch', linux)
+        self.assertNotIn('DEVELOPER_DIR:', linux)
         step = linux.split('      - name: ' + publisher.TSAN_STEP + '\n', 1)[1].split('      - name:', 1)[0]
         self.assertIn('run: make sanitizer-thread ', step)
         self.assertNotIn('continue-on-error', step)

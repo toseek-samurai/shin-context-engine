@@ -51,6 +51,32 @@ if(SHIN_OBSERVER_TSAN)
             NOT CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
         message(FATAL_ERROR "Observer ThreadSanitizer requires Clang or GCC on Linux or macOS")
     endif()
+    # A usable compiler can ship a sanitizer runtime that crashes at startup.
+    # Test it before fetching dependencies, including after a host OS upgrade.
+    include(CheckCXXSourceRuns)
+    include(CMakePushCheckState)
+    find_package(Threads REQUIRED)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_FLAGS "-fsanitize=thread -fno-omit-frame-pointer")
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=thread")
+    set(CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+    unset(SHIN_TSAN_RUNTIME_WORKS CACHE)
+    check_cxx_source_runs([[
+        #include <thread>
+        int main() {
+            int result = 0;
+            std::thread worker([&] { result = 1; });
+            worker.join();
+            return result != 1;
+        }
+    ]] SHIN_TSAN_RUNTIME_WORKS)
+    cmake_pop_check_state()
+    if(NOT SHIN_TSAN_RUNTIME_WORKS STREQUAL "1")
+        message(FATAL_ERROR
+            "ThreadSanitizer failed the standalone thread check with "
+            "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}. "
+            "Check the compiler runtime and host OS before building Shin. See docs/building.md#threadsanitizer.")
+    endif()
     add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
     add_link_options(-fsanitize=thread)
 endif()

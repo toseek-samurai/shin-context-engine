@@ -26,10 +26,11 @@ They require no additional runtime installation. CMake
 verifies both source archives and includes their licenses in packaged tools;
 upstream tests and utilities are excluded from the product build.
 
-macOS CI uses Xcode 26.3 on macOS 26. The native ARM64 archive still targets
-macOS 15.0. The [kit procedure](local-kit.md#build-the-package) prepares a
-separate Sequoia build of OpenSSL for the portable package. Ordinary development
-builds may use the host OpenSSL when targeting the host OS.
+The macOS release build uses Xcode 26.3 on macOS 26. The separate
+[ThreadSanitizer job](#threadsanitizer) uses Xcode 26.5. The native ARM64
+archive still targets macOS 15.0. The [kit procedure](local-kit.md#build-the-package)
+prepares a separate Sequoia build of OpenSSL for the portable package. Ordinary
+development builds may use the host OpenSSL when targeting the host OS.
 
 Local builds can use Command Line Tools
 for Xcode 26 or newer, or a current full Xcode installation. The C++20 standard
@@ -272,7 +273,21 @@ CC=clang-19 CXX=clang++-19 make sanitizer-thread
 On Linux the Make target prefers Clang 19 when installed and neither `CC` nor
 `CXX` is set. If an older TSan runtime reports `unexpected memory mapping`,
 configure a fresh TSan directory with the toolchain above. Leave host memory
-protections enabled. On macOS use Apple Clang.
+protections enabled.
+
+On the macOS 26.7.3 ARM64 runner, a standalone program that started and joined
+one thread exited with `SIGSEGV` under Xcode 26.3's TSan runtime. The same
+test passed with Xcode 26.5 and 26.6. To match the CI sanitizer job on a Mac
+with multiple Xcode versions, select Xcode 26.5 for this command only.
+
+```sh
+DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer make sanitizer-thread
+```
+
+CMake runs a small instrumented thread check before fetching dependencies.
+If it fails, check the selected compiler and runtime in the CMake configuration
+log. After it passes, the full suite still verifies worker report delivery and
+runs the service concurrency tests.
 
 Set `TSAN_BUILD_DIR` to an external build directory
 if needed. Keep it separate from release and ASan/UBSan builds. `make safety`

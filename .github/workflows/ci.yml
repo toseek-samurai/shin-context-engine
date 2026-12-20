@@ -44,7 +44,8 @@ jobs:
             echo 'CXX=clang++-19' >> "$GITHUB_ENV"
             echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
           else
-            sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+            xcodebuild -version
+            xcrun clang++ --version
             brew install cmake ninja ccache openssl@3 python@3.14
             echo "CMAKE_PREFIX_PATH=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
             echo "$(brew --prefix python@3.14)/libexec/bin" >> "$GITHUB_PATH"
@@ -80,6 +81,10 @@ jobs:
     name: ThreadSanitizer (macos)
     runs-on: macos-26
     timeout-minutes: 25
+    # Xcode 26.3's TSan crashes even on a single thread join on this image.
+    # Keep the sanitizer toolchain independent of the shipped macOS kit.
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     permissions:
       contents: read
     steps: *tsan-steps

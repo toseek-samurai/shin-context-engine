@@ -57,6 +57,40 @@ bool wait_history(LocalTelemetry& telemetry, std::chrono::seconds timeout = std:
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
 }
+
+void check_status_boundary(Json status) {
+    // Keep all projects and recent requests. Replace the variable-size event
+    // and sampling history with an exact byte budget for this boundary test.
+    auto& data = status.at("telemetry");
+    data.at("events").clear();
+    data.at("samples").clear();
+    auto& recent = data.at("request_metrics").at("recent");
+    for (std::size_t i = 0; i < recent.size(); ++i) recent.at(i)["elapsed_ms"] = i;
+    data["projection"] = {{"byte_limit", kLocalStatusByteLimit}, {"truncated", false},
+                          {"omitted_rows", Json::object()}};
+    status["padding"] = "";
+    const auto bytes = status.dump().size();
+    if (bytes > kLocalStatusByteLimit) throw std::runtime_error("status boundary fixture exceeds its budget");
+    status["padding"] = std::string(kLocalStatusByteLimit - bytes, 'x');
+    auto expected = status;
+    data.erase("projection");
+    bound_local_service_status(status);
+    if (status != expected || status.dump().size() != kLocalStatusByteLimit)
+        throw std::runtime_error("status at the exact byte limit lost data");
+
+    expected.at("padding").get_ref<std::string&>().push_back('x');
+    status.at("padding") = expected.at("padding");
+    data.erase("projection");
+    bound_local_service_status(status);
+    auto& projected = expected.at("telemetry");
+    auto& metrics = projected.at("request_metrics");
+    metrics.at("recent").erase(std::size_t{0});
+    metrics["recent_truncated"] = true;
+    projected["projection"]["truncated"] = true;
+    projected["projection"]["omitted_rows"]["/request_metrics/recent"] = 1;
+    if (status != expected || status.dump().size() > kLocalStatusByteLimit)
+        throw std::runtime_error("status one byte over the limit must omit only the oldest request");
+}
 }
 
 int telemetry_scenario() {
@@ -677,10 +711,7 @@ int telemetry_scenario() {
         }
         Json status{{"ok", true}, {"telemetry", telemetry.snapshot()},
             {"resident_errors", {{"/project/one", "refresh-validation-failed"}}}};
-        const auto small = status;
-        bound_local_service_status(status);
-        if (status.at("telemetry").at("projection").at("truncated") != false ||
-            status.at("telemetry").at("request_metrics") != small.at("telemetry").at("request_metrics")) return 33;
+        check_status_boundary(status);
         auto& data = status["telemetry"];
         for (auto& row : data["project_states"]) {
             row["root"] = "/long/" + std::string(400, 'r') + row.at("id").get<std::string>();

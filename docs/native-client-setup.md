@@ -600,6 +600,12 @@ the same file. It may be in a different function. These excerpts have exact
 byte ranges for `shin_read`. Check the ranges before assuming you have seen
 the entire function.
 
+If you know the type and method, include both in your question. For example,
+ask `Where does WeatherStation.measure read altitude?` Shin can show the
+operation inside a long method and a second excerpt with relevant call
+arguments. Check `target_symbol` and the source range when the method header
+falls outside the excerpt.
+
 Managed projects discover eligible text recursively,
 including extensionless files and unfamiliar suffixes. Known formats can return
 language-specific evidence. Other text uses bounded excerpts with source

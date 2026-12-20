@@ -343,6 +343,53 @@ void script_passage_checks(const fs::path& parent) {
     }
 }
 
+void member_window_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.insert(f.options.profile.source_fact_extensions.end(), {".java", ".ts"});
+    const auto pad = "// " + std::string(1010, 'z') + "\n";
+    const std::string source = "export class WeatherStation {\n"
+        "  constructor() { this.measure(); }\n"
+        "  preview() { return this.measure(); }\n" + pad +
+        "  measure() {\n    return sensor.read(altitude);\n  }\n}\n";
+    f.write("src/instruments.ts", source);
+    const auto secret = "sk-" + std::string(64, 'Q');
+    f.write("src/SignalPanel.java", "class SignalPanel {\n"
+            "  SignalPanel() { flash(); }\n"
+            "  void flash() { other.blink(); }\n"
+            "  void write(int n) { store(n); }\n"
+            "  void write(String s) { print(s); }\n"
+            "  void unlock() {\n    // token = \"" + secret + "\";\n    open();\n  }\n"
+            "  static class Remote {\n    void blink() { lamp.turnOn(); }\n  }\n}\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    Json first;
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        for (const auto* query : {"WeatherStation.measure", "Where does WeatherStation.measure read altitude?"}) {
+            const auto result = reader.context_at_snapshot(binding, query);
+            const auto& body = result.at("context").at("bodies").front();
+            const auto& candidate = result.at("results")[0].at("candidates").front();
+            const auto begin = body.at("byte_start").get<std::size_t>();
+            const auto end = body.at("byte_end").get<std::size_t>();
+            const auto text = source.substr(begin, end - begin);
+            expect(body.value("target_symbol", "") == "measure" && candidate.at("span_hash") == fnv1a64(text) &&
+                   text.find("sensor.read(altitude)") != text.npos && text.find("preview") == text.npos &&
+                   body.at("text") == text, "a qualified method selects a definition rather than a call");
+            if (first.is_null()) first = body;
+            else expect(first == body, "a short lookup and an implementation question agree across cache restores");
+        }
+        for (const auto* query : {"SignalPanel.blink", "SignalPanel.unlock", "SignalPanel.write",
+                                  "Who calls SignalPanel.flash?", "Where is SignalPanel.flash not called?"}) {
+            const auto result = reader.context_at_snapshot(binding, query);
+            expect(result.dump().find(secret) == std::string::npos, "a member lookup never discloses masked bytes");
+            for (const auto& candidate : result.at("results")[0].at("candidates"))
+                expect(!candidate.contains("target_symbol"),
+                       "nested, hidden, ambiguous and caller requests retain ordinary lexical results");
+        }
+    }
+}
+
 void terminology_checks(const fs::path& parent) {
     Fixture f(parent);
     depot_sources(f, 105);
@@ -3232,6 +3279,11 @@ void large_automatic_source_checks(const fs::path& parent) {
         expect(std::count_if(symbols.begin(), symbols.end(), [](const Json& row) {
             return row.at("record_type") == "ts-method";
         }) == 2, "file routing keeps every structural declaration");
+        const auto plant = reader->context_at_snapshot(binding, "Grove.plant").at("context");
+        expect(plant.at("bodies").front().at("text") == "  plant() {}\n" &&
+               plant.at("bodies").front().value("target_symbol", "") == "plant" &&
+               plant.at("file_coverage").at("verified_files") <= 16,
+               "a qualified member stays within the routed file window");
         const Json read = {{"schema_version", "shin.source-read-request.v2"}, {"snapshot_id", session.freshness().snapshot_id},
                            {"file_paths", Json::array({"zz/final"})}};
         expect(session.read_selected(read.dump()).at("evidence").at("bodies")[0].at("text") == last, "large corpus exact file read");
@@ -4501,6 +4553,7 @@ int main(int argc, char** argv) {
         shin::context::scoped_relation_checks(argv[1]);
         shin::context::passage_checks(argv[1]);
         shin::context::script_passage_checks(argv[1]);
+        shin::context::member_window_checks(argv[1]);
         shin::context::terminology_checks(argv[1]);
         shin::context::local_terminology_checks(argv[1]);
         shin::context::vocabulary_checks(argv[1]);

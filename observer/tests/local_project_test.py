@@ -115,6 +115,74 @@ class LocalProjectTests(unittest.TestCase):
         self.assertEqual(locators[index]["range_origin"], "query-matched-declaration")
         self.assertEqual(bodies[index], definition.encode())
 
+    def test_member_questions_show_actions_and_their_call_site_in_decoded_text(self):
+        from source_query_test import decode_source_view
+
+        source = ("final class ParcelRouter {\n"
+                  "    private final ShippingLog log;\n"
+                  "    ParcelRouter(ShippingLog log) { this.log = log; }\n"
+                  "    void sample() { forward(null, 0); }\n" +
+                  "    // Sorting lane configuration.\n" * 32 +
+                  "    void send(Parcel parcel) {\n"
+                  "        var sealed = parcel.seal();\n" +
+                  "        inspect(parcel);\n" * 52 +
+                  "        forward(sealed.trackingCode(), sealed.weight());\n"
+                  "    }\n"
+                  "    private void forward(String code, int weight) {\n" +
+                  "        prepare();\n" * 62 +
+                  "        log.append(entry -> {\n"
+                  '            entry.put("trackingCode", code);\n'
+                  '            entry.put("weight", weight);\n'
+                  "        });\n"
+                  "    }\n}\n")
+        (self.root / "ParcelRouter.java").write_text(source)
+        for i in range(10):
+            (self.root / f"Desk{i}.java").write_text(
+                f"class Desk{i} {{ void run(ParcelRouter router, Parcel parcel) {{ router.send(parcel); }} }}\n")
+        self.init()
+        for question in ("Where in ParcelRouter.send and ParcelRouter.forward does ShippingLog get trackingCode and weight?",
+                         "How does ParcelRouter send a sealed parcel and append it to the log?"):
+            with self.subTest(question=question):
+                answer = self.run_ce("query", question)
+                header, locators, bodies, receipt = decode_source_view(answer["source_context"].encode())
+                self.assertEqual(header["max_bytes"], 8192)
+                self.assertEqual([locators[i]["path"] for i in (1, 2)], ["ParcelRouter.java"] * 2)
+                for i in (1, 2):
+                    self.assertIn(i, receipt["shown"])
+                    self.assertLessEqual(len(bodies[i]), 1024)
+                    self.assertEqual(bodies[i], source.encode()[locators[i]["byte_start"]:locators[i]["byte_end"]])
+                self.assertIn(b"log.append(", bodies[1])
+                self.assertIn(b'entry.put("trackingCode", code)', bodies[1])
+                self.assertIn(b'entry.put("weight", weight)', bodies[1])
+                self.assertIn(b"forward(sealed.trackingCode(), sealed.weight())", bodies[2])
+                self.assertLessEqual(locators[2]["byte_end"], locators[1]["byte_start"])
+
+    def test_compound_record_key_precedes_generic_table_consumer(self):
+        from source_query_test import decode_source_view
+
+        source = ("class ColorBook {\n" + "    // assorted colors\n" * 33 +
+                  "    static final List<Swatch> COLORS = List.of(\n"
+                  '        new Swatch("pearl", 71),\n'
+                  '        new Swatch("winter-sky", 82),\n'
+                  '        new Swatch("clay", 93));\n' +
+                  "    // palette padding\n" * 56 +
+                  "    void draw() {\n"
+                  "        paint(palette, catalog, colors, chooser, screen);\n"
+                  "    }\n}\n")
+        (self.root / "ColorBook.java").write_text(source)
+        for i in range(10):
+            (self.root / f"Page{i}.java").write_text(f"class Page{i} {{ Object screen; }}\n")
+        self.init()
+        result = self.run_ce("query", "Where does the palette catalog show Winter Sky colors on the chooser screen?")
+        _, locators, bodies, _ = decode_source_view(result["source_context"].encode())
+        self.assertEqual(locators[1]["path"], "ColorBook.java")
+        self.assertIn(b"COLORS = List.of(", bodies[1])
+        self.assertIn(b'new Swatch("winter-sky", 82)', bodies[1])
+        self.assertIn(b"paint(palette", bodies[2])
+        reversed_words = self.run_ce("query", "Where does the palette catalog show Sky Winter colors on the chooser screen?")
+        _, _, ordinary, _ = decode_source_view(reversed_words["source_context"].encode())
+        self.assertIn(b"paint(palette", ordinary[1])
+
     def test_shared_controls_deliver_verified_declarations_and_jsx_sites(self):
         from source_query_test import decode_source_view
 

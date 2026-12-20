@@ -11,6 +11,7 @@
 #include "incremental_index.h"
 #include <cstring>
 #include "source_context.h"
+#include "source_implementation.h"
 #include "source_query_plan.h"
 #include "source_passage.h"
 #include "source_evidence.h"
@@ -248,6 +249,62 @@ struct InspectedPassage {
     std::size_t begin;
 };
 using InspectedPassages = std::map<sqlite3_int64, InspectedPassage>;
+
+// Prefer a matching entry to generic code consuming the table. The file
+// must already lead on independent evidence. Keep the original as context.
+void focus_entry(const SourcePassageQuery& query, const InspectedPassages& inspected,
+                 Statement& projection, const auto& locate, Json& ranked) {
+    if (ranked.empty() || ranked.front().at("range_origin") != "syntax-partition") return;
+    const auto& path = ranked.front().at("path").get_ref<const std::string&>();
+    if (std::count_if(ranked.begin(), ranked.end(), [&](const Json& row) { return row.at("path") == path; }) != 1)
+        return;
+    sqlite3_int64 choice = 0;
+    std::size_t anchor = 0;
+    for (const auto& [id, part] : inspected) {
+        if (part.path != path) continue;
+        if (const auto key = query.entry_key(part.text)) {
+            if (choice) return;
+            choice = id;
+            anchor = *key;
+        }
+    }
+    if (!choice) return;
+    const auto& part = inspected.at(choice);
+    const auto end = part.text.find('\n', anchor);
+    if (end == part.text.npos) return;
+    auto row = locate(choice);
+    if (row.at("range_origin") != "syntax-partition") return;
+    // An initializer may be in the current row or across the preceding
+    // split. Never borrow an assignment from a completed statement.
+    const auto initializer = [](std::string_view prefix) -> std::optional<std::size_t> {
+        const auto code = source_code_only(prefix);
+        const auto at = code.rfind('=');
+        if (at == code.npos || code.size() - at > 512 || code.find(';', at) != code.npos ||
+            code.find_first_of("([{", at) == code.npos) return {};
+        return code.rfind('\n', at) + 1;
+    };
+    const auto before = std::string_view(part.text).substr(0, anchor);
+    auto start = initializer(before);
+    if (!start && choice > 1 && part.begin && anchor < 512 && before.find(';') == before.npos) {
+        const auto index = projected_row(projection, choice - 1);
+        if (index && index->starts_with(path + "\n")) {
+            auto prior = locate(choice - 1);
+            const auto prefix = fragment_text(*index, prior);
+            if (auto prior_start = initializer(prefix)) {
+                start = prior_start;
+                row = std::move(prior);
+                --choice;
+            }
+        }
+    }
+    PassageHit hit{{1, start.value_or(part.text.rfind('\n', anchor) + 1)}, choice, std::move(row)};
+    if (!align_passage(hit, projection, locate, PassageKind::detail) ||
+        hit.row.at("byte_start") > part.begin + anchor || hit.row.at("byte_end") <= part.begin + end ||
+        (hit.row.at("byte_start") < ranked.front().at("byte_end") &&
+         hit.row.at("byte_end") > ranked.front().at("byte_start"))) return;
+    ranked.insert(ranked.begin(), std::move(hit.row));
+    if (ranked.size() > kSourceCandidates) ranked.erase(ranked.end() - 1);
+}
 
 // A good declaration match can identify an owner without explaining the
 // operation. Spend at most one of the same eight slots on new code evidence.
@@ -1219,6 +1276,7 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
             add_operation(*hint, ranked, locate);
     }
     if (boundary) boundary->join(ranked, projection, locate);
+    if (broaden && !operation) focus_entry(*passages, inspected_rows, projection, locate, ranked);
     if (operation_fragments.empty()) return ranked;
     // Keep the lexical file shortlist. Give each file's matching operation
     // the first opportunity to fit in the source-response budget.
@@ -2521,33 +2579,6 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
                 for (const auto& identifier : identifiers) fragment_expression += " OR \"" + identifier + "\"";
             }
         }
-        Json candidates = Json::array();
-        const auto append_candidate = [&](Json candidate) {
-            if (!file_routing && (at_snapshot || cache_status == "restored")) {
-                const auto& path = candidate.at("path").get_ref<const std::string&>();
-                // Keep live hash checks at both selection and delivery. A
-                // materialized answer verifies every selected range against
-                // freshly read, redacted bytes in collect_source_context,
-                // including ranges later omitted for the response budget.
-                auto content = read_bound_source(options.root, path, candidate.at("source_content_hash"),
-                                                 source_file_budget(options));
-                if (!materialize) {
-                    (void)redact_source(content, path);
-                    const auto begin = candidate.at("byte_start").get<std::size_t>();
-                    const auto end = candidate.at("byte_end").get<std::size_t>();
-                    const auto offsets = source_line_offsets(content);
-                    const auto line = [&](std::size_t position) {
-                        return static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), position) - offsets.begin());
-                    };
-                    require(begin < end && end <= content.size() && end - begin <= 1024 &&
-                            fnv1a64(std::string_view(content).substr(begin, end - begin)) == candidate.at("span_hash").get_ref<const std::string&>() &&
-                            line(begin) == candidate.at("start_line").get<std::size_t>() && line(end - 1) == candidate.at("end_line").get<std::size_t>(),
-                            "source-cache-source-mismatch");
-                }
-            }
-            candidate["rank"] = candidates.size() + 1;
-            candidates.push_back(std::move(candidate));
-        };
         Json file_coverage;
         Json ranked = Json::array();
         if (file_routing && !expression.empty()) {
@@ -2570,8 +2601,44 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
                 return candidate;
             }, false, operation ? &*operation : nullptr, preference, std::move(ranked), partitions);
         }
-        for (auto& candidate : ranked) append_candidate(std::move(candidate));
-        results.push_back({{"query", query}, {"candidates", candidates}, {"query_ms", elapsed_ms_since(query_started)},
+        // Refine the leading file during its existing bound read, before
+        // rank numbers, relation selection or the delivery budget are fixed.
+        for (std::size_t i = 0; i < ranked.size(); ++i) {
+            const auto& path = ranked[i].at("path").get_ref<const std::string&>();
+            MemberQuestion member;
+            if (i == 0 && scope != SourceContextScope::selected && !operation && !workspace_configuration &&
+                preference.declarations.empty() && !preference.prefers_files())
+                member = MemberQuestion::parse(query, path, intent);
+            if (!member.owner.empty() || (!file_routing && (at_snapshot || cache_status == "restored"))) {
+                auto content = read_bound_source(options.root, path, ranked[i].at("source_content_hash"),
+                                                 source_file_budget(options));
+                if (!member.owner.empty()) {
+                    const auto redaction = redact_source(content, path);
+                    std::optional<SourcePassageQuery> literal;
+                    if (!preference.passages) literal.emplace(raw, query, false, false);
+                    member.refine(options, query, literal ? *literal : *preference.passages, content, redaction, ranked);
+                } else if (!materialize) {
+                    (void)redact_source(content, path);
+                }
+                // Materialization independently verifies the final masked
+                // bytes, even for excerpts omitted by the delivery budget.
+                if (!materialize) {
+                    const auto& candidate = ranked[i];
+                    const auto begin = candidate.at("byte_start").get<std::size_t>();
+                    const auto end = candidate.at("byte_end").get<std::size_t>();
+                    const auto offsets = source_line_offsets(content);
+                    const auto line = [&](std::size_t position) {
+                        return static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), position) - offsets.begin());
+                    };
+                    require(begin < end && end <= content.size() && end - begin <= 1024 &&
+                            fnv1a64(std::string_view(content).substr(begin, end - begin)) == candidate.at("span_hash").get_ref<const std::string&>() &&
+                            line(begin) == candidate.at("start_line").get<std::size_t>() && line(end - 1) == candidate.at("end_line").get<std::size_t>(),
+                            "source-cache-source-mismatch");
+                }
+            }
+            ranked[i]["rank"] = i + 1;
+        }
+        results.push_back({{"query", query}, {"candidates", std::move(ranked)}, {"query_ms", elapsed_ms_since(query_started)},
                            {"distinct_paths_first", distinct_paths_first},
                            {"answer_complete", false}, {"source_inspection_required", true}});
         if (!file_coverage.is_null()) results.back()["file_coverage"] = std::move(file_coverage);
@@ -2607,7 +2674,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         {"profile", options.profile.id}, {"root", options.root.generic_string()},
         {"source_scope", source_discovery_scope(options.profile)},
         {"snapshot_id", freshness.snapshot_id}, {"index_freshness", index_freshness_json(freshness)},
-        {"policy", "source-english-intent-porter-bm25-v9"},
+        {"policy", "source-english-intent-porter-bm25-v10"},
         {"admission", at_snapshot ? "immutable-publication-and-selected-source-hashes" :
             "verified-publication-and-uncached-source-hashes-not-output-regeneration"},
         {"sqlite_version", sqlite3_libversion()}, {"model_runs", 0}, {"default_brief_changed", false},

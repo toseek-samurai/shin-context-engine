@@ -586,6 +586,20 @@ before an existing excerpt. The two excerpts share the ordinary eight
 slots. A detail can belong to a different function in the file. It supplies
 no evidence of a call between the two regions.
 
+For a question about a specific member, the reader can refine the leading
+file using the published syntax ranges. A qualified name such as
+`WeatherStation.measure` can identify a method even when the file has a
+different name. For a descriptive question, the type must also match the
+file name. The reader compares the code that fits in each excerpt, including
+operations and field keys. It can put a matching helper before the method
+that calls it and show the call arguments in a second excerpt. Overloads,
+hidden spans and incomplete declaration probes retain lexical ranking.
+These excerpts share the existing source budget and add no graph edges.
+
+A repeated record constructor can expose a compound key matching a phrase
+in the question. In the leading file the reader can show the matching
+entry and its nearby initializer before the code consuming the collection.
+
 These hints apply to descriptive English requests. Quoted literals, explicit
 paths, test requests and named graph requests keep their own routes.
 A question such as “How do we split a long line without cutting a multibyte

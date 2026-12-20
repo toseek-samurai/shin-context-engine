@@ -7,6 +7,17 @@
 namespace shin::context {
 struct SourcePreference;
 struct SourceRedaction;
+class SourcePassageQuery;
+enum class QuestionIntent;
+
+// Refine only the leading file. The caller owns verification and redaction.
+struct MemberQuestion {
+    std::string owner;
+    std::vector<std::string> names;
+    static MemberQuestion parse(std::string_view question, const std::string& path, QuestionIntent intent);
+    void refine(const RuntimeOptions& options, std::string_view question, const SourcePassageQuery& words,
+                const std::string& masked, const SourceRedaction& redaction, Json& ranked) const;
+};
 
 // Resolve a single directly asserted call in the already selected examples.
 const GraphLink* asserted_implementation(const SourceGraph& graph, const Json& bodies, std::string_view query);

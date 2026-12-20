@@ -269,6 +269,46 @@ SourceConcepts::Support SourcePassageQuery::terms(std::string_view text) const {
     return found;
 }
 
+std::uint64_t SourcePassageQuery::word_bits(std::string_view text) const {
+    std::uint64_t result = 0;
+    for (const auto& token : tokenize(split_case(text))) {
+        const auto it = words.find(token.stem);
+        if (it != words.end()) result |= std::uint64_t{1} << it->second;
+    }
+    return result;
+}
+
+// A run of records can express the user's phrase as a compound key.
+// Require a repeated constructor in code. Prose and isolated messages
+// do not identify a table of entries.
+std::optional<std::size_t> SourcePassageQuery::entry_key(std::string_view text) const {
+    if (text.find("(\"") == text.npos || text.find_first_of("-_") == text.npos) return {};
+    static const re2::RE2 record(
+        R"rx(\b([A-Z][\w$]*)\s*\("([a-zA-Z][a-zA-Z0-9_-]{1,79})"\s*,)rx");
+    const auto code = source_code_only(text);
+    std::string_view rest = text, type, key, matched;
+    std::map<std::string_view, unsigned> counts;
+    std::optional<std::size_t> position;
+    while (re2::RE2::FindAndConsume(&rest, record, &type, &key)) {
+        const auto start = static_cast<std::size_t>(type.data() - text.data());
+        if (code[start] != type.front()) continue;
+        ++counts[type];
+        if (key.find_first_of("-_") == key.npos) continue;
+        std::vector<std::size_t> ids;
+        for (const auto& token : tokenize(key)) {
+            const auto it = words.find(token.stem);
+            if (it == words.end()) { ids.clear(); break; }
+            ids.push_back(it->second);
+        }
+        if (ids.size() < 2 || std::search(phrases.begin(), phrases.end(), ids.begin(), ids.end()) == phrases.end())
+            continue;
+        if (position) return {};
+        matched = type;
+        position = start;
+    }
+    return position && counts[matched] >= 2 ? position : std::nullopt;
+}
+
 void PassageAliases::observe(std::string_view text) {
     if (overflow) return;
     // Only simple aliases. Do not infer equivalence from assignments,

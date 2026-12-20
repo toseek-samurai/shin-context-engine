@@ -39,6 +39,9 @@ public:
     bool active() const { return !phrases.empty(); }
     const SourceConcepts& concepts() const { return plan; }
     SourceConcepts::Support terms(std::string_view text) const;
+    // Original stems survive even when literal identifiers disable expansion.
+    std::uint64_t word_bits(std::string_view text) const;
+    std::optional<std::size_t> entry_key(std::string_view text) const;
     struct Evidence {
         int score = 0;
         std::optional<std::size_t> header;

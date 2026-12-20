@@ -71,6 +71,7 @@ std::string_view structure_language(std::string_view path, std::string_view cont
 // True for paths with a programming grammar, including text fallback
 // fragments. No parsing or source read is needed for this classification.
 bool source_program_path(std::string_view path);
+bool source_script_path(std::string_view path);
 bool source_native_path(std::string_view path);
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path);
 

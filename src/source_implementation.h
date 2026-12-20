@@ -22,6 +22,18 @@ struct MemberQuestion {
 // Resolve a single directly asserted call in the already selected examples.
 const GraphLink* asserted_implementation(const SourceGraph& graph, const Json& bodies, std::string_view query);
 
+// Pair a selected script function with one of its own verified call sites.
+// The graph and the selected bodies must outlive this request-local hint.
+struct LocalFunction {
+    const GraphLink* call;
+    std::size_t selected;
+    bool definition_shown;
+    static std::optional<LocalFunction> find(const SourceGraph& graph, const Json& bodies,
+                                             const SourcePreference& plan, std::string_view question);
+    std::optional<Json> complement(const RuntimeOptions& options, const Json& body, const std::string& masked,
+                                   const SourceRedaction& redaction, const std::vector<std::size_t>& offsets) const;
+};
+
 struct ImplementationDetails {
     std::optional<Json> primary, companion;
 };

@@ -339,7 +339,25 @@ QuestionIntent source_question_intent(const std::vector<std::string>& words) {
     // Who calls X? vs What does X call? In passive forms the agent
     // follows "by". Keep the two directions separate even for local calls.
     const bool ends_by = words.back() == "by";
-    const bool passive = adjacent("called", "by") || adjacent("invoked", "by");
+    // In "how does X compute values used by Y?", the passive clause
+    // describes the values. Keep "how is X used?" and "get used" as usage.
+    const auto first = words.front() == "please" ? 1U : 0U;
+    const bool active_question = words.size() > first + 2 &&
+        (words[first] == "how" || words[first] == "where") &&
+        (words[first + 1] == "does" || words[first + 1] == "do" || words[first + 1] == "did");
+    bool passive = false, usage_predicate = false;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        const auto& word = words[i];
+        if (word == "render") usage_predicate = true;
+        if (word != "used" && word != "called" && word != "rendered" &&
+            word != "invoked" && word != "referenced") continue;
+        const bool by = i + 1 < words.size() && words[i + 1] == "by";
+        if (active_question && by && i >= first + 5 && i + 2 < words.size() &&
+            words[i - 1] != "get" && words[i - 1] != "be" && words[i - 1] != "is" && words[i - 1] != "are")
+            continue;
+        usage_predicate = true;
+        if (by && (word == "called" || word == "invoked")) passive = true;
+    }
     const bool outgoing = has({"callee", "callees"}) || (passive && !ends_by) ||
         (has({"does", "do"}) && has({"what", "which"}) && has({"call", "invoke"}));
     // Singular "reference" can name a value within a noun phrase.
@@ -369,12 +387,11 @@ QuestionIntent source_question_intent(const std::vector<std::string>& words) {
         adjacent("call", "site") || adjacent("call", "sites") ||
         (has({"who", "what", "which"}) && (reference_verb || import_verb || has({"calls", "uses", "references", "invokes",
              "call", "invoke", "render", "renders"}) || (has({"use"}) && !passive && !capability)) && !has({"does", "do"})) ||
-        (has({"where", "who", "how"}) && has({"used", "called", "render", "rendered", "invoked", "referenced"}));
+        (has({"where", "who", "how"}) && usage_predicate);
     if (incoming && outgoing) return Intent::literal;
     if (outgoing) return Intent::callees;
     if (incoming) return Intent::callers;
     if (has({"where", "how", "which", "what"}) || words.front() == "why") return Intent::implementation;
-    const auto first = words.front() == "please" ? 1U : 0U;
     // "When does ..." asks for a condition in the implementation. A bare
     // keyword such as "when" in a search expression needs no extra route.
     const bool when = words[first] == "when";

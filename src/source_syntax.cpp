@@ -639,6 +639,11 @@ bool source_native_path(std::string_view path) {
            language == SyntaxLanguage::ObjCpp || language == SyntaxLanguage::ObjC;
 }
 
+bool source_script_path(std::string_view path) {
+    const auto language = syntax_language(syntax_extension(path));
+    return language == SyntaxLanguage::TypeScript || language == SyntaxLanguage::Tsx;
+}
+
 bool source_program_path(std::string_view path) {
     if (syntax_language(syntax_extension(path)) != SyntaxLanguage::Unsupported) return true;
     const auto language = structure_language(path, {});

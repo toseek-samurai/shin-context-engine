@@ -244,6 +244,11 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     if (context && evidence.value("policy", "") != "verified-selected-spans") {
         const bool incoming = evidence.value("relation_scope", "") ==
                               "selected-ranges-and-incoming-declared-references";
+        const auto pair = std::find_if(bodies.begin(), bodies.end(), [](const Json& body) {
+            const auto origin = body.value("range_origin", "");
+            return body.value("role", "") == "related" &&
+                   (origin == "local-call-window" || origin == "local-function-definition");
+        });
         // Only change TEXT delivery order. Preserve SOURCE numbering, whole
         // bodies, hidden-line markers and the exact receipt for every omission.
         const auto rank = [&](std::size_t i) {
@@ -253,11 +258,14 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
                 if (incoming)
                     return origin == "declared-reference-site" ? 0 : 5;
                 if (origin == "query-matched-declaration") return 0;
+                if (origin == "local-function-definition" || origin == "local-call-window") return 1;
+                if (origin == "whole-related-file") return 5;
                 return body.at("state") == "complete" ? 3 : 5;
             }
             // A verified definition competes ahead of additional lexical
             // windows. Keep the leading excerpt and exact audit order.
             if (i == 0 || (!incoming && origin == "referenced-definition")) return 1;
+            if (!incoming && pair != bodies.end() && body.at("path") == pair->at("path")) return 1;
             if (origin == "named-operation-window" || origin == "implementation-window" ||
                 origin == "implementation-detail" || origin == "referenced-definition" ||
                 origin == "documented-key") return 2;

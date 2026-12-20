@@ -631,6 +631,51 @@ class McpTests(unittest.TestCase):
         self.assertEqual(document['error']['code'], 'source-read-document-only')
         self.assertEqual(document['recovery']['next_action'], 'read-authorized-document-directly')
 
+    def test_query_pairs_local_function_and_calls_in_compact_text(self):
+        from source_query_test import decode_source_view
+
+        code = ('function selectFare(routes: Routes, zone: string, period: string) {\n'
+                '  const prices = routes[zone];\n'
+                '  if (period === "morning") return prices?.weekday;\n'
+                '  return prices?.weekend;\n'
+                '}\n' + '// Unrelated layout options.\n' * 45 +
+                'export function TicketCard({ routes, zone }: Props) {\n'
+                '  const options = {\n'
+                '    firstLabel: selectFare(routes, zone, "morning"),\n'
+                '    lastLabel: selectFare(routes, zone, "evening"),\n'
+                '  };\n'
+                '  return <Card {...options} />;\n'
+                '}\n').encode()
+        (self.root / 'tickets.tsx').write_bytes(code)
+        for i in range(9):
+            (self.root / f'notes{i}.md').write_text(
+                '# Fare schedule\n\nTicket cards display prices for every zone.\n' +
+                'See the schedule for firstLabel and lastLabel.\n' * 15)
+        self.init()
+        self.start()
+        child = self.adapter()
+        for question in (
+            'How are weekday and weekend prices selected by zone for ticket cards?',
+            'How does selectFare in tickets.tsx calculate firstLabel and lastLabel used by the ticket card?',
+            'How does selectFare in tickets.tsx calculate firstLabel and lastLabel needed by the ticket card?',
+        ):
+            with self.subTest(question=question):
+                answer = self.tool(child, 'shin_query', {'query': question})
+                header, sources, bodies, receipt = decode_source_view(answer['source_context'].encode())
+                self.assertEqual(header['max_bytes'], 8192)
+                self.assertLessEqual(len(sources), 12)
+                seen = [n for n in receipt['shown'] if sources[n]['path'] == 'tickets.tsx']
+                self.assertEqual(len(seen), 2, sources)
+                for n in seen:
+                    self.assertLessEqual(len(bodies[n]), 1024)
+                    self.assertEqual(bodies[n], code[sources[n]['byte_start']:sources[n]['byte_end']])
+                first, second = sorted(seen, key=lambda n: sources[n]['byte_start'])
+                self.assertLessEqual(sources[first]['byte_end'], sources[second]['byte_start'])
+                for term in (b'function selectFare(', b'period === "morning"', b'prices?.weekday', b'prices?.weekend'):
+                    self.assertIn(term, bodies[first])
+                for term in (b'firstLabel: selectFare(', b'lastLabel: selectFare('):
+                    self.assertIn(term, bodies[second])
+
     def test_query_shows_implementation_and_rereads_the_verified_continuation(self):
         from source_query_test import decode_source_view
 

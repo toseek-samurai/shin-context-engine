@@ -662,6 +662,16 @@ questions, matching declarations for definition queries and the first
 ranked excerpt ahead of unrelated whole files. An implementation question
 can show a verified referenced definition before secondary lexical windows.
 
+For a question such as “How does the formatter build labels used by the
+calendar?”, the reader looks for the implementation. “Where is the
+formatter used?” still asks for usage sites. In JavaScript and TypeScript,
+including JSX and TSX, a resolved call in the same file can pair a selected
+function with an excerpt showing its arguments. A selected call can also
+lead back to a named function. The reader checks the declaration hash,
+the masked source and the selected range before spending one of the four
+related slots. The compact view favors this pair over whole imported files.
+An ambiguous match or a selected-only refresh skips this expansion.
+
 `SourceQueryPlan` binds the requested relation and its target once for
 ranking and delivery. An explicit project-relative file limits the declaration
 lookup, even when only a different file has callers. A missing target, a tie,

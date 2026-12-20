@@ -382,6 +382,21 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     std::set<std::tuple<std::string, int, int>> related;
     std::size_t attempted_related = 0;
     const auto selected_count = context["bodies"].size();
+    // Spend at most one existing related slot on the missing half of
+    // a local function and call. Never follow a previous graph during refresh.
+    if (!selected_only && !incoming_terms && intent == QuestionIntent::implementation && preference) {
+        const auto& selected = context.at("bodies");
+        if (auto pair = LocalFunction::find(graph, selected, *preference, query)) {
+            const auto& file = contents.at(pair->call->path);
+            const auto offsets = source_line_offsets(file.text);
+            if (auto part = pair->complement(options, selected.at(pair->selected), file.text, file.redaction, offsets)) {
+                const auto begin = part->at("byte_start").get<std::size_t>();
+                const auto end = part->at("byte_end").get<std::size_t>();
+                append_body(std::move(*part), std::string_view(file.text).substr(begin, end - begin), offsets, "related");
+                ++attempted_related;
+            }
+        }
+    }
     const auto collect = [&](const GraphLink* link, bool incoming, bool supplemental) {
         const auto& path = incoming ? link->path : link->resolved_path;
         // Explicit identifiers use the unambiguous import probe. A

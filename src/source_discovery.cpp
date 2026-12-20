@@ -2674,7 +2674,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         {"profile", options.profile.id}, {"root", options.root.generic_string()},
         {"source_scope", source_discovery_scope(options.profile)},
         {"snapshot_id", freshness.snapshot_id}, {"index_freshness", index_freshness_json(freshness)},
-        {"policy", "source-english-intent-porter-bm25-v10"},
+        {"policy", "source-english-intent-porter-bm25-v11"},
         {"admission", at_snapshot ? "immutable-publication-and-selected-source-hashes" :
             "verified-publication-and-uncached-source-hashes-not-output-regeneration"},
         {"sqlite_version", sqlite3_libversion()}, {"model_runs", 0}, {"default_brief_changed", false},

@@ -361,6 +361,13 @@ int main() {
             overlap.push_back(body(std::string(780, 'a'), "src/example" + std::to_string(i) + ".cpp"));
         auto ordinary = verify(source_view(envelope(overlap), 8192));
         check(ordinary.contains(1) && !ordinary.contains(9));
+        // A whole import cannot crowd the ranked code out of a small view.
+        auto oversized = overlap;
+        oversized[9]["role"] = "related";
+        oversized[9]["range_origin"] = "whole-related-file";
+        oversized[9]["text"] = std::string(2700, 'z');
+        const auto prioritized = verify(source_view(envelope(oversized), 8192));
+        check(prioritized.contains(5) && !prioritized.contains(10));
         overlap[8]["also_related"] = true;
         auto deduplicated = verify(source_view(envelope(overlap), 8192));
         check(deduplicated.contains(1) && deduplicated.contains(9) && deduplicated.size() == ordinary.size());

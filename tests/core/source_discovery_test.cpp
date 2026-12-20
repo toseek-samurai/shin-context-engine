@@ -774,6 +774,19 @@ void property_window_checks(const fs::path& parent) {
 }
 
 void operation_hint_checks(const fs::path& parent) {
+    expect(source_question_intent({"how", "does", "format", "build", "titles", "used", "by", "readers"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"how", "does", "setup", "register", "handlers", "called", "by", "workers"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"what", "is", "called", "by", "setup"}) == QuestionIntent::callees &&
+           source_question_intent({"where", "do", "we", "produce", "messages", "rendered", "by", "clients"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"how", "is", "format", "used", "by", "readers"}) == QuestionIntent::callers &&
+           source_question_intent({"how", "does", "the", "value", "get", "used", "by", "readers"}) ==
+               QuestionIntent::callers &&
+           source_question_intent({"how", "does", "format", "skip", "values", "not", "used", "by", "readers"}) ==
+               QuestionIntent::literal,
+           "a passive modifier on a result preserves the main action, direct usage and exclusions");
     expect(source_question_intent({"would", "a", "second", "attempt", "succeed"}) == QuestionIntent::implementation &&
            source_question_intent({"can", "t", "a", "second", "attempt", "succeed"}) == QuestionIntent::literal &&
            source_question_intent({"would", "this", "run", "without", "a", "cache"}) == QuestionIntent::literal &&
@@ -3949,6 +3962,40 @@ void context_checks(const fs::path& parent) {
             {"start_line", 1 + std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(first), '\n')},
             {"end_line", 1 + std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(last - 1), '\n')}};
     };
+    {
+        Fixture scripts(parent);
+        scripts.options.profile.source_fact_extensions = {".tsx"};
+        const std::string path = "src/prices.tsx";
+        const std::string definition = "function scaleCost(n: number) {\n  return n * 3;\n}\n";
+        const std::string call = "export const cost = scaleCost(12);\n";
+        const auto code = definition + "// token = \"" + secret + "\"\n" + call;
+        scripts.write(path, code);
+        scripts.publish();
+        RetrievalSession bound(scripts.options, RetrievalSessionOpenMode::verified_snapshot);
+        const auto read = [&](const Json& row, SourceContextScope scope, std::string file = {}) {
+            SourcePreference plan;
+            plan.target_file = std::move(file);
+            return collect_source_context(scripts.options, bound.freshness().snapshot_id, Json::array({row}),
+                {{path, fnv1a64(code)}}, std::nullopt, "How does scaleCost calculate the price?",
+                scope, nullptr, QuestionIntent::implementation, &plan);
+        };
+        const auto site = candidate(path, code, code.size() - call.size(), code.size());
+        const auto owner = candidate(path, code, 0, definition.size());
+        const auto full = SourceContextScope::with_relations;
+        for (const auto& row : {owner, site}) {
+            const auto result = read(row, full);
+            const auto& bodies = result.at("bodies");
+            const auto& extra = bodies.back();
+            const auto& expected = row == owner ? call : definition;
+            expect(bodies.size() == 2 && extra.at("text") == expected && extra.at("span_hash") == fnv1a64(expected) &&
+                   extra.at("target_symbol") == "scaleCost" && result.at("materialization_source_bytes") == code.size() &&
+                   result.dump().find(secret) == std::string::npos && result.at("relations").empty(),
+                   "local calls and definitions reuse one verified file without spanning hidden lines or adding edges");
+            expect(read(row, SourceContextScope::selected).at("bodies").size() == 1 &&
+                   read(row, full, "other/prices.tsx").at("bodies").size() == 1,
+                   "selected-only and explicitly different owners cannot expand a same-file call");
+        }
+    }
     {
         Fixture sparse(parent);
         sparse.options.profile.source_fact_extensions = {".ts"};

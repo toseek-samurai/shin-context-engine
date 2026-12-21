@@ -12,7 +12,7 @@ public:
     FieldKeyPlan(const FieldKeyPlan&) = delete;
     FieldKeyPlan& operator=(const FieldKeyPlan&) = delete;
     bool enabled() const noexcept { return count_ != 0; }
-    std::vector<std::string> matching_terms(std::string_view text) const;
+    std::vector<std::string> matching_terms(FieldMatchInput& field) const;
     static std::uint32_t possible_bytes(std::string_view text) noexcept;
     std::uint32_t required_bytes(std::size_t group) const noexcept {
         return group < required_.size() ? required_[group] : 0;
@@ -23,7 +23,7 @@ private:
     void bind(const PreparedTermGroups& groups);
     std::array<std::string_view, 64> keys_{};
     std::array<std::uint32_t, 64> required_{};
-    std::array<bool, 129> lengths_{};
+    std::array<std::uint32_t, 129> initials_by_length_{};
     std::size_t count_ = 0;
     bool pairs_ = false;
 };

@@ -299,6 +299,37 @@ void write(const fs::path& path, const std::string& data) {
     fs::create_directories(path.parent_path()); std::ofstream output(path, std::ios::binary); output << data;
     expect(static_cast<bool>(output), "fixture write failed");
 }
+void threshold_parity(const fs::path& base) {
+    RuntimeOptions options;
+    options.out_root = base / "group-threshold";
+    const auto generated = options.out_root / kGeneratedDir;
+    const auto posting = [](std::vector<int> ids) { return TermPosting{ids, ids, ids, ids, ids}; };
+    TermPostingMap terms{{"quartz", posting({0, 1})}, {"granite", posting({0, 2})},
+                         {"river stone", posting({0, 1, 3, 5})}, {"stone mill", posting({0, 3, 4})},
+                         {"slate", posting({1, 3, 4, 5})}, {"marble", posting({4})}};
+    const Json manifest{{"generator_version", kGeneratorVersion}, {"term_index_format", kTermIndexFormat},
+        {"row_counts", {{"sections", 6}, {"facts", 6}, {"decisions", 6}, {"contracts", 6},
+                        {"runbooks", 6}, {"terms", terms.size()}}}};
+    write(generated / "manifest.json", manifest.dump());
+    write(generated / "terms.lex", encode_compact_terms(terms, {6, 6, 6, 6, 6}));
+    const auto query = prepare_term_groups({{"quartz", "granite", "river stone mill"},
+                                            {"slate"}, {"marble", "river stone missing"}});
+    const auto prepared = load_generated_query_group_candidates(options, query);
+    expect(prepared.size() == 3 && prepared[0].facts == std::set<int>{0, 1, 2, 3} &&
+           prepared[2].facts == std::set<int>{4}, "phrase intersection or alias union changed");
+    for (int k = 1; k <= 3; ++k) {
+        const std::set<int> expected = k == 1 ? std::set<int>{0, 1, 2, 3, 4, 5} :
+                                       k == 2 ? std::set<int>{1, 3, 4} : std::set<int>{};
+        for (const auto& rows : {select_generated_group_candidates(prepared, k),
+                                 load_generated_query_candidates(options, query, k)}) {
+            expect(rows.from_terms_index && rows.term_index_coverage_complete &&
+                   rows.discovered_row_count == 5 * expected.size() && rows.sections == expected &&
+                   rows.facts == expected && rows.decisions == expected && rows.contracts == expected &&
+                   rows.runbooks == expected, "group vote counted aliases or mixed stores");
+        }
+    }
+}
+
 void manifest_reuse(const fs::path& base) {
     RuntimeOptions options;
     options.out_root = base / "manifest-reuse";
@@ -437,7 +468,8 @@ int main(int argc, char** argv) {
         (void)argc; (void)argv;
         codec();
         const auto base = fs::temp_directory_path() / ("shin-compact-" + std::to_string(SteadyClock::now().time_since_epoch().count()));
-        try { manifest_reuse(base); parity(base); } catch (...) { fs::remove_all(base); throw; }
+        try { manifest_reuse(base); threshold_parity(base); parity(base); }
+        catch (...) { fs::remove_all(base); throw; }
         fs::remove_all(base);
         std::cout << "compact lexical corruption, independent generations, disk/resident and pack parity passed\n";
         return 0;

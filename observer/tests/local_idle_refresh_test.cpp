@@ -378,6 +378,11 @@ void descriptor_pressure(const fs::path& base, const fs::path& profiles) {
     std::vector<LocalProjectRequest> projects;
     for (unsigned i = 0; i < 9; ++i)
         projects.push_back(project(deep, profiles, "scope-" + std::to_string(i), 100 + i));
+    for (const auto& request : projects) {
+        const auto workspace = request.home / "projects" / digest(request.root.string());
+        check(local_refresh_monitor_roots({request.root, workspace / "index", workspace}) ==
+              std::vector<fs::path>{deep}, "sibling stream planning depended on the launch environment");
+    }
     struct Limit {
         rlimit saved{};
         Limit() {
@@ -447,7 +452,8 @@ void qualification_progress(const LocalProjectRequest& request) {
         stages.push_back(progress.at("stage"));
     });
     check(result.value("ok", false), "diagnostic qualification failed");
-    for (const auto* stage : {"qualification-cache", "qualification-snapshot", "qualification-generation",
+    for (const auto* stage : {"observation-snapshot", "observation-inventory", "observation-comparison",
+                              "observation-stability", "qualification-cache", "qualification-snapshot", "qualification-generation",
                               "qualification-profile", "qualification-doctor"})
         check(std::find(stages.begin(), stages.end(), stage) != stages.end(), "qualification substage was not emitted");
     check(stages.size() <= 32, "qualification exceeded its progress frame bound");
@@ -750,6 +756,13 @@ void idle_and_scope_isolation(LocalRefreshWorker& worker, const LocalProjectRequ
     check(other.at("index") != before.at("index"), "refresh scopes were mixed");
     const auto again = current(worker, first);
     check(hit(again) && again.at("observation").at("snapshot_id") == before.at("observation").at("snapshot_id"), "project switch lost its independent checkpoint");
+    auto retry = payload(first);
+    retry["requalify"] = true;
+    const auto fresh = worker.execute(retry, [] { return false; });
+    check(fresh.at("ok") && !hit(fresh) && fresh.at("observation").at("snapshot_current") == true,
+          "a retry reused the failing project's old checkpoint");
+    check(hit(current(worker, second)), "a retry withdrew a sibling checkpoint");
+    check(hit(current(worker, first)), "a successful retry did not restore checkpoint eligibility");
     // The macOS stream may cover a shared ancestor, but another project's
     // source edits and file bursts must not invalidate this checkpoint.
     write(second.root / "quota.cpp", "int quotaLimit() { return 103; }\n");
@@ -770,6 +783,20 @@ void observation_failure_diagnostics(const fs::path& base, const fs::path& profi
         "ordinary observer did not share a native ancestor");
     check(local_refresh_monitor_roots(roots, true) == std::vector<fs::path>{options.root, workspace},
         "scoped recovery watches an unrelated ancestor or duplicates the workspace");
+    const auto project = base / "repos/app", data = base / "state/ce/projects/id";
+    check(local_refresh_monitor_roots({project, data / "index", data}) ==
+          std::vector<fs::path>{project.parent_path(), data.parent_path()}, "shared home watch covered unrelated activity");
+    check(local_refresh_monitor_roots({base / "app", data}) ==
+          std::vector<fs::path>{base / "app", data.parent_path()}, "direct child expanded observation to the entire home");
+    check(local_refresh_monitor_roots({"/Volumes/sources/repo", "/Data/local/state/id/index", "/Data/local/state/id"}) ==
+          std::vector<fs::path>{"/Data/local/state/id", "/Volumes/sources/repo"}, "separate trees expanded to a volume watch");
+    for (const auto* parent : {"/Users/example", "/Volumes/sources"}) {
+        const fs::path container(parent);
+        const auto state = container / "state/projects/id";
+        check(local_refresh_monitor_roots({container / "source", state / "index", state}) ==
+              std::vector<fs::path>{container / "source", state.parent_path()},
+              "shared stream covered a home directory or mounted volume");
+    }
 #endif
     LocalRefreshSession session;
     Json cached;

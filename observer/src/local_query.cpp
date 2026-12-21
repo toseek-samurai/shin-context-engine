@@ -364,7 +364,14 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
         if (selected_only && !state.sources.contains(request.path)) return nullptr;
         if (state.partial && request.path.empty())
             throw Error("partial-file-path-required", "Partial context reads require an explicit project-relative file path.");
-        if (state.partial && !verified_file(request.path)) {
+        if (request.source_range.is_array()) {
+            for (const auto& item : request.source_range) {
+                const auto& path = item.at("path").get_ref<const std::string&>();
+                if (selected_only && !state.sources.contains(path)) return nullptr;
+                if (state.partial && !verified_file(path)) break;
+            }
+        }
+        if (state.partial && (!omitted.empty() || (!request.source_range.is_array() && !verified_file(request.path)))) {
             source = Json{{"complete", false}, {"records", Json::array()}};
         } else if (request.command == "inspect")
             source = session.inspect(request.path, request.inspect_symbol, request.inspect_cursor);
@@ -411,7 +418,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
     else if (request.command == "read" && state.partial && !omitted.empty()) {
         result["source_context"] = "Source omitted: current bytes do not match the approved snapshot.";
         result["native_read_complete"] = false;
-    } else if (request.command == "inspect" || request.command == "read") delivery.followup(source);
+    } else if (request.command == "inspect" || request.command == "read") delivery.followup(source, request.source_range);
     state.guard(selected_epoch);
     for (const auto& [path, metadata] : observed)
         if (core::profile_path_contains_symlink(state.config.root, path) || core::file_metadata(state.config.root / path) != metadata)

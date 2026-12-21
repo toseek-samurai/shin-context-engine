@@ -13,9 +13,11 @@ public:
     // false for a directory permits Linux to prune it. Do not reenter this object
     // or synchronously flush monitors from a predicate: native queues can be shared.
     // Invalid arguments throw Error; native/setup/predicate failures are unhealthy.
+    // macOS can share a native stream over sibling containers. Logical
+    // roots, identity fences and invalidation tokens remain per subscriber.
     LocalChanges(std::vector<fs::path> roots,
                  std::function<bool(const fs::path&, bool directory)> relevant,
-                 std::function<void()> notify = {});
+                 std::function<void()> notify = {}, std::vector<fs::path> stream_roots = {});
     ~LocalChanges();
     LocalChanges(const LocalChanges&) = delete;
     LocalChanges& operator=(const LocalChanges&) = delete;

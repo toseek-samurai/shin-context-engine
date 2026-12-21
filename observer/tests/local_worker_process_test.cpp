@@ -3,6 +3,7 @@
 #include "shin/observer/local_service.h"
 #include "shin/observer/local_rpc.h"
 #include "../src/local_refresh_deadline.h"
+#include "../src/local_refresh_pool.h"
 #include <fstream>
 #include <iostream>
 #include <cmath>
@@ -28,6 +29,14 @@ void expect(bool value) {
 void refresh_deadline() {
     using namespace std::chrono;
     const auto start = LocalRefreshDeadline::Clock::time_point{};
+    LocalRefreshDeadline observation(start);
+    expect(observation.observe("observation", 1000, start + seconds(1)));
+    expect(observation.observe("observation-snapshot", 2000, start + seconds(2)));
+    expect(observation.observe("observation-inventory", 4000, start + seconds(4)));
+    expect(observation.observe("observation-comparison", 58000, start + seconds(58)));
+    expect(observation.observe("observation-stability", 60000, start + seconds(60)));
+    expect(observation.expired(start + seconds(61)));
+    expect(!observation.observe("observation", 61000, start + seconds(61)));
     LocalRefreshDeadline moving(start);
     expect(moving.observe("candidate-build", 59000, start + seconds(59)));
     expect(!moving.expired(start + seconds(61)));
@@ -232,6 +241,30 @@ void scenario() {
         write(project->root / "README.md", "# Quota\n\nquotaLimit owns the quota.\n");
         write(project->root / "quota.cpp", project == &first ? "int quotaLimit() { return 17; }\n" : "int quotaLimit() { return 99; }\n");
         project->command = "init"; check(local_project(*project).at("local_ready") == true, "init failed");
+    }
+    {
+        LocalRefreshPool pool;
+        auto a = first, b = second;
+        a.maintenance_root_identity = directory_identity(a.root);
+        b.maintenance_root_identity = directory_identity(b.root);
+        RefreshIntent turn{RefreshCause::change, true, Clock::now()};
+        auto* active = pool.try_start(a, executable, turn, false);
+        check(active != nullptr, "first worker was not admitted");
+        // The first decision may also be serial on a smaller host. Either
+        // way a slow write must prevent overlap even for interactive demand.
+        (void)pool.available(turn, false);
+        turn.storage_ms = 83;
+        turn.write_completed = Clock::now();
+        check(!pool.try_start(b, executable, turn, false), "slow watch write admitted a second worker");
+        Json state;
+        pool.status(state);
+        check(state.at("refresh_pressure") == "storage-latency" && state.at("refresh_workers") == 1 &&
+              state.at("peak_refresh_workers") == 1 && pool.find(a.root) == active && !pool.find(b.root),
+              "late refusal lost its pressure signal or changed active work");
+        pool.release(*active, false);
+        auto* next = pool.try_start(b, executable, turn, false);
+        check(next != nullptr, "disk pressure blocked serial progress");
+        pool.release(*next, true);
     }
     {
         // Background qualification can own this writer throughout a cold

@@ -27,6 +27,9 @@ public:
             elapsed_ms > std::chrono::duration<double, std::milli>(operation_limit).count())
             return false;
         if (!local_refresh_stage(stage)) return false;
+        // These labels localize work within one observation. They must not
+        // renew its deadline, including when a comparison is retried.
+        if (stage.starts_with("observation-")) stage = "observation";
         if (stage != last_stage_) {
             last_stage_ = stage;
             stage_ = std::min(operation_, now + stage_limit);

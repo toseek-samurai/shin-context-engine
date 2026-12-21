@@ -62,23 +62,55 @@ void RefreshRun::record(LocalTelemetry& telemetry, const char* outcome, const st
     } catch (...) { return; } // Diagnostics cannot change authority or results.
 }
 
-bool LocalRefreshPool::available(bool interactive) {
+void LocalRefreshPool::sample_pressure(Clock::time_point now) {
+    if (now < next_cpu_sample_) return;
+    next_cpu_sample_ = now + std::chrono::seconds(1);
+    uv_cpu_info_t* cpus = nullptr;
+    int count = 0;
+    if (uv_cpu_info(&cpus, &count) != 0) return;
+    RefreshPressure::Cpu totals{};
+    for (int i = 0; i < count; ++i) {
+        const auto& t = cpus[i].cpu_times;
+        totals.busy += t.user + t.nice + t.sys + t.irq;
+        totals.idle += t.idle;
+    }
+    uv_free_cpu_info(cpus, count);
+    if (count > 0) pressure_.observe(totals, now);
+    // After a quiet interval the first reading is only a baseline. Have
+    // a delta available by the time an ordinary pair clears its grace period.
+    if (!pressure_.cpu(now)) next_cpu_sample_ = now + std::chrono::milliseconds(250);
+}
+
+bool LocalRefreshPool::available(const RefreshIntent& intent, bool readers_busy) {
     auto& first = slots_[0];
     auto& second = slots_[1];
     if (first.run && second.run) return false;
     const auto& busy = first.run ? first : second;
-    if (!busy.run) return true;
     const auto now = Clock::now();
+    sample_pressure(now);
+    // The secondary has no retained checkpoint. Sending a timer tick there
+    // would turn an inexpensive inventory check into a full audit.
+    if (first.run && intent.periodic()) return false;
+    if (!busy.run) {
+        refusal_ = {};
+        if (intent.periodic() && !intent.overdue(now) && now < next_background_) {
+            reconsider_ = next_background_;
+            return false;
+        }
+        return true;
+    }
     // Brief idle checks normally finish before this timer. A waiting reader
     // bypasses the grace period but never the resource checks.
     const auto grace = busy.run->started + std::chrono::milliseconds(250);
-    if (!interactive && now < grace) {
+    if (!intent.interactive && now < grace) {
         reconsider_ = grace;
         return false;
     }
     if (now < next_memory_check_) return false;
     capacity_ = RefreshCapacity::sample();
     refusal_ = capacity_.refusal(busy.worker->rss_bytes(), busy.run->peak);
+    if (refusal_.empty()) refusal_ = pressure_.reason(now);
+    if (refusal_.empty() && readers_busy && !intent.interactive) refusal_ = "query-load";
     if (!refusal_.empty()) {
         reconsider_ = next_memory_check_ = now + std::chrono::seconds(1);
         return false;
@@ -93,7 +125,8 @@ LocalRefreshPool::Slot* LocalRefreshPool::find(const fs::path& root) noexcept {
     return nullptr;
 }
 
-LocalRefreshPool::Slot& LocalRefreshPool::start(const LocalProjectRequest& request, const fs::path& executable) {
+LocalRefreshPool::Slot* LocalRefreshPool::try_start(const LocalProjectRequest& request, const fs::path& executable,
+                                                    const RefreshIntent& intent, bool readers_busy) {
     for (const auto& slot : slots_) {
         if (!slot.run) continue;
         const auto& other = slot.run->request;
@@ -102,20 +135,43 @@ LocalRefreshPool::Slot& LocalRefreshPool::start(const LocalProjectRequest& reque
              other.maintenance_workspace_identity == request.maintenance_workspace_identity))
             throw Error("project-busy", "This project already has an active refresh.");
     }
-    auto& slot = slots_[0].run ? slots_[1] : slots_[0];
+    const auto now = Clock::now();
+    // Revalidate at dispatch. Reusing the original completion time prevents
+    // a deferred turn from refreshing its own five-second pressure window.
+    pressure_.storage(intent.storage_ms, intent.write_completed == Clock::time_point{} ? now : intent.write_completed);
+    if (!available(intent, readers_busy)) return nullptr;
+    // Keep a stall in a known rebuild or retry from taking every other
+    // project's checkpoint down with it. Keeping the primary resident still
+    // costs memory, so apply the same reservation as a concurrent pair.
+    auto& primary = slots_[0];
+    const bool isolate = !primary.run && primary.worker && !slots_[1].run &&
+        (intent.cause == RefreshCause::publication || intent.cause == RefreshCause::retry ||
+         (intent.cause == RefreshCause::change && !pressure_.reason(now).empty())) &&
+        RefreshCapacity::sample().refusal(primary.worker->rss_bytes(), 0).empty();
+    auto& slot = primary.run || isolate ? slots_[1] : primary;
     if (slot.run) throw Error("project-busy", "Both refresh workers are occupied.");
     auto run = std::make_unique<RefreshRun>(request);
+    run->work["trigger"] = intent.name();
+    run->work["interactive"] = intent.interactive;
+    run->work["temporary_worker"] = &slot != &primary;
+    if (intent.queued != Clock::time_point{})
+        run->work["queue_ms"] = std::chrono::duration<double, std::milli>(now - intent.queued).count();
+    if (const auto cpu = pressure_.cpu(now)) run->work["cpu_busy_pct"] = *cpu;
+    run->work["watch_write_ms"] = intent.storage_ms;
     if (!slot.worker) {
         slot.worker = std::make_unique<LocalWorkerProcess>(executable, LocalWorkerRole::refresh);
         slot.generation = ++generation_;
     }
     slot.run = std::move(run);
+    refusal_ = {};
     peak_concurrent_ = std::max<std::uint64_t>(peak_concurrent_, slots_[0].run && slots_[1].run ? 2 : 1);
     reconsider_ = Clock::time_point::max();
-    return slot;
+    return &slot;
 }
 
 void LocalRefreshPool::release(Slot& slot, bool discard) noexcept {
+    const auto now = Clock::now();
+    if (!pressure_.reason(now).empty()) next_background_ = now + std::chrono::milliseconds(500);
     slot.run.reset();
     if (discard || slot.retire || &slot == &slots_[1]) slot.worker.reset();
     slot.retire = false;
@@ -158,6 +214,7 @@ void LocalRefreshPool::status(Json& result) const {
     result["refresh_workers"] = unsigned(bool(slots_[0].run)) + unsigned(bool(slots_[1].run));
     result["peak_refresh_workers"] = peak_concurrent_;
     result["refresh_pair_refusal"] = std::string(refusal_);
+    result["refresh_pressure"] = std::string(pressure_.reason(Clock::now()));
     result["refresh_pair_budget_bytes"] = capacity_.total ? Json(capacity_.budget()) : Json(nullptr);
 }
 } // namespace shin::observer

@@ -122,6 +122,17 @@ void projected_vocabulary_matches_complete_scoring() {
         const std::string key(size, 'z');
         check(prepare_term_groups({{"missing"}, {key}}), "é " + key);
     }
+    // A spelling can share the length and initial mask of an unrelated
+    // spelling ('1' and 'q'). Only exact keys or complete phrases may score.
+    const auto phrases = prepare_term_groups({{"query"}, {"1uery"}, {"beta gamma delta"},
+        {"alpha beta"}, {"café beta gamma"}, {"cachecontrol"}, {"beta gamma delta extra"}});
+    for (const std::string text : {"1uery alpha\t\n beta_gamma-delta cacheControl",
+                                   "query cafe\u0301\u00a0beta     gamma deltaSuffix extra",
+                                   "query alpha beta gap gamma delta extra /cacheControl/"}) {
+        for (std::size_t length : {95U, 96U, 97U, 16384U, 16385U}) {
+            check(phrases, std::string(length - text.size(), ' ') + text);
+        }
+    }
     // The high bit must survive. A 65th distinct key or a prefix forces
     // ordinary matching for the entire request, including earlier aliases.
     std::vector<std::string> aliases;
@@ -148,6 +159,19 @@ void projected_vocabulary_matches_complete_scoring() {
     repeated.push_back({"present"});
     check(prepare_term_groups(repeated), "PRESENT");
 }
+void normalized_pairs_and_compounds() {
+    const auto terms = lexical_match_terms("alpha\t\n\tBETA---Gamma cafe\u0301\u00a0delta HTTPServerCache");
+    for (const std::string key : {"alpha beta", "beta gamma", "gamma café", "café delta",
+                                  "http server", "server cache", "httpserver", "servercache"}) {
+        require(std::binary_search(terms.begin(), terms.end(), key), "adjacent word or identifier key missing");
+    }
+    const auto groups = prepare_term_groups({{"alpha beta gamma"}, {"alpha gamma beta"}, {"1uery"}});
+    RequestScoring work(groups);
+    SectionRow row;
+    row.indexed_text = "query alpha---beta\t gamma";
+    const auto match = score_section_match(row, groups, 1, nullptr, &work);
+    require(match.matched_group_indices == std::vector<int>{0}, "phrase order or spelling collision affected scoring");
+}
 void independent_requests() {
     std::vector<std::future<void>> tasks;
     for (int worker = 0; worker < 8; ++worker) tasks.push_back(std::async(std::launch::async, [] {
@@ -169,7 +193,7 @@ int main() {
     try {
         threshold_and_row_identity(); aliases_and_prepared_fields();
         capacity_is_not_a_search_budget(); projected_vocabulary_matches_complete_scoring();
-        independent_requests();
-        std::cout << "request scoring: 5 groups passed\n";
+        normalized_pairs_and_compounds(); independent_requests();
+        std::cout << "request scoring: 6 groups passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

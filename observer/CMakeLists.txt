@@ -367,12 +367,17 @@ if(SHIN_OBSERVER_TSAN AND BUILD_TESTING AND SHIN_OBSERVER_SOURCE_DISCOVERY)
         # executable identity limit used during project setup and refresh.
         target_link_options(shin-ce PRIVATE "LINKER:--compress-debug-sections=zlib")
     endif()
-    add_custom_target(shin-tsan-suite DEPENDS shin-ce shin-local-coordinator-tests
+    # The service serializes some work per reader. Exercise concurrent first
+    # use of the same immutable Core snapshot directly as well.
+    add_executable(shin-tsan-warm-snapshot ../tests/core/warm_snapshot_test.cpp)
+    target_link_libraries(shin-tsan-warm-snapshot PRIVATE shin-context-core)
+    add_custom_target(shin-tsan-suite DEPENDS shin-ce shin-tsan-warm-snapshot shin-local-coordinator-tests
         shin-local-telemetry-tests shin-local-mcp-activity-tests)
     add_test(NAME shin-tsan
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tsan.py
         ${CMAKE_CURRENT_BINARY_DIR} $<TARGET_FILE:shin-ce> $<TARGET_FILE:shin-local-coordinator-tests>
-        $<TARGET_FILE:shin-local-telemetry-tests> $<TARGET_FILE:shin-local-mcp-activity-tests>)
+            $<TARGET_FILE:shin-local-telemetry-tests> $<TARGET_FILE:shin-local-mcp-activity-tests>
+            $<TARGET_FILE:shin-tsan-warm-snapshot>)
     set_tests_properties(shin-tsan PROPERTIES TIMEOUT 480 RUN_SERIAL TRUE)
 endif()
 

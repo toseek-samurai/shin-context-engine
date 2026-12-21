@@ -552,9 +552,17 @@ int telemetry_scenario() {
                 {"phases", {{"qualification", 4.0}}}});
             LocalTelemetry over_bound;
             over_bound.refresh_result("/private/project", {{"outcome", "error"}, {"duration_ms", 604800001.0},
-                {"error_code", "refresh-timeout"}, {"last_stage", "observation"}});
+                {"work", {{"trigger", "periodic"}, {"interactive", false}, {"temporary_worker", true},
+                          {"queue_ms", 185.5}, {"watch_write_ms", 3.5}, {"cpu_busy_pct", 90.0}}},
+                {"error_code", "refresh-timeout"}, {"last_stage", "observation-inventory"}});
             const auto unknown_duration = over_bound.snapshot().at("refresh_diagnostics").back();
-            if (!unknown_duration.at("duration_ms").is_null() || unknown_duration.at("error_code") != "refresh-timeout") return 46;
+            if (!unknown_duration.at("duration_ms").is_null() || unknown_duration.at("error_code") != "refresh-timeout" ||
+                unknown_duration.at("last_stage") != "observation-inventory" || unknown_duration.at("work").size() != 6 ||
+                unknown_duration.at("work").at("trigger") != "periodic") return 46;
+            over_bound.refresh_result("/private/project", {{"outcome", "success"},
+                {"work", {{"trigger", "/private"}, {"interactive", 2}, {"temporary_worker", 1},
+                          {"queue_ms", -1}, {"watch_write_ms", "/private"}, {"cpu_busy_pct", 101}}}});
+            if (!over_bound.snapshot().at("refresh_diagnostics").back().at("work").empty()) return 47;
             const auto current = diagnostics.snapshot().at("refresh_diagnostics");
             if (current.size() != 4 || current[0]["error_code"] != current[1]["error_code"] ||
                 current[2]["last_stage"] != "qualification-doctor" ||
@@ -580,6 +588,25 @@ int telemetry_scenario() {
                 current.dump().find("/private/secret") != std::string::npos) {
                 return 44;
             }
+            auto large = current[3].at("work");
+            auto& peaks = large["worker_rss_peak_bytes"];
+            for (const auto& gate : many_gates.items()) peaks[gate.key()] = std::uint64_t{12345678901234};
+            peaks["observation-snapshot"] = std::uint64_t{99999999999999};
+            peaks["observation-inventory"] = std::uint64_t{33333333333333};
+            peaks["observation-comparison"] = std::uint64_t{11111111111111};
+            peaks["observation-stability"] = std::uint64_t{22222222222222};
+            large["trigger"] = "change";
+            large["temporary_worker"] = true;
+            large["queue_ms"] = 112.123456789;
+            if (large.dump().size() <= kRefreshWorkLimitBytes) return 98;
+            over_bound.refresh_result("/private/project", {{"outcome", "error"}, {"work", large},
+                {"last_stage", "observation-inventory"}, {"error_code", "refresh-timeout"}});
+            const auto trimmed = over_bound.snapshot().at("refresh_diagnostics").back().at("work");
+            if (trimmed.dump().size() > kRefreshWorkLimitBytes || !trimmed.value("truncated", false) ||
+                trimmed.at("trigger") != "change" || !trimmed.at("temporary_worker").get<bool>() ||
+                trimmed.at("worker_rss_peak_bytes").at("observation-inventory") != peaks.at("observation-inventory") ||
+                trimmed.at("worker_rss_peak_bytes").at("observation-snapshot") != peaks.at("observation-snapshot"))
+                return 99;
             Json persisted;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
             do {

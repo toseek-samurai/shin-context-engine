@@ -6,6 +6,7 @@
 namespace shin::observer {
 // Advisory only: never changes an error, admission, snapshot or project scope.
 Json local_mcp_recovery(const std::string& code, const Json& diagnostic = nullptr, std::string_view method = {});
+bool timeout_query_available(const Json& diagnostic);
 // Static, project-independent usage and recovery guidance. Performs no IO/RPC.
 Json local_mcp_help(const std::string& code = {});
 

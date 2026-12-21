@@ -1,5 +1,6 @@
 #pragma once
 #include "local_refresh_deadline.h"
+#include "local_refresh_policy.h"
 #include "shin/observer/local_project.h"
 #include "shin/observer/local_worker_process.h"
 #include <array>
@@ -58,12 +59,13 @@ public:
         std::uint64_t generation = 0;
         bool retire = false;
     };
-    bool available(bool interactive);
+    bool available(const RefreshIntent& intent, bool readers_busy);
     bool primary_idle() const { return !slots_[0].run; }
     bool retains(std::uint64_t generation) const {
         return slots_[0].worker && slots_[0].generation == generation;
     }
-    Slot& start(const LocalProjectRequest& request, const fs::path& executable);
+    Slot* try_start(const LocalProjectRequest& request, const fs::path& executable,
+                    const RefreshIntent& intent, bool readers_busy);
     Slot* find(const fs::path& root) noexcept;
     void release(Slot& slot, bool discard) noexcept;
     void retire(const fs::path& root) noexcept;
@@ -76,6 +78,9 @@ private:
     Clock::time_point next_memory_check_{};
     std::uint64_t generation_ = 0, peak_concurrent_ = 0;
     RefreshCapacity capacity_;
+    RefreshPressure pressure_;
+    Clock::time_point next_cpu_sample_{}, next_background_{};
+    void sample_pressure(Clock::time_point now);
     std::string_view refusal_;
 };
 } // namespace shin::observer

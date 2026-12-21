@@ -40,6 +40,7 @@ struct SourcePreference {
     std::function<const SourceGraph&()> graph{};
     std::optional<SourceVocabulary::Target> terminology{};
     const SourceTerminology* owner_index = nullptr;
+    const SourcePassageQuery* operations = nullptr;
     bool prefers_files() const { return focus == SourceFocus::styles || focus == SourceFocus::documentation; }
     bool prefers_path(std::string_view path) const;
 };

@@ -10,32 +10,31 @@
 namespace shin::context {
 
 std::vector<FieldMatchInput> section_match_fields(const SectionRow& row) {
-    std::vector<FieldMatchInput> fields{
-        {"document_id", row.document_id, 38, true},
-        {"heading", row.heading, 34, true},
-        {row.indexed_text.empty() ? "preview" : "indexed_text",
-         row.indexed_text.empty() ? row.preview : row.indexed_text, 16, true},
-        {"path", row.path, 14, true},
-        {"status", row.status, 10, true},
-        {"authority_level", row.authority_level, 8, true},
-        {"row_type", row.row_type, 6, true},
-    };
+    std::vector<FieldMatchInput> fields;
+    fields.reserve(7 + row.topics.size());
+    fields.emplace_back("document_id", row.document_id, 38, true);
+    fields.emplace_back("heading", row.heading, 34, true);
+    fields.emplace_back(row.indexed_text.empty() ? "preview" : "indexed_text",
+                        row.indexed_text.empty() ? row.preview : row.indexed_text, 16, true);
+    fields.emplace_back("path", row.path, 14, true);
+    fields.emplace_back("status", row.status, 10, true);
+    fields.emplace_back("authority_level", row.authority_level, 8, true);
+    fields.emplace_back("row_type", row.row_type, 6, true);
     for (const auto& topic : row.topics) fields.emplace_back("topics", topic, 4, false);
     return fields;
 }
 
 std::vector<FieldMatchInput> fact_match_fields(const FactRow& row) {
-    std::vector<FieldMatchInput> fields{
-        {"title", row.title, 36, true},
-        {"summary", row.summary, 20, true},
-        {"id", row.id, 22, true},
-        {"record_type", row.record_type, 20, true},
-        {"path", row.path, 12, true},
-        {"status", row.status, 10, true},
-        {"area", row.area, 10, true},
-        {"authority_level", row.authority_level, 8, true},
-    };
-    fields.reserve(fields.size() + row.identifier_terms.size() + row.topics.size());
+    std::vector<FieldMatchInput> fields;
+    fields.reserve(8 + row.identifier_terms.size() + row.topics.size());
+    fields.emplace_back("title", row.title, 36, true);
+    fields.emplace_back("summary", row.summary, 20, true);
+    fields.emplace_back("id", row.id, 22, true);
+    fields.emplace_back("record_type", row.record_type, 20, true);
+    fields.emplace_back("path", row.path, 12, true);
+    fields.emplace_back("status", row.status, 10, true);
+    fields.emplace_back("area", row.area, 10, true);
+    fields.emplace_back("authority_level", row.authority_level, 8, true);
     // Each reference is an independent lexical field, never a concatenated phrase.
     // Full identifier confirmation is owned by the separate Brief identity probe.
     for (const auto& identifier : row.identifier_terms) {
@@ -130,10 +129,12 @@ template<class Emit>
 static void add_index_term(const Emit& add, std::string_view raw) {
     const PreparedMatchTerm prepared = prepare_match_term(raw);
     add_prepared_index_term(add, prepared, true);
-    std::string previous;
+    std::string_view previous;
+    std::string compound;
     for_each_normalized_word(prepared.normalized, [&](std::string_view word) {
         if (!previous.empty()) {
-            const auto compound = previous + std::string(word);
+            compound.assign(previous);
+            compound.append(word);
             add(compound);
         }
         previous = word;
@@ -148,14 +149,18 @@ static void add_index_term(const Emit& add, std::string_view raw) {
 }
 
 template<class Emit>
-static void for_each_lexical_key(std::string_view text, bool pairs, const Emit& add) {
+static std::string for_each_lexical_key(std::string_view text, bool pairs, const Emit& add) {
     PreparedMatchTerm prepared_text;
     if (text.size() <= 96) prepared_text = prepare_match_term(text);
     else prepared_text.normalized = normalize_match_text(text);
     if (pairs) {
-        std::string previous;
+        // Both normalizers separate words with one ASCII space. The emitter
+        // consumes each view before this field's storage can move.
+        std::string_view previous;
         for_each_normalized_word(prepared_text.normalized, [&](std::string_view word) {
-            if (!previous.empty()) add(previous + " " + std::string(word));
+            if (!previous.empty()) {
+                add(std::string_view(previous.data(), previous.size() + 1 + word.size()));
+            }
             previous = word;
         });
     }
@@ -190,8 +195,8 @@ static void for_each_lexical_key(std::string_view text, bool pairs, const Emit& 
             segment_needs_preparation = false;
         }
     }
+    return std::move(prepared_text.normalized);
 }
-
 
 std::vector<std::string> lexical_match_terms(std::string_view text, bool sorted) {
     alignas(std::max_align_t) std::array<std::byte, 8192> storage;
@@ -226,6 +231,12 @@ std::uint32_t FieldKeyPlan::possible_bytes(std::string_view text) noexcept {
     return text.size() <= 96 ? ascii_byte_mask(text, any) : any;
 }
 
+// Only compare emitted keys against spellings of the same length that
+// could start with this byte. A collision always goes to exact comparison.
+static std::uint32_t initial_bit(std::string_view key) noexcept {
+    return std::uint32_t{1} << (static_cast<unsigned char>(key.front()) & 31);
+}
+
 void FieldKeyPlan::bind(const PreparedTermGroups& groups) {
     // The ordinary matcher compares exactly these three spellings. Prefixes
     // can match other keys, so they require the complete vocabulary.
@@ -241,9 +252,9 @@ void FieldKeyPlan::bind(const PreparedTermGroups& groups) {
                 if (!index_term_has_signal(key)) continue;
                 const auto end = keys_.begin() + count;
                 if (std::find(keys_.begin(), end, key) != end) continue;
-                if (count == keys_.size() || key.size() >= lengths_.size()) return;
+                if (count == keys_.size() || key.size() >= initials_by_length_.size()) return;
                 keys_[count++] = key;
-                lengths_[key.size()] = true;
+                initials_by_length_[key.size()] |= initial_bit(key);
                 pairs_ |= key.find(' ') != std::string_view::npos;
             }
         }
@@ -254,14 +265,27 @@ void FieldKeyPlan::bind(const PreparedTermGroups& groups) {
     count_ = count; // Publish only a complete plan. Any earlier return disables it.
 }
 
-std::vector<std::string> FieldKeyPlan::matching_terms(std::string_view text) const {
+std::vector<std::string> FieldKeyPlan::matching_terms(FieldMatchInput& field) const {
     std::uint64_t hits = 0;
     const auto end = keys_.begin() + count_;
-    for_each_lexical_key(text, pairs_, [&](std::string_view key) {
-        if (key.size() >= lengths_.size() || !lengths_[key.size()]) return;
+    auto normalized = for_each_lexical_key(field.text, pairs_, [&](std::string_view key) {
+        if (key.empty() || key.size() >= initials_by_length_.size()) return;
+        const auto initials = initials_by_length_[key.size()];
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+        experiment::vocabulary.length_matches += initials != 0;
+        experiment::vocabulary.exact_probes += (initials & initial_bit(key)) != 0;
+#endif
+        if (!(initials & initial_bit(key))) return;
         const auto it = std::lower_bound(keys_.begin(), end, key);
         if (it != end && *it == key) hits |= std::uint64_t{1} << (it - keys_.begin());
     });
+    // Phrase confirmation and identifier scoring need exactly this spelling.
+    // Scope it to the row, with the same size bound as the ASCII probe.
+    if (!field.normalized_ready && (pairs_ || field.name == "identifier_references") &&
+        field.text.size() <= kMaxSectionIndexedTextBytes) {
+        field.normalized_text = std::move(normalized);
+        field.normalized_ready = true;
+    }
     std::vector<std::string> result;
     result.reserve(std::popcount(hits));
     for (; hits; hits &= hits - 1) result.emplace_back(keys_[std::countr_zero(hits)]);
@@ -378,7 +402,7 @@ LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTer
 #ifdef SHIN_EXPERIMENT_LEXICAL_REUSE
         field.lexical_terms = experiment::lexical_terms(field.text);
 #else
-        field.lexical_terms = plan ? plan->matching_terms(field.text) : lexical_match_terms(field.text);
+        field.lexical_terms = plan ? plan->matching_terms(field) : lexical_match_terms(field.text);
 #endif
 #ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
         if (plan) ++experiment::vocabulary.projected_fields;
@@ -394,6 +418,9 @@ LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTer
     }
     if (!term.phrase_keys.empty()) {
         if (!field.normalized_ready) {
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::vocabulary.phrase_normalizations;
+#endif
             field.normalized_text = normalize_match_text(field.text);
             field.normalized_ready = true;
         }

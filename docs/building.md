@@ -296,7 +296,8 @@ also requires the thread check. The Core-only targets remain available.
 
 The instrumented service, embedded Core and workers exercise refresh, reader
 replacement, snapshot-bound reads, simultaneous project startup and disconnects.
-Native tests cover the coordinator, telemetry and MCP activity. Workers keep
+Native tests cover the coordinator, telemetry, MCP activity and concurrent
+first use of the same Core snapshot's row offset directory. Workers keep
 their restricted environment and closed stderr. Only the test build embeds a
 report destination. A report in `tsan-report.<pid>` fails the check even if
 the parent recovered. See `Testing/Temporary/LastTest.log` in the build tree.

@@ -71,6 +71,31 @@ std::map<std::size_t, std::string> verify(const std::string& view) {
     return bodies;
 }
 
+void grouped_omissions() {
+    using shin::observer::source_view;
+    auto grouped = envelope(Json::array({body(std::string(750, 'a')), body(std::string(600, 'b'))}));
+    auto& omissions = grouped["source_context"]["context"]["omissions"];
+    for (int i = 0; i < 16; ++i)
+        omissions.push_back({{"path", "src/" + std::string(129, 'p') + "/" + std::to_string(i % 12) + ".ts"},
+            {"reason", "related-body-budget"}, {"role", "related"}});
+    omissions[14]["target_symbol"] = "owner";
+    omissions[14]["start_line"] = 7;
+    omissions[14]["end_line"] = 16;
+    omissions[15]["reason"] = "related-file-too-large";
+    const auto packed = source_view(grouped, 5300);
+    check(verify(packed).size() == 2 && packed.size() <= 5300);
+    Json expanded = Json::array();
+    std::istringstream rows(packed);
+    std::string line;
+    while (std::getline(rows, line)) if (line.starts_with("OMISSION ")) {
+        auto item = Json::parse(line.substr(9));
+        if (!item.contains("paths")) expanded.push_back(item);
+        else for (const auto& path : item.at("paths"))
+            expanded.push_back({{"path", path}, {"reason", item.at("reason")}, {"role", item.at("role")}});
+    }
+    check(expanded == omissions && packed.find("\"upstream_omissions\":16") != std::string::npos);
+}
+
 template<class F> void rejects(F operation) {
     bool rejected = false;
     try { operation(); } catch (const std::exception&) { rejected = true; }
@@ -212,6 +237,7 @@ int main() {
             gained |= reduced.size() > full.size();
         }
         check(gained);
+        grouped_omissions();
         const auto projection = shin::observer::project_source_view(original);
         check(projection.text == view && projection.receipt == Json::parse(view.substr(view.rfind("\nEND ") + 5)));
 #if SHIN_OBSERVER_SOURCE_DISCOVERY

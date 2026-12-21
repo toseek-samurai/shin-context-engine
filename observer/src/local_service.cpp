@@ -208,12 +208,15 @@ public:
         }
     }
     LocalTelemetry telemetry;
-    bool available(bool interactive) override { return refreshes.available(interactive); }
+    bool available(const RefreshIntent& intent) override {
+        return refreshes.available(intent, active_workers() >= worker_limit);
+    }
 
     // Explicit roots keep their all-or-error startup barrier. Once watched
     // they use the same independent refreshes as registered projects.
     Json admit_explicit(const LocalProjectRequest& request, const std::function<bool()>& stopped) {
-        begin_refresh(request);
+        if (!begin_refresh(request, {}))
+            throw Error("project-busy", "Explicit project admission is already occupied.");
         for (;;) {
             poll();
             if (stopping || stopped()) {
@@ -225,7 +228,7 @@ public:
         }
     }
 
-    void begin_refresh(const LocalProjectRequest& input) override {
+    bool begin_refresh(const LocalProjectRequest& input, const RefreshIntent& intent) override {
         auto request = input;
         // An explicit watch's first admission has not returned its workspace
         // identity yet. Use only the service's already verified binding, so an
@@ -239,7 +242,9 @@ public:
         }
         if (service_executable_identity(executable) != executable_id)
             throw Error("service-executable-changed", "Restart after replacing the native executable.");
-        auto& slot = refreshes.start(request, executable);
+        auto* reserved = refreshes.try_start(request, executable, intent, active_workers() >= worker_limit);
+        if (!reserved) return false;
+        auto& slot = *reserved;
         try {
             Json payload{{"schema_version", "shin.local-refresh.v1"}, {"version", SHIN_OBSERVER_VERSION},
                 {"core_version", SHIN_VERSION}, {"root", request.root.string()}, {"home", request.home.string()},
@@ -250,12 +255,17 @@ public:
             // no idle checkpoint. Compare the last doctor's result only after
             // an independent byte inventory, snapshot load and safety scan.
             const auto root = request.root.string();
+            // A failed isolated attempt can leave an older idle checkpoint
+            // on the primary. Only the failing project owes a fresh audit.
+            if (intent.cause == RefreshCause::retry || project_blockers.contains(root))
+                payload["requalify"] = true;
             if (const auto prior = qualified.find(root); prior != qualified.end() &&
                 (prior->second.refresh_epoch != slot.generation || prior->second.just_published) &&
                 !prior->second.live_qualification.empty())
                 payload["live_qualification"] = prior->second.live_qualification;
             slot.worker->send(payload, Clock::now() + std::chrono::seconds(2),
                               [&] { return stopping || events.stopped(); });
+            return true;
         } catch (const Error& error) {
             refresh_failure(slot, error, true);
             throw;
@@ -301,7 +311,7 @@ public:
             auto& result = *reply;
             if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
                 throw Error("refresh-worker-failed", "Invalid refresh worker response.");
-            run.work = result.value("refresh_work", Json::object());
+            run.work.update(result.value("refresh_work", Json::object()));
             auto verified = result.value("live_qualification", std::string{});
             result.erase("live_qualification");
             if (result.contains("error")) {
@@ -813,6 +823,18 @@ private:
             [](const auto& client) { return client->admission_pending || client->selecting(); }));
     }
 
+    // A timed-out root can retain one unexecuted query, even if several
+    // requests were already queued when the timeout arrived. Keep the oldest
+    // request's original deadline. Ordinary execution FIFO is independent.
+    bool can_wait_for_retry(const Connection& client) const {
+        if (!client.admission_pending && waiting_requests() >= waiting_limit) return false;
+        return std::none_of(connections.begin(), connections.end(), [&](const auto& other) {
+            return other->root == client.root && other->admission_order < client.admission_order &&
+                other->admission_pending && other->method == "query" && !other->executed &&
+                other->snapshot.empty();
+        });
+    }
+
     Json admission_diagnostic(const char* reason, std::chrono::milliseconds preparation_wait = admission_wait_limit) const {
         return {{"schema_version","shin.local-service-admission.v1"},{"reason",reason},{"execution_started",false},
             {"query_workers",active_workers()},{"max_query_workers",worker_limit},
@@ -1002,9 +1024,30 @@ private:
             error->second.code != "project-updating" && error->second.code != "resident-disconnected")
             throw error->second;
         const auto blocker = project_blockers.find(found->first);
-        if (blocker != project_blockers.end())
+        if (blocker != project_blockers.end()) {
+            // Only a fresh query can ask to wait out a transient timeout.
+            // Keep the blocker (and any original deadline) until the normal
+            // watch qualifies. Status, snapshot reads and hard failures stay
+            // immediate. A scheduling hint never starts or replays execution.
+            if (blocker->second.at("code") == "refresh-timeout" && !client.executed &&
+                client.snapshot.empty() && can_wait_for_retry(client)) {
+                if (command == "query") {
+                    wait_for_admission(client, AdmissionWait::preparation, true);
+                    reader_requests.try_emplace(found->first, client.received + std::chrono::seconds(30));
+                    client.waited_for_resident = true;
+                    return;
+                }
+                if (command == "status" && !request.value("wait_for_ready", true)) {
+                    // Only a bound, authorized route with available waiting
+                    // capacity may advertise a query. A probe takes no slot.
+                    record_result(client, {{"error_code", "refresh-timeout"}, {"readiness_pending", true}});
+                    throw Error("refresh-timeout", "Verification timed out. One fresh query can wait for the automatic retry.",
+                                preparation_diagnostic(client));
+                }
+            }
             throw Error(blocker->second.at("code"), blocker->second.at("message"),
                         blocker->second.value("diagnostic", Json()));
+        }
         const bool wait_for_ready = command != "status" || request.value("wait_for_ready",true);
         const bool session = command == "checkpoint" || command == "resume";
         const bool predecessor = std::any_of(connections.begin(),connections.end(),[&](const auto& other) {

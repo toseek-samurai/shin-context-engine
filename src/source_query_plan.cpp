@@ -359,6 +359,9 @@ SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQ
 }
 
 void SourceQueryPlan::prepare_context(sqlite3* raw, const std::string& query, const SourceTerminology& terminology) {
+    if (context_intent == QuestionIntent::implementation && passage_query && preference.declarations.empty() &&
+        preference.target_file.empty() && passage_query->multi_operation(query))
+        preference.operations = &*passage_query;
     // Preserve the lexical shortlist for a condition far from its declaration.
     if (!deferred_condition) return;
     passage_query.emplace(raw, query, true, false);

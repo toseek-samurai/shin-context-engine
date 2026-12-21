@@ -546,7 +546,9 @@ int main(int argc, char** argv) {
                     const bool check_actions = kind == "settings" || dashboard_view == 4;
                     std::set<int> reachable_actions;
                     UiAction first_journal_action{};
-                    const int frames = check_actions ? 18 : kind == "overview-warning-short" ? 12 :
+                    const bool changing_overview = fit_test && kind.starts_with("overview-warning");
+                    float overview_height = 0;
+                    const int frames = check_actions ? 18 : changing_overview ? 14 :
                         test_journal_input ? 10 : fit_test ? 8 : 3;
                     for (int frame = 0; frame < frames; ++frame) {
                         // Begin on the real short first-run page, then deliver
@@ -623,6 +625,20 @@ int main(int argc, char** argv) {
                         auto frame_view = view;
                         if (kind == "overview-warning-short" && frame < 3)
                             frame_view.data["telemetry"]["project_states"] = Json::array();
+                        if (changing_overview && frame >= 6 && frame < 12) {
+                            auto& rows = frame_view.data["telemetry"]["project_states"];
+                            rows.front() = base;
+                            if (frame == 7) rows.front().update({{"phase", "checking"}, {"query_ready", false}});
+                            if (frame == 8) rows.front().update({{"phase", "blocked"}, {"active_issue", true},
+                                {"query_ready", false}, {"error_code", "refresh-validation-failed"}});
+                            if (frame == 9) frame_view.connection.failed("service-timeout");
+                            if (frame == 10) frame_view.data["telemetry"]["projection"]["omitted_rows"]["/history/minute_timeline"] = 1;
+                            if (frame == 11) for (int n = 1; n < 16; ++n) {
+                                auto extra = base;
+                                extra["id"] = "extra-" + std::to_string(n);
+                                rows.push_back(std::move(extra));
+                            }
+                        }
                         id<NSApplicationDelegate> previous_delegate = NSApp.delegate;
                         if (kind == "settings") NSApp.delegate = storageApp;
                         try { preferred = render(frame_view, fit_test ? limit.y : 0); } catch (const std::exception& e) { throw std::runtime_error(kind + " " + std::to_string(static_cast<int>(size.x)) + ": " + e.what()); }
@@ -631,6 +647,15 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("synthetic mouse down did not reach the journal control");
                         if (kind == "overview-warning-short" && frame == 2 && preferred >= 400)
                             throw std::runtime_error("warning regression fixture did not establish a short baseline");
+                        if (changing_overview && frame >= 5) {
+                            if (frame == 5) overview_height = preferred;
+                            if (preferred != overview_height) throw std::runtime_error("project or poll status resized Overview");
+                            const auto tab = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& a) { return a.chart == 11; });
+                            const auto label = std::string(shin::ui::tr("Projects")) + (frame == 11 ? " (16)" : " (1)");
+                            if (tab == ui_actions.end() || !tab->label.starts_with(label) ||
+                                (tab->label != label) != (frame == 5 || frame == 8 || frame >= 12))
+                                throw std::runtime_error("project count or notice does not track the current snapshot");
+                        }
                         if (check_actions) for (const auto& action : ui_actions)
                             if (action.enabled && !action.informational) reachable_actions.insert(action.chart);
                         ImGui::Render();
@@ -669,9 +694,9 @@ int main(int argc, char** argv) {
                         std::none_of(ui_actions.begin(), ui_actions.end(), [](const auto& action) {
                             return action.chart == 44;
                         }))) throw std::runtime_error("overview did not grow from a short page: " + context);
-                    if (kind == "overview-warning-short" &&
-                        (size.y > 420 || std::none_of(ui_actions.begin(), ui_actions.end(), [](const auto& action) { return action.chart == 121; })))
-                        throw std::runtime_error("fitting hid the warning after a short page: " + context);
+                    if (kind.starts_with("overview") && std::any_of(ui_actions.begin(), ui_actions.end(), [](const auto& action) {
+                            return action.chart == 121 || action.chart == 180 || !action.project.empty();
+                        })) throw std::runtime_error("Overview repeated a project control: " + context);
                     if (kind == "secret-blocked") {
                         const auto visible = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& action) {
                             return action.chart == 54 && action.label == shin::ui::tr("Possible secret in sources");
@@ -830,12 +855,16 @@ int main(int argc, char** argv) {
                             reachable_actions.contains(review_update) != (kind == "update"))
                             throw std::runtime_error("wrong About update action: " + context);
                     }
-                    if (kind == "overview-warning" && size.y >= 440) {
-                        const auto attention = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& action) { return action.chart == 121; });
-                        if (attention == ui_actions.end()) throw std::runtime_error("overview attention action is missing: " + context);
-                        activate(attention->chart, attention->target);
+                    if (kind.starts_with("overview-warning")) {
+                        const auto tab = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& action) { return action.chart == 11; });
+                        if (tab == ui_actions.end() || tab->informational || !tab->enabled ||
+                            !tab->label.starts_with(std::string(shin::ui::tr("Projects")) + " (1) · "))
+                            throw std::runtime_error("project tab lost its warning: " + context);
+                        activate(tab->chart);
+                        if (dashboard_view != 1 || !selected.empty()) throw std::runtime_error("Projects must open the complete list");
+                        activate(-1, "fixture");
                         if (dashboard_view != 1 || selected != "fixture" || diagnostic_history_first)
-                            throw std::runtime_error("overview attention action lost the affected project");
+                            throw std::runtime_error("project navigation lost the affected project");
                     }
                     if (kind == "search-warning" && size.y >= 440) {
                         const auto action = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& a) { return a.chart == 120; });

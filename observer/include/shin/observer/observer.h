@@ -23,7 +23,8 @@ struct Config {
 Config load_config(const fs::path& path);
 Config config_from_json(const Json& value, const fs::path& path);
 // source_only is internal repair preparation, never query/readiness admission.
-Json sample_worktree(const Config& config, const std::string& root_identity, bool source_only = false);
+Json sample_worktree(const Config& config, const std::string& root_identity, bool source_only = false,
+                     const std::function<void(const std::string&)>& progress = {});
 Json run_observer(const Config& config, std::uint64_t samples, const std::function<bool()>& stopped);
 Json observer_status(const Config& config);
 Json observer_metrics(const Config& config);

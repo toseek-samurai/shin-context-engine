@@ -4,6 +4,7 @@
 #include "source_routing.h"
 #include "source_glossary.h"
 #include "compact_terms.h"
+#include "candidate_plan.h"
 #include "generated_snapshot.h"
 #include "generation_admission.h"
 #include "generated_row_decoder.h"
@@ -893,7 +894,6 @@ bool should_use_generated_index(const RuntimeOptions& options) {
 }
 
 constexpr long long kMaxGeneratedIndexRowBytes = 64LL * 1024LL * 1024LL;
-constexpr std::size_t kMaxGeneratedOffsetIndexLineBytes = 1024U * 1024U;
 
 static void append_bounded_line_bytes(std::string& line,
                                       const char* data,
@@ -1053,7 +1053,7 @@ FactRow parse_typed_reference_as_fact_row(const std::string& line) {
 static void add_candidate_ids(std::set<int>& target, const std::vector<int>& ids) {
     for (int id : ids) {
         if (id >= 0) {
-            target.insert(id);
+            target.insert(target.end(), id);
         }
     }
 }
@@ -1102,7 +1102,8 @@ static std::set<std::string> term_lookup_set(const PreparedTermGroup& term_group
     return terms;
 }
 
-static std::size_t candidate_row_count(const CandidateRows& candidates) {
+template<class Rows>
+static std::size_t candidate_row_count(const Rows& candidates) {
     return candidates.sections.size() + candidates.facts.size() + candidates.decisions.size() +
            candidates.contracts.size() + candidates.runbooks.size();
 }
@@ -1118,40 +1119,6 @@ static void apply_term_candidate_cutoff(CandidateRows& candidates, std::size_t m
         candidates.contracts.clear();
         candidates.runbooks.clear();
     }
-}
-
-template <typename Integer>
-bool parse_decimal_integer(std::string_view text, Integer& value) noexcept {
-    if (text.empty()) {
-        return false;
-    }
-    Integer parsed = 0;
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const auto [next, error] = std::from_chars(begin, end, parsed);
-    if (error != std::errc{} || next != end) {
-        return false;
-    }
-    value = parsed;
-    return true;
-}
-
-bool parse_row_offset_line(const std::string& line, RowOffset& out) {
-    const std::string_view view(line);
-    const std::size_t first_tab = view.find('\t');
-    if (first_tab == std::string::npos) {
-        return false;
-    }
-    const std::size_t second_tab = view.find('\t', first_tab + 1);
-    if (second_tab == std::string::npos) {
-        return false;
-    }
-    if (!parse_decimal_integer(view.substr(0, first_tab), out.row) ||
-        !parse_decimal_integer(view.substr(first_tab + 1, second_tab - first_tab - 1), out.offset) ||
-        !parse_decimal_integer(view.substr(second_tab + 1), out.bytes)) {
-        return false;
-    }
-    return out.row >= 0 && out.offset >= 0 && out.bytes > 0;
 }
 
 static long long data_file_size(std::istream& input, const fs::path& path) {
@@ -1316,46 +1283,54 @@ static LoadedTermPostings load_compact_term_postings(
     return loaded;
 }
 
-static CandidateRows candidates_for_term_group(const PreparedTermGroup& term_group,
-                                        const TermPostingLookup& postings) {
-    CandidateRows candidates;
-    for (const std::string& term : term_lookup_set(term_group)) {
-        const auto posting = postings.find(term);
-        if (posting != postings.end()) {
-            merge_term_posting(candidates, posting->second);
-        }
+using TermPostingRefs = std::vector<const TermPosting*>;
+
+static void union_rows(std::vector<int>& rows, const std::vector<int>& extra) {
+    if (extra.empty()) return;
+    if (rows.empty()) {
+        rows = extra;
+        return;
     }
-    constexpr std::array candidate_members{&CandidateRows::sections, &CandidateRows::facts,
-        &CandidateRows::decisions, &CandidateRows::contracts, &CandidateRows::runbooks};
-    constexpr std::array posting_members{&TermPosting::sections, &TermPosting::facts,
+    std::vector<int> merged;
+    merged.reserve(rows.size() + extra.size());
+    std::set_union(rows.begin(), rows.end(), extra.begin(), extra.end(), std::back_inserter(merged));
+    rows = std::move(merged);
+}
+
+// Keep decoded lists contiguous until the final threshold is known. Intersect
+// the keys of one phrase before combining it with other spellings of the group.
+static TermPosting group_posting(const PreparedTermGroup& group, const TermPostingLookup& postings) {
+    constexpr std::array stores{&TermPosting::sections, &TermPosting::facts,
         &TermPosting::decisions, &TermPosting::contracts, &TermPosting::runbooks};
-    for (const auto& term : term_group) {
+    TermPosting result;
+    for (const auto& term : term_lookup_set(group)) {
+        if (const auto found = postings.find(term); found != postings.end())
+            for (auto store : stores) union_rows(result.*store, found->second.*store);
+    }
+    for (const auto& term : group) {
         if (term.phrase_keys.empty()) continue;
-        CandidateRows phrase;
-        bool first = true;
-        for (const auto& word : term.phrase_keys) {
-            const auto posting = postings.find(word);
-            if (posting == postings.end()) {
-                phrase = {};
-                break;
-            }
-            if (first) {
-                merge_term_posting(phrase, posting->second);
-                first = false;
-            } else {
-                for (std::size_t store = 0; store < candidate_members.size(); ++store) {
-                    const auto& ids = posting->second.*posting_members[store];
-                    std::erase_if(phrase.*candidate_members[store], [&](int id) {
-                        return !std::binary_search(ids.begin(), ids.end(), id);
-                    });
-                }
-            }
+        TermPostingRefs phrase;
+        for (const auto& key : term.phrase_keys) {
+            const auto found = postings.find(key);
+            if (found == postings.end()) break;
+            phrase.push_back(&found->second);
         }
-        for (const auto member : candidate_members) {
-            (candidates.*member).insert((phrase.*member).begin(), (phrase.*member).end());
+        if (phrase.size() != term.phrase_keys.size()) continue;
+        for (auto store : stores) {
+            const auto smallest = *std::min_element(phrase.begin(), phrase.end(), [store](auto a, auto b) {
+                return (a->*store).size() < (b->*store).size();
+            });
+            auto matches = smallest->*store;
+            for (auto part : phrase) {
+                if (matches.empty()) break;
+                if (part == smallest) continue;
+                const auto& ids = part->*store;
+                std::erase_if(matches, [&](int id) { return !std::binary_search(ids.begin(), ids.end(), id); });
+            }
+            union_rows(result.*store, matches);
         }
     }
-    return candidates;
+    return result;
 }
 
 static std::set<std::string> prefix_lookup_set(const PreparedTermGroups& term_groups) {
@@ -1373,8 +1348,6 @@ static std::set<std::string> prefix_lookup_set(const PreparedTermGroups& term_gr
     return prefixes;
 }
 
-using TermPostingRefs = std::vector<const TermPosting*>;
-
 static TermPostingRefs posting_refs_for_term_group(const PreparedTermGroup& term_group,
                                                    const TermPostingLookup& postings) {
     TermPostingRefs refs;
@@ -1390,8 +1363,7 @@ static TermPostingRefs posting_refs_for_term_group(const PreparedTermGroup& term
 static std::size_t posting_ref_row_count(const TermPostingRefs& refs) {
     std::size_t count = 0;
     for (const TermPosting* posting : refs) {
-        count += posting->sections.size() + posting->facts.size() + posting->decisions.size() +
-                 posting->contracts.size() + posting->runbooks.size();
+        count += candidate_row_count(*posting);
     }
     return count;
 }
@@ -1441,74 +1413,59 @@ static CandidateRows select_candidates_matching_every_group(
     return candidates;
 }
 
-static void select_candidate_ids_by_group(std::set<int>& target,
-                                   const std::vector<CandidateRows>& group_candidates,
-                                   const std::set<int> CandidateRows::*member,
-                                   int required_group_matches) {
-    std::unordered_map<int, int> match_counts;
-    for (const CandidateRows& group : group_candidates) {
-        for (int row : group.*member) {
-            ++match_counts[row];
-        }
-    }
-    for (const auto& [row, count] : match_counts) {
-        if (count >= required_group_matches) {
-            target.insert(row);
-        }
-    }
+template<class Group>
+static CandidateRows select_candidate_groups(const std::vector<Group>& groups, int required) {
+    const auto threshold = std::clamp(required, 1, static_cast<int>(groups.size()));
+    const auto select = [&](std::set<int>& result, auto member) {
+        using Rows = std::remove_cvref_t<decltype(groups.front().*member)>;
+        std::vector<const Rows*> lists;
+        lists.reserve(groups.size());
+        for (const auto& group : groups) lists.push_back(&(group.*member));
+        CandidatePlan plan(std::move(lists), static_cast<std::size_t>(threshold));
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+        ++experiment::candidate_strategies[static_cast<std::size_t>(plan.strategy())];
+#endif
+        plan.execute(result);
+    };
+    CandidateRows candidates;
+    select(candidates.sections, &Group::sections);
+    select(candidates.facts, &Group::facts);
+    select(candidates.decisions, &Group::decisions);
+    select(candidates.contracts, &Group::contracts);
+    select(candidates.runbooks, &Group::runbooks);
+    candidates.term_index_coverage_complete = true;
+    return candidates;
 }
 
 CandidateRows select_generated_group_candidates(const std::vector<CandidateRows>& groups, int required) {
     SHIN_BRIEF_PHASE(candidates);
-    CandidateRows candidates;
     if (groups.empty() || std::any_of(groups.begin(), groups.end(), [](const auto& group) {
             return !group.from_terms_index || !group.term_index_coverage_complete;
-        })) return candidates;
-    const int threshold = std::clamp(required, 1, static_cast<int>(groups.size()));
-    for (const auto member : {&CandidateRows::sections, &CandidateRows::facts, &CandidateRows::decisions,
-                             &CandidateRows::contracts, &CandidateRows::runbooks}) {
-        select_candidate_ids_by_group(candidates.*member, groups, member, threshold);
-    }
-    candidates.term_index_coverage_complete = true;
+        })) return {};
+    auto candidates = select_candidate_groups(groups, required);
     apply_term_candidate_cutoff(candidates, kMaxIndexedCandidateRows);
     return candidates;
 }
 
 static CandidateRows select_candidates_by_required_groups(const PreparedTermGroups& term_groups,
-                                                    const TermPostingLookup& postings,
-                                                    int required_group_matches) {
-    CandidateRows candidates;
-    if (term_groups.empty()) {
-        return candidates;
-    }
-    std::vector<TermPostingRefs> group_postings;
-    group_postings.reserve(term_groups.size());
-    for (const PreparedTermGroup& group : term_groups) {
-        group_postings.push_back(posting_refs_for_term_group(group, postings));
-    }
+                                                          const TermPostingLookup& postings,
+                                                          int required_group_matches) {
+    if (term_groups.empty()) return {};
     const bool has_phrases = std::any_of(term_groups.begin(), term_groups.end(), [](const auto& group) {
         return std::any_of(group.begin(), group.end(), [](const auto& term) { return !term.phrase_keys.empty(); });
     });
     if (!has_phrases && required_group_matches >= static_cast<int>(term_groups.size())) {
-        CandidateRows strict_candidates = select_candidates_matching_every_group(group_postings);
-        strict_candidates.term_index_coverage_complete = true;
-        return strict_candidates;
+        std::vector<TermPostingRefs> refs;
+        for (const auto& group : term_groups) refs.push_back(posting_refs_for_term_group(group, postings));
+        auto strict = select_candidates_matching_every_group(refs);
+        strict.term_index_coverage_complete = true;
+        return strict;
     }
 
-    std::vector<CandidateRows> group_candidates;
-    group_candidates.reserve(term_groups.size());
-    for (const PreparedTermGroup& group : term_groups) {
-        group_candidates.push_back(candidates_for_term_group(group, postings));
-    }
-    const int threshold = std::max(1, std::min(required_group_matches,
-                                               static_cast<int>(group_candidates.size())));
-    select_candidate_ids_by_group(candidates.sections, group_candidates, &CandidateRows::sections, threshold);
-    select_candidate_ids_by_group(candidates.facts, group_candidates, &CandidateRows::facts, threshold);
-    select_candidate_ids_by_group(candidates.decisions, group_candidates, &CandidateRows::decisions, threshold);
-    select_candidate_ids_by_group(candidates.contracts, group_candidates, &CandidateRows::contracts, threshold);
-    select_candidate_ids_by_group(candidates.runbooks, group_candidates, &CandidateRows::runbooks, threshold);
-    candidates.term_index_coverage_complete = true;
-    return candidates;
+    std::vector<TermPosting> groups;
+    groups.reserve(term_groups.size());
+    for (const auto& group : term_groups) groups.push_back(group_posting(group, postings));
+    return select_candidate_groups(groups, required_group_matches);
 }
 
 static CandidateRows load_candidate_rows_from_terms_index(const RuntimeOptions& options,
@@ -1566,10 +1523,12 @@ std::vector<CandidateRows> load_generated_query_group_candidates(
     std::vector<CandidateRows> groups;
     groups.reserve(term_groups.size());
     for (const PreparedTermGroup& group : term_groups) {
-        CandidateRows candidates = candidates_for_term_group(group, loaded.lookup);
-        candidates.term_index_coverage_complete =
-            loaded.coverage_complete;
-        apply_term_candidate_cutoff(candidates, kMaxIndexedCandidateRows);
+        const auto posting = group_posting(group, loaded.lookup);
+        CandidateRows candidates;
+        candidates.discovered_row_count = candidate_row_count(posting);
+        candidates.term_index_coverage_complete = loaded.coverage_complete;
+        candidates.from_terms_index = loaded.coverage_complete && candidates.discovered_row_count <= kMaxIndexedCandidateRows;
+        if (candidates.from_terms_index) merge_term_posting(candidates, posting);
         groups.push_back(std::move(candidates));
     }
     return groups;
@@ -1587,19 +1546,27 @@ std::optional<std::vector<CandidateRows>> recover_document_coverage_candidates(
     // one raw document group at a time; qualify owners before the final cap.
     for (auto& [term, posting] : loaded.lookup) { (void)term; posting.facts.clear(); }
     return filter_document_coverage_postings(options, groups.size(), [&](std::size_t group) {
-        auto rows = candidates_for_term_group(groups[group], loaded.lookup);
+        CandidateRows rows;
+        merge_term_posting(rows, group_posting(groups[group], loaded.lookup));
         rows.from_terms_index = true;
         rows.term_index_coverage_complete = true;
         return rows;
     }, required, documents, ordinary);
 }
 
-static std::map<int, RowOffset> load_wanted_row_offsets(const RuntimeOptions& options, const fs::path& offsets_path,
-                                                 const std::set<int>& wanted_rows) {
-    std::map<int, RowOffset> offsets;
+static std::vector<RowOffset> load_wanted_row_offsets(const RuntimeOptions& options,
+                                                      const fs::path& offsets_path,
+                                                      const std::set<int>& wanted_rows) {
+    SHIN_BRIEF_PHASE(offsets);
+    std::vector<RowOffset> offsets;
     auto wanted = wanted_rows.lower_bound(0);
     if (wanted == wanted_rows.end()) {
         return offsets;
+    }
+    if (options.generated_snapshot) {
+        if (auto selected = options.generated_snapshot->row_offsets(offsets_path, wanted_rows)) {
+            return std::move(*selected);
+        }
     }
     GeneratedInput input(options, offsets_path);
     if (!input) {
@@ -1617,7 +1584,7 @@ static std::map<int, RowOffset> load_wanted_row_offsets(const RuntimeOptions& op
             ++wanted;
         }
         if (wanted != wanted_rows.end() && *wanted == offset.row) {
-            offsets.emplace(offset.row, offset);
+            offsets.push_back(offset);
             ++wanted;
         }
     }
@@ -1634,7 +1601,7 @@ static void for_each_candidate_jsonl_line_indexed(const RuntimeOptions& options,
     if (!generated_file_exists(options, data_path) || !generated_file_exists(options, offsets_path)) {
         throw_index_error("index-corrupt", "Generated row index is incomplete.");
     }
-    const std::map<int, RowOffset> offsets = load_wanted_row_offsets(options, offsets_path, row_ids);
+    const auto offsets = load_wanted_row_offsets(options, offsets_path, row_ids);
     const std::size_t wanted_rows = static_cast<std::size_t>(
         std::count_if(row_ids.begin(), row_ids.end(), [](int row) { return row >= 0; }));
     if (offsets.size() != wanted_rows) {
@@ -1645,7 +1612,7 @@ static void for_each_candidate_jsonl_line_indexed(const RuntimeOptions& options,
         throw std::runtime_error("Cannot read " + data_path.string());
     }
     const long long data_bytes = data_file_size(input, data_path);
-    for (const auto& [row, offset] : offsets) {
+    for (const auto& offset : offsets) {
         require_valid_data_range(offset.offset, offset.bytes, data_bytes,
                                  "Generated row offset index");
         input.clear();
@@ -1660,7 +1627,7 @@ static void for_each_candidate_jsonl_line_indexed(const RuntimeOptions& options,
         if (line.empty()) {
             throw_index_error("index-corrupt", "Generated row index points to an empty row.");
         }
-        handle(row, line);
+        handle(offset.row, line);
     }
 }
 

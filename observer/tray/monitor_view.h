@@ -416,6 +416,7 @@ Icon state_icon(shin::ui::ProjectState state) {
     case ProjectState::verified_sources: return Icon::details;
     case ProjectState::checking: return Icon::checking;
     case ProjectState::pending: return Icon::pending;
+    case ProjectState::retrying:
     case ProjectState::recovering: return Icon::recovering;
     case ProjectState::blocked: return Icon::blocked;
     case ProjectState::stopped: return Icon::stopped;
@@ -427,7 +428,7 @@ Icon state_icon(shin::ui::ProjectState state) {
 ImVec4 project_color(shin::ui::ProjectState state, const Json& project) {
     if (state == shin::ui::ProjectState::blocked) return red;
     if (state == shin::ui::ProjectState::verified_sources) return blue;
-    if (state == shin::ui::ProjectState::checking || state == shin::ui::ProjectState::recovering ||
+    if (state == shin::ui::ProjectState::checking || state == shin::ui::ProjectState::retrying || state == shin::ui::ProjectState::recovering ||
         (state == shin::ui::ProjectState::pending && shin::ui::text_field(project, "query_phase") == "preparing")) return blue;
     if (state == shin::ui::ProjectState::pending) return amber;
     if (state == shin::ui::ProjectState::current || state == shin::ui::ProjectState::standby) return green;
@@ -451,10 +452,19 @@ void heading(const char* text) {
     ImGui::PopFont();
 }
 
-void metric(const char* label, const std::string& value, ImVec4 color = ink, float size = 23) {
+void metric(const char* label, const std::string& value, ImVec4 color = ink, float size = 23,
+            std::optional<Icon> icon = std::nullopt, ImVec4 accent = muted, const char* short_label = nullptr) {
     if (value == "—") color = muted;
     ImGui::PushFont(nullptr, 14);
-    ImGui::TextColored(muted, "%s", clipped(label, ImGui::GetContentRegionAvail().x).c_str());
+    if (icon && ImGui::GetContentRegionAvail().x >= 145) {
+        draw_icon(*icon, ImGui::GetCursorScreenPos(), 14, accent);
+        ImGui::Dummy({14, 14});
+        ImGui::SameLine(0, 6);
+    }
+    const float label_space = ImGui::GetContentRegionAvail().x;
+    const auto shown = clipped(short_label && ImGui::CalcTextSize(label).x > label_space ? short_label : label, label_space);
+    ImGui::TextColored(muted, "%s", shown.c_str());
+    if (shown != label && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", label);
     ImGui::PopFont();
     ImGui::PushFont(nullptr, size);
     const float natural_width = ImGui::CalcTextSize(value.c_str()).x;
@@ -503,7 +513,8 @@ void graph(const Json& samples, int mode, bool connected, float height = 112) {
     const float bottom = height - 12, amplitude = std::max(1.0f, bottom - 15);
     const auto origin = ImGui::GetCursorScreenPos();
     auto* draw = ImGui::GetWindowDrawList();
-    const auto color = ImGui::GetColorU32(connected ? (mode == 0 ? blue : green) : muted);
+    const auto tint = !connected ? muted : mode == 0 ? sand : mode == 2 ? blue : green;
+    const auto color = ImGui::GetColorU32(tint);
     for (int i = 0; i < 3; ++i) {
         const auto y = origin.y + static_cast<float>(i) * (bottom - 4) / 2 + 4;
         draw->AddLineH(origin.x, origin.x + size.x, y, ImGui::GetColorU32(rule));
@@ -525,11 +536,11 @@ void graph(const Json& samples, int mode, bool connected, float height = 112) {
             const ImVec2 point{origin.x + 2 + static_cast<float>((points[i].first - start) / span) * (size.x - 4),
                 origin.y + bottom - static_cast<float>(points[i].second / maximum) * amplitude};
             if (mode == 2) {
-                draw->AddLineV(point.x, point.y, origin.y + bottom, alpha_color(green, .7f), 2);
+                draw->AddLineV(point.x, point.y, origin.y + bottom, alpha_color(tint, .7f), 2);
                 draw->AddCircleFilled(point, 2.5f, color);
             } else if (i && points[i].first - points[i - 1].first < 3500) {
                 draw->AddQuadFilled(previous, point, {point.x, origin.y + bottom}, {previous.x, origin.y + bottom},
-                    alpha_color(blue, .06f));
+                    alpha_color(tint, .11f));
                 draw->AddLine(previous, point, color, 1.5f);
             }
             else draw->AddCircleFilled(point, 2, color);
@@ -666,7 +677,8 @@ void page_title(const char* title) {
     ImGui::PopFont();
 }
 
-void view_tab(const char* label, int code, bool active, float width, std::optional<Icon> icon = std::nullopt, bool update_notice = false) {
+void view_tab(const char* label, int code, bool active, float width, std::optional<Icon> icon = std::nullopt,
+              const char* notice = nullptr) {
     const auto origin = ImGui::GetCursorScreenPos();
     const bool navigation = code == 10 || code == 11;
     const bool route = code >= 10 && code <= about;
@@ -685,17 +697,19 @@ void view_tab(const char* label, int code, bool active, float width, std::option
         draw->AddRect(origin, {origin.x + width, origin.y + height}, ImGui::GetColorU32(active ? sand : rule), 5);
     }
     const float icon_width = icon ? 21.0f : 0.0f;
-    const float notice_width = update_notice ? 9.0f : 0.0f;
+    // The project indicator may change on each poll. Keep the hit area,
+    // text and underline fixed when it appears or disappears.
+    const float notice_width = notice || code == 11 ? 10.0f : 0.0f;
     const auto shown = clipped(label, width - 8 - icon_width - notice_width);
     const auto text_size = ImGui::CalcTextSize(shown.c_str());
     const float label_x = origin.x + (width - text_size.x - icon_width - notice_width) / 2;
     const auto text_color = active ? sand : hovered || (route && !navigation) ? ink : muted;
     if (icon) draw_icon(*icon, {label_x, origin.y + (height - 16) / 2}, 16, text_color);
     draw->AddText({label_x + icon_width, origin.y + (height - text_size.y) / 2}, ImGui::GetColorU32(text_color), shown.c_str());
-    if (update_notice)
-        draw->AddCircleFilled({label_x + icon_width + text_size.x + 6, origin.y + height / 2}, 2.5f, ImGui::GetColorU32(amber));
-    const auto accessibility_label = update_notice ? std::string(label) + " · " + shin::ui::tr("Update available") : label;
-    if (hovered && (shown != label || update_notice)) ImGui::SetTooltip("%s", accessibility_label.c_str());
+    if (notice)
+        draw->AddCircleFilled({label_x + icon_width + text_size.x + 7, origin.y + height / 2}, 2.8f, ImGui::GetColorU32(amber));
+    const auto accessibility_label = notice ? std::string(label) + " · " + notice : label;
+    if (hovered && (shown != label || notice)) ImGui::SetTooltip("%s", accessibility_label.c_str());
     if (navigation && active) {
         const float left = monitor_motion.nav_left.step(origin.x, monitor_motion.delta,
             monitor_motion.reduced || !monitor_motion.initialized);
@@ -1248,7 +1262,7 @@ void render_projects(const ViewState& view, const Json& telemetry, const Json& h
         ImGui::PushFont(nullptr, tiny ? 11.0f : 13.0f);
         if (!tiny) {
             const ImVec2 status_at{origin.x + (side_status ? row_width - status_width - 15 : 0), origin.y + (side_status ? 0 : 22)};
-            if (state == shin::ui::ProjectState::checking || state == shin::ui::ProjectState::recovering ||
+            if (state == shin::ui::ProjectState::checking || state == shin::ui::ProjectState::retrying || state == shin::ui::ProjectState::recovering ||
                 (state == shin::ui::ProjectState::pending && shin::ui::text_field(project, "query_phase") == "preparing"))
                 preparation_indicator(status_at, 15, color);
             else draw_icon(available_context && (partial || warning) ? Icon::details : state_icon(state), status_at, 15, color);
@@ -1358,15 +1372,10 @@ float render(const ViewState& view, float height_limit = 0) {
     active_profile_review = view.profile_review;
     const Json object = Json::object();
     const auto& data = view.data.is_object() ? view.data : object;
-    auto telemetry = data.value("telemetry", object);
-    if (telemetry.contains("project_states"))
-        telemetry["project_states"] = shin::ui::project_display_labels(*view.usage, telemetry.at("project_states"));
-    const auto projects = telemetry.value("project_states", Json::array());
-    const auto history = telemetry.value("history", object);
-    history_project.clear();
-    for (const auto& row : history.value("projects", Json::array())) if (shin::ui::count(row, "errors") && history_project.empty())
-        for (const auto& p : projects) if (p.at("id") == row.at("id")) history_project = p.at("id");
-    if (history_project.empty()) for (const auto& p : projects) if (shin::ui::count(p, "failures")) { history_project = p.at("id"); break; }
+    const auto& telemetry = data.contains("telemetry") ? data.at("telemetry") : object;
+    const Json empty_projects = Json::array();
+    const auto& projects = telemetry.contains("project_states") ? telemetry.at("project_states") : empty_projects;
+    const auto& history = telemetry.contains("history") ? telemetry.at("history") : object;
     const auto size = ImGui::GetIO().DisplaySize;
     const bool compact = size.x < 400 || layout_height() < 440;
     const bool tiny = layout_height() < 300;
@@ -1404,11 +1413,13 @@ float render(const ViewState& view, float height_limit = 0) {
     ImGui::PushFont(nullptr, utility ? preference_font(12) : compact ? 12.0f : 14.0f);
     const auto label_width = ImGui::CalcTextSize(service_label).x;
     const float status_right = size.x - ImGui::GetStyle().WindowPadding.x;
-    const ImVec2 status_origin{status_right - label_width - 17, title_origin.y + (title_height - ImGui::GetFontSize()) / 2};
+    const float status_height = ImGui::GetFontSize() + 10;
+    const ImVec2 status_origin{status_right - label_width - 32, title_origin.y + (title_height - status_height) / 2};
     const auto color = view.connected() ? green : view.connection.updating() ? blue : red;
-    draw->AddCircleFilled({status_origin.x + 3, status_origin.y + ImGui::GetFontSize() / 2}, 3, ImGui::GetColorU32(color));
-    draw->AddText({status_origin.x + 17, status_origin.y}, ImGui::GetColorU32(color), service_label);
-    ui_actions.push_back({service_description, "", status_origin, {status_right - status_origin.x, ImGui::GetFontSize()}, 50, true, true});
+    draw->AddRectFilled(status_origin, {status_right, status_origin.y + status_height}, alpha_color(color, .09f), status_height / 2);
+    draw->AddCircleFilled({status_origin.x + 12, status_origin.y + status_height / 2}, 3, ImGui::GetColorU32(color));
+    draw->AddText({status_origin.x + 22, status_origin.y + 5}, ImGui::GetColorU32(color), service_label);
+    ui_actions.push_back({service_description, "", status_origin, {status_right - status_origin.x, status_height}, 50, true, true});
     ImGui::PopFont();
     const float title_size = compact ? 15.0f : 17.0f;
     ImGui::PushFont(nullptr, utility ? preference_font(title_size) : title_size);
@@ -1419,16 +1430,22 @@ float render(const ViewState& view, float height_limit = 0) {
     if (!utility) ImGui::Dummy({0, title_height});
     else ImGui::SetCursorScreenPos({title_origin.x, title_origin.y + title_height + 11});
     if (!profile_review_open && !utility) {
-        const std::array labels{shin::ui::tr("Overview"), shin::ui::tr("Projects")};
+        std::string project_tab = shin::ui::tr("Projects");
+        if (telemetry.contains("project_states")) project_tab += " (" + std::to_string(projects.size()) + ")";
+        const auto availability = shin::ui::project_availability(projects, view.connected());
+        char notices[120]{};
+        if (availability.notices) std::snprintf(notices, sizeof(notices), shin::ui::tr("Projects with notices · %zu"), availability.notices);
+        const char* notice = view.connected() && (availability.blocked || project_connection_problem(data)) ?
+            shin::ui::tr("Some projects need attention") : availability.notices ? notices : nullptr;
+        const auto* overview = shin::ui::tr("Overview");
         const float available = ImGui::GetContentRegionAvail().x;
-        float natural = 0;
-        for (const auto* label : labels) natural += ImGui::CalcTextSize(label).x + (compact ? 12.0f : 22.0f);
-        const float factor = std::min(1.0f, (available - ImGui::GetStyle().ItemSpacing.x) / natural);
-        for (int i = 0; i < 2; ++i) {
-            if (i) ImGui::SameLine();
-            view_tab(labels[i], 10 + i, dashboard_view == i,
-                (ImGui::CalcTextSize(labels[i]).x + (compact ? 12.0f : 22.0f)) * factor);
-        }
+        const float padding = compact ? 12.0f : 22.0f;
+        const float first = ImGui::CalcTextSize(overview).x + padding;
+        const float second = ImGui::CalcTextSize(project_tab.c_str()).x + padding + 10;
+        const float factor = std::min(1.0f, (available - ImGui::GetStyle().ItemSpacing.x) / (first + second));
+        view_tab(overview, 10, dashboard_view == 0, first * factor);
+        ImGui::SameLine();
+        view_tab(project_tab.c_str(), 11, dashboard_view == 1, second * factor, std::nullopt, notice);
     }
     const float content_top = ImGui::GetCursorPosY();
     const float footer_height = tiny ? 41.0f : 46.0f;
@@ -1455,15 +1472,14 @@ float render(const ViewState& view, float height_limit = 0) {
         primary_button(shin::ui::tr("Set up Shin…"), 85);
     } else
 #endif
-    if (dashboard_view == 0) {
-        const bool restricted_height = layout_height() <= 480;
-        if (restricted_height) render_readiness(view, projects);
-        render_overview(view, telemetry, history);
-        if (!restricted_height) render_readiness(view, projects);
-    }
-    else if (dashboard_view == 1) render_projects(view, telemetry, history);
-    else if (dashboard_view == 2) render_activity(view, telemetry, history);
-    else if (dashboard_view == 3) render_settings(view, telemetry, history);
+    if (dashboard_view == 0) render_overview(view, telemetry, history);
+    else if (dashboard_view == 1 || dashboard_view == 2) {
+        // Only the list and journal display workspace aliases.
+        auto labeled = telemetry;
+        labeled["project_states"] = shin::ui::project_display_labels(*view.usage, projects);
+        if (dashboard_view == 1) render_projects(view, labeled, history);
+        else render_activity(view, labeled, history);
+    } else if (dashboard_view == 3) render_settings(view, telemetry, history);
     else render_about(view);
     const float natural_body_height = ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y;
     const float preferred_height = panel_fit_active ? std::clamp(std::ceil(content_top + natural_body_height +
@@ -1493,7 +1509,7 @@ float render(const ViewState& view, float height_limit = 0) {
     view_tab(settings, 13, dashboard_view == 3, middle, Icon::settings);
     ImGui::SameLine(0, gap);
     view_tab(shin::ui::tr("About Shin"), about, dashboard_view == 4,
-        ImGui::GetContentRegionAvail().x, Icon::information, update_notice);
+        ImGui::GetContentRegionAvail().x, Icon::information, update_notice ? shin::ui::tr("Update available") : nullptr);
     ImGui::PopStyleVar();
     ImGui::PopFont();
     ImGui::EndChild();

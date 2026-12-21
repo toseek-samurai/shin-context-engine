@@ -41,6 +41,7 @@ public:
     SourceConcepts::Support terms(std::string_view text) const;
     // Original stems survive even when literal identifiers disable expansion.
     std::uint64_t word_bits(std::string_view text) const;
+    bool multi_operation(std::string_view question) const;
     std::optional<std::size_t> entry_key(std::string_view text) const;
     struct Evidence {
         int score = 0;

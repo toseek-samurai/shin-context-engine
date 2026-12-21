@@ -33,6 +33,13 @@ Json route_review() {
 }
 }
 
+bool timeout_query_available(const Json& diagnostic) {
+    const auto admission = bounded_admission_diagnostic(diagnostic);
+    return !admission.is_null() && admission.at("reason") == "waiting-for-qualification" &&
+        !admission.contains("verified_source_selection") &&
+        admission.at("waiting_requests") < admission.at("max_waiting_requests");
+}
+
 Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::string_view method) {
     if (code == "session-checkpoint-conflict")
         return {{"kind","request-correction"},{"responsible_party","requester"},
@@ -181,6 +188,14 @@ Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::st
             {"next_tool","shin_query"},{"same_project_required",true},{"fresh_snapshot_required",true},
             {"next_action",method == "status" ? "query-once-with-bounded-readiness-wait" : "continue-work-then-query-once-at-checkpoint"},
             {"message","Read admission is occupied or its bounded waiting capacity is full; this does not establish a broken project or failed validation. A useful query can wait briefly behind current work. Continue authorized direct-source work; if context is useful after the current calls finish, make one query for the same project and use its new snapshot. Do not poll status, restart a healthy service or change grants to bypass capacity."}},diagnostic);
+    if (code == "refresh-timeout" && method == "status" && timeout_query_available(diagnostic))
+        return with_diagnostic({{"kind", "transient"}, {"responsible_party", "requester"},
+            {"retry_after_ms", 0}, {"max_attempts_per_checkpoint", 1}, {"next_tool", "shin_query"},
+            {"same_project_required", true}, {"fresh_snapshot_required", true},
+            {"next_action", "query-once-with-bounded-readiness-wait"},
+            {"message", "Verification timed out. One useful shin_query can wait up to 20 seconds for the automatic "
+                "retry. Use only its new snapshot. If refused, continue with authorized direct sources. Do not poll."}},
+            diagnostic);
     if (code == "project-updating" && method == "status")
         return with_diagnostic({{"kind", "transient"}, {"responsible_party", "requester"},
             {"retry_after_ms", 0}, {"max_attempts_per_checkpoint", 1}, {"next_tool", "shin_query"},

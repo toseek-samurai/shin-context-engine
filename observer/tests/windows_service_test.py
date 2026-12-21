@@ -210,7 +210,15 @@ def scenario(base):
             mcp.child.stdin.flush()
             catalog = mcp.call('tools/list', {})['result']['tools']
             assert {tool['name'] for tool in catalog} == {'shin_status', 'shin_query', 'shin_inspect', 'shin_read', 'shin_help', 'shin_checkpoint', 'shin_resume'}
-            assert 'return 8181' in mcp.tool('shin_query', {'query': 'quotaLimit'})['source_context']
+            identity = {'session_id': 'windows-read-fixture'}
+            answer = mcp.tool('shin_query', {**identity, 'query': 'quotaLimit'})
+            assert 'return 8181' in answer['source_context']
+            batch = {**identity, 'source_numbers': [2, 1], 'snapshot': answer['snapshot_id'],
+                     'parent_request_id': answer['request_trace']['request_id']}
+            fragments = mcp.tool('shin_read', batch)
+            assert fragments['read_complete'] and fragments['source_numbers'] == [2, 1], fragments
+            assert 'return 8181' in fragments['source_context'] and 'owns the quota' in fragments['source_context']
+            assert not mcp.tool('shin_read', {**batch, 'parent_request_id': '0' * 64})['ok']
             assert not mcp.tool('shin_query', {'query': 'quotaLimit', 'root': str(second)})['ok']
             assert mcp.tool('shin_read', {'path': 'quota.cpp', 'snapshot': updated['snapshot_id']})['ok']
             readers = {row['root']: row['pid'] for row in status()['resident_projects']}

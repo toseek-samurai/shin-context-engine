@@ -269,6 +269,13 @@ SourceConcepts::Support SourcePassageQuery::terms(std::string_view text) const {
     return found;
 }
 
+bool SourcePassageQuery::multi_operation(std::string_view question) const {
+    if (words.size() < 5 || question.find_first_of("/\\_`#\"") != question.npos) return false;
+    for (const auto* term : {"test", "spec", "fixtur", "mock", "example", "exampl", "e2e", "document", "import"})
+        if (words.contains(term)) return false;
+    return question.find(',') != question.npos || mentions_identifier(question, "and");
+}
+
 std::uint64_t SourcePassageQuery::word_bits(std::string_view text) const {
     std::uint64_t result = 0;
     for (const auto& token : tokenize(split_case(text))) {

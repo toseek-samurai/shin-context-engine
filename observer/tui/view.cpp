@@ -84,7 +84,8 @@ Line project_status(const Json& row, bool connected) {
     const bool ready = state == ProjectState::current || state == ProjectState::standby;
     const auto tone = ready ? Tone::good : state == ProjectState::blocked ? Tone::error :
         state == ProjectState::stopped ? Tone::idle :
-        state == ProjectState::checking || state == ProjectState::pending || state == ProjectState::verified_sources || state == ProjectState::recovering ? Tone::info : Tone::muted;
+        state == ProjectState::checking || state == ProjectState::pending || state == ProjectState::retrying ||
+        state == ProjectState::verified_sources || state == ProjectState::recovering ? Tone::info : Tone::muted;
     const char* symbol = ready ? "● " : state == ProjectState::blocked ? "× " :
         state == ProjectState::stopped ? "○ " :
         tone == Tone::info ? "↻ " : "? ";

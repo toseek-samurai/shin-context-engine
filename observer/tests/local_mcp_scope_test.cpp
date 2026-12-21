@@ -59,6 +59,14 @@ int main() {
         pending["reason"] = "waiting-for-qualification";
         check(bounded_admission_diagnostic(pending).is_null(), "inconsistent qualification evidence accepted");
         pending["context_qualified"] = false;
+        const auto retry = local_mcp_recovery("refresh-timeout", pending, "status");
+        check(retry.at("retry_after_ms") == 0 && retry.at("next_action") == "query-once-with-bounded-readiness-wait",
+              "a confirmed retry slot must offer one useful query");
+        auto full = pending;
+        full["waiting_requests"] = 4;
+        check(!timeout_query_available(full) && !timeout_query_available(nullptr) && !timeout_query_available(warming) &&
+              local_mcp_recovery("refresh-timeout", pending, "query").at("retry_after_ms") != 0,
+              "an unconfirmed or exhausted timeout offered another immediate query");
         const auto recovery = local_mcp_recovery("project-updating", pending, "query");
         check(recovery.at("reader_state") == "waiting-for-qualification" && recovery.at("diagnostic") == pending &&
               recovery.at("project_state") == "refreshing", "background qualification was reported as reader startup");

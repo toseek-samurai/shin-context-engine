@@ -5,6 +5,7 @@
 #include "compact_terms.h"
 #include "generated_snapshot.h"
 #include "generated_row_decoder.h"
+#include "row_offsets.h"
 #include "task_request.h"
 #include "snapshot_verification.h"
 #include "source_read.h"

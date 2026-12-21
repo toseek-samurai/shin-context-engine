@@ -197,6 +197,9 @@ if(SHIN_OBSERVER_SOURCE_DISCOVERY)
         add_test(NAME shin-local-metadata-audit COMMAND shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/../profiles" --metadata-audit)
         set_tests_properties(shin-local-idle-refresh PROPERTIES TIMEOUT 60)
         if(APPLE)
+            add_test(NAME shin-local-worker-descriptors COMMAND /usr/bin/env -i LC_ALL=C
+                $<TARGET_FILE:shin-local-idle-refresh-tests> "${SHIN_OBSERVER_ROOT}/../profiles" --descriptor-pressure)
+            set_tests_properties(shin-local-worker-descriptors PROPERTIES TIMEOUT 60)
             # This fixture times real FSEvents delivery while hashing an image
             # under directory churn. Keep its three-second assertion under CI load.
             set_tests_properties(shin-local-idle-refresh PROPERTIES PROCESSORS 4)

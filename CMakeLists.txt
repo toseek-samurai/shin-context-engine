@@ -180,6 +180,7 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/index_lifecycle.cpp
     src/ready.cpp
     src/index.cpp
+    src/row_offsets.cpp
     src/generation_admission.cpp
     src/health.cpp
     src/commands.cpp
@@ -364,7 +365,7 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
     add_library(shin-source-discovery-provider STATIC
         src/source_discovery.cpp src/source_query_terms.cpp src/source_query_plan.cpp src/source_passage.cpp src/source_concepts.cpp
         src/source_vocabulary.cpp src/source_terminology.cpp src/source_operation_hints.cpp src/source_associations.cpp
-        src/source_context.cpp src/source_implementation.cpp src/source_member_windows.cpp
+        src/source_context.cpp src/source_implementation.cpp src/source_member_windows.cpp src/source_operation_windows.cpp
         src/source_cache_sqlite.cpp src/incremental_index.cpp ${SHIN_SOURCE_CACHE})
     target_link_libraries(shin-source-discovery-provider PRIVATE re2::re2)
     FetchContent_GetProperties(shin_re2 SOURCE_DIR shin_re2_headers)

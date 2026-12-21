@@ -17,7 +17,8 @@
       "snapshot_id",
       "file_paths"
     ],
-    "optionalFields": ["range"],
+    "optionalFields": ["range", "ranges"],
+    "ranges": "An optional ranges array supplies one exact range for each file_paths position, up to four in total. Omit range in this mode. Positions can select different bytes on the same line. Distinct files are materialized once. Each range retains its request index and the response gives range_count.",
     "resultSchema": "shin.source-read.v2",
     "addressing": "The snapshot_id plus path already emitted by Brief/agent query navigation/inspect is the locator. No new discovery token. A path must resolve to exactly one scanned source_fact_sources binding in this admitted snapshot. Membership is not proof that a particular caller performed discovery and is not authentication.",
     "selection": "1-4 file selections, duplicate positions retained. For exactly one file, an optional range accepts either inclusive one-based start_line/end_line or zero-based byte_start and exclusive byte_end. Byte bounds must be UTF-8 aligned. Roots, record IDs and unbound paths are rejected.",

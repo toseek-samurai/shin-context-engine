@@ -6,8 +6,8 @@
 // Charge nested work to its innermost phase, including fallback and retries.
 namespace shin::context::experiment {
 
-enum class Phase { candidates, owners, decode, score, selection, lifecycle, projection, exclusions, count };
-inline constexpr std::array names{"candidates", "owners", "decode", "score", "selection", "lifecycle", "projection", "exclusions"};
+enum class Phase { candidates, owners, offsets, decode, score, selection, lifecycle, projection, exclusions, count };
+inline constexpr std::array names{"candidates", "owners", "offsets", "decode", "score", "selection", "lifecycle", "projection", "exclusions"};
 static_assert(names.size() == static_cast<std::size_t>(Phase::count));
 
 struct PhaseSample {
@@ -16,12 +16,16 @@ struct PhaseSample {
 };
 inline thread_local std::array<PhaseSample, names.size()> samples;
 inline thread_local Json plan_summary;
+inline thread_local std::array<std::size_t, 5> candidate_strategies;
 struct VocabularyWork {
     std::size_t projected_fields = 0;
     std::size_t full_fields = 0;
     std::size_t retained_keys = 0;
     std::size_t field_group_pairs = 0;
     std::size_t byte_mask_rejections = 0;
+    std::size_t length_matches = 0;
+    std::size_t exact_probes = 0;
+    std::size_t phrase_normalizations = 0;
 };
 inline thread_local VocabularyWork vocabulary;
 

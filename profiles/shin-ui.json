@@ -145,7 +145,24 @@
     },
     {
       "id": "ui-project-readiness",
-      "query": "render_readiness",
+      "query": "project_availability",
+      "mustPaths": [
+        "observer/ui/project_diagnostics.h"
+      ],
+      "mustTopPaths": [
+        "observer/ui/project_diagnostics.h"
+      ],
+      "mustTopN": 2,
+      "mustNotPaths": [
+        "profiles/shin-ui.json"
+      ],
+      "maxCandidateRows": 1000,
+      "limit": 8,
+      "perDocLimit": 2
+    },
+    {
+      "id": "ui-overview-charts",
+      "query": "render_overview history_chart",
       "mustPaths": [
         "observer/tray/monitor_overview.h"
       ],

@@ -3,20 +3,22 @@
 [macOS](#macos-monitor) · [Windows](#windows-monitor) · [Settings and updates](#settings-and-updates) ·
 [Terminal](#terminal-views) · [Reproduce the captures](#reproduce-the-captures)
 
-These screenshots show the multilingual interface in the [dev.164 preview build](../releases/v2.0.5-dev.164.md),
-captured on 2026-12-20 with Core `2.0.5-dev.49`. For current downloads, see
+The Overview, project list and project analytics screenshots show the current
+desktop development build. The other screenshots show the
+[dev.164 preview](../releases/v2.0.5-dev.164.md). For current downloads, see
 [the latest preview](../README.md#current-preview). All projects, paths, requests, measurements
 and update offers are synthetic.
 
 ## macOS Monitor
 
-Open **Overview** to see memory, requests and mean search time over the same
-period. Select a project to see its recent searches and agent access. The
+Open **Overview** to check the service and compare memory, requests and mean
+search time over the same period. The **Projects** tab shows the folder count.
+An amber dot flags a notice or a problem. Select a project to see its recent searches and agent access. The
 project chart places searches in order, so a quiet project can still show
 useful history after a restart.
 
 <p align="center">
-  <a href="monitor-overview.png"><img src="monitor-overview.png" width="366" align="top" alt="macOS Overview with three time series and a break where memory samples are missing"></a> &ensp;
+  <a href="monitor-overview.png"><img src="monitor-overview.png" width="371" align="top" alt="macOS Overview with three time series and a break where memory samples are missing"></a> &ensp;
   <a href="monitor-project.png"><img src="monitor-project.png" width="373" align="top" alt="Selected project with search totals, a response time curve and agent access"></a>
 </p>
 

@@ -5,6 +5,7 @@
 #include "generated_row_decoder.h"
 #include "generated_snapshot.h"
 #include "project_files.h"
+#include "project_ignore.h"
 #include "retrieval_session.h"
 #include "snapshot_verification.h"
 
@@ -264,6 +265,69 @@ void assert_live_brief_exclusions(const fs::path& parent) {
     expect_equal(baseline, disk.brief(request, BriefProjection::compact), "restored root rules");
 }
 
+#ifndef _WIN32
+void assert_wide_exclusion_pass(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    const auto& root = temporary.path();
+    const auto first = root / "a/.gitignore";
+    const auto last = root / "z/.gitignore";
+    write_text(first, "left.md\n");
+    write_text(last, "last.md\n");
+    ProjectExclusions exclusions(root);
+    exclusions.enter_directory("a");
+    exclusions.enter_directory("z");
+    auto binding = exclusions.binding();
+    // A large published tree may now contain many missing directories.
+    // Keep real rules on both sides and an initially absent one near the end.
+    binding.directories = {"a"};
+    for (int i = 10000; i < 14100; ++i) binding.directories.push_back("d" + std::to_string(i));
+    binding.directories.push_back("y");
+    binding.directories.push_back("z");
+    fs::create_directory(root / "y");
+    const auto check_readers = [&](bool expected) {
+        std::vector<std::future<bool>> readers;
+        for (int i = 0; i < 4; ++i) {
+            readers.emplace_back(std::async(std::launch::async, [&] { return binding.current(root); }));
+        }
+        for (auto& reader : readers) expect(reader.get() == expected, "concurrent exclusion pass");
+    };
+    check_readers(true);
+    const auto stamp = fs::last_write_time(last);
+    write_text(last, "lost.md\n");
+    fs::last_write_time(last, stamp);
+    check_readers(false);
+    write_text(last, "last.md\n");
+    const auto added = root / "y/.gitignore";
+    write_text(added, "new.md\n");
+    expect(!binding.current(root), "a negative lookup escaped its pass");
+    fs::remove(added);
+    std::vector<std::string> observed;
+    const bool unchanged = binding.current(root, [&](const auto& path, const auto&) {
+        observed.push_back(path);
+        if (path == "a/.gitignore") write_text(added, "new.md\n");
+    });
+    expect(!unchanged && observed == std::vector<std::string>{"a/.gitignore", "y/.gitignore", "z/.gitignore"},
+           "an observer must run before the next directory lookup");
+    fs::remove(added);
+    fs::create_directory(added);
+    expect_cli_error([&] { (void)binding.current(root); }, "unsafe-project-exclusions", "non-file in second half");
+    fs::remove(added);
+    fs::create_symlink("../z/.gitignore", added);
+    expect(binding.current(root), "Git ignores symlinked rule files");
+    fs::remove(added);
+    fs::remove(root / "y");
+    fs::create_directory_symlink("y", root / "y");
+    expect_cli_error([&] { (void)binding.current(root); }, "source-io-error", "failed nested rule lookup");
+    fs::remove(root / "y");
+    fs::remove(first);
+    fs::create_directory(first);
+    expect_cli_error([&] { (void)binding.current(root); }, "unsafe-project-exclusions", "failed first half");
+    fs::remove(first);
+    write_text(first, "left.md\n");
+    expect(binding.current(root), "a failed pass must release its resources");
+}
+#endif
+
 void assert_disk_memory_parity(const RuntimeOptions& options,
                                const std::shared_ptr<const GeneratedSnapshot>& snapshot) {
     RetrievalSession disk(options, RetrievalSessionOpenMode::verified_snapshot);
@@ -325,6 +389,87 @@ void assert_independent_cursors(const RuntimeOptions& options,
     }
     for (auto& future : futures) {
         expect_equal(expected, future.get(), "independent concurrent cursor result");
+    }
+}
+
+void assert_sparse_offsets(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    auto options = make_fixture_options(temporary.path());
+    const auto path = options.out_root / kGeneratedDir / "sections.index.tsv";
+    const auto publish = [&](std::string_view label) {
+        std::ostringstream text;
+        for (int i = 0; i < 3000; ++i) text << "# " << label << " " << i << "\n\nEvidence.\n";
+        write_text(options.root / "README.md", text.str());
+        publish_generation(options);
+        return GeneratedSnapshot::load(options);
+    };
+    const auto first = publish("Alpha");
+    expect(first->file(path).size() >= SparseRowOffsets::minimum_bytes, "small offset fixture");
+    expect(!first->row_offsets(path, {0, 63}), "first block should use the ordinary cursor");
+    CandidateRows ids;
+    ids.from_terms_index = true;
+    ids.sections = {0, 62, 63, 64, 65, 127, 128, 129, 2049, 2911, 2999};
+    const auto read = [](const RuntimeOptions& route, const CandidateRows& wanted) {
+        std::vector<std::pair<int, std::string>> rows;
+        for_each_generated_section_candidate(route, wanted, [&](int id, const SectionRow& row) {
+            rows.emplace_back(id, row.heading);
+        });
+        return rows;
+    };
+    const auto baseline = read(options, ids);
+    const RetrievalSession old_reader(first, false);
+    // Start all readers against a cold directory on the same snapshot.
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    std::vector<std::future<void>> readers;
+    for (int i = 0; i < 8; ++i) {
+        readers.push_back(std::async(std::launch::async, [&, ready, i] {
+            ready.wait();
+            auto selection = ids;
+            selection.sections.insert(256 + i);
+            expect(read(old_reader.options(), selection) == read(options, selection),
+                   "concurrent row selection changed order or contents");
+        }));
+    }
+    start.set_value();
+    for (auto& reader : readers) reader.get();
+    const auto selected = first->row_offsets(path, ids.sections);
+    expect(selected && selected->size() == ids.sections.size(), "missing sparse selection");
+    auto missing = ids;
+    missing.sections.insert(3001);
+    expect_cli_error([&] { read(old_reader.options(), missing); }, "index-corrupt", "partial last block");
+    missing.sections.insert(9000);
+    expect_cli_error([&] { read(old_reader.options(), missing); }, "index-corrupt", "past directory end");
+
+    const auto next = publish("Longer successor heading");
+    const RetrievalSession new_reader(next, false);
+    const auto updated = read(options, ids);
+    expect(updated != baseline && read(new_reader.options(), ids) == updated &&
+           read(old_reader.options(), ids) == baseline, "offsets crossed snapshot generations");
+    auto bytes = read_file(path);
+    bytes[0] = '1';
+    write_text(path, bytes);
+    expect_cli_error([&] { (void)GeneratedSnapshot::load(options); }, "snapshot-integrity-failed",
+                     "modified row index");
+    expect(read(new_reader.options(), ids) == updated, "resident cursor reopened the TSV on disk");
+}
+
+void assert_offset_directory_bounds() {
+    std::string rows;
+    for (int i = 0; i < 4096 * 64; ++i) {
+        rows += std::to_string(i) + "\t" + std::to_string(2LL * i) + "\t2\n";
+    }
+    const auto last = SparseRowOffsets(rows).select({-1, 0, 262143});
+    expect(last && last->size() == 2 && last->back().offset == 524286,
+           "last sparse block or negative sentinel");
+    rows += "262144\t524288\t2\n";
+    expect(!SparseRowOffsets(rows).select({64}), "over-budget directory published a prefix");
+    rows.erase(rows.find("100\t200\t2\n"));
+    for (const auto* bad : {"100\t200\t2", "99\t200\t2\n", "101\t200\t2\n",
+                            "100\t-1\t2\n", "100\t200\t0\n", "100\t200\t9223372036854775808\n"}) {
+        const auto damaged = rows + bad;
+        const SparseRowOffsets table(damaged);
+        expect(!table.select({64}) && !table.select({100}), "irregular table published partial offsets");
     }
 }
 
@@ -979,6 +1124,8 @@ void assert_carry_forward_selection(const fs::path& parent) {
 }
 
 int run_warm_snapshot_test(const fs::path& temporary_parent) {
+    assert_offset_directory_bounds();
+    assert_sparse_offsets(temporary_parent);
     assert_document_owner_path_limit(temporary_parent);
     assert_document_row_reuse(temporary_parent);
     assert_lexical_word_match_equivalence();
@@ -1030,6 +1177,9 @@ int run_warm_snapshot_test(const fs::path& temporary_parent) {
            "snapshot omitted the manifest");
 
     assert_live_brief_exclusions(temporary_parent);
+#ifndef _WIN32
+    assert_wide_exclusion_pass(temporary_parent);
+#endif
     assert_disk_memory_parity(options, snapshot);
     assert_independent_cursors(options, snapshot);
     assert_snapshot_survives_missing_artifacts(options, snapshot);
@@ -1055,7 +1205,9 @@ int main(int argc, char** argv) {
             std::cerr << "temporary parent is not a directory: " << parent << '\n';
             return EXIT_FAILURE;
         }
-        return shin::context::run_warm_snapshot_test(parent);
+        // The default macOS temp root can start with /var while the snapshot
+        // binds /private/var. Build every fixture path from the same root.
+        return shin::context::run_warm_snapshot_test(fs::canonical(parent));
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

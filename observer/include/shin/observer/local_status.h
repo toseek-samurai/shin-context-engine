@@ -2,7 +2,7 @@
 #include "io.h"
 
 namespace shin::observer {
-enum class ProjectState { offline, checking, pending, recovering, blocked, current, verified_sources, standby, stopped, unknown };
+enum class ProjectState { offline, checking, pending, retrying, recovering, blocked, current, verified_sources, standby, stopped, unknown };
 
 // Classify an observed project row for display. Service admission is separate.
 bool active_issue(const Json& project);

@@ -11,7 +11,7 @@ class LocalContextDelivery {
 public:
     LocalContextDelivery(Json& response, const Config& config) : response_(response), config_(config) {}
     void query(Json documents, const Json& source, const Json& scope);
-    void followup(const Json& source);
+    void followup(const Json& source, const Json& selection = nullptr);
     void summarize(double measured_retrieval_ms = 0) const;
 private:
     Json wrap(const Json& source, const char* schema, const char* key) const;

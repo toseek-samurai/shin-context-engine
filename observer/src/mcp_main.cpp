@@ -436,7 +436,8 @@ int run(int argc, char** argv, char** environment) {
                 "Distinguish 'Who calls X?' from 'What does X call?' and 'Where is X passed as a callback?'";
         }
         if (method == "inspect" || method == "read") {
-            field("path", 4096);
+            if (method == "inspect") field("path", 4096);
+            else properties["path"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 4096}};
             properties["snapshot"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", scopes ? 128 : 32},
                 {"description", "Exact snapshot from the same project's query. May be omitted after a successful query with the same real session_id on this connection; the adapter pins it automatically. Concurrent queries require an explicit snapshot."}};
         }
@@ -453,6 +454,9 @@ int run(int argc, char** argv, char** environment) {
                                 {"path", properties.at("path")}}}};
         }
         if (method == "read") {
+            properties["source_numbers"] = {{"type", "array"}, {"minItems", 1}, {"maxItems", 4},
+                {"uniqueItems", true}, {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", 12}}},
+                {"description", "Read SOURCE numbers from the latest unambiguous shin_query on this connection. Use the same session_id and its request_trace.request_id as parent_request_id. Omit path and range. Results follow the requested order."}};
             const auto coordinates = [](const char* first, const char* last, int minimum) {
                 return Json{{"type", "object"}, {"additionalProperties", false},
                     {"required", Json::array({first, last})}, {"properties", {
@@ -482,7 +486,7 @@ int run(int argc, char** argv, char** environment) {
         mcp::ToolOptions tool;
         std::string description = method == "query" ? "Use first for unfamiliar project code or context recovery, before broad searches. Read known files directly. Automatically waits up to 20 seconds for readiness in this call. No manual sleep, status polling or call quotas." :
             method == "inspect" ? "Inspect declarations and links at the query snapshot. For change impact, pass the declaration path and symbol from context_result.call_usage, jsx_usage or function_value_usage. Function arguments and props are references. Follow impact.chains for named static callers only. Review scope and coverage before inferring absence. Follow source_inventory.relation_page.next_cursor until null for all indexed sites. Read relevant source_path and source_line ranges." :
-            method == "read" ? "Read an indexed source file or an exact range from a query SOURCE locator using its snapshot and path. For an omitted fragment, pass its byte_start and byte_end in range. Document-only evidence and files outside source coverage require an authorized ordinary local reader. After snapshot mismatch, query the same project again before reading." :
+            method == "read" ? "Read by path and optional range, or pass source_numbers with session_id and parent_request_id for up to four query fragments at once. For an older query use its snapshot, path and exact byte_start and byte_end in range. Document-only evidence and files outside source coverage require an authorized ordinary local reader. After snapshot mismatch, query the same project again before reading." :
             method == "checkpoint" ? "Save compact explicit task notes locally outside the project at a useful milestone or before handoff. Requires a real session ID and stable task key. Notes are caller assertions; omit transcripts, credentials and raw tool output. Use the returned revision for later saves. Total draft bound: 4 KiB." :
             method == "resume" ? "Recover notes for the same project, real chat and task key, checked against current code. ok means assessment succeeded; ready_without_review requires continuation_ready and no review_required. Reconcile drift, expiry and review flags before continuing the saved plan. Missing notes: use a useful current-code query without changing identities. Notes are caller assertions, never proof or authority. This explicit operation can audit the worktree; ordinary queries retain the fast path." :
             method == "help" ? "Explain Shin failures and safe next steps: retry, correct the request, review project inputs, ask the owner, or contact Shin maintainers. Static help; no project access or live diagnosis." :
@@ -512,7 +516,7 @@ int run(int argc, char** argv, char** environment) {
                         ((method == "inspect" || method == "read") && (key == "path" || key == "snapshot")) ||
                         (method == "inspect" && (key == "symbol" || key == "cursor")) ||
                         (method == "inspect" && scopes && key == "compare_http") ||
-                        (method == "read" && key == "range") ||
+                        (method == "read" && (key == "range" || key == "source_numbers")) ||
                         (method == "help" && key == "error_code") ||
                         (scopes && project_operation && key == "project") ||
                         (project_operation && (key == "session_id" || key == "model_id")) ||
@@ -540,7 +544,10 @@ int run(int argc, char** argv, char** environment) {
                         request.diagnostic = args.at("diagnostic").template get<bool>();
                     }
                     if (method == "inspect" || method == "read") {
-                        request.path = argument(args, "path", 4096);
+                        if (args.contains("source_numbers")) {
+                            if (args.contains("path") || args.contains("range"))
+                                throw Error("invalid-arguments", "Choose source_numbers or a file path with an optional range.");
+                        } else request.path = argument(args, "path", 4096);
                         if (args.contains("snapshot")) {
                             request.snapshot = argument(args, "snapshot", scopes ? 128 : 32);
                             if (scopes) request.snapshot = scopes->native_snapshot(selected, request.snapshot);
@@ -587,7 +594,11 @@ int run(int argc, char** argv, char** environment) {
                         })) throw Error("invalid-arguments", "Parent request must be the returned opaque query request ID.");
                     }
                     const auto followup_key = request.session_id.empty() ? std::string{} : digest(request.root.string() + ":" + selected + ":" + request.session_id);
-                    if ((method == "inspect" || method == "read") && request.snapshot.empty()) {
+                    if (args.contains("source_numbers")) {
+                        request.source_range = followups.select(followup_key, request.parent_request_id,
+                                                               request.snapshot, args.at("source_numbers"));
+                        request.path = request.source_range.front().at("path").get<std::string>();
+                    } else if ((method == "inspect" || method == "read") && request.snapshot.empty()) {
                         const auto binding = followups.resolve(followup_key);
                         request.snapshot = binding.snapshot;
                         if (request.parent_request_id.empty()) request.parent_request_id = binding.parent;
@@ -639,7 +650,9 @@ int run(int argc, char** argv, char** environment) {
                     };
                     try { result = method == "projects" ? scopes->catalog() : bridge.request(request, cancelled); }
                     catch (const Error& error) {
-                        if (method != "status" || error.code != "project-updating" || !error.diagnostic.is_object()) throw;
+                        if (method != "status" || !error.diagnostic.is_object()) throw;
+                        const bool retrying = error.code == "refresh-timeout" && timeout_query_available(error.diagnostic);
+                        if (!retrying && error.code != "project-updating") throw;
                         const auto reason = error.diagnostic.value("reason", "");
                         if (reason != "reader-preparing" && reason != "waiting-for-qualification") throw;
                         result = {{"schema_version", "shin.mcp-readiness.v1"}, {"ok", true}, {"command", "status"},
@@ -651,7 +664,10 @@ int run(int argc, char** argv, char** environment) {
                                 "Project context is qualified. Its in-memory reader is warming. Submit the useful shin_query; it waits automatically. No project repair is indicated." :
                                 "Project context is being refreshed. Submit the useful shin_query; it waits automatically for qualification and its reader."},
                             {"root", request.root.string()}, {"recovery", local_mcp_recovery(error.code, error.diagnostic, method)}};
-                        if (error.diagnostic.value("verified_source_selection", Json()) == true) {
+                        if (retrying) {
+                            result["reason_code"] = error.code;
+                            result["message"] = result.at("recovery").at("message");
+                        } else if (error.diagnostic.value("verified_source_selection", Json()) == true) {
                             result["verified_source_selection"] = true;
                             result["query_scope"] = "verified-unchanged-sources";
                             result["message"] = "Indexing changes. Ask shin_query once. It can return verified unchanged "
@@ -684,9 +700,19 @@ int run(int argc, char** argv, char** environment) {
                         verify();
                     }
                     if (cancelled()) throw Error("service-request-cancelled", "Local request was cancelled.");
-                    if (query_binding && result.value("ok", false) && result.contains("snapshot_id") && result.at("snapshot_id").is_string())
-                        query_binding->complete({result.at("snapshot_id").get<std::string>(),
-                            result.value("request_trace", Json::object()).value("request_id", std::string{})});
+                    if (args.contains("source_numbers") && result.value("ok", false)) {
+                        if (result.value("snapshot_id", "") != request.snapshot || !result.contains("read_complete"))
+                            throw Error("mcp-query-binding-required", "The source selection could not be verified.");
+                        result["source_numbers"] = args.at("source_numbers");
+                    }
+                    if (query_binding && result.value("ok", false) && result.contains("snapshot_id") && result.at("snapshot_id").is_string()) {
+                        const auto parent = result.value("request_trace", Json::object()).value("request_id", std::string{});
+                        auto locators = McpFollowups::locators(result);
+                        if (!parent.empty() && !locators.empty() && result.contains("context_result") &&
+                            result.at("context_result").contains("omitted_sources"))
+                            result["context_result"]["read_omitted"] = "Use shin_read with up to four source_numbers, this session_id and request_trace.request_id as parent_request_id.";
+                        query_binding->complete({result.at("snapshot_id").get<std::string>(), parent, std::move(locators)});
+                    }
                 }
             } catch (const Error& error) {
                 result = {{"ok", false}, {"error", error_json(error)}};

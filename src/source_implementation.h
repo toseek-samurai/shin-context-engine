@@ -38,6 +38,18 @@ struct ImplementationDetails {
     std::optional<Json> primary, companion;
 };
 
+// Request-local work on already verified, masked files. A lexical window
+// cannot supply a symbol binding or establish a relationship.
+struct OperationWindows {
+    const SourcePassageQuery* words;
+    std::size_t remaining = 64 * 1024;
+    std::vector<std::string> labels{};
+    ImplementationDetails find(const std::string& path, std::string_view masked,
+                               const SourceRedaction& redaction, const Json* selected = nullptr);
+    void observe(std::string_view excerpt);
+    void refine_guide(Json& row, std::string_view masked, const SourceRedaction& redaction);
+};
+
 // The first result and at most one independently supported description
 // share one lookup budget. The selected source bytes are already verified.
 class ImplementationSearch {

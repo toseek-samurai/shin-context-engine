@@ -268,8 +268,8 @@ the journal is under **Activity → Journal**.
 
 | In Monitor | In the CLI today |
 | --- | --- |
-| Overview / Projects: readiness and partial coverage | `shin-ce status --text` |
-| All projects, service health, recent RAM and request counts | `shin-ce service-status --text` |
+| Projects · Readiness and partial coverage | `shin-ce status --text` |
+| Overview · Service health, recent RAM and request counts | `shin-ce service-status --text` |
 | Journal / Response time details: detailed request telemetry and retained history summaries | TUI Activity / Response time with recent/history and traffic filters; `shin-ce service-status` JSON |
 | Journal / Shin requests: recorded calls and session details | TUI Activity / Journal; `shin-ce service-status` JSON |
 | Projects: add a folder and connect coding agents | `shin-ce project-add --root /absolute/path/to/project`; follow the reviewed client setup procedure for agent connections |

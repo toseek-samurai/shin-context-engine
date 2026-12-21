@@ -56,6 +56,9 @@ bool active_issue(const Json& project) {
 
 ProjectState project_state(const Json& project, bool connected) {
     if (!connected) return ProjectState::offline;
+    if (field(project, "phase") != "stopped" && active_issue(project) &&
+        field(project, "error_code") == "refresh-timeout" && field(project, "recovering") == true)
+        return ProjectState::retrying;
     if (active_issue(project) || field(project, "query_phase") == "blocked") return ProjectState::blocked;
     if (field(project, "phase") == "stopped") return ProjectState::stopped;
     if (field(project, "verified_source_selection") == true) return ProjectState::verified_sources;
@@ -78,6 +81,7 @@ const char* project_state_name(ProjectState state) {
     case ProjectState::offline: return "offline";
     case ProjectState::checking: return "checking";
     case ProjectState::pending: return "preparing";
+    case ProjectState::retrying: return "retrying";
     case ProjectState::recovering: return "recovering";
     case ProjectState::blocked: return "blocked";
     case ProjectState::current: return "ready";
@@ -198,6 +202,7 @@ std::string local_status_text(const Json& status) {
         if (state == ProjectState::verified_sources)
             out << "  Search covers verified unchanged files while indexing continues.\n";
         if (state == ProjectState::blocked) out << "  Issue: " << label(field(row, "error_code")) << '\n';
+        if (state == ProjectState::retrying) out << "  Verification timed out. Search resumes after the automatic check.\n";
         if (state == ProjectState::current || state == ProjectState::standby) {
             if (partial_coverage(row)) out << "  Coverage: partial\n";
             if (quality_warning(row))

@@ -1,5 +1,6 @@
 #pragma once
 #include "shin/observer/local_project.h"
+#include "local_refresh_policy.h"
 
 namespace shin::observer {
 // The coordinator alone changes watch state. Each in-flight operation
@@ -7,8 +8,10 @@ namespace shin::observer {
 class LocalRefreshDispatch {
 public:
     virtual ~LocalRefreshDispatch() = default;
-    virtual bool available(bool interactive) = 0;
-    virtual void begin_refresh(const LocalProjectRequest& request) = 0;
+    virtual bool available(const RefreshIntent& intent) = 0;
+    // A slow state write or newly admitted query can consume spare capacity
+    // after the preflight. False leaves the same turn queued without a worker.
+    virtual bool begin_refresh(const LocalProjectRequest& request, const RefreshIntent& intent) = 0;
     virtual std::optional<Json> collect_refresh(const fs::path& root) = 0;
     virtual void cancel_refresh(const fs::path& root) noexcept = 0;
 };

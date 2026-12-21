@@ -1,0 +1,111 @@
+#pragma once
+
+#include "context_types.h"
+
+#include <bit>
+
+namespace shin::context {
+
+// One physical plan per row store. Each list contains sorted, distinct IDs for
+// one query group. Aliases and phrase alternatives must be combined beforehand.
+enum class CandidateStrategy { empty, single, probe, dense, sparse };
+
+template<class Rows>
+class CandidatePlan {
+public:
+    CandidatePlan(std::vector<const Rows*> lists, std::size_t required)
+        : lists_(std::move(lists)), required_(std::max<std::size_t>(1, required)) {
+        std::erase_if(lists_, [](const auto* rows) { return rows->empty(); });
+        if (lists_.size() < required_) return;
+        if (lists_.size() == 1) {
+            strategy_ = CandidateStrategy::single;
+            return;
+        }
+        std::sort(lists_.begin(), lists_.end(), [](auto a, auto b) { return a->size() < b->size(); });
+
+        // To reach k of n lists, a row must occur in at least one of the
+        // n-k+1 smallest. Compare the cost of looking up all their IDs in
+        // every list with a pass through all postings, in comparisons.
+        const auto seeds = lists_.size() - required_ + 1;
+        std::uint64_t visits = 0, seed_rows = 0, probes = 0;
+        int low = *lists_.front()->begin(), high = low;
+        for (std::size_t i = 0; i < lists_.size(); ++i) {
+            const auto& rows = *lists_[i];
+            visits += rows.size();
+            if (i < seeds) seed_rows += rows.size();
+            probes += std::bit_width(rows.size());
+            low = std::min(low, *rows.begin());
+            high = std::max(high, *rows.rbegin());
+        }
+        if (seed_rows <= visits / probes) {
+            strategy_ = CandidateStrategy::probe;
+            return;
+        }
+        // The counter array must fit both the input ID payload and one
+        // bounded candidate list. Widely separated IDs use sparse counting.
+        const auto width = static_cast<std::uint64_t>(static_cast<std::int64_t>(high) - low) + 1;
+        if (lists_.size() <= std::numeric_limits<std::uint8_t>::max() &&
+            width <= std::min<std::uint64_t>(visits, kMaxIndexedCandidateRows) * sizeof(int)) {
+            first_ = low;
+            width_ = static_cast<std::size_t>(width);
+            strategy_ = CandidateStrategy::dense;
+        } else {
+            strategy_ = CandidateStrategy::sparse;
+        }
+    }
+
+    CandidateStrategy strategy() const { return strategy_; }
+
+    void execute(std::set<int>& result) const {
+        switch (strategy_) {
+        case CandidateStrategy::empty: return;
+        case CandidateStrategy::single:
+            result.insert(lists_.front()->begin(), lists_.front()->end());
+            return;
+        case CandidateStrategy::probe:
+            for (std::size_t i = 0; i <= lists_.size() - required_; ++i)
+                for (int row : *lists_[i])
+                    if (matches(row)) result.insert(row);
+            return;
+        case CandidateStrategy::dense: {
+            std::vector<std::uint8_t> counts(width_);
+            for (const auto* rows : lists_)
+                for (int id : *rows) ++counts[static_cast<std::size_t>(id - first_)];
+            for (std::size_t i = 0; i < width_; ++i)
+                if (counts[i] >= required_) result.insert(result.end(), first_ + static_cast<int>(i));
+            return;
+        }
+        case CandidateStrategy::sparse: {
+            std::unordered_map<int, std::size_t> counts;
+            for (const auto* rows : lists_)
+                for (int row : *rows) ++counts[row];
+            for (const auto& [row, count] : counts)
+                if (count >= required_) result.insert(row);
+            return;
+        }
+        }
+    }
+
+private:
+    bool matches(int id) const {
+        std::size_t hits = 0, misses = 0;
+        for (const auto* rows : lists_) {
+            if (contains(*rows, id)) {
+                if (++hits == required_) return true;
+            } else if (++misses > lists_.size() - required_) return false;
+        }
+        return false;
+    }
+    static bool contains(const std::vector<int>& rows, int id) {
+        return std::binary_search(rows.begin(), rows.end(), id);
+    }
+    static bool contains(const std::set<int>& rows, int id) { return rows.contains(id); }
+
+    std::vector<const Rows*> lists_;
+    std::size_t required_;
+    CandidateStrategy strategy_ = CandidateStrategy::empty;
+    int first_ = 0;
+    std::size_t width_ = 0;
+};
+
+} // namespace shin::context

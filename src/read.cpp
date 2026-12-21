@@ -26,6 +26,14 @@ struct ReadRequest {
     std::vector<std::string> ids;
     bool whole_files = false;
     std::optional<SourceReadRange> range;
+    // Ranges may even select different bytes of the same physical line.
+    // Only the request-local selector is synthetic, never the path.
+    struct Fragment { std::string path; SourceReadRange range; };
+    std::map<std::string, Fragment> fragments;
+    const std::string& identity(const std::string& id) const {
+        return fragments.empty() ? id : fragments.at(id).path;
+    }
+    bool ranged() const { return range || !fragments.empty(); }
 };
 
 ReadRequest parse_read_request(std::string_view input) {
@@ -43,7 +51,8 @@ ReadRequest parse_read_request(std::string_view input) {
     request.whole_files = schema == "shin.source-read-request.v2";
     const auto selector = request.whole_files ? "file_paths" : "record_ids";
     const bool ranged_file = request.whole_files && value.contains("range");
-    if (!value.is_object() || value.size() != (ranged_file ? 4U : 3U) ||
+    const bool fragments = request.whole_files && value.contains("ranges");
+    if (!value.is_object() || value.size() != (ranged_file || fragments ? 4U : 3U) ||
         (!request.whole_files && schema != "shin.source-read-request.v1") ||
         !value.contains(selector) || !value.at(selector).is_array())
         throw_usage_error("source-read-invalid-request", "Use v1 record_ids or v2 file_paths with snapshot_id only.");
@@ -61,6 +70,8 @@ ReadRequest parse_read_request(std::string_view input) {
         if (ids.size() != 1) throw_usage_error("source-read-invalid-range", "A source range selects exactly one file.");
         request.range = parse_source_read_range(value.at("range"));
     }
+    if (fragments && (!value.at("ranges").is_array() || value.at("ranges").size() != ids.size()))
+        throw_usage_error("source-read-invalid-range", "Provide one range for each file selector.");
     for (const Json& id : ids) {
         if (!id.is_string()) throw_usage_error("source-read-invalid-id", "Record identifiers must be strings.");
         const auto text = id.get<std::string>();
@@ -71,7 +82,12 @@ ReadRequest parse_read_request(std::string_view input) {
         if (request.whole_files && (!profile_relative_path_valid(text) ||
             fs::path(text).lexically_normal().generic_string() != text))
             throw_usage_error("source-read-invalid-path", "File selectors must be canonical repository-relative paths.");
-        request.ids.push_back(text);
+        if (fragments) {
+            const auto index = request.ids.size();
+            request.ids.push_back(std::to_string(index));
+            request.fragments.emplace(request.ids.back(),
+                ReadRequest::Fragment{text, parse_source_read_range(value.at("ranges").at(index))});
+        } else request.ids.push_back(text);
     }
     return request;
 }
@@ -203,11 +219,12 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
     std::map<std::string, std::string> omissions;
     std::map<std::string, SourceSelection> rows;
     if (request.whole_files) {
-        for (const auto& path : request.ids) {
+        for (const auto& id : request.ids) {
+            const auto& path = request.identity(id);
             if (!sources.contains(path))
                 throw_usage_error("source-read-unknown-file", "At least one selected file has no scanned source binding.");
-            rows.emplace(path, SourceSelection{path, 1, 1, "",
-                {{"path", path}, {"selection_scope", request.range ? "published-source-range" : "whole-published-source-file"},
+            rows.emplace(id, SourceSelection{path, 1, 1, "",
+                {{"path", path}, {"selection_scope", request.ranged() ? "published-source-range" : "whole-published-source-file"},
                  {"verification_level", "source-observed"}}});
             files.insert(path);
         }
@@ -249,8 +266,9 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
         for (auto& [id, row] : rows) {
             if (row.path != path || omissions.contains(id)) continue;
             std::size_t begin = 0, end = 0;
-            if (request.range) {
-                std::tie(begin, end) = resolve_source_range(*request.range, content, offsets);
+            if (request.ranged()) {
+                const auto& bounds = request.range ? *request.range : request.fragments.at(id).range;
+                std::tie(begin, end) = resolve_source_range(bounds, content, offsets);
                 if (end - begin > kReadEvidenceBytes) {
                     omissions[id] = "serialized-evidence-budget";
                     continue;
@@ -266,17 +284,17 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
                 row.span_hash = fnv1a64(content);
                 row.metadata.update({{"start_line", 1}, {"end_line", row.end}, {"source_content_hash", hash}});
             }
-            const Range key{path, row.start, row.end};
-            const auto text = request.range ? content.substr(begin, end - begin) :
+            const Range key{request.fragments.empty() ? path : id, row.start, row.end};
+            const auto text = request.ranged() ? content.substr(begin, end - begin) :
                 source_physical_range(content, offsets, row.start, row.end);
             if (fnv1a64(text) != row.span_hash)
                 throw_index_error("source-read-span-mismatch", "Selected span does not match its source bytes.", false);
             if (ranges.contains(key)) continue;
-            if (!request.range) begin = offsets.at(static_cast<std::size_t>(row.start - 1));
+            if (!request.ranged()) begin = offsets.at(static_cast<std::size_t>(row.start - 1));
             Json body = {{"path", path}, {"start_line", row.start}, {"end_line", row.end},
                 {"span_hash", row.span_hash}, {"source_content_hash", hash}, {"source_range_bytes", text.size()},
                 {"reason", nullptr}, {"text", text}};
-            if (request.range) body.update({{"byte_start", begin}, {"byte_end", end}, {"range_origin", "requested-range"}});
+            if (request.ranged()) body.update({{"byte_start", begin}, {"byte_end", end}, {"range_origin", "requested-range"}});
             redaction.annotate_body(body, offsets, begin, begin + text.size());
             ranges.emplace(key, std::move(body));
         }
@@ -292,7 +310,7 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
     for (const auto& id : request.ids) {
         if (!emitted.insert(id).second) continue;
         const auto& row = rows.at(id);
-        const Range key{row.path, row.start, row.end};
+        const Range key{request.fragments.empty() ? row.path : id, row.start, row.end};
         std::string reason = omissions.contains(id) ? omissions.at(id) : "";
         if (reason.empty()) {
             Json candidate = evidence;
@@ -307,7 +325,7 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
             Json bounded = candidate;
             for (const auto& [pending, indices] : positions) {
                 if (!emitted.contains(pending)) bounded["omissions"].push_back({
-                    {identity_key, pending}, {"request_indices", indices}, {"reason", "serialized-evidence-budget"}});
+                    {identity_key, request.identity(pending)}, {"request_indices", indices}, {"reason", "serialized-evidence-budget"}});
             }
             if (bounded.dump().size() <= kReadEvidenceBytes) {
                 evidence = std::move(candidate);
@@ -318,25 +336,26 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
             reason = "serialized-evidence-budget";
         }
         complete = false;
-        evidence["omissions"].push_back({{identity_key, id}, {"request_indices", positions.at(id)}, {"reason", reason}});
+        evidence["omissions"].push_back({{identity_key, request.identity(id)}, {"request_indices", positions.at(id)}, {"reason", reason}});
     }
     Json result = make_result_document(request.whole_files ? "shin.source-read.v2" : "shin.source-read.v1", "read", true);
     result.update({{"profile", options_.profile.id}, {"snapshot_id", request.snapshot},
         {"generator_version", kGeneratorVersion}, {"index_freshness", index_freshness_json(current)},
         {"complete", complete}, {request.whole_files ? "requested_files" : "requested_records", request.ids.size()},
-        {request.whole_files ? "unique_files" : "unique_records", rows.size()},
+        {request.whole_files ? "unique_files" : "unique_records", request.whole_files ? files.size() : rows.size()},
         {"materialization_source_bytes", source_bytes}, {"evidence_bytes", evidence.dump().size()},
         {"limits", {{"max_request_bytes", kReadEnvelopeBytes}, {"max_output_bytes", kReadEnvelopeBytes},
                     {"max_records", kReadRecords}, {"max_files", kReadFiles}, {"max_source_file_bytes", kReadFileBytes},
                     {"max_materialization_source_bytes", kReadSourceBytes}, {"max_evidence_bytes", kReadEvidenceBytes},
                     {"max_fact_store_bytes", kReadFactStoreBytes}}},
-        {"interpretation", {{"scope", request.whole_files && !request.range ? "selected-published-source-files" : "selected-published-physical-ranges"}, {"read_only", true},
-            {"complete_means", request.whole_files && !request.range ? "all-selected-files-delivered-unredacted" : "all-selected-ranges-delivered-unredacted"}, {"answer_completeness", "not-asserted"},
+        {"interpretation", {{"scope", request.whole_files && !request.ranged() ? "selected-published-source-files" : "selected-published-physical-ranges"}, {"read_only", true},
+            {"complete_means", request.whole_files && !request.ranged() ? "all-selected-files-delivered-unredacted" : "all-selected-ranges-delivered-unredacted"}, {"answer_completeness", "not-asserted"},
             {"source_byte_scope", selected_only ? "selected-source-files-only" :
                 "materialization-only-excludes-existing-current-admission-verification"},
             {"hash_authentication", false}, {"execution_proven", false}}}, {"evidence", std::move(evidence)}});
     if (request.range) result["range"] = {{"unit", request.range->unit == SourceReadRange::Unit::line ? "line" : "byte"},
         {"begin", request.range->begin}, {"end", request.range->end}};
+    if (!request.fragments.empty()) result["range_count"] = request.fragments.size();
     if (result.at("evidence_bytes").get<std::size_t>() > kReadEvidenceBytes || result.dump().size() + 1 > kReadEnvelopeBytes)
         throw CliError("source-read-output-budget", "resource", "Source read output exceeds its serialized byte budget.",
                        1, false, "Select fewer records.");

@@ -18,11 +18,11 @@ inference API. Your coding agent keeps its own model and workflow.
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
-  <a href="docs/images/monitor-overview.png"><img src="docs/images/monitor-overview.png" width="366" align="top" alt="Shin Monitor on macOS showing memory, requests and mean search time over the last hour"></a> &ensp;
+  <a href="docs/images/monitor-overview.png"><img src="docs/images/monitor-overview.png" width="371" align="top" alt="Shin Monitor on macOS showing service status, memory, requests and mean search time over the last hour"></a> &ensp;
   <a href="docs/images/monitor-project.png"><img src="docs/images/monitor-project.png" width="373" align="top" alt="Project analytics showing the last 24 search times, errors and which agents have access"></a>
 </p>
 
-macOS Monitor with sample data ·
+macOS Monitor from the development build with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
@@ -137,9 +137,10 @@ Monitor has a multilingual interface in the dark **Sand** theme. On macOS,
 open it from the menu bar. Windows offers a quick panel in the notification
 area and a full desktop window.
 
-- **Overview** shows project availability and charts for memory, requests and
+- **Overview** shows service status and charts for memory, requests and
   search time. Select a period to inspect the last hour, day or week.
-- **Projects** shows search history and agent access for each folder. Open
+- **Projects** shows the folder count in the tab. An amber dot flags a notice
+  or a problem. Select a folder to see readiness, search history and agent access. Open
   **Project settings** to manage exclusions, inspect storage or disconnect the folder.
 - **Journal** lists up to 48 recent calls and client events. Select a row to
   inspect its session and outcome. [What is recorded](docs/cli.md#sessions-and-optional-recovery-notes-dev45).

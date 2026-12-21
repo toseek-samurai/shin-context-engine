@@ -20,6 +20,13 @@ For a SOURCE locator whose text was omitted, pass `range` with its `byte_start`
 and `byte_end` to `shin_read` if advertised. Inclusive `start_line` and `end_line`
 select whole physical lines in the same project, path and snapshot.
 
+If `shin_read` advertises `source_numbers`, request up to four distinct
+SOURCE numbers together from the latest unambiguous query on this connection.
+Use the same project, snapshot, real `session_id` and the query's
+`request_trace.request_id` as `parent_request_id`. Omit `path` and `range`.
+Read results follow request order. For an older query use its exact path
+and byte range. An upstream omission alone has no SOURCE number.
+
 When `source_scope.selection=automatic-project-text`, Shin searches eligible
 text under the registered folder, including unusual and extensionless files.
 An empty `extensions` list in this mode means extensions do not restrict

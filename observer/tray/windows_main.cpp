@@ -831,6 +831,15 @@ void documentation_main_views(ViewState state,const fs::path& output) {
             RECT client{};GetClientRect(panel,&client);
             const ImVec2 size{static_cast<float>(client.right),static_cast<float>(client.bottom)};
             render_frame(state);
+            if(view==0 || view==1) {
+                const auto counted=std::string(shin::ui::tr("Projects"))+" (3)";
+                const auto tab=std::find_if(ui_actions.begin(),ui_actions.end(),[](const auto& a){return a.chart==11;});
+                if(tab==ui_actions.end() || tab->label!=counted || !tab->enabled || tab->informational)
+                    throw std::runtime_error("The Projects tab lost its count or action.");
+                if(view==0 && std::any_of(ui_actions.begin(),ui_actions.end(),[](const auto& a) {
+                    return a.chart==121 || a.chart==180 || !a.project.empty();
+                })) throw std::runtime_error("Overview repeated project controls.");
+            }
             if(view==3 || view==4) {
                 const auto actions=reachable_panel_actions(state,size);
                 if(view==4 && (actions.contains(review_update)!=offer || actions.contains(check_updates)==offer))

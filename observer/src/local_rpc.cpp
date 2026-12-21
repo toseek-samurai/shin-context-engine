@@ -108,7 +108,23 @@ void validate_request(const Json& value) {
     if (value.contains("range")) {
         if (command != "read" || !string_field(value, "record", 1024).empty() || string_field(value, "path", 4096).empty())
             throw Error("service-request-invalid", "A source range belongs to an explicit file read.");
-        try { (void)shin::context::parse_source_read_range(value.at("range")); }
+        const auto& range = value.at("range");
+        try {
+            if (range.is_array()) {
+                if (range.empty() || range.size() > 4 || !range.front().is_object() ||
+                    range.front().value("path", Json()) != value.at("path"))
+                    throw Error("service-request-invalid", "A fragment read requires one to four bound selectors.");
+                for (const auto& item : range) {
+                    if (!item.is_object() || item.size() != 4 || string_field(item, "path", 4096).empty() ||
+                        string_field(item, "span_hash", 24).size() != 24 ||
+                        string_field(item, "source_content_hash", 24).size() != 24 || !item.contains("range"))
+                        throw Error("service-request-invalid", "Incomplete fragment locator.");
+                    const auto bounds = shin::context::parse_source_read_range(item.at("range"));
+                    if (bounds.unit != shin::context::SourceReadRange::Unit::byte || bounds.end - bounds.begin > 4096)
+                        throw Error("service-request-invalid", "Use a bounded SOURCE byte range.");
+                }
+            } else (void)shin::context::parse_source_read_range(range);
+        }
         catch (const shin::context::CliError& error) { throw Error(error.code(), error.what()); }
     }
     if (value.contains("status_projection") && (command != "service-status" ||

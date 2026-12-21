@@ -483,7 +483,6 @@ LinkRow parse_link_row(const std::string& line);
 FactRow parse_generated_fact_row(const std::string& line);
 FactRow parse_decision_as_fact_row(const std::string& line);
 FactRow parse_typed_reference_as_fact_row(const std::string& line);
-bool parse_row_offset_line(const std::string& line, RowOffset& out);
 [[noreturn]] void throw_file_changed_during_verification(const fs::path& path);
 
 int run_profile_check(const RuntimeOptions& options, const std::vector<std::string>& args);

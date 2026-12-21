@@ -48,7 +48,14 @@ Json source_read_selection(const LocalProjectRequest& request) {
     Json selection{{"schema_version", file ? "shin.source-read-request.v2" : "shin.source-read-request.v1"},
         {"snapshot_id", request.snapshot},
         {file ? "file_paths" : "record_ids", Json::array({file ? request.path : request.record})}};
-    if (!request.source_range.is_null()) selection["range"] = request.source_range;
+    if (request.source_range.is_array()) {
+        selection["file_paths"] = Json::array();
+        selection["ranges"] = Json::array();
+        for (const auto& item : request.source_range) {
+            selection["file_paths"].push_back(item.at("path"));
+            selection["ranges"].push_back(item.at("range"));
+        }
+    } else if (!request.source_range.is_null()) selection["range"] = request.source_range;
     return selection;
 }
 
@@ -80,18 +87,31 @@ void LocalContextDelivery::query(Json documents, const Json& source, const Json&
     response_["query_persisted"] = false;
 }
 
-void LocalContextDelivery::followup(const Json& source) {
+void LocalContextDelivery::followup(const Json& source, const Json& selection) {
     if (response_.at("command") == "inspect") {
         response_["source_inventory"] = parse_json(source_view(wrap(source,
             "shin.observer-source-inspection.v1", "source_inspection")));
     } else {
         auto projection = project_source_view(wrap(source, "shin.observer-source-read.v1", "source_read"), 32768);
-        if (source.contains("range")) {
+        if (source.contains("range") || selection.is_array()) {
             const auto& omissions = source.at("evidence").at("omissions");
             if (!omissions.empty() && omissions.front().at("reason") == "source-file-too-large")
                 throw Error("source-read-file-budget", "The verified file exceeds the source read limit.");
             if (!omissions.empty() || !projection.receipt.at("omitted_for_view_budget").empty())
                 throw Error("source-read-range-budget", "The range exceeds the response budget. Select a smaller range.");
+            if (selection.is_array()) {
+                const auto& bodies = source.at("evidence").at("bodies");
+                if (bodies.size() != selection.size()) throw Error("source-read-span-mismatch", "Fragment count changed.");
+                for (std::size_t i = 0; i < bodies.size(); ++i) {
+                    const auto& row = bodies.at(i);
+                    const auto& expected = selection.at(i);
+                    if (row.at("path") != expected.at("path") || row.at("span_hash") != expected.at("span_hash") ||
+                        row.at("source_content_hash") != expected.at("source_content_hash") ||
+                        row.at("byte_start") != expected.at("range").at("byte_start") ||
+                        row.at("byte_end") != expected.at("range").at("byte_end"))
+                        throw Error("source-read-span-mismatch", "Read differs from the original query locator.");
+                }
+            }
         }
         response_["source_context"] = std::move(projection.text);
         response_["read_complete"] = projection.receipt.at("all_native_bodies_shown");

@@ -12,7 +12,7 @@ enum MonitorAction : int {
     back_to_project = 170, back_to_project_settings = 171, open_exclusion_guide = 172,
     open_homebrew_guide = 173, journal_back = 174, compact_view = 175,
     about_updates = 176, history_settings = 177, back_to_settings = 178, back_from_journal_entry = 179,
-    open_project_list = 180, choose_language = 181, journal_session_details = 182, open_journal_record = 183,
+    choose_language = 181, journal_session_details = 182, open_journal_record = 183,
     remove_shin = 184, check_updates = 110, last_update_result = 111, review_update = 86
 };
 enum class ProjectPage { overview, settings, exclusions, disconnect };
@@ -48,7 +48,7 @@ bool session_notes_open = false;
 int session_content_mode = -1;
 std::string session_details_open;
 int timing_filter = 0;
-std::string diagnostic_project, diagnostic_name, diagnostic_copy, diagnostic_root, history_project, diagnostic_report_text;
+std::string diagnostic_project, diagnostic_name, diagnostic_copy, diagnostic_root, diagnostic_report_text;
 std::atomic<bool> project_management_busy{false};
 bool profile_review_open = false;
 std::string profile_review_root;
@@ -66,7 +66,6 @@ void select_project(const std::string& id) {
 
 void activate(int code, const std::string& target = {}) {
     if (code == -1 && dashboard_view == 1 && !target.empty()) select_project(target);
-    else if (code == open_project_list) activate(11);
     else if (code == about_updates) activate(about);
     else if (code >= 10 && code <= about) {
         if (dashboard_view <= 1) utility_return_view = dashboard_view;
@@ -125,9 +124,6 @@ void activate(int code, const std::string& target = {}) {
     else if (code == 35) diagnostic_history_first = false;
     else if (code == 36 && selected == diagnostic_project && !diagnostic_copy.empty()) {
         if (platform_copy(diagnostic_copy)) diagnostic_copied = Clock::now();
-    } else if (code == 37 && !history_project.empty()) {
-        activate(11);
-        selected = history_project; diagnostic_history_first = true; diagnostic_copied = {};
     } else if (code == 38 && selected == diagnostic_project && !diagnostic_root.empty()) {
         platform_reveal(diagnostic_root);
     }
@@ -144,7 +140,6 @@ void activate(int code, const std::string& target = {}) {
     else if (code >= 100 && code <= 102) { activity_view = code - 100; timing_open = activity_view == 0; }
     else if (code >= 113 && code <= 115) select_language_preference(code - 113);
     else if (code == 120) diagnostic_details_open = !diagnostic_details_open;
-    else if (code == 121 && dashboard_view == 0 && !target.empty()) { activate(11); select_project(target); }
     else if (code >= 63 && code <= 65) timing_filter = code - 63;
     else if (code == 67 || code == 68) timing_retained = code == 68;
     else if (code == 90) session_notes_open = !session_notes_open;

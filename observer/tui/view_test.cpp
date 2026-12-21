@@ -69,12 +69,13 @@ int main() {
         auto recovery_snapshot = snapshot;
         recovery_snapshot.service["telemetry"]["project_states"] = Json::array({
             {{"root", "/example/recovery"}, {"id", "recovery"}, {"name", "Recovery project"},
-             {"phase", "blocked"}, {"active_issue", true}, {"error_code", "refresh-timeout"}}});
+             {"phase", "blocked"}, {"active_issue", true}, {"recovering", true}, {"error_code", "refresh-timeout"}}});
         tui::State recovery_state; recovery_state.tab = 1; recovery_state.detail = true; recovery_state.project = "/example/recovery";
         for (const auto language : {shin::ui::Language::en, shin::ui::Language::ru}) {
             shin::ui::set_language(language);
             const auto detail = render(recovery_snapshot, recovery_state);
             require(detail.find(shin::ui::tr("Automatic recovery")) != std::string::npos);
+            require(detail.find(shin::ui::tr("Retrying check")) != std::string::npos);
             require(detail.find("shin-ce status --root PATH") != std::string::npos);
         }
         shin::ui::set_language(shin::ui::Language::en);

@@ -126,6 +126,16 @@ void coverage_availability() {
 
 int check_language() try {
     using namespace shin::ui;
+    const auto expected = [](const char* en, const char* ru) { return shin::ui::language() == shin::ui::Language::en ? en : ru; };
+    const Json retry{{"phase", "blocked"}, {"query_phase", "blocked"}, {"active_issue", true},
+                     {"query_ready", false}, {"recovering", true}, {"error_code", "refresh-timeout"}};
+    const auto during = project_presentation(retry, true);
+    assert(during.state == ProjectState::retrying && !during.searchable() && active_issue(retry));
+    assert(diagnostic_overview(retry, during).title == expected("Retrying check", "Повторная проверка"));
+    assert(recovery_options(retry, true).automatic && project_state(retry, false) == ProjectState::offline);
+    auto conflict = retry;
+    conflict["error_code"] = "route-revision-conflict";
+    assert(project_state(conflict, true) == ProjectState::blocked && !recovery_options(conflict, true).automatic);
     for (const auto& [code, action] : std::vector<std::pair<std::string, RecoveryAction>>{
         {"refresh-timeout", RecoveryAction::report}, {"route-revision-conflict", RecoveryAction::profile},
         {"refresh-validation-failed", RecoveryAction::search}, {"storage-free-space-low", RecoveryAction::storage},
@@ -156,7 +166,6 @@ int check_language() try {
     assert(tween.step(0, .01f, false) < 1);
     assert(tween.step(1, .01f, true) == 1 && !tween.moving());
     assert(tween.step(0, 2, false) == 0 && !tween.moving()); // Hidden-window resume snaps.
-    const auto expected = [](const char* en, const char* ru) { return shin::ui::language() == shin::ui::Language::en ? en : ru; };
     const auto coverage = model_usage_coverage({{"status", "available"}, {"fresh", true}, {"complete", false},
         {"unassigned_sessions", 42}, {"skipped_sessions", 93}, {"sources", {{"codex", {{"state", "partial"},
         {"skipped_reasons", {{"rollout-missing", 92}, {"rollout-too-large", 1}}}}}}}});

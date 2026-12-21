@@ -10,6 +10,35 @@ void require_view(bool condition) {
     if (!condition) throw Error("source-view-invalid", "Cannot render a complete bounded source view.");
 }
 
+// Only consecutive path-only omissions share a descriptor. Keep order,
+// multiplicity, full paths and every individual range or symbol intact.
+std::string omission_rows(const Json& items, bool compact, std::size_t& saved) {
+    std::string result;
+    for (std::size_t i = 0; i < items.size();) {
+        const auto& item = items.at(i);
+        auto row = "OMISSION " + item.dump() + "\n";
+        ++i;
+        if (compact && item.size() == 3 && item.contains("path") && item.contains("role") && item.contains("reason")) {
+            Json group{{"paths", Json::array({item.at("path")})}, {"role", item.at("role")}, {"reason", item.at("reason")}};
+            auto original = row.size();
+            while (i < items.size()) {
+                const auto& next = items.at(i);
+                if (next.size() != 3 || !next.contains("path") || next.value("role", Json()) != item.at("role") ||
+                    next.value("reason", Json()) != item.at("reason")) break;
+                group["paths"].push_back(next.at("path"));
+                auto joined = "OMISSION " + group.dump() + "\n";
+                if (joined.size() > 1901) break;
+                original += next.dump().size() + 10;
+                row = std::move(joined);
+                ++i;
+            }
+            saved += original - row.size();
+        }
+        result += row;
+    }
+    return result;
+}
+
 std::string inventory_view(const Json& result, std::size_t maximum_bytes) {
     const auto& native = result.at("source_inspection");
     require_view(native.at("ok") == true && native.at("records").is_array());
@@ -227,7 +256,8 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         }
         output += "SOURCE " + std::to_string(i + 1) + " " + locator.dump() + "\n";
     }
-    for (const auto& omission : evidence.at("omissions")) output += "OMISSION " + omission.dump() + "\n";
+    std::size_t omission_savings = 0;
+    output += omission_rows(evidence.at("omissions"), context, omission_savings);
     // Bound the receipt from its schema and maximum inventories, not a fixed
     // allowance that can unnecessarily displace an otherwise fitting body.
     Json all_numbers = Json::array();
@@ -254,6 +284,7 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         const auto rank = [&](std::size_t i) {
             const auto& body = bodies[i];
             const auto origin = body.value("range_origin", "");
+            if (!incoming && origin == "operation-window") return 0;
             if (body.value("role", "") == "related") {
                 if (incoming)
                     return origin == "declared-reference-site" ? 0 : 5;
@@ -273,7 +304,8 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         };
         std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return rank(a) < rank(b); });
     }
-    const auto space = maximum_bytes - output.size() - receipt_reserve;
+    const auto room = maximum_bytes - output.size() - receipt_reserve;
+    const auto space = room - std::min(room, omission_savings);
     auto available = space - std::min(saved, space);
     std::vector<std::string> blocks(bodies.size());
     std::vector<bool> include(bodies.size());
@@ -314,6 +346,10 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
             blocks[i] = std::move(packed);
         }
         bool added = false;
+        for (const auto i : order) if (admit(i)) added = true;
+        // Fill the original view first, including its grouped segments.
+        // Compressing omissions must never displace an admitted excerpt.
+        available += room - space;
         for (const auto i : order) if (admit(i)) added = true;
         if (added) output.replace(guide_at, short_guide.size(), grouped_guide);
         // Prefer individual line labels for higher priority fragments when

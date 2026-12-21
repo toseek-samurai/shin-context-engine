@@ -6,6 +6,7 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <future>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -39,8 +40,10 @@ std::string read_rules(const fs::path& root, const std::string& path, bool shin)
     }
 }
 
-std::string git_file(std::string_view directory) {
-    return directory.empty() ? ".gitignore" : std::string(directory) + "/.gitignore";
+void git_file(std::string& path, std::string_view directory) {
+    path.assign(directory);
+    if (!directory.empty()) path += '/';
+    path += ".gitignore";
 }
 
 #ifndef _WIN32
@@ -62,6 +65,46 @@ public:
         throw_source_observation_error("read-project-exclusions", {errno, std::generic_category()});
     }
 
+    template<class Collect>
+    void visit(const std::vector<std::string>& directories, bool ordered, const Collect& collect) const {
+        std::string path;
+        const auto visit_one = [&](const std::string& dir) {
+            git_file(path, dir);
+            if (!missing(path)) collect(dir, path);
+        };
+        visit_one("");
+        // A callback may create a rule in a later directory. Never look ahead
+        // of it. Small trees and concurrent passes stay on the calling thread.
+        std::unique_lock slot(helper_, std::defer_lock);
+        constexpr std::size_t min_directories = 4096;
+        if (ordered || fd_ < 0 || directories.size() < min_directories ||
+            std::thread::hardware_concurrency() < 2 || !slot.try_lock()) {
+            for (const auto& dir : directories) visit_one(dir);
+            return;
+        }
+
+        // Only probe for absence. Reads, hashing and error propagation stay
+        // with the caller. The future joins before the directory can close,
+        // even on exceptions, and may run deferred if no thread is available.
+        const auto split = directories.size() / 2;
+        auto tail = std::async([this, &directories, split] {
+            std::vector<bool> absent(directories.size() - split);
+            std::string relative;
+            for (auto i = split; i < directories.size(); ++i) {
+                git_file(relative, directories[i]);
+                absent[i - split] = missing(relative);
+            }
+            return absent;
+        });
+        for (std::size_t i = 0; i < split; ++i) visit_one(directories[i]);
+        const auto absent = tail.get();
+        for (auto i = split; i < directories.size(); ++i) {
+            if (absent[i - split]) continue;
+            git_file(path, directories[i]);
+            collect(directories[i], path);
+        }
+    }
+
     bool still_named(const fs::path& root) const {
         if (fd_ < 0) return true; // All lookups used the ordinary path.
         struct stat opened {}, named {};
@@ -69,6 +112,7 @@ public:
                opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
     }
 private:
+    inline static std::mutex helper_;
     int fd_;
 };
 #endif
@@ -288,7 +332,8 @@ ProjectExclusions::ProjectExclusions(const fs::path& root) : root_(root) {
 }
 
 void ProjectExclusions::enter_directory(const std::string& dir) {
-    const auto path = git_file(dir);
+    std::string path;
+    git_file(path, dir);
     const auto bytes = read_rules(root_, path, false);
     git_digests_.emplace(dir, bytes.empty() ? "" : fnv1a64(bytes));
     if (!bytes.empty()) git_rules_.emplace(dir, rules_for(path, bytes, false));
@@ -343,21 +388,20 @@ bool ProjectIgnoreBinding::current(const fs::path& root,
         return bytes;
     };
     auto hash = scope_hash(fnv1a64(read(".shinignore", true)));
-    std::string path;
-    const auto collect = [&](const std::string& dir) {
-        path.assign(dir);
-        if (!dir.empty()) path += '/';
-        path += ".gitignore";
-#ifndef _WIN32
-        if (base.missing(path)) return; // No digest for missing or empty rules.
-#endif
+    const auto collect = [&](const std::string& dir, const std::string& path) {
         const auto bytes = read(path, false);
         hash_directory(hash, dir, bytes.empty() ? "" : fnv1a64(bytes));
     };
-    collect("");
-    for (const auto& directory : directories) collect(directory);
 #ifndef _WIN32
+    base.visit(directories, static_cast<bool>(observe), collect);
     if (!base.still_named(root)) return false;
+#else
+    collect("", ".gitignore");
+    std::string path;
+    for (const auto& directory : directories) {
+        git_file(path, directory);
+        collect(directory, path);
+    }
 #endif
     return hash.digest() == revision;
 }

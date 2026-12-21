@@ -113,7 +113,7 @@ public:
         good.store(false, std::memory_order_release);
     }
 
-    void start() noexcept {
+    void start(std::vector<fs::path> stream_roots) noexcept {
         try {
             for (auto& root : roots) {
                 root = fs::absolute(root).lexically_normal();
@@ -125,7 +125,12 @@ public:
             }
             std::sort(roots.begin(), roots.end());
             roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+#ifdef __APPLE__
+            start_native(std::move(stream_roots));
+#else
+            (void)stream_roots;
             start_native();
+#endif
         } catch (...) {
             failed("native-setup-failed");
         }
@@ -362,11 +367,42 @@ public:
         return selected;
     }
 
-    void start_native() {
-        native = shared_stream(roots);
+    std::vector<std::pair<dev_t, ino_t>> identities;
+    void start_native(std::vector<fs::path> upstream) {
+        if (!upstream.empty() && upstream != roots) {
+            for (const auto& path : upstream) {
+                if (path == path.root_path() || !path.is_absolute() || path != path.lexically_normal() ||
+                    std::none_of(roots.begin(), roots.end(), [&](const auto& root) { return within(root, path); }))
+                    throw Error("change-monitor-setup", "Unrelated native stream root");
+            }
+            for (const auto& root : roots) {
+                if (std::none_of(upstream.begin(), upstream.end(), [&](const auto& path) {
+                        return within(root, path);
+                    })) throw Error("change-monitor-setup", "Native stream does not cover a monitor root");
+                struct stat status{};
+                if (::lstat(root.c_str(), &status) || !S_ISDIR(status.st_mode))
+                    throw Error("change-monitor-setup", "Cannot identify a logical monitor root");
+                identities.emplace_back(status.st_dev, status.st_ino);
+            }
+        }
+        native = shared_stream(upstream.empty() ? roots : upstream);
         subscription = native->subscribe(this);
+        verify_roots();
     }
-    void flush() { if (native && !native->flush()) failed(); }
+    void verify_roots() {
+        for (std::size_t i = 0; i < identities.size(); ++i) {
+            struct stat status{};
+            if (::lstat(roots[i].c_str(), &status) || !S_ISDIR(status.st_mode) ||
+                status.st_dev != identities[i].first || status.st_ino != identities[i].second) {
+                failed("root-changed");
+                return;
+            }
+        }
+    }
+    void flush() {
+        if (native && !native->flush()) failed();
+        if (good.load(std::memory_order_acquire)) verify_roots();
+    }
     ~Impl() { if (native && subscription) native->unsubscribe(subscription); }
 
 #elif defined(__linux__)
@@ -578,8 +614,10 @@ public:
 };
 
 LocalChanges::LocalChanges(std::vector<fs::path> roots,
-    std::function<bool(const fs::path&, bool)> relevant, std::function<void()> notify)
-    : impl_(std::make_unique<Impl>(std::move(roots), std::move(relevant), std::move(notify))) { impl_->start(); }
+    std::function<bool(const fs::path&, bool)> relevant, std::function<void()> notify, std::vector<fs::path> stream_roots)
+    : impl_(std::make_unique<Impl>(std::move(roots), std::move(relevant), std::move(notify))) {
+    impl_->start(std::move(stream_roots));
+}
 LocalChanges::~LocalChanges() = default;
 std::uint64_t LocalChanges::sequence() const noexcept { return impl_->serial.load(std::memory_order_acquire); }
 bool LocalChanges::healthy() const noexcept { return impl_->good.load(std::memory_order_acquire); }

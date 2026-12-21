@@ -206,6 +206,40 @@ class McpTests(unittest.TestCase):
                 self.assertIn(self.identity['version'], result['error']['message'])
                 self.assertEqual(result['recovery']['next_action'], 'reconnect-client-with-current-kit')
 
+    def test_timeout_query_offer_requires_a_service_waiting_slot(self):
+        listener = self.delayed_service()
+        child = self.adapter()
+        admission = dict(schema_version='shin.local-service-admission.v1', reason='waiting-for-qualification',
+                         context_qualified=False, execution_started=False, query_workers=0, max_query_workers=2,
+                         waiting_requests=0, max_waiting_requests=4, wait_limit_ms=5000, execution_wait_limit_ms=500)
+        for method, detail, offered in [('status', admission, True), ('status', None, False),
+                                        ('status', dict(admission, waiting_requests=4), False),
+                                        ('query', admission, False)]:
+            request_id, connection = self.pending_query(child, listener, method)
+            with connection:
+                error = dict(code='refresh-timeout', message='Verification timed out.')
+                if detail is not None:
+                    error['diagnostic'] = detail
+                response = dict(schema_version='shin.local-rpc.v1', request_id=child.last_service_request['request_id'],
+                                observer_version=self.identity['version'], core_version=self.identity['core_version'],
+                                ok=False, error=error)
+                connection.sendall((json.dumps(response) + '\n').encode())
+            reply = self.response(child, request_id)['result']
+            result = json.loads(reply['content'][0]['text'])
+            self.assertEqual(result['ok'], offered, result)
+            self.assertEqual(result.get('query_available', False), offered)
+            for key in ('snapshot_id', 'source_context', 'mcp_snapshot'):
+                self.assertNotIn(key, result)
+            if offered:
+                self.assertEqual(result['reason_code'], 'refresh-timeout')
+                self.assertEqual(result['state'], 'preparing')
+                self.assertFalse(result['retrieval_ready'] or result['local_ready'])
+                self.assertEqual(result['next_action'], 'shin_query')
+                self.assertEqual(result['recovery']['retry_after_ms'], 0)
+            else:
+                self.assertEqual(result['error']['code'], 'refresh-timeout')
+                self.assertGreater(result['recovery']['retry_after_ms'], 0)
+
     def test_status_probe_does_not_wait_for_cold_reader(self):
         import fcntl
         self.start()
@@ -847,6 +881,51 @@ class McpTests(unittest.TestCase):
                           '--symbol', 'EarlyField', '--cursor', cursor, '--service')
         self.assertEqual(cli['source_inventory'], inspect(**scope, cursor=cursor))
 
+    def test_numbered_fragments_read_together_with_one_bound_snapshot(self):
+        from source_query_test import decode_source_view
+
+        for i in range(10):
+            (self.root / f'parcel{i}.ts').write_text(
+                f'export const parcelRoute{i} = "bright parcel relay";\n' +
+                '// Parcel relay examples for route selection.\n' * 27)
+        self.init()
+        self.start()
+        child = self.adapter()
+        identity = {'session_id': 'fragments-session'}
+        question = {**identity, 'query': 'bright parcel relay'}
+        query = self.tool(child, 'shin_query', question)
+        _, sources, _, end = decode_source_view(query['source_context'].encode())
+        missing = end['omitted_for_view_budget']
+        self.assertGreaterEqual(len(missing), 2)
+        self.assertIn('source_numbers', query['context_result']['read_omitted'])
+        numbers = list(reversed(missing[:2])) + [end['shown'][0]]
+        args = {**identity, 'parent_request_id': query['request_trace']['request_id'], 'source_numbers': numbers}
+        for extra in ({}, {'snapshot': query['snapshot_id']}):
+            result = self.tool(child, 'shin_read', {**args, **extra})
+            self.assertTrue(result['ok'], result)
+            self.assertTrue(result['read_complete'])
+            self.assertEqual(result['source_numbers'], numbers)
+            self.assertEqual(result['snapshot_id'], query['snapshot_id'])
+            self.assertEqual(result['work_performed']['full_generations'], 0)
+            _, locators, bodies, _ = decode_source_view(result['source_context'].encode())
+            self.assertEqual(len(bodies), len(numbers))
+            for i, n in enumerate(numbers, 1):
+                row = sources[n]
+                for key in ('path', 'byte_start', 'byte_end', 'span_hash', 'source_content_hash'):
+                    self.assertEqual(locators[i][key], row[key])
+                data = (self.root / row['path']).read_bytes()
+                self.assertEqual(bodies[i], data[row['byte_start']:row['byte_end']])
+        for extra in ({'session_id': 'other-chat'}, {'parent_request_id': 'a' * 64},
+                      {'snapshot': 'fnv1a64:0000000000000000'}, {'path': 'limits.js'},
+                      {'range': {'start_line': 1, 'end_line': 2}}, {'source_numbers': [1, 1]},
+                      {'source_numbers': [1, len(sources) + 1]}, {'source_numbers': [1, 2, 3, 4, 5]}):
+            bad = self.tool(child, 'shin_read', {**args, **extra})
+            self.assertFalse(bad['ok'], extra)
+            self.assertNotIn('source_context', bad)
+        self.assertFalse(self.tool(self.adapter(), 'shin_read', args)['ok'])
+        self.assertTrue(self.tool(child, 'shin_query', question)['ok'])
+        self.assertFalse(self.tool(child, 'shin_read', args)['ok'])
+
     def test_file_reads_accept_exact_lines_or_bytes_without_silent_omissions(self):
         from source_query_test import decode_source_view
 
@@ -900,14 +979,20 @@ class McpTests(unittest.TestCase):
         self.assertEqual(query['source_coverage']['redacted_files'], 1)
         self.assertIn('return 7;', query['source_context'])
         self.assertNotIn(secret, json.dumps(query))
-        same_file = self.tool(child, 'shin_query', {'query': 'cedarWitness'})
+        same_file = self.tool(child, 'shin_query', {'query': 'cedarWitness', 'session_id': 'masked-selection'})
         self.assertTrue(same_file['ok'])
         self.assertIn('return 31;', same_file['source_context'])
         self.assertNotIn(secret, json.dumps(same_file))
         self.assertEqual(query['source_coverage']['files'][0]['reason'], 'openai-api-key')
         redacted = self.tool(child, 'shin_read', {'path': 'unsafe.js', 'snapshot': query['snapshot_id']})
         self.assertTrue(redacted['ok'])
-        for reply in (same_file, redacted):
+        by_number = self.tool(child, 'shin_read', {
+            'source_numbers': same_file['context_result']['redacted_sources'], 'session_id': 'masked-selection',
+            'parent_request_id': same_file['request_trace']['request_id']})
+        self.assertTrue(by_number['ok'], by_number)
+        self.assertFalse(by_number['read_complete'])
+        self.assertNotIn(secret, json.dumps(by_number))
+        for reply in (same_file, redacted, by_number):
             marker = next(line for line in reply['source_context'].splitlines() if line.startswith('REDACTED L2 '))
             self.assertEqual(json.loads(marker.split(' ', 2)[2]),
                              {'rules': ['openai-api-key', 'credential-assignment'], 'copied_rules': []})
@@ -1860,6 +1945,8 @@ class McpTests(unittest.TestCase):
             self.assertNotIn('http_comparison', error)
 
     def test_multi_project_navigation_parallel_and_scoped_followup(self):
+        from source_query_test import decode_source_view
+
         other = self.base / 'nested' / self.root.name
         other.mkdir(parents=True)
         (other / 'README.md').write_text('# Other\n')
@@ -1901,8 +1988,9 @@ class McpTests(unittest.TestCase):
             self.assertFalse(self.tool(child, 'shin_status', args)['ok'])
         # Keep two calls outstanding; returning B before reading A must not
         # change A's selected root or provenance.
-        left = self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {'project': a, 'query': 'readLimit'}})
-        right = self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {'project': b, 'query': 'readLimit'}})
+        shared = {'session_id': 'joint-review', 'query': 'readLimit'}
+        left = self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {'project': a, **shared}})
+        right = self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {'project': b, **shared}})
         qb = json.loads(self.response(child, right)['result']['content'][0]['text'])
         qa = json.loads(self.response(child, left)['result']['content'][0]['text'])
         for query, root, handle, body in ((qa, self.root, a, 'return 7;'), (qb, other, b, 'return 99;')):
@@ -1913,6 +2001,15 @@ class McpTests(unittest.TestCase):
             args = {'project': handle, 'path': 'limits.js', 'snapshot': query['mcp_snapshot']}
             self.assertTrue(self.tool(child, 'shin_inspect', args)['ok'])
             self.assertIn(body, str(self.tool(child, 'shin_read', args)))
+            _, locators, _, _ = decode_source_view(query['source_context'].encode())
+            number = next(n for n, row in locators.items() if row['path'] == 'limits.js')
+            numbers = {'source_numbers': [number], 'session_id': shared['session_id'], 'project': handle,
+                       'parent_request_id': query['request_trace']['request_id']}
+            exact = self.tool(child, 'shin_read', {**numbers, 'snapshot': query['mcp_snapshot']})
+            self.assertIn(body, exact['source_context'])
+            foreign = self.tool(child, 'shin_read', {**numbers, 'project': b if handle == a else a})
+            self.assertFalse(foreign['ok'])
+            self.assertNotIn('source_context', foreign)
         self.assertEqual(self.tool(child, 'shin_query', {'project': a, 'query': 'readLimit'})['root'], str(self.root))
         for snapshot in (qa['mcp_snapshot'], qb['snapshot_id']):
             refused = self.tool(child, 'shin_read', {'project': b, 'path': 'limits.js', 'snapshot': snapshot})
@@ -1946,6 +2043,10 @@ class McpTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, changed)
             threading.Event().wait(.05)
         self.assertNotEqual(changed['mcp_snapshot'], qb['mcp_snapshot'])
+        stale_numbers = self.tool(child, 'shin_read', {'project': b, 'source_numbers': [1],
+            'session_id': shared['session_id'], 'parent_request_id': qb['request_trace']['request_id']})
+        self.assertFalse(stale_numbers['ok'])
+        self.assertNotIn('source_context', stale_numbers)
         stale = self.tool(child, 'shin_read', {'project': b, 'path': 'limits.js', 'snapshot': qb['mcp_snapshot']})
         self.assertFalse(stale['ok'])
         self.assertNotIn('source_context', stale)

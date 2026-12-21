@@ -1,7 +1,9 @@
 #include "context_internal.h"
+#include "candidate_plan.h"
 #include "unicode_text.h"
 
 #include <iostream>
+#include <random>
 
 namespace shin::context {
 namespace {
@@ -199,6 +201,53 @@ void check_section_score_bounds() {
         throw std::runtime_error("empty posting coverage has a positive score bound");
 }
 
+// Compare both decoded postings and reusable group sets with a deliberately
+// simple vote per group, independently of the plan chosen for a store.
+void check_candidate_plans() {
+    std::set<CandidateStrategy> exercised;
+    const auto check = [&](const std::vector<std::set<int>>& groups, std::size_t required) {
+        std::map<int, std::size_t> votes;
+        std::vector<std::vector<int>> postings;
+        for (const auto& group : groups) {
+            for (int id : group) ++votes[id];
+            postings.emplace_back(group.begin(), group.end());
+        }
+        std::set<int> expected;
+        for (const auto& [id, count] : votes) if (count >= required) expected.insert(id);
+        const auto verify = [&](const auto& input) {
+            using Rows = typename std::remove_cvref_t<decltype(input)>::value_type;
+            std::vector<const Rows*> lists;
+            for (const auto& rows : input) lists.push_back(&rows);
+            CandidatePlan plan(std::move(lists), required);
+            exercised.insert(plan.strategy());
+            std::set<int> result;
+            plan.execute(result);
+            if (result != expected) throw std::runtime_error("candidate plan changed group votes");
+        };
+        verify(groups);
+        verify(postings);
+    };
+    std::set<int> common;
+    for (int i = 0; i < 2000; ++i) common.insert(i);
+    check({{0, 2001}, {}, common, {1, 2001}}, 2);
+    const int high = std::numeric_limits<int>::max();
+    check({{high, 1}, {high, 2}}, 2);
+    check({{high, high - 1}, {high - 1, high - 2}}, 1);
+    check(std::vector<std::set<int>>(256, {1, 2}), 256);
+    std::mt19937 random(703);
+    for (int iteration = 0; iteration < 120; ++iteration) {
+        std::vector<std::set<int>> groups(1 + random() % 10);
+        for (auto& group : groups) {
+            const auto count = random() % 50;
+            for (std::size_t i = 0; i < count; ++i)
+                group.insert(static_cast<int>(random() % 80) * (iteration % 2 ? 1 : 100000));
+        }
+        for (std::size_t required = 1; required <= groups.size() + 1; ++required)
+            check(groups, required);
+    }
+    if (exercised.size() != 5) throw std::runtime_error("unexercised physical candidate strategy");
+}
+
 }  // namespace
 }  // namespace shin::context
 
@@ -213,7 +262,8 @@ int main() {
         shin::context::check_mixed_text_normalization();
         shin::context::check_row_vocabulary_reuse();
         shin::context::check_section_score_bounds();
-        std::cout << "retrieval scoring: 9 checks passed\n";
+        shin::context::check_candidate_plans();
+        std::cout << "retrieval scoring: 10 checks passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

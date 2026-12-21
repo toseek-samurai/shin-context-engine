@@ -181,6 +181,8 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     for (const auto& [key, entry] : verified.files) {
         const auto bytes = result->backing_->view(offset, static_cast<std::size_t>(entry.bytes));
         result->files_.emplace(key, bytes);
+        if (key.ends_with(".index.tsv") && bytes.size() >= SparseRowOffsets::minimum_bytes)
+            result->row_indexes_.try_emplace(key, bytes);
         offset += bytes.size();
     }
     const auto manifest_path = result->options_.out_root / kGeneratedDir / "manifest.json";
@@ -229,6 +231,13 @@ std::string_view GeneratedSnapshot::file(const fs::path& path) const {
 
 bool GeneratedSnapshot::contains(const fs::path& path) const {
     return files_.contains(relative_key(path));
+}
+
+std::optional<std::vector<RowOffset>> GeneratedSnapshot::row_offsets(
+        const fs::path& path, const std::set<int>& ids) const {
+    const auto found = row_indexes_.find(relative_key(path));
+    if (found == row_indexes_.end()) return std::nullopt;
+    return found->second.select(ids);
 }
 
 GeneratedInput::GeneratedInput(const RuntimeOptions& options, const fs::path& path)

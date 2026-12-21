@@ -375,7 +375,8 @@ class LocalServiceTests(unittest.TestCase):
             if changed['refresh_pair_refusal']:
                 # Small machines exercise the sequential fallback instead.
                 self.assertIn(changed['refresh_pair_refusal'],
-                              ('cpu-capacity', 'memory-budget', 'memory-headroom', 'memory-unknown'))
+                              ('cpu-capacity', 'memory-budget', 'memory-headroom', 'memory-unknown',
+                               'cpu-load', 'storage-latency'))
                 self.assertEqual(changed['refresh_workers'], 1)
             else:
                 self.assertEqual(changed['peak_refresh_workers'], 2)
@@ -594,6 +595,7 @@ class LocalServiceTests(unittest.TestCase):
     def test_updating_wait_is_bounded_and_disconnect_releases_capacity(self):
         other = self.base / 'sibling'
         other.mkdir()
+        (other / '.gitignore').write_text('ignored.tmp\n')
         (other / 'limits.js').write_text('export function readLimit() { return 52; }\n')
         self.init(root=other)
         self.roots.append(other)
@@ -606,11 +608,8 @@ class LocalServiceTests(unittest.TestCase):
         self.assertIn('qualification-doctor', sibling['preparation']['reader_preparation']['phase_ms'])
         self.assertNotIn('live_qualification', json.dumps(initial))
         self.assertNotIn('startup_proof', json.dumps(initial))
-        # Force the timed-out refresh onto the primary worker. Starting both
-        # watches at once can otherwise keep the primary on the idle sibling
-        # and time out only a disposable second worker. In that case there is
-        # no lost checkpoint to recover. Wait for both real idle checks before
-        # advancing just the edited watch with its filesystem event.
+        # Start with two live primary checkpoints. A stalled publication can
+        # run in isolation only when keeping the primary fits the budget.
         watched = {sibling_id, hashlib.sha256(str(self.root).encode()).hexdigest()}
         def both_idle(state):
             hits = {row['project_id'] for row in state['telemetry']['refresh_diagnostics']
@@ -671,10 +670,52 @@ class LocalServiceTests(unittest.TestCase):
             peaks = timed_out[-1]['work']['worker_rss_peak_bytes']
             self.assertGreater(peaks[timed_out[-1]['last_stage']], 0)
             self.assertEqual(persisted['work']['worker_rss_peak_bytes'], peaks)
+            self.assertIn(persisted['work']['trigger'], ('change', 'publication'))
+            self.assertIsInstance(persisted['work']['temporary_worker'], bool)
+            self.assertGreaterEqual(persisted['work']['queue_ms'], 0)
+            self.assertGreaterEqual(persisted['work']['watch_write_ms'], 0)
             sibling_reply = self.raw('query', query='readLimit', root=other)
             self.assertTrue(sibling_reply['ok'], sibling_reply)
             self.assertIn('return 52', sibling_reply['result']['source_context'])
+            # A scheduling event outside the sibling's eligible inputs makes
+            # its next turn observable without changing its qualification.
+            (other / 'ignored.tmp').write_text('noise\n')
+            self.assertEqual(self.raw('status')['error']['code'], 'refresh-timeout')
+            probe = self.raw('status', wait_for_ready=False)['error']
+            self.assertEqual(probe['code'], 'refresh-timeout')
+            self.assertEqual(probe['diagnostic']['reason'], 'waiting-for-qualification')
+            self.assertFalse(probe['diagnostic']['context_qualified'])
+            self.assertEqual(probe['diagnostic']['waiting_requests'], 0)
+            pinned = self.raw('read', path='limits.js', snapshot='fnv1a64:0000000000000000')
+            self.assertEqual(pinned['error']['code'], 'refresh-timeout')
+            self.assertNotIn('diagnostic', pinned['error'])
+            pending = self.connect()
+            pending.settimeout(21)
+            request = self.frame('query', query='readLimit', request_id='after-timeout', readiness_wait_ms=20000)
+            pending.sendall((json.dumps(request) + '\n').encode())
+            waiting = self.wait_service_state(lambda s: s['waiting_requests'] == 1)
+            stalled = next(p for p in waiting['telemetry']['project_states'] if p['root'] == str(self.root))
+            self.assertTrue(stalled['active_issue'] and stalled['recovering'])
+            self.assertFalse(stalled['query_ready'])
+            self.assertEqual(stalled['error_code'], 'refresh-timeout')
+            self.assertEqual(stalled['last_timeout_stage'], persisted['last_stage'])
+            self.assertEqual(waiting['query_workers'], 0)
+            # A single recovering root cannot take all four waiting slots.
+            # No second offer while the first caller owns its retry turn.
+            for index in range(3):
+                extra = self.raw('query', query='readLimit', request_id=f'extra-{index}')
+                self.assertEqual(extra['error']['code'], 'refresh-timeout')
+                self.assertNotIn('result', extra)
+            occupied = self.raw('status', wait_for_ready=False)['error']
+            self.assertEqual(occupied['code'], 'refresh-timeout')
+            self.assertNotIn('diagnostic', occupied)
+            self.assertEqual(self.raw('service-status')['result']['waiting_requests'], 1)
+            self.assertIn('return 52', self.raw('query', root=other, query='readLimit')['result']['source_context'])
             fcntl.flock(lock, fcntl.LOCK_UN)
+        resumed_query = self.receive(pending)
+        self.assertTrue(resumed_query['ok'], resumed_query)
+        self.assertIn('return 73', resumed_query['result']['source_context'])
+        self.assertNotIn('return 7;', resumed_query['result']['source_context'])
         # A confirmed timeout stays visible until a successful requalification.
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -687,11 +728,18 @@ class LocalServiceTests(unittest.TestCase):
                          sibling_reply['result']['snapshot_id'])
         def after_timeout(row):
             return (row['project_id'] == sibling_id and row['at_ms'] >= persisted['at_ms']
-                    and row['work'].get('live_checks_reused'))
+                    and row['phase'] == 'current' and not row['work']['temporary_worker'])
         recovered = self.history(lambda h: any(map(after_timeout, h.get('refresh_diagnostics', []))))
-        resumed = next(filter(after_timeout, recovered['refresh_diagnostics']))
-        self.assertFalse(resumed['work']['idle_checkpoint_hit'])
-        self.assertIn('final-verification', resumed['phases'])
+        # History is newest first. Later turns may have already warmed the
+        # replacement worker. Check its first completed turn after the stall.
+        resumed = next(filter(after_timeout, reversed(recovered['refresh_diagnostics'])))
+        if persisted['work']['temporary_worker']:
+            self.assertTrue(resumed['work']['idle_checkpoint_hit'], resumed)
+            self.assertNotIn('observation', resumed['phases'])
+        else:
+            self.assertFalse(resumed['work']['idle_checkpoint_hit'], resumed)
+            self.assertTrue(resumed['work']['live_checks_reused'])
+            self.assertIn('final-verification', resumed['phases'])
         self.assertNotIn('qualification-doctor', resumed['phases'])
         reread = self.raw('query', query='readLimit', root=other)
         self.assertTrue(reread['ok'], reread)

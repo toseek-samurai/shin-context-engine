@@ -78,7 +78,9 @@ indexing. See [what is available during refresh](native-client-setup.md#queries-
 
 ### Windows Monitor screenshots
 
-Select a folder in **Projects** to see [search times and agent access](images/monitor-windows-project.png).
+**Overview** shows the service status and charts. The **Projects** tab shows
+the number of folders. An amber dot flags a notice or a problem. Select a
+folder for readiness, [search times and agent access](images/monitor-windows-project.png).
 Open **Settings** in the footer to change language, compact view or startup preferences.
 These samples come from the native Windows desktop renderer at 100% scaling.
 

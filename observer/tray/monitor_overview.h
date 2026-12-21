@@ -1,10 +1,11 @@
 #pragma once
 
-void history_chart(const shin::ui::RetainedCharts& history, shin::ui::HistoryMetric metric, bool connected, float height) {
+void history_chart(const shin::ui::RetainedCharts& history, shin::ui::HistoryMetric metric, bool connected, float height,
+                   bool sparkline = false) {
     const auto origin = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
-    const float label_width = 37.0f, plot_width = std::max(1.0f, width - label_width - 2);
-    const float bottom = height - 21, amplitude = std::max(1.0f, bottom - 7);
+    const float label_width = sparkline ? 2.0f : 37.0f, plot_width = std::max(1.0f, width - label_width - 6);
+    const float bottom = height - (sparkline ? 3 : 21), amplitude = std::max(1.0f, bottom - (sparkline ? 3 : 7));
     const bool memory = metric == shin::ui::HistoryMetric::memory;
     const bool search = metric == shin::ui::HistoryMetric::search_time;
     const auto tint = !connected ? muted : memory ? sand : search ? blue : green;
@@ -20,7 +21,7 @@ void history_chart(const shin::ui::RetainedCharts& history, shin::ui::HistoryMet
     minimum = memory && peak ? std::floor(minimum / step) * step : 0;
     maximum = std::max(minimum + step, std::ceil(maximum / step) * step);
     const auto to_y = [&](double value) { return origin.y + bottom - static_cast<float>((value - minimum) / (maximum - minimum)) * amplitude; };
-    for (int i = 0; i < (memory ? 3 : 2); ++i) {
+    for (int i = 0; !sparkline && i < (memory ? 3 : 2); ++i) {
         const double value = memory ? maximum - (maximum - minimum) * i / 2 : (i == 0 ? maximum : minimum);
         const float y = to_y(value);
         draw->AddLineH(origin.x + label_width, origin.x + width, y, ImGui::GetColorU32(rule));
@@ -42,12 +43,17 @@ void history_chart(const shin::ui::RetainedCharts& history, shin::ui::HistoryMet
         if (memory && observation.value == peak) draw->AddCircleFilled(point, 3.0f, color);
         previous = point;
     }
-    if (peak) {
+    // Only mark a measured endpoint. A gap at the end is still a gap.
+    if (connected && now > start && !points.empty() && points.back().value) {
+        draw->AddCircleFilled(previous, 5.5f, alpha_color(tint, .18f));
+        draw->AddCircleFilled(previous, 2.7f, ImGui::GetColorU32(tint));
+    }
+    if (!sparkline && peak) {
         const auto from = minutes ? clock_label(static_cast<std::int64_t>(start)) : day_label(static_cast<std::int64_t>(start));
         const auto until = minutes ? clock_label(static_cast<std::int64_t>(now)) : day_label(static_cast<std::int64_t>(now));
         draw->AddText({origin.x + label_width, origin.y + bottom + 4}, ImGui::GetColorU32(muted), from.c_str());
         draw->AddText({origin.x + width - ImGui::CalcTextSize(until.c_str()).x, origin.y + bottom + 4}, ImGui::GetColorU32(muted), until.c_str());
-    } else {
+    } else if (!sparkline) {
         const auto empty = clipped(shin::ui::tr("No measurements for this period"), width - 12);
         draw->AddText({origin.x + 6, origin.y + bottom / 2}, ImGui::GetColorU32(muted), empty.c_str());
     }
@@ -108,6 +114,10 @@ void render_overview(const ViewState& view, const Json& telemetry, const Json& h
             peak = std::max(peak.value_or(0), *rss / 1048576);
     const bool compact = layout_height() < 570 || ImGui::GetIO().DisplaySize.x < 420;
     const bool minimal_charts = layout_height() <= 440;
+    // A desktop window can be taller than the popup. Only use its fixed
+    // viewport for extra plot space, never the measured height of a popup.
+    const float extra = panel_automatic_layout ? 0.0f :
+        std::clamp(layout_height() - (compact ? 502.0f : 562.0f), 0.0f, 260.0f);
     const bool visible = view.connected() || !telemetry.empty();
     const bool live_memory = view.connected() && !samples.empty() && samples.back().at("rss_bytes").is_number();
     const auto memory = live_memory ? number(samples.back().at("rss_bytes").get<double>() / 1048576, tr("MiB")) : "—";
@@ -121,74 +131,56 @@ void render_overview(const ViewState& view, const Json& telemetry, const Json& h
         history_hours == 24 ? tr("24 hours ▾") : tr("7 days ▾");
     const float period_width = ImGui::CalcTextSize(period).x + 20;
     const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    page_title(tr("Statistics"));
-    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4,
-        right - period_width));
+    // Keep the same title row when a poll is late or history is reduced.
+    const bool cached = !view.connected() && !telemetry.empty();
+    const auto* title = cached ? tr("Last received data") : reduced ? tr("Reduced detail") : tr("Statistics");
+    ImGui::PushFont(nullptr, layout_height() < 400 ? 17.0f : 20.0f);
+    const auto shown = clipped(title, ImGui::GetContentRegionAvail().x - period_width - 8);
+    ImGui::TextColored(cached ? muted : reduced ? amber : ink, "%s", shown.c_str());
+    if (ImGui::IsItemHovered() && (cached || shown != title)) {
+        if (cached && reduced) ImGui::SetTooltip("%s · %s", title, tr("Reduced detail"));
+        else ImGui::SetTooltip("%s", title);
+    }
+    ImGui::PopFont();
+    ImGui::SameLine(right - period_width);
     view_tab(period, 44, false, period_width);
-    if (!view.connected() && !telemetry.empty())
-        ImGui::TextColored(muted, "%s", tr(view.connection.updating() ? "Updating status · last received data" : "Offline · last received data"));
-    if (reduced) ImGui::TextColored(amber, "%s", tr("Reduced detail"));
     begin_surface("overview-memory", ImVec4{.159f, .166f, .130f, 1});
     if (ImGui::BeginTable("memory-summary", 2, ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("now", ImGuiTableColumnFlags_WidthStretch, 1.4f);
         ImGui::TableSetupColumn("maximum", ImGuiTableColumnFlags_WidthStretch, 1);
         ImGui::TableNextColumn();
-        metric(tr("Memory now (service + workers)"), memory, ink, compact ? 26.0f : 32.0f);
+        metric(tr("Memory now (service + workers)"), memory, ink, compact ? 26.0f : 32.0f,
+            Icon::memory, view.connected() ? sand : muted, tr("Memory now"));
         ImGui::TableNextColumn();
-        metric(tr("Chart maximum"), visible && peak ? number(*peak, tr("MiB")) : "—", sand, 19.0f);
+        metric(tr("Chart maximum"), visible && peak ? number(*peak, tr("MiB")) : "—", sand, 19.0f,
+            std::nullopt, muted, tr("Peak"));
         ImGui::EndTable();
     }
-    const float memory_height = minimal_charts ? 52.0f : compact ? 79.0f : 106.0f;
+    const float memory_height = (minimal_charts ? 58.0f : compact ? 88.0f : 124.0f) + extra * .6f;
     if (history_hours) history_chart(retained, HistoryMetric::memory, view.connected(), memory_height);
     else graph(samples, 0, view.connected(), memory_height);
     end_surface();
 
     ImGui::Separator();
-    const float activity_height = compact ? 53.0f : 63.0f;
+    const float activity_height = (compact ? 61.0f : 78.0f) + extra * .4f;
     const float activity_value_size = compact ? 20.0f : 24.0f;
+    const auto activity_chart = [&](HistoryMetric series) {
+        if (!minimal_charts) history_chart(retained, series, view.connected(), activity_height);
+        else if (ImGui::GetContentRegionAvail().x - ImGui::GetItemRectSize().x >= 56) {
+            ImGui::SameLine();
+            history_chart(retained, series, view.connected(), activity_value_size, true);
+        }
+    };
     if (ImGui::BeginTable("overview-activity", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_BordersInnerV)) {
         ImGui::TableNextColumn();
-        metric(tr("Requests"), requests, ink, activity_value_size);
-        if (!minimal_charts && history_hours) history_chart(retained, HistoryMetric::requests, view.connected(), activity_height);
-        else if (!history_hours) ImGui::TextColored(muted, "%s", tr("Current service run"));
+        metric(tr("Requests"), requests, ink, activity_value_size, Icon::requests, view.connected() ? green : muted);
+        if (history_hours) activity_chart(HistoryMetric::requests);
+        else ImGui::TextColored(muted, "%s", tr("Current service run"));
         ImGui::TableNextColumn();
-        metric(tr(history_hours ? "Search time, mean" : "Search, p50"), duration, ink, activity_value_size);
-        if (!minimal_charts && history_hours) history_chart(retained, HistoryMetric::search_time, view.connected(), activity_height);
+        metric(tr(history_hours ? "Search time, mean" : "Search, p50"), duration, ink, activity_value_size,
+            Icon::pending, view.connected() ? blue : muted, history_hours ? tr("Search, mean") : nullptr);
+        if (history_hours) activity_chart(HistoryMetric::search_time);
         else if (!minimal_charts) graph(recent, 2, view.connected(), activity_height);
         ImGui::EndTable();
     }
-}
-
-void render_readiness(const ViewState& view, const Json& projects) {
-    using namespace shin::ui;
-    const auto availability = project_availability(projects, view.connected());
-    const Json* attention = nullptr;
-    int priority = 0;
-    for (const auto& row : projects) {
-        const int rank = project_presentation(row, view.connected()).attention_priority();
-        if (rank > priority) { attention = &row; priority = rank; }
-    }
-    ImGui::Separator();
-    action_button(tr("Projects"), open_project_list);
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    if (view.connected()) {
-        ImGui::TextColored(muted, tr("Search available · %zu of %zu"), availability.ready, projects.size());
-        if (availability.notices) ImGui::TextColored(muted, tr("Projects with notices · %zu"), availability.notices);
-    } else ImGui::TextWrapped("%s", tr("Current project readiness is unknown"));
-    if (view.connected() && project_connection_problem(view.data))
-        ImGui::TextWrapped("%s", tr("Some project connections could not be loaded. Check the service report."));
-    if (!view.connected() || !attention) return;
-    const auto target = attention->value("id", "");
-    const auto explanation = diagnostic_overview(*attention, view.connected());
-    action_button(text_field(*attention, "name"), 121, 0, !target.empty(), target);
-    if (ImGui::GetContentRegionAvail().x > 250) ImGui::SameLine();
-    if (ImGui::GetContentRegionAvail().x > 45) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(priority == 3 ? red : priority == 2 ? blue : amber, "%s",
-            clipped(explanation.title, ImGui::GetContentRegionAvail().x).c_str());
-    }
-    ImGui::PushFont(nullptr, 12);
-    ImGui::TextWrapped("%s", explanation.summary.c_str());
-    ImGui::PopFont();
 }

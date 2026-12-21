@@ -1,5 +1,6 @@
 #include "shin/observer/observer.h"
 #include "local_refresh_session.h"
+#include "local_refresh_guard.h"
 #include "context_internal.h"
 #include "worktree_state.h"
 #include "snapshot_verification.h"
@@ -16,7 +17,7 @@ std::int64_t now_ms() {
 }
 
 static Json sample(const Config& config, const std::string& root_identity, bool source_only,
-                   CurrentObservation* current) {
+                   CurrentObservation* current, const std::function<void(const std::string&)>& progress) {
     const auto start = std::chrono::steady_clock::now();
     auto transfer = current ? std::move(current->transfer) : nullptr;
     if (current) current->transferred = false;
@@ -49,6 +50,7 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
             throw Error("profile-changed", "Profile changed during observation.");
         result["profile_config_hash"] = options.profile.config_hash;
 
+        refresh_progress(progress, "observation-snapshot");
         stage = "snapshot-unavailable";
         std::error_code error;
         const auto output_status = fs::symlink_status(config.out_dir, error);
@@ -77,6 +79,7 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
                 }
             }
         }
+        refresh_progress(progress, "observation-inventory");
         stage = "source-observation-failed";
         diagnostic_stage = "source-inventory"; operation = "observe-source";
         const bool audit = current && snapshot && options.profile.automatic_project_files;
@@ -87,6 +90,7 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
             inventory = std::move(transfer->read.sources->inventory);
         } else inventory = audit ? core::observe_worktree(options, &findings, current->membership) :
                                    core::observe_worktree(options);
+        refresh_progress(progress, "observation-comparison");
         diagnostic_stage = "source-identity"; operation = "build-identity";
         result["worktree_id"] = core::fnv1a64(core::worktree_identity(options, inventory).dump());
         result["source_counts"] = {{"documents", inventory.documents.size()}, {"source_facts", inventory.source_facts.size()},
@@ -111,6 +115,7 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
                     Json(format_current ? "worktree-not-current" : "index-format-upgrade");
             }
         }
+        refresh_progress(progress, "observation-stability");
         diagnostic_stage = "source-stability"; operation = "verify-inventory";
         if (audit && transfer) transfer->admission->verify_observed_content(options, *snapshot, inventory);
         else core::require_worktree_stable(options, inventory);
@@ -171,10 +176,12 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
     return result;
 }
 
-Json sample_worktree(const Config& config, const std::string& root_identity, bool source_only) {
-    return sample(config, root_identity, source_only, nullptr);
+Json sample_worktree(const Config& config, const std::string& root_identity, bool source_only,
+                     const std::function<void(const std::string&)>& progress) {
+    return sample(config, root_identity, source_only, nullptr, progress);
 }
-Json sample_for_qualification(const Config& config, const std::string& root_identity, CurrentObservation& current) {
-    return sample(config, root_identity, false, &current);
+Json sample_for_qualification(const Config& config, const std::string& root_identity, CurrentObservation& current,
+                              const std::function<void(const std::string&)>& progress) {
+    return sample(config, root_identity, false, &current, progress);
 }
 } // namespace shin::observer

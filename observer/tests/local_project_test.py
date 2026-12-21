@@ -115,6 +115,69 @@ class LocalProjectTests(unittest.TestCase):
         self.assertEqual(locators[index]["range_origin"], "query-matched-declaration")
         self.assertEqual(bodies[index], definition.encode())
 
+    def test_descriptive_operations_replace_a_neighbor_with_distinct_verified_methods(self):
+        from source_query_test import decode_source_view
+
+        note = "parcel logistics intake, routing, dispatch and cancellation"
+        source = ("class ParcelLogistics {\n"
+                  "  // " + note + "\n"
+                  '  String sample() { return "dispatch(parcel) cancel(parcel)"; }\n' +
+                  "  // Reference data.\n" * 60 +
+                  '  void dispatch(Parcel parcel) {\n    audit("parcel_dispatch");\n    depot.send(parcel);\n  }\n'
+                  '  void cancel(Parcel parcel) {\n    audit("parcel_cancel");\n    depot.undo(parcel);\n  }\n}\n')
+        (self.root / "ParcelLogistics.java").write_text(source)
+        actions = "| Outbound | `parcel_dispatch`, `parcel_cancel` |\n"
+        (self.root / "actions.md").write_text("# " + note + "\n\n" + "Reference. " * 110 + "\n" + actions)
+        for i in range(9):
+            (self.root / f"notes{i}.md").write_text("# " + note + "\n\n" + "Overview. " * 75)
+        self.init()
+        query = "Which handlers implement " + note + "?"
+        result = self.run_ce("query", query)
+        _, locators, texts, _ = decode_source_view(result["source_context"].encode())
+        found = [n for n, row in locators.items() if row["path"] == "ParcelLogistics.java"]
+        self.assertEqual(len(found), 2, locators)
+        for n in found:
+            row = locators[n]
+            self.assertEqual(row["range_origin"], "operation-window")
+            self.assertEqual(texts[n], source.encode()[row["byte_start"]:row["byte_end"]])
+            self.assertNotIn(b"sample", texts[n])
+        self.assertIn(b"depot.send(parcel)", b"".join(texts[n] for n in found))
+        self.assertIn(b"depot.undo(parcel)", b"".join(texts[n] for n in found))
+        guide, = [n for n, row in locators.items() if row["path"] == "actions.md"]
+        self.assertEqual(locators[guide]["range_origin"], "documented-key")
+        self.assertEqual(texts[guide], actions.encode())
+        for question in ("Which tests cover " + note + "?", "Where is ParcelLogistics.sample defined?"):
+            _, rows, _, _ = decode_source_view(self.run_ce("query", question)["source_context"].encode())
+            self.assertFalse(any(r["range_origin"] == "operation-window" for r in rows.values()))
+
+    def test_large_import_can_offer_a_window_without_claiming_a_symbol_binding(self):
+        from source_query_test import decode_source_view
+
+        note = ("shipment tariff rebates, regional discounts and rounding "
+                "for seasonal warehouse customers paying logistics partners directly")
+        helper = ("// ordinary data\n" * 300 +
+                  "export function adjustDiscounts(tariff: Tariff) {\n  return tariff.regionalRate;\n}\n")
+        (self.root / "tariff.ts").write_text(helper)
+        for i in range(10):
+            (self.root / f"shipment{i}.ts").write_text(
+                "import './tariff';\n"
+                "// " + note + "\nexport const checkout = amount;\n")
+        self.init()
+        result = self.run_ce("query", "Where do we handle " + note + "?")
+        _, rows, texts, _ = decode_source_view(result["source_context"].encode())
+        match, = [n for n, row in rows.items() if row["path"] == "tariff.ts"]
+        self.assertEqual(rows[match]["range_origin"], "related-operation-window")
+        self.assertNotIn("target_symbol", rows[match])
+        self.assertEqual(texts[match], helper[helper.index("export"):].encode())
+        self.assertNotIn("call_usage", result["context_result"])
+        # A shorter question also selects the helper independently.
+        # Its import must reuse that exact excerpt without a second body.
+        short = self.run_ce("query", "Where do we handle shipment tariff rebates, regional discounts and rounding?")
+        _, rows, texts, _ = decode_source_view(short["source_context"].encode())
+        match, = [n for n, row in rows.items() if row["path"] == "tariff.ts"]
+        self.assertEqual(rows[match]["range_origin"], "operation-window")
+        self.assertEqual(texts[match], helper[helper.index("export"):].encode())
+
     def test_member_questions_show_actions_and_their_call_site_in_decoded_text(self):
         from source_query_test import decode_source_view
 

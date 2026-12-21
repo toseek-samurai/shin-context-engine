@@ -75,6 +75,26 @@ window. Full validation reads the stream again and checks every key, offset,
 row number and logical byte limit. This representation preserves the graph,
 source ranges and candidate budgets.
 
+For a query that requires matches in at least `k` groups, the candidate
+planner chooses an execution strategy separately for each row store.
+An alias or phrase can contribute at most one vote per group. With `n`
+nonempty lists, every qualifying row must appear in at least one of the
+`n - k + 1` shortest lists. If probing those rows costs fewer estimated
+comparisons than visiting every posting, the reader checks their membership
+in the other lists. Otherwise it counts votes in a bounded byte array for
+a dense ID range or a hash table for scattered IDs. The estimate changes
+how the reader computes the set. Group coverage, candidate counts, cutoffs
+and the fallback for incomplete postings stay the same.
+
+On a verified resident snapshot, a lookup beyond the first 64 rows of an
+offset table of at least 32 KiB can prepare a directory of byte positions.
+One reader checks the row sequence and records every 64th position, up to
+4,096 entries per table. Readers of that snapshot share the directory and
+keep separate cursors. Smaller, irregular or over-budget tables retain
+the bounded sequential reader. Every selected row still needs an offset
+and a valid byte range. A new snapshot owns new directories. The generated
+files and the disk reader require no format change.
+
 When replacing a preceding generation, the integrity check can hash its
 opaque lexical artifact and verify the complete output inventory. A reader
 requires the current generator and dictionary format. Automatic preparation
@@ -109,8 +129,10 @@ Brief also prepares a small exact-key plan for the same immutable query
 groups. It deduplicates raw, normalized and compact spellings using the
 indexer's signal rules. When a fresh field needs a vocabulary, the normal
 lexical extractor streams keys into a 64-bit match set. It can skip adjacent
-word pairs when none of the requested spellings contain a space. The scorer
-still verifies phrases and paths and applies the original thresholds, aliases
+word pairs when none of the requested spellings contain a space. For each
+eligible byte length the plan records a mask of first bytes. A missing bit
+rules out that key. Every possible hit still requires exact comparison.
+The scorer verifies phrases and paths and applies the original thresholds, aliases
 and tie order. Prefix queries, more than 64 distinct eligible keys, changed
 groups and caller-owned fields use the full matcher. This limit selects an
 implementation and never drops a query term. The plan and its projected
@@ -130,6 +152,11 @@ normalizer can process runs of at least 128 ASCII bytes separately at
 ASCII whitespace boundaries. Identifiers, combining marks and mixed words
 stay together through Unicode normalization and case folding. Normalized
 words are rejoined before phrase matching and adjacent key extraction.
+Adjacent pairs use views into that single normalized string. During
+projected scoring, fields up to 16 KiB can keep it for phrase and identifier
+checks on the same row. Larger fields still receive the full checks on
+demand. The scoring cache retains scores and their provenance, without
+the temporary normalized strings.
 
 The coverage planner maps posting rows to their owning documents with
 `document-rows.json`. A forward-only simdjson reader checks the schema,
@@ -672,6 +699,21 @@ the masked source and the selected range before spending one of the four
 related slots. The compact view favors this pair over whole imported files.
 An ambiguous match or a selected-only refresh skips this expansion.
 
+For multi-part implementation questions, Core compares stems in calls
+and declarations within the files already selected. It checks the original
+lexical spans before refining the excerpts and chooses graph edges from the
+delivered ranges. The comparison shares a 64 KiB work budget across masked
+sources, with at most 640 lines per code file. It can spend one related
+slot on a second requested operation. A unique documentation line listing
+two identifiers quoted in these excerpts can provide a compact reference.
+The original candidate ranking remains available for audit.
+
+An oversized import may supply an operation window. Its file relationship
+does not establish a call to a particular symbol. Four additional file
+probes and four related bodies remain separate ceilings. A failed probe
+can leave room for evidence from an already verified file. Selected-only
+reads during refresh skip operation refinement.
+
 `SourceQueryPlan` binds the requested relation and its target once for
 ranking and delivery. An explicit project-relative file limits the declaration
 lookup, even when only a different file has callers. A missing target, a tie,
@@ -702,6 +744,17 @@ subsequent line numbers. Previously admitted bodies remain visible.
 Redacted bodies and direct file reads keep individual line labels.
 The receipt still lists every displayed and omitted body. Redaction rules,
 source coordinates and hashes remain attached to the same evidence.
+Consecutive path-only omissions with the same role and reason can share
+one `OMISSION` line. The `paths` array retains complete paths in order,
+including repetitions. Omissions with symbol or range details stay
+individual. The upstream count covers the original items.
+
+The MCP adapter retains only the numbered locator metadata alongside its
+short-lived session binding. A numbered read requires a matching parent.
+Core admits all paths against the same snapshot, reads each distinct file
+once during materialization and masks it before extracting the requested
+ranges. Observer verifies the paths, offsets and both hashes against the
+query and checks all participating files before returning the result.
 
 For a shared-control question, the source reader can reserve up to four of
 eight candidates for matching declarations. It ranks reuse by distinct
@@ -754,7 +807,27 @@ project. Registered projects enter the same queue for initial preparation
 and later checks. Standalone `watch` keeps its serial execution policy.
 
 Short checks get 250 ms to finish before ordinary background work can use
-the second process. A waiting reader can bypass that delay. Overlap requires
+the second process. A waiting reader can bypass that delay. Periodic checks
+without reader demand wait for the primary so they can use its checkpoints.
+The service alternates demand and background turns. Within the due queue,
+changes, retries and initial work can pass a periodic turn for up to five
+seconds. After that, the oldest eligible turn has priority across the whole
+queue. A spare worker can take a change while the primary is busy without
+resetting the timer's place. Five seconds is a priority threshold. An active
+writer can take longer and the service still respects retry backoff.
+
+The coordinator samples CPU counters through libuv when work is pending.
+It uses deltas between recent samples, discarding resets and stale readings.
+At 85% aggregate CPU use or after a watch-state write taking at least 50 ms,
+the service defers overlap and spaces ordinary periodic work by up to 500 ms.
+The write signal expires after five seconds. It measures elapsed time for
+required IO, including scheduling delays. No extra disk probes run. Fully
+occupied query workers also defer secondary background work. The service
+checks capacity again after saving watch state and processing client requests.
+If capacity has changed, the queued turn keeps its age and saved state.
+It does not repeat the write or renew the pressure interval on each attempt.
+
+Overlap requires
 at least four available logical CPUs and a combined reservation of at most
 one quarter of effective physical memory, capped at 6 GiB. Each job reserves
 at least 2 GiB for admission. The estimate for a running job also covers
@@ -762,6 +835,13 @@ its current RSS and highest observed stage RSS. Available memory must cover
 the outstanding reservations plus 2 GiB of headroom. These estimates guide
 admission, with serial fallback when measurements are missing or capacity
 is insufficient. They impose no new size limit on any project.
+
+When the primary is idle and its retention fits the same two-worker memory
+reservation, the service can put a publication, a retry or a change under
+pressure in a disposable process. A timeout then leaves the primary's other
+checkpoints intact. If the primary itself is lost, its entire in-memory proof
+is lost. A retry always starts a fresh audit of the failing project even if
+the primary still holds an earlier checkpoint for it.
 
 Disk admission serializes the inventory and reservation checks. Two
 OS-owned locks under `storage` can each reserve 1 GiB for private index
@@ -792,9 +872,9 @@ repeated verification work.
 Small policy and authority files are still read; the diagnostic verification
 flags describe the work performed, not raw operating-system I/O counters.
 When native observation fails, refresh diagnostics retain its bounded reason
-with the checkpoint miss. After a macOS event loss or oversized event batch,
-the worker reopens the selected source and workspace scopes without their
-shared ancestor. The next checkpoint still requires a fresh full qualification.
+with the checkpoint miss. A lost or oversized macOS event batch invalidates
+the native stream for all its subscribers. A new subscription cannot reuse
+that stream. A fresh full qualification is required for each affected scope.
 
 Before candidate validation, the generation fingerprint checks its fresh source
 inventory against the one admitted for the build. Automatic validation can
@@ -987,6 +1067,16 @@ to check for missing rules with relative paths. It repeats every lookup,
 reads existing rules through the ordinary bounded reader and verifies
 that the project path still names the opened directory. A negative result
 never carries over to another pass.
+
+For at least 4,096 nested directories on a multicore POSIX host, the
+caller can overlap the first half of the scan with presence checks for
+the second half. One helper slot is shared across the process. Busy
+callers continue serially. The helper shares the pinned directory and
+returns one absence bit per path in its half. The caller reads existing
+files and hashes them in directory order. Probe errors propagate to the
+caller. Passes with an observation callback always run in order so a
+callback can change a later rule before its lookup.
+
 The final check uses the original snapshot binding without opening
 another session. A snapshot query reports `not-assessed` for whole-project
 freshness. The caller remains responsible for current project authority.
@@ -1030,6 +1120,13 @@ still run. The digest never enters a project, public request, history or disk
 cache. A normal worker refusal drops only that project's idle checkpoint.
 A hard timeout invalidates the worker's native watches and requires fresh
 content checks. A service restart also clears every comparison digest.
+While a project has a `refresh-timeout` blocker, its oldest waiting fresh
+query can request priority for the retry. Only one such query per affected
+root can occupy the four shared waiting slots. Extra queries for the same
+root receive the timeout immediately. The deadline remains anchored to the
+original request. A status probe can report the opportunity without reserving
+a slot. The service still requires qualification before dispatch and never
+replays executed work. Snapshot-bound reads and authority refusals remain immediate.
 
 If the refresh worker disconnects before replying, the service discards
 that worker and reports a project-local failure. The project remains
@@ -1223,17 +1320,31 @@ stream. Index preparation and cache persistence each retain a 30-second
 deadline. Transferring a candidate between distinct output trees still
 requires independent checks of both trees.
 
-Background refresh keeps an optional in-process qualification checkpoint. On
-macOS its FSEvents stream coalesces source, output and private control roots to
-their common ancestor, filtering events back to the selected scope. This reduces
-WatchRoot ancestor descriptors; source inventory/metadata, root identities,
-publication and authority checks still fence reuse. Resource pressure discards
-only the optional checkpoint and restores the full qualification path.
+On macOS, background checkpoints share FSEvents streams for sibling project
+folders and private workspace containers. A project and its adjacent private
+service home may share their immediate parent. The worker resolves its account's
+home through the effective user ID even with an empty environment. It keeps
+exact roots if that lookup fails and avoids expanding to a whole home or volume.
+Each subscriber filters native
+events to its own logical roots before evaluating project rules. Grouped
+subscriptions check the identity of each logical root at setup and on every
+delivery fence. This saves WatchRoot descriptors while retaining separate
+project invalidation tokens, source inventories and authority checks. Resource
+pressure discards only the optional checkpoint and restores full verification.
 Refresh progress records qualification cache, snapshot, generation, profile,
 doctor, adoption, fingerprint and full-readiness stages. These fixed identifiers
 and their durations survive a worker timeout in bounded service/history
 diagnostics. Each stage retains a 60-second stall limit, with a separate
-180-second operation limit; repeated same-stage heartbeats extend neither.
+180-second operation limit. The snapshot, inventory, comparison and stability
+labels inside observation all share its original 60 seconds. Repeated
+heartbeats never extend a deadline. Refresh diagnostics include the trigger,
+queue delay, interactive demand, temporary worker use, watch write latency
+and CPU usage when available. These measurements confer no authority.
+The 2 KiB work record marks compacted detail with `truncated`. If needed,
+the service rounds timings and keeps the highest recorded worker RSS
+and the final stage's RSS when sampled. The project diagnostic also keeps
+the last timeout stage during the current service run.
+
 The macOS/Linux Sand TUI uses statically linked FTXUI for layout, input and line charts.
 It reads the existing local service, usage snapshot and storage inventory; opening
 it does not enroll projects, start another service or publish an index.

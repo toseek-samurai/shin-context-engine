@@ -192,7 +192,9 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
     Json result;
     try {
         if (!payload.is_object() ||
-            payload.size() != 8u + payload.contains("diagnostics") + payload.contains("live_qualification") ||
+            payload.size() != 8u + payload.contains("diagnostics") + payload.contains("live_qualification") +
+                payload.contains("requalify") ||
+            (payload.contains("requalify") && payload.at("requalify") != true) ||
             payload.value("schema_version", "") != "shin.local-refresh.v1" ||
             payload.value("version", "") != SHIN_OBSERVER_VERSION || payload.value("core_version", "") != SHIN_VERSION)
             throw Error("refresh-worker-failed", "Invalid refresh request identity.");
@@ -212,6 +214,7 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
         request.maintenance_stop = stopped;
         request.refresh_session = session;
         auto live = live_qualification(payload);
+        if (session && payload.contains("requalify")) session->reset();
         if (diagnostics && session) request.live_qualification = &live;
         const auto started = Clock::now();
         std::size_t progress_count = 0;

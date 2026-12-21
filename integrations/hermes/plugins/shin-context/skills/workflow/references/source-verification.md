@@ -64,6 +64,13 @@ SOURCE follow-ups require the same project and query snapshot. Document paths in
 and build files without SOURCE locators. Refusal does not prove a file is absent.
 After snapshot mismatch, query the same project once; do not retry the old read.
 
+If `shin_read` advertises `source_numbers`, request up to four distinct
+SOURCE numbers together from the latest unambiguous query on this connection.
+Use the same project, snapshot, real `session_id` and the query's
+`request_trace.request_id` as `parent_request_id`. Omit `path` and `range`.
+Read results follow request order. For an older query use its exact path
+and byte range. An upstream omission alone has no SOURCE number.
+
 When `source_scope.selection=automatic-project-text`, Shin searches eligible
 text under the registered folder, including unusual and extensionless files.
 An empty `extensions` list in this mode means extensions do not restrict

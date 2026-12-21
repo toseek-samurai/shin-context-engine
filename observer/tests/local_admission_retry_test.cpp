@@ -94,6 +94,44 @@ void admission_retries_share_the_serial_worker() {
     check(result.at("scheduler").at("max_active_refreshes") == 1, "refresh concurrency changed");
 }
 void resource_admission() {
+    using namespace std::chrono_literals;
+    const auto start = Clock::now();
+    RefreshPressure pressure;
+    pressure.observe({400, 100}, start);
+    check(!pressure.cpu(start), "a single cumulative reading claimed CPU pressure");
+    pressure.observe({485, 115}, start + 1s);
+    check(pressure.reason(start + 1s) == "cpu-load", "saturation did not throttle spare work");
+    pressure.observe({495, 205}, start + 2s);
+    check(pressure.reason(start + 2s).empty(), "load throttle did not clear");
+    pressure.storage(51, start + 2s);
+    check(pressure.reason(start + 4s) == "storage-latency" && pressure.reason(start + 7s).empty(),
+          "slow required write did not yield temporarily");
+    pressure.observe({100, 100}, start + 3s);
+    check(!pressure.cpu(start + 3s), "CPU counter reset produced a synthetic load");
+    pressure.observe({200, 100}, start + 4s);
+    check(!pressure.cpu(start + 7s), "old CPU pressure delayed a later sweep");
+    const RefreshIntent periodic{RefreshCause::periodic, false, start};
+    check(periodic.periodic() && !periodic.overdue(start + 4999ms) && periodic.overdue(start + 5s),
+          "timer catch-up must be bounded");
+    check(!RefreshIntent{RefreshCause::periodic, true}.periodic(), "reader demand treated as idle work");
+    // A spare publication repeatedly moves the cursor beyond this timer.
+    // Every rotation must still choose the same oldest eligible primary job.
+    std::vector<RefreshIntent> due{periodic, {RefreshCause::publication, false, start + 1s},
+        {RefreshCause::change, false, start + 3s}, {RefreshCause::periodic, false, start + 2s}};
+    const auto pick = [&](Clock::time_point now) {
+        return *std::min_element(due.begin(), due.end(),
+            [now](const auto& a, const auto& b) { return a.precedes(b, now); });
+    };
+    for (std::size_t i = 0; i < due.size(); ++i) {
+        check(!pick(start + 4999ms).periodic(), "early timer overtook a change");
+        check(pick(start + 5s).queued == start && pick(start + 10s).queued == start,
+              "a spare turn lost an overdue timer");
+        std::rotate(due.begin(), due.begin() + 1, due.end());
+    }
+    pressure.storage(90, start + 10s);
+    pressure.storage(80, start + 9s);
+    check(pressure.reason(start + 14s) == "storage-latency" && pressure.reason(start + 15s).empty(),
+          "a delayed turn shortened or renewed another write's pressure window");
     const auto gib = RefreshCapacity::GiB;
     RefreshCapacity info{16 * gib, 6 * gib, 4};
     check(info.refusal(gib, 0).empty(), "a pair fits the shared reservation");
@@ -115,16 +153,25 @@ void resource_admission() {
 
 class ControlledDispatch final : public LocalRefreshDispatch {
 public:
-    bool available(bool priority) override {
-        urgent = priority;
+    bool available(const RefreshIntent& intent) override {
+        urgent = intent.interactive;
         return active.size() < 2;
     }
 
-    void begin_refresh(const LocalProjectRequest& request) override {
+    bool begin_refresh(const LocalProjectRequest& request, const RefreshIntent& intent) override {
+        if (intent.cause == RefreshCause::initial) {
+            if (!deferred) {
+                deferred = intent;
+                return false; // Capacity was lost while persisting "checking".
+            }
+            resumed_once = intent.queued == deferred->queued && intent.write_completed == deferred->write_completed &&
+                intent.write_completed != Clock::time_point{} && intent.storage_ms == deferred->storage_ms;
+        }
         if (active.size() >= 2 || !active.emplace(request.root, request.maintenance_workspace_identity).second)
             invalid = true;
         if (starts.size() == 1) second_urgent = urgent;
         starts.push_back(request.root);
+        return true;
     }
 
     std::optional<Json> collect_refresh(const fs::path& root) override {
@@ -146,6 +193,8 @@ public:
     }
 
     fs::path home, held, failed, detached;
+    std::optional<RefreshIntent> deferred;
+    bool resumed_once = false;
     bool urgent = false, second_urgent = false, invalid = false, cancelled = false;
     std::map<fs::path, std::string> active;
     std::vector<fs::path> starts;
@@ -183,10 +232,11 @@ void concurrent_admissions() {
         if (!request.root.empty()) outcomes[request.root] = error;
     };
     bool checked = false;
-    int pumps = 0;
+    int pumps = 0, checking = 0;
     const auto finished = [&] { return pumps > 100 || (checked && outcomes.size() == 3); };
     const auto result = run_local_watch_loop(input, {}, 0, finished, [&] { ++pumps; }, hooks,
         [&](const auto& root, const Json& state) {
+            if (root == wanted && state.at("phase") == "checking") ++checking;
             if (root == wanted && state.at("phase") == "current" && pool.active.contains(pool.held)) checked = true;
         }, {}, [&] {
             return pool.active.contains(pool.held) ? std::vector{wanted} : std::vector<fs::path>{};
@@ -195,6 +245,8 @@ void concurrent_admissions() {
           pool.starts.at(1) == wanted && pool.second_urgent, "missed interactive priority or double dispatch");
     check(checked && outcomes.at(wanted).empty() && !outcomes.contains(pool.held),
           "held admission blocked or inherited another project's readiness");
+    check(pool.resumed_once && checking == 1 && result.at("watch").at("failures") == 0,
+          "a deferred check lost its place, repeated a write or became a failure");
     check(outcomes.at(pool.failed) == "refresh-worker-disconnected" && outcomes.at(pool.detached) == "project-detached",
           "worker loss or a changed lifecycle produced a grant");
     check(pool.active.empty() && pool.cancelled && result.at("watch").at("ticks") == 1,

@@ -476,7 +476,7 @@ void add_followup_context(LocalContextDelivery& delivery, const Config& config, 
         delivery.followup(source.at("source_inspection"));
     } else {
         const auto source = read_source(config, source_read_selection(request).dump(), options.generation_admission);
-        delivery.followup(source.at("source_read"));
+        delivery.followup(source.at("source_read"), request.source_range);
     }
 }
 
@@ -1208,7 +1208,8 @@ Json attached_project(const LocalProjectRequest& request, const fs::path& root, 
         authority();
         const bool fresh_kit = !current_index_generation(workspace, grant.last_snapshot());
         refresh_stage(request, "observation");
-        managed_observation = sample_worktree(config, binding.at("root_identity"), repair.has_value() || fresh_kit);
+        managed_observation = sample_worktree(config, binding.at("root_identity"), repair.has_value() || fresh_kit,
+                                             request.maintenance_progress);
         if (!partial_allowed && !repair && approved_text &&
             options.profile.config_hash == grant.approved_profile_hash() && source_observation_limited(managed_observation))
             partial_allowed = source_limit_partial = true;
@@ -1921,13 +1922,14 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         const bool capture = checking_automatic && options.profile.automatic_project_files;
         if (capture) current.membership = source_membership_observation(options);
         auto observation = capture ?
-            sample_for_qualification(config, root_identity, current) : sample_worktree(config, root_identity, fresh_kit);
+            sample_for_qualification(config, root_identity, current, request.maintenance_progress) :
+            sample_worktree(config, root_identity, fresh_kit, request.maintenance_progress);
         std::optional<SnapshotRepairBase> repair;
         if (observation.at("status") == "error" && observation.at("reason_code").is_string() &&
             repairable_snapshot_error(observation.at("reason_code"))) {
             const auto read = core::lock_index_for_read(config.out_dir);
             repair = inspect_snapshot_repair(config, binding.at("prepared_snapshot"));
-            observation = sample_worktree(config, root_identity, true);
+            observation = sample_worktree(config, root_identity, true, request.maintenance_progress);
         }
         auto result = envelope("watch-tick", true);
         result.update({{"index", options.out_root.string()}, {"observation", observation},
@@ -2241,13 +2243,15 @@ public:
 
     bool enrolling() const { return pending_lifecycle.has_value(); }
     bool refreshing() const { return started.has_value(); }
+    bool deferred() const { return prepared_turn.has_value(); }
     const LocalProjectRequest& project() const { return request; }
-    void begin_admission(LocalRefreshDispatch& dispatch) {
+    bool begin_admission(LocalRefreshDispatch& dispatch, const RefreshIntent& intent) {
         const auto workspace = request.home / "projects" / digest(request.root.string());
         if (require_local_project_active(workspace) != *pending_lifecycle)
             throw Error("project-detached", "Project lifecycle changed before controller admission.");
-        dispatch.begin_refresh(request);
+        if (!dispatch.begin_refresh(request, intent)) return false;
         started = std::chrono::steady_clock::now();
+        return true;
     }
     bool finish_admission(LocalRefreshDispatch& dispatch, const LocalEnrollmentHooks& enrollment) {
         auto admission = dispatch.collect_refresh(request.root);
@@ -2326,13 +2330,31 @@ public:
         const auto now = std::chrono::steady_clock::now();
         if (changes->sequence() != epoch || !changes->healthy()) {
             epoch = changes->sequence();
+            dirty = true;
             idle_checks = 0;
             // Loss of native notifications restores the regular scan cadence,
             // never a 20ms scan storm or indefinite suppression of refresh.
             if (!failures && !storage_retry)
                 due = std::min(due, last_completed + std::chrono::seconds(1));
         }
-        return now >= due;
+        if (now < due) return false;
+        if (!queued && !prepared_turn) queued = now;
+        return true;
+    }
+
+    RefreshIntent intent(bool interactive) const {
+        if (prepared_turn) {
+            auto turn = *prepared_turn;
+            turn.interactive = interactive;
+            if (dirty && turn.cause == RefreshCause::periodic) turn.cause = RefreshCause::change;
+            return turn;
+        }
+        const auto& phase = state.at("phase");
+        const auto cause = failures || storage_retry ? RefreshCause::retry :
+            phase == "starting" ? RefreshCause::initial :
+            phase == "coalescing" ? RefreshCause::publication :
+            dirty ? RefreshCause::change : RefreshCause::periodic;
+        return {cause, interactive, queued.value_or(RefreshIntent::Clock::time_point{})};
     }
 
     // Give a due watch its normal turn before retrying an admission.
@@ -2351,7 +2373,8 @@ public:
             due = std::min(due, last_completed + std::chrono::seconds(1));
     }
 
-    void begin_check(std::chrono::steady_clock::time_point start, const std::function<void()>& checking) {
+    void begin_check(std::chrono::steady_clock::time_point start, const std::function<void()>& checking,
+                     RefreshIntent& turn) {
         if (!changes->healthy()) last_monitor_error = changes->failure_reason();
         if (!changes->healthy() && start >= next_monitor_retry) {
             // Recreate only the observation stream, never authority or indexes.
@@ -2375,20 +2398,37 @@ public:
         tick_before = state.at("ticks").get<std::uint64_t>();
         if (storage_retry) controller->recover_pending();
         state["phase"] = "checking";
+        const auto before_write = RefreshIntent::Clock::now();
         controller->save(state);
+        turn.write_completed = RefreshIntent::Clock::now();
+        turn.storage_ms = std::chrono::duration<double, std::milli>(turn.write_completed - before_write).count();
         storage_retry = false;
         state["state_persisted"] = true;
         if (checking) checking();
     }
 
-    void sample(bool continuous, const std::function<void()>& checking, LocalRefreshDispatch* dispatch) {
+    void sample(bool continuous, const std::function<void()>& checking, LocalRefreshDispatch* dispatch,
+                RefreshIntent turn) {
         const auto start = started.value_or(std::chrono::steady_clock::now());
-        if (!started) begin_check(start, checking);
+        if (!started && !prepared_turn) {
+            queued.reset();
+            dirty = false;
+            begin_check(start, checking, turn);
+        }
         try {
             Json tick;
             if (dispatch) {
                 if (!started) {
-                    dispatch->begin_refresh(request);
+                    // The durable checking state belongs to this turn until
+                    // dispatch. A deferral must not increment ticks, lose its
+                    // original queue age or write the same state again.
+                    prepared_turn.reset();
+                    queued.reset();
+                    dirty = false;
+                    if (!dispatch->begin_refresh(request, turn)) {
+                        prepared_turn = turn;
+                        return;
+                    }
                     started = start;
                     return;
                 }
@@ -2557,6 +2597,9 @@ private:
     unsigned failures = 0, idle_checks = 0;
     std::uint64_t monitor_restarts = 0, monitor_recoveries = 0;
     bool monitor_requalification = false;
+    bool dirty = false;
+    std::optional<RefreshIntent::Clock::time_point> queued;
+    std::optional<RefreshIntent> prepared_turn;
     std::string last_monitor_error;
     std::chrono::steady_clock::time_point next_monitor_retry{};
     std::chrono::steady_clock::time_point previous_completed{}, last_completed{};
@@ -2639,14 +2682,14 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
         }
         retries.erase(request.root);
     };
-    const auto sample = [&](LocalWatch& watch) {
+    const auto sample = [&](LocalWatch& watch, RefreshIntent turn = {}) {
         const auto report_state = [&] {
             if (report) report(watch.project().root, watch.state);
         };
-        try { watch.sample(samples == 0, [&] { report_state(); if (service_poll) service_poll(); }, dispatch); }
+        try { watch.sample(samples == 0, [&] { report_state(); if (service_poll) service_poll(); }, dispatch, turn); }
         catch (const Error& error) { watch.storage_failed(&error); }
         catch (const std::exception&) { watch.storage_failed(); }
-        if (!watch.refreshing()) report_state();
+        if (!watch.refreshing() && !watch.deferred()) report_state();
     };
     std::optional<AdmissionRetry::Clock::time_point> retry_cutoff;
     auto next_enrollment = std::chrono::steady_clock::time_point{};
@@ -2830,16 +2873,34 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
             admission = std::find_if(admissions.begin(), admissions.end(), [](const auto& watch) {
                 return !watch->refreshing();
             });
-        if (!selected && admission == admissions.end() && !due.empty()) selected = due.front();
-        const bool capacity = (selected || admission != admissions.end()) && (!dispatch || dispatch->available(prioritized));
+        if (!selected && admission == admissions.end() && !due.empty()) {
+            const auto now = RefreshIntent::Clock::now();
+            selected = !dispatch ? due.front() : *std::min_element(due.begin(), due.end(),
+                [now](const auto* a, const auto* b) { return a->intent(false).precedes(b->intent(false), now); });
+        }
+        auto turn = selected ? selected->intent(prioritized) : RefreshIntent{RefreshCause::enrollment, prioritized};
+        bool capacity = (selected || admission != admissions.end()) && (!dispatch || dispatch->available(turn));
+        // An overdue timer has first claim on the primary. It must not
+        // reserve a spare slot it cannot use while that worker is busy.
+        bool spare_turn = false;
+        if (dispatch && !capacity && turn.periodic()) {
+            const auto other = std::find_if(due.begin(), due.end(),
+                [](const auto* watch) { return !watch->intent(false).periodic(); });
+            if (other != due.end()) {
+                selected = *other;
+                turn = selected->intent(false);
+                capacity = dispatch->available(turn);
+                spare_turn = true;
+            }
+        }
         if (capacity && !stopped()) {
             // Alternate interactive demand with background work. Within the
             // latter alternate registrations with existing watch turns.
-            demand_served = prioritized;
-            admission_served = admission != admissions.end();
-            if (admission_served) {
+            bool dispatched = true;
+            const bool registering = admission != admissions.end();
+            if (registering) {
                 const auto& project = (*admission)->project();
-                try { (*admission)->begin_admission(*dispatch); }
+                try { dispatched = (*admission)->begin_admission(*dispatch, turn); }
                 catch (const std::exception& error) {
                     const auto* failure = dynamic_cast<const Error*>(&error);
                     std::erase(canonical, project.root);
@@ -2851,10 +2912,16 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
                 const auto position = std::find_if(watches.begin(), watches.end(), [&](const auto& entry) {
                     return entry.get() == selected;
                 });
-                next_watch = (static_cast<std::size_t>(position - watches.begin()) + 1) % watches.size();
-                sample(*selected);
+                sample(*selected, turn);
+                dispatched = !selected->deferred();
+                if (dispatched)
+                    next_watch = (static_cast<std::size_t>(position - watches.begin()) + 1) % watches.size();
             }
-            if (dispatch) continue; // Consider a second eligible project before sleeping.
+            if (dispatched && !spare_turn) {
+                demand_served = prioritized;
+                admission_served = registering;
+            }
+            if (dispatch && dispatched) continue; // Consider a second eligible project before sleeping.
         }
         if (!pending) break;
         // Timers keep the same admission, coalescing, backoff and reconciliation

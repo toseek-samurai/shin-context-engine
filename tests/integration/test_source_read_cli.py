@@ -132,6 +132,23 @@ class SourceReadCliTests(unittest.TestCase):
         self.read({**request, "file_paths": ["src/example.cpp", "README.md"]}, code=2)
         self.read({**request, "record_ids": self.request["record_ids"]}, code=2)
 
+    def test_range_batch_binds_each_selector_even_on_the_same_line(self):
+        right = {"byte_start": 4, "byte_end": 7}
+        left = {"byte_start": 0, "byte_end": 3}
+        request = {"schema_version": "shin.source-read-request.v2", "snapshot_id": self.request["snapshot_id"],
+                   "file_paths": ["src/example.cpp"] * 2, "ranges": [right, left]}
+        answer = self.read(request)
+        self.assertTrue(answer["complete"])
+        self.assertEqual(answer["unique_files"], 1)
+        self.assertEqual(answer["materialization_source_bytes"], len(self.body))
+        self.assertEqual([b["text"].encode() for b in answer["evidence"]["bodies"]], [self.body[4:7], self.body[:3]])
+        self.assertEqual([f["request_indices"] for f in answer["evidence"]["files"]], [[0], [1]])
+        for change in ({"ranges": [left]}, {"ranges": [left, {}]}, {"range": left},
+                       {"file_paths": ["src/example.cpp", "src/unknown.cpp"]},
+                       {"ranges": [left, {"byte_start": 1, "byte_end": len(self.body) + 1}]},
+                       {"file_paths": ["src/example.cpp"] * 5, "ranges": [left] * 5}):
+            self.read({**request, **change}, code=2)
+
     def test_redaction_keeps_safe_source_available_and_recovers(self):
         secret = "sk-" + "Q7x9" * 16
         bad = self.root / "src/unsafe.cpp"
@@ -161,6 +178,11 @@ class SourceReadCliTests(unittest.TestCase):
         self.assertEqual(protected["state"], "redacted")
         self.assertIn("orchidWitness", protected["text"])
         self.assertIn("cedarWitness", protected["text"])
+        batch = self.read({**request, "ranges": [{"byte_start": 0, "byte_end": 3},
+                                                 {"start_line": 2, "end_line": 3}]})
+        self.assertFalse(batch["complete"])
+        self.assertNotIn(secret, json.dumps(batch))
+        self.assertEqual(batch["evidence"]["bodies"][1]["redacted_line_ranges"], protected["redacted_line_ranges"])
         selected = self.call("inspect", "src/unsafe.cpp", "--require-current")
         ids = [row["id"] for row in selected["records"] if row.get("symbol_name") == "cedarWitness"]
         self.assertEqual(len(ids), 1)

@@ -277,6 +277,56 @@ unsigned descriptor_count() {
     return count;
 }
 
+void sibling_streams_keep_logical_roots() {
+    Fixture fixture;
+    const auto source = fixture.root / "repos", state = fixture.root / "state";
+    for (int i = 0; i < 16; ++i) {
+        fs::create_directories(source / std::to_string(i));
+        fs::create_directories(state / std::to_string(i));
+    }
+    const std::vector<fs::path> parents{source, state};
+    std::atomic<bool> crossed{false};
+    std::vector<std::unique_ptr<LocalChanges>> watches;
+    std::size_t first = 0;
+    for (int i = 0; i < 16; ++i) {
+        const auto name = std::to_string(i);
+        watches.push_back(std::make_unique<LocalChanges>(
+            std::vector<fs::path>{source / name, state / name},
+            [&, i](const fs::path& path, bool) {
+                // FSEvents can deliver directory creation from setup late.
+                // Neither of the two files exists before the actual writes.
+                if (path != source / "0/.gitignore" && path != state / "0/output") return false;
+                if (i != 0) crossed = true;
+                return true;
+            }, std::function<void()>{}, parents));
+        watches.back()->flush();
+        check(watches.back()->healthy(), "grouped watch failed");
+        if (!i) first = descriptor_count();
+    }
+    check(descriptor_count() <= first + 4, "sibling streams duplicated native handles");
+    auto& peer = *watches.back();
+    const auto baseline = peer.sequence();
+    sees(*watches.front(), [&] { write(source / "0/.gitignore", "generated/\n"); });
+    sees(*watches.front(), [&] { write(state / "0/output", "changed"); });
+    peer.flush();
+    check(!crossed && peer.healthy() && peer.sequence() == baseline, "sibling writes crossed project scopes");
+    for (const auto& parent : parents) {
+        const auto name = parent == source ? "0" : "1";
+        auto& replaced = *watches.at(parent == source ? 0 : 1);
+        fs::rename(parent / name, parent / "moved");
+        fs::create_directory(parent / name);
+        replaced.flush();
+        check(!replaced.healthy() && replaced.failure_reason() == "root-changed",
+              "renamed logical root kept a grouped checkpoint");
+        peer.flush();
+        check(peer.healthy() && peer.sequence() == baseline, "root replacement invalidated unrelated sibling");
+    }
+    LocalChanges uncovered({source / "2"}, [](const auto&, bool) { return true; }, {}, {state});
+    check(!uncovered.healthy(), "native stream omitted the source");
+    LocalChanges unrelated({source / "2"}, [](const auto&, bool) { return true; }, {}, parents);
+    check(!unrelated.healthy(), "native stream admitted an unrelated folder");
+}
+
 void shared_roots_preserve_scope_lifetime_and_root_loss() {
     Fixture fixture;
     const auto root = fixture.root;
@@ -457,6 +507,7 @@ int main() {
         root_deletion_and_ancestor_loss();
         predicate_failure_and_teardown();
 #ifdef __APPLE__
+        sibling_streams_keep_logical_roots();
         shared_roots_preserve_scope_lifetime_and_root_loss();
         concurrent_shared_root_subscriptions();
         shared_callback_does_not_pin_peer_teardown();

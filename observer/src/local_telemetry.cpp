@@ -28,6 +28,32 @@ std::string diagnostic_code(const Json& value) {
     return text;
 }
 
+// Keep the incident visible even when timings and stage RSS together exceed
+// the history row budget. Only compact diagnostics, never verification input.
+void bound_refresh_work(Json& work, const std::string& last_stage) {
+    if (work.dump().size() <= kRefreshWorkLimitBytes) return;
+    work["truncated"] = true;
+    for (auto& [key, value] : work.items()) {
+        if (key.ends_with("_ms") && value.is_number_float())
+            value = std::round(value.get<double>() * 1000.0) / 1000.0;
+    }
+    if (work.dump().size() <= kRefreshWorkLimitBytes) return;
+    if (auto peaks = work.find("worker_rss_peak_bytes"); peaks != work.end() && !peaks->empty()) {
+        const auto peak = std::max_element(peaks->begin(), peaks->end());
+        Json retained{{peak.key(), *peak}};
+        if (peaks->contains(last_stage)) retained[last_stage] = peaks->at(last_stage);
+        *peaks = std::move(retained);
+    }
+    if (work.dump().size() <= kRefreshWorkLimitBytes) return;
+    // Even maximum-width counters must leave room for the trigger and cause.
+    Json brief{{"truncated", true}};
+    for (const auto* key : {"worker_rss_peak_bytes", "trigger", "interactive", "temporary_worker",
+            "queue_ms", "watch_write_ms", "cpu_busy_pct", "idle_checkpoint_hit", "idle_checkpoint_miss",
+            "idle_observation_failure", "idle_checkpoint_dropped"})
+        if (work.contains(key)) brief[key] = work.at(key);
+    work = std::move(brief);
+}
+
 Json resident_bytes() {
 #ifdef __APPLE__
     mach_task_basic_info_data_t info{};
@@ -212,8 +238,10 @@ void LocalTelemetry::record(const fs::path& root, const Json& state) {
                 value["next_action"] = advice->action;
     }
     const bool active_issue = phase == "blocked" || (phase == "checking" && project.completed_phase == "blocked");
-    value["recovering"] = !active_issue && (phase == "checking" || phase == "coalescing") &&
-        result.is_object() && result.value("recovery_pending", false);
+    const bool retrying = active_issue && value.at("error_code") == "refresh-timeout";
+    if (retrying) value["next_action"] = "wait-for-background-refresh";
+    value["recovering"] = retrying || (!active_issue && (phase == "checking" || phase == "coalescing") &&
+        result.is_object() && result.value("recovery_pending", false));
     if (active_issue && !value.at("error_code").get<std::string>().empty())
         project.last_error = value.at("error_code").get<std::string>();
     value["active_issue"] = active_issue;
@@ -408,7 +436,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         "validation_eval_ms", "validation_pack-eval_ms", "validation_adoption-check_ms",
         "source_transfer_ms", "source_transfer_verify_ms", "source_transfer_snapshot_ms",
         "validation_generation_runs", "validation_reuses", "validation_verified_source_files", "validation_verified_source_bytes",
-        "metadata_reconciliation_ms", "worker_elapsed_ms"};
+        "metadata_reconciliation_ms", "worker_elapsed_ms", "queue_ms", "watch_write_ms"};
     Json work = Json::object();
     const auto supplied_work = report.value("work", Json());
     if (supplied_work.is_object()) {
@@ -420,7 +448,12 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         }
         const auto hit = supplied_work.value("idle_checkpoint_hit", Json());
         if (hit.is_boolean()) work["idle_checkpoint_hit"] = hit;
-        for (const auto* key : {"live_checks_reused", "transfer_observation_reused"}) {
+        const auto cpu = supplied_work.value("cpu_busy_pct", Json());
+        if (cpu.is_number() && cpu >= 0 && cpu <= 100) work["cpu_busy_pct"] = cpu;
+        const auto trigger = diagnostic_code(supplied_work.value("trigger", Json()));
+        if (trigger == "enrollment" || trigger == "initial" || trigger == "change" ||
+            trigger == "publication" || trigger == "retry" || trigger == "periodic") work["trigger"] = trigger;
+        for (const auto* key : {"live_checks_reused", "transfer_observation_reused", "interactive", "temporary_worker"}) {
             const auto reused = supplied_work.value(key, Json());
             if (reused.is_boolean()) work[key] = reused;
         }
@@ -443,11 +476,9 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
                 if (local_refresh_stage(stage) && bytes.is_number_unsigned() && bytes.get<std::uint64_t>() <= 1'000'000'000'000'000ULL)
                     peaks[stage] = bytes;
             }
-            if (!peaks.empty()) {
-                work["worker_rss_peak_bytes"] = std::move(peaks);
-                if (work.dump().size() > kRefreshWorkLimitBytes) work.erase("worker_rss_peak_bytes");
-            }
+            if (!peaks.empty()) work["worker_rss_peak_bytes"] = std::move(peaks);
         }
+        bound_refresh_work(work, report.value("last_stage", ""));
     }
     const auto phase = report.value("phase", "unknown");
     Json row{{"project_id", project}, {"outcome", outcome}, {"phase", phases_allowed.contains(phase) ? phase : "unknown"},
@@ -457,6 +488,10 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         {"error_code", diagnostic_code(report.value("error_code", ""))},
         {"last_stage", local_refresh_stage(report.value("last_stage", "")) ? report.value("last_stage", "") : ""},
         {"phases", std::move(phases)}};
+    if (row.at("error_code") == "refresh-timeout") {
+        if (const auto it = projects.find(root.string()); it != projects.end())
+            it->second.last_timeout_stage = row.at("last_stage").get<std::string>();
+    }
     if (refresh_results.size() == 32) refresh_results.pop_front();
     refresh_results.push_back(row);
     if (history) history->append("refresh", row);
@@ -472,6 +507,7 @@ Json LocalTelemetry::snapshot() const {
     for (const auto& [key, project] : projects) {
         (void)key;
         auto value = project.value;
+        if (!project.last_timeout_stage.empty()) value["last_timeout_stage"] = project.last_timeout_stage;
         value["activity"] = project.service_activity.snapshot();
         value["last_check_age_ms"] = project.completed == Clock::time_point{} ? Json(nullptr) :
             Json(std::chrono::duration_cast<std::chrono::milliseconds>(now - project.completed).count());

@@ -101,6 +101,7 @@ inline const char* state_text(ProjectState state) {
     case ProjectState::offline: return shin::ui::tr("Service offline");
     case ProjectState::checking: return shin::ui::tr("Checking files");
     case ProjectState::pending: return shin::ui::tr("Waiting for update");
+    case ProjectState::retrying: return tr("Retrying check");
     case ProjectState::recovering: return shin::ui::tr("Recovering index");
     case ProjectState::blocked: return shin::ui::tr("Update blocked");
     case ProjectState::current:
@@ -114,6 +115,9 @@ inline const char* state_text(ProjectState state) {
 struct Explanation { std::string cause, next; };
 
 inline Explanation explain(const std::string& code) {
+    if (code == "refresh-timeout") return {
+        tr("Verification took too long. Search is paused for this project."),
+        tr("Shin will check again automatically. If the delay persists, copy the diagnostic report.")};
     if (code == "refresh-worker-disconnected" || code == "refresh-worker-failed") return {
         tr("Shin could not finish indexing this project. Search is paused until verification succeeds."),
         tr("Shin will retry automatically. If this repeats, copy the report. No project changes are needed.")};
@@ -210,11 +214,6 @@ struct ProjectPresentation {
     bool searchable() const { return state == ProjectState::current || state == ProjectState::standby || state == ProjectState::verified_sources; }
     bool advisory() const { return search_warning || documentation_warnings != 0; }
     bool notice() const { return state != ProjectState::blocked && (partial || advisory()); }
-    int attention_priority() const {
-        if (state == ProjectState::blocked) return 3;
-        if (state == ProjectState::pending || state == ProjectState::checking || state == ProjectState::recovering) return 2;
-        return notice() ? 1 : 0;
-    }
 };
 
 inline ProjectPresentation project_presentation(const Json& project, bool connected) {
@@ -309,6 +308,10 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
         if (text_field(project, "phase") == "current" && text_field(project, "query_phase") == "preparing")
             return {shin::ui::tr("Preparing search"), shin::ui::tr("The latest check finished. Search data is loading."), shin::ui::tr("Preparation will finish automatically.")};
         return {shin::ui::tr("Updating context"), shin::ui::tr("The new version is not ready to serve yet."), shin::ui::tr("Shin will verify it before publication.")};
+    case ProjectState::retrying: {
+        const auto detail = explain("refresh-timeout");
+        return {tr("Retrying check"), detail.cause, detail.next};
+    }
     case ProjectState::recovering: return {shin::ui::tr("Recovering index"), shin::ui::tr("Shin is rebuilding service data. Sources stay unchanged."), shin::ui::tr("Recovery runs automatically.")};
     case ProjectState::stopped: return {shin::ui::tr("Observation stopped"), shin::ui::tr("Context freshness is not being checked right now."), shin::ui::tr("Review the project connection in the full report.")};
     case ProjectState::unknown: return {shin::ui::tr("Waiting for status"), shin::ui::tr("The service has not reported a project check result yet."), shin::ui::tr("Wait for the next service response.")};
@@ -379,6 +382,8 @@ inline RecoveryOptions recovery_options(const Json& project, bool connected) {
     if (code.empty() && active_issue(project)) code = historical_code(project);
     const auto overview = diagnostic_overview(project, true);
     if (state == ProjectState::verified_sources) return {};
+    if (state == ProjectState::retrying)
+        return {true, RecoveryAction::report, tr("Automatic recovery"), overview.next};
     if (state == ProjectState::blocked && code == "snapshot-memory-budget-exceeded")
         return {false, RecoveryAction::updates, tr("Updates"), overview.next};
     if (state == ProjectState::blocked && (code == "refresh-worker-disconnected" || code == "refresh-worker-failed"))
@@ -454,6 +459,10 @@ inline std::string diagnostic_summary(const Json& project, const Json& service,
         {"last_connection_code", last_connection_code}, {"consecutive_poll_failures", connection.consecutive_failures()},
         {"authority", text_field(project, "authority", 96)}};
     summary["documentation_warnings"] = count(project, "documentation_warnings");
+    summary["active_refresh_stage"] = error_code(project, "active_refresh_stage");
+    summary["last_timeout_stage"] = error_code(project, "last_timeout_stage");
+    summary["refresh_pressure"] = error_code(service, "refresh_pressure");
+    summary["refresh_pair_refusal"] = error_code(service, "refresh_pair_refusal");
     if (quality_warning(project)) summary["quality_warning"] = {{"state", "degraded"},
         {"diagnostic", shin::observer::bounded_validation_diagnostic(project.at("quality_warning").value("diagnostic", Json()))}};
     const auto validation = shin::observer::bounded_validation_diagnostic(project.value("validation_diagnostic", Json()));

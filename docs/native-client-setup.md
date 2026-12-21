@@ -416,6 +416,20 @@ exists in the selected snapshot; it does not prove that a file is absent on disk
 Use an authorized direct reader for uncovered files. On a snapshot mismatch,
 query the same project once and use its new snapshot for the next source read.
 
+When `context_result.omitted_sources` lists fragments you still need, pass
+up to four distinct one-based `source_numbers` to `shin_read` in a single
+call. Use the same project and real `session_id`. Set `parent_request_id`
+to the query's `request_trace.request_id`. Omit `path` and `range` in this
+mode. For example, `"source_numbers": [6, 4]` returns the original SOURCE 6
+as the first read fragment and SOURCE 4 as the second. The response repeats
+the requested numbers in order.
+
+Numbered reads use the last unambiguous query on this connection. An
+explicit snapshot must match it. For older or concurrent queries, use
+the explicit snapshot, path and byte range. An upstream omission has
+no number of its own. A shared path in two lists can refer to different
+ranges or to a separate request for the entire dependency.
+
 In source fragments from `shin_query` and `shin_read`, `REDACTED L58` marks a
 hidden original line and `REDACTED L58-L61` marks an inclusive range. Each
 marker lists the scanner rules that triggered on the range in `rules`.
@@ -541,6 +555,15 @@ display elapsed-time notifications; cancellation releases the pending request.
 A pending status has no snapshot or source evidence. After the query deadline or
 a real policy/permission blocker, direct-source work remains available.
 
+After a background timeout, `shin_status` can return `state=preparing`,
+`reason_code=refresh-timeout` and `query_available=true`. Submit one useful
+`shin_query`. It can wait for verification within the usual 20-second budget.
+The status check reserves no capacity. Only one query per timed-out project
+can wait for recovery. If the slot is occupied or the query cannot finish
+waiting, continue with authorized direct sources and try again at a later
+work checkpoint. Avoid polling, reconnecting the project or changing its
+exclusions to clear the timeout.
+
 During an ordinary refresh, `verified_source_selection=true` and
 `query_scope=verified-unchanged-sources` mean an existing reader can answer
 `shin_query` with unchanged source excerpts while Shin indexes other files.
@@ -599,6 +622,11 @@ A separate `implementation-detail` highlights another matching operation in
 the same file. It may be in a different function. These excerpts have exact
 byte ranges for `shin_read`. Check the ranges before assuming you have seen
 the entire function.
+
+For questions about several operations, an `operation-window` highlights
+matching declarations or calls. A `related-operation-window` highlights a
+matching excerpt inside a large imported file. Only the import is resolved
+in that case. Verify which function is actually called before relying on it.
 
 If you know the type and method, include both in your question. For example,
 ask `Where does WeatherStation.measure read altitude?` Shin can show the

@@ -7,6 +7,11 @@
 #include "local_source_relevance.h"
 #include "local_refresh_resources.h"
 #include <utility>
+#ifdef __APPLE__
+#include <array>
+#include <pwd.h>
+#include <unistd.h>
+#endif
 
 namespace shin::observer {
 // An automatic refresh may transfer its live observations within one
@@ -25,7 +30,7 @@ struct CurrentObservation {
     std::function<bool()> membership;
 };
 Json sample_for_qualification(const Config& config, const std::string& root_identity,
-                              CurrentObservation& current);
+                              CurrentObservation& current, const std::function<void(const std::string&)>& progress = {});
 Json record_for_qualification(const Config& config, CurrentObservation& current);
 
 // Stay within the payload storage for 8192 old map rows, before allocator or
@@ -35,26 +40,60 @@ inline constexpr std::size_t kRefreshCheckpointBytes =
 
 inline std::vector<fs::path> local_refresh_monitor_roots(std::vector<fs::path> roots, bool scoped = false) {
 #ifdef __APPLE__
-    // FSEvents WatchRoot pins every ancestor of each selected path. One common
-    // ancestor covers these recursive event streams with far fewer handles.
-    // The predicate still filters to the original source/output/control scope;
-    // authority and GenerationAdmission recheck every selected root on reuse.
-    if (!scoped && !roots.empty()) {
-        auto common = roots.front();
-        for (const auto& root : roots)
-            while (!local_path_below(root, common) && common != common.root_path()) common = common.parent_path();
-        // Do not subscribe to the entire volume for unrelated source/state roots.
-        if (!common.empty() && common != common.root_path()) return {common};
+    // Refresh workers inherit only LC_ALL. Resolve the account once, using
+    // the same canonical spelling as registered roots. If this fails, keep
+    // exact watches instead of guessing a safe parent from the environment.
+    static const fs::path home = []() -> fs::path {
+        struct passwd account{};
+        struct passwd* found = nullptr;
+        std::array<char, 16384> buffer{};
+        if (::getpwuid_r(::geteuid(), &account, buffer.data(), buffer.size(), &found) ||
+            !found || !found->pw_dir || found->pw_dir[0] != '/') return {};
+        std::error_code error;
+        return fs::canonical(found->pw_dir, error);
+    }();
+    const auto broad_parent = [&](const fs::path& parent) {
+        return parent.empty() || parent == parent.root_path() || parent.parent_path() == parent.root_path() ||
+               parent.parent_path() == "/Users" || parent.parent_path() == "/Volumes" ||
+               local_path_below(home, parent);
+    };
+    // When a project and its private service home are siblings, their
+    // containing folder can serve all such pairs (including deep trees).
+    // Do not turn the user's home or a volume into the shared stream.
+    if (!scoped && roots.size() == 3) {
+        const auto parent = roots.front().parent_path();
+        const auto service_home = roots.back().parent_path().parent_path();
+        if (!home.empty() && !broad_parent(parent) && service_home.parent_path() == parent &&
+            local_path_below(roots[1], roots.back())) return {parent};
     }
-    // A stream that lost events under a broad ancestor falls back to exact
-    // scopes. A recursively watched workspace also covers its own output.
+    // One recursive workspace watch also covers the index below it.
     std::sort(roots.begin(), roots.end());
     roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
     std::vector<fs::path> exact;
     for (const auto& root : roots)
         if (std::none_of(exact.begin(), exact.end(), [&](const auto& parent) { return local_path_below(root, parent); }))
             exact.push_back(root);
-    return exact;
+    if (scoped || home.empty() || exact.size() < 2) return exact;
+    // Unrelated trees (for example a mounted source volume and a home
+    // workspace) previously had exact watches. Do not expand their scope.
+    auto common = exact.front();
+    for (const auto& root : exact)
+        while (!local_path_below(root, common) && common != common.root_path()) common = common.parent_path();
+    if (common == common.root_path()) return exact;
+    // WatchRoot pins the ancestors of every stream. Share sibling containers
+    // without folding an entire home directory into a single failure domain.
+    std::vector<fs::path> streams;
+    for (const auto& root : exact) {
+        const auto parent = root.parent_path();
+        const bool broad = broad_parent(parent) ||
+            std::any_of(exact.begin(), exact.end(), [&](const auto& other) {
+                return other.parent_path() != parent && local_path_below(other, parent);
+            });
+        streams.push_back(broad ? root : parent);
+    }
+    std::sort(streams.begin(), streams.end());
+    streams.erase(std::unique(streams.begin(), streams.end()), streams.end());
+    return streams;
 #else
     (void)scoped;
     return roots;
@@ -87,7 +126,8 @@ public:
             core::RuntimeOptions watched;
             watched.root = options.root; watched.out_root = options.out_root;
             watched.profile = options.profile;
-            changes_ = std::make_unique<LocalChanges>(local_refresh_monitor_roots({options.root, options.out_root, workspace}, scoped_),
+            const std::vector<fs::path> roots{options.root, options.out_root, workspace};
+            changes_ = std::make_unique<LocalChanges>(local_refresh_monitor_roots(roots, true),
                 [watched = std::move(watched), workspace](const fs::path& path, bool directory) {
                     // A coalesced macOS stream also delivers uncertain ancestor
                     // events. They must invalidate the selected source subtree.
@@ -105,7 +145,7 @@ public:
                     }
                     if (path == workspace / "state.json") return true;
                     return local_source_relevant(watched, path, directory);
-                });
+                }, std::function<void()>{}, local_refresh_monitor_roots(roots));
             // WatchRoot can pin every ancestor of several roots. A failed or
             // expensive monitor must release those handles before full Core IO.
             if (!changes_->healthy()) {
@@ -196,8 +236,6 @@ private:
         miss_reason_ = "observation-unavailable";
         const auto reason = changes_->failure_reason();
         if (observation_failure_.empty()) observation_failure_ = reason;
-        if (reason == "events-lost" || reason == "event-batch-overflow" || reason == "event-byte-budget")
-            scoped_ = true;
     }
     void reset_checkpoint() {
         checkpoint_.reset();
@@ -211,6 +249,5 @@ private:
     std::uint64_t attempt_epoch_ = 0, qualified_epoch_ = 0;
     const char* miss_reason_ = "not-eligible";
     const char* dropped_ = nullptr;
-    bool scoped_ = false;
 };
 }

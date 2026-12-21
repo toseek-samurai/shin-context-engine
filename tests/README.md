@@ -175,7 +175,8 @@ On Windows this is the process peak working set. Both Brief drivers emit
 `null` if the OS cannot supply a measurement.
 
 Use `shin-brief-profile` for attribution only. Its extra timers count calls
-and exclusive wall time for candidate lookup, owner metadata, row decoding,
+and exclusive wall time for candidate lookup, owner metadata, row offset
+lookup (including initial directory construction), row decoding,
 field scoring, evidence selection, document lifecycle, projection and
 exclusion checks. The opening exclusion check belongs to `session_ms`.
 For automatic projects, `phases.exclusions.calls` counts the two checks
@@ -184,7 +185,11 @@ lists document relations or reports omitted ones. Compare the route and
 the answer with the baseline even when this count changes.
 Uninstrumented work and timer overhead remain in `other_ms`. The `plan`
 field lists attempted routes in order, fallback use, candidate visits and
-score computations and reuses. Rejected attempts still count. `vocabulary`
+score computations and reuses. Rejected attempts still count.
+`candidate_strategies` counts per-store threshold decisions for empty
+results, single lists, membership probes, dense arrays and sparse maps.
+One question can have several attempts across five stores. The counters
+describe physical work and do not change the logical plan. `vocabulary`
 reports how many fields built a projected or full vocabulary and the total
 number of keys materialized in those fields. Direct matches and rejections
 that avoid vocabulary construction do not count. `field_work.eligible_pairs`
@@ -192,6 +197,11 @@ counts field and query group pairs after the score bounds. Subtract
 `field_work.byte_mask_rejections` to obtain the number sent to the lexical
 matcher. These counts measure work inside a row. They do not change row
 visits or the candidate budget. The measurements contain no field values.
+For projected vocabularies, `key_work.length_matches` counts emitted keys
+with a requested length. `exact_probes` counts how many also passed the
+initial-byte filter and needed an exact lookup. Repeated keys count each
+time. `phrase_normalizations` counts extra normalizations at phrase
+confirmation across both full and projected vocabularies.
 Neither driver assesses live project readiness or evaluates an agent's answer.
 
 ### Native Windows checks

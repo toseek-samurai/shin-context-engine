@@ -1,6 +1,7 @@
 #pragma once
 
 #include "context_types.h"
+#include "row_offsets.h"
 
 namespace shin::context {
 
@@ -38,6 +39,8 @@ public:
     std::uintmax_t payload_bytes() const noexcept { return payload_bytes_; }
     std::string_view file(const fs::path& path) const;
     bool contains(const fs::path& path) const;
+    std::optional<std::vector<RowOffset>> row_offsets(const fs::path& path,
+                                                      const std::set<int>& ids) const;
     // The graph is an interpretation of this immutable publication only.
     // No current-file observations, grants or verification results are cached.
     friend std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions&);
@@ -54,6 +57,7 @@ private:
     std::string id_;
     std::unique_ptr<Backing> backing_;
     std::map<std::string, std::string_view> files_;
+    std::map<std::string, SparseRowOffsets> row_indexes_;
     std::uintmax_t payload_bytes_ = 0;
     mutable std::once_flag exclusions_once_;
     mutable ProjectIgnoreBinding exclusions_;

@@ -49,6 +49,7 @@ private:
         Json value;
         Clock::time_point completed{}, succeeded{}, activity{};
         std::string event_key, completed_phase, last_error;
+        std::string last_timeout_stage;
     };
     Clock::time_point started = Clock::now(), last_sample{};
     std::map<std::string, Project> projects;

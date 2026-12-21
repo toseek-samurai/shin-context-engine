@@ -129,9 +129,11 @@ icon to a visible position. An explicit Quit exits Monitor.
 
 The Sand panel has **Overview** and **Projects** tabs with **Journal**,
 **Settings** and **About Shin** in the footer. Short pages fit their contents.
-Longer pages scroll within the panel. Overview shows service memory, requests
-and search time for the selected period, followed by project readiness. Select
-a project for its search history, agent access and any next step. Use
+Longer pages scroll within the panel. **Overview** keeps the service status
+and charts for memory, requests and search time in view as projects refresh.
+The **Projects** tab shows the number of folders. An amber dot indicates a
+notice or a problem. Select a folder for readiness, search history, agent
+access and any next step. Use
 **Project settings** for access, exclusions, storage, reports or disconnection.
 The journal can show all projects or just the selected project. Request timing
 and agent tokens are available there. **Settings** groups
@@ -472,6 +474,14 @@ observation; the first controller check preserves its admitted partial result.
 
 Monitor's project list shows the visible range and total. A short final
 page does not mean the remaining projects were removed.
+
+**Retrying check** means that a verification timed out. Search for that
+project is paused until a check succeeds. Shin retries automatically and a
+single new query can wait for that project's retry. Additional queries
+receive the timeout immediately so other projects can still start their
+readers. If delays persist, copy the project
+diagnostic report. It includes the last timed-out stage when available.
+Preserve your project files and connection settings.
 
 Startup keeps a 60-second no-progress budget while admitting registered projects.
 The first admission or readiness outcome of each selected project renews that

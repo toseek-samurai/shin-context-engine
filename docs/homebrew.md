@@ -15,6 +15,7 @@ to check the installed kit.
 | [Trace calls and callbacks](cli.md#trace-calls-and-callbacks) | dev.158 |
 | [Check approved agent instructions on service startup](native-client-setup.md#managed-instruction-updates) | dev.159 |
 | [Send four MCP searches on one connection](cli.md#parallel-mcp-searches) | dev.160 |
+| [Read up to four numbered fragments in one MCP call](cli.md#read-numbered-fragments) | dev.167 |
 
 The project-owned tap distributes the complete macOS preview: Core, Observer,
 CLI, MCP, usage collector, Sand TUI and Shin Monitor. It builds from the pinned

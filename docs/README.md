@@ -2,10 +2,10 @@
 
 ## Current preview
 
-[Download preview dev.165](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.165)
-or read the [release notes](releases/v2.0.5-dev.165.md).
-The packages use Core **2.0.5-dev.50** and Observer, CLI and MCP **2.0.5-dev.165**.
-The desktop packages also include Monitor **2.0.5-dev.165**.
+[Download preview dev.167](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.167)
+or read the [release notes](releases/v2.0.5-dev.167.md).
+The packages use Core **2.0.5-dev.52** and Observer, CLI and MCP **2.0.5-dev.167**.
+The desktop packages also include Monitor **2.0.5-dev.167**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -15,12 +15,16 @@ the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
 **After upgrading**, [reconnect Shin once](native-client-setup.md#after-an-upgrade)
-in running MCP clients to load the new adapter. Shin rebuilds indexes in the
+in running MCP clients to load the new `shin_read` option. Shin rebuilds indexes in the
 background and keeps registered projects, exclusions, history and agent access.
 
+- [Read numbered fragments](cli.md#read-numbered-fragments) when the first
+  response lists more source locations than it can show. One MCP call can
+  retrieve up to four excerpts from the same query.
 - [Keep working during indexing](native-client-setup.md#queries-during-preparation-and-refresh).
   **Verified files** means an agent can search unchanged source files that
   Shin has checked again. A first build still needs a qualified index.
+  **Retrying check** means verification timed out. Shin retries automatically.
 - [Search across projects](cli.md#parallel-mcp-searches) with up to four
   `shin_query` calls per connection. Two can run while two wait for a slot.
   Queue time counts toward each query's 20-second readiness budget.

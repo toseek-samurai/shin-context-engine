@@ -302,8 +302,22 @@ Pass `--root /absolute/path/to/project` when working from another directory. A
 portable extraction also needs the same explicit `--home` used at initialization.
 See [installation](local-kit.md) and [MCP setup](native-client-setup.md).
 
-In MCP, pass `range` to `shin_read` to retrieve a fragment omitted from the
-query response. Keep the same `path`. On a multi-project connection, keep
+### Read numbered fragments
+
+In MCP, if `context_result.omitted_sources` lists SOURCE 6 and SOURCE 4,
+pass `"source_numbers": [6, 4]` to `shin_read` to request both in that order.
+Use up to four distinct one-based numbers from the latest unambiguous
+`shin_query` on the same connection. Keep the project and `session_id`,
+set `parent_request_id` to the query's `request_trace.request_id`, and omit
+`path` and `range`. Any explicit snapshot must match the query.
+
+If the client still shows only path-based reads after upgrading to dev.167,
+[reconnect Shin](native-client-setup.md#after-an-upgrade) to reload the tool schema.
+
+### Read a range by path
+
+For an older or concurrent query, pass its exact `path`, `snapshot` and
+`range` to `shin_read`. On a multi-project connection, keep
 `project` and pass the query's `mcp_snapshot` as `snapshot`. On a single-root
 connection, use `snapshot_id`. Copy the locator's `byte_start` and `byte_end`
 into `range` for exact bytes. The start is

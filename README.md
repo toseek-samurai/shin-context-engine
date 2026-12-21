@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.165)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/50655797241)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.167)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/50702439410)
 
 **Local code and documentation context for coding agents.**
 
@@ -13,8 +13,8 @@ snapshot to inspect the matching source. One MCP connection can
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-**[Download preview 2.0.5-dev.165](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.165)** ·
-[Release notes](docs/releases/v2.0.5-dev.165.md) · [Documentation](docs/README.md) ·
+**[Download preview 2.0.5-dev.167](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.167)** ·
+[Release notes](docs/releases/v2.0.5-dev.167.md) · [Documentation](docs/README.md) ·
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
@@ -22,21 +22,22 @@ inference API. Your coding agent keeps its own model and workflow.
   <a href="docs/images/monitor-project.png"><img src="docs/images/monitor-project.png" width="373" align="top" alt="Project analytics showing the last 24 search times, errors and which agents have access"></a>
 </p>
 
-macOS Monitor from the development build with sample data ·
+macOS Monitor in dev.167 with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
-**What's new in search** — Ask “Where does `WeatherStation.measure` read
-altitude?” and Shin can show the operation inside the method. When the
-answer spans two methods in the same file, a second excerpt can show
-the arguments passed by the caller.
+**What's new in dev.167** — Ask “Where does the editor save a draft and
+reset its review?” Shin can show both operations, even when one lives in
+a large imported file. If the first response lists a fragment without its
+text, your agent can [read up to four fragments by number](docs/cli.md#read-numbered-fragments)
+in one MCP call.
 
 ## Get started on macOS
 
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.165/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.167/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 

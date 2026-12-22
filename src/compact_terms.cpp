@@ -1,4 +1,5 @@
 #include "compact_terms.h"
+#include "generated_postings.h"
 #include "context_internal.h"
 #include <span>
 #include <climits>

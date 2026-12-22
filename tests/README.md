@@ -115,7 +115,8 @@ On Linux/macOS, run from the repository root with an external build directory:
 ```sh
 cmake -S . -B /tmp/shin-core-build -DCMAKE_BUILD_TYPE=Release \
   -DSHIN_CONTEXT_BUILD_SOURCE_DISCOVERY=ON \
-  -DSHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER=ON
+  -DSHIN_CONTEXT_BUILD_SEMANTIC_EXPORTER=ON \
+  -DSHIN_CONTEXT_TEST_BENCHMARKS=ON
 cmake --build /tmp/shin-core-build --parallel 4
 ctest --test-dir /tmp/shin-core-build --output-on-failure --parallel 4
 ```
@@ -148,7 +149,8 @@ dictionary in both clean and incremental builds.
 
 ### Measuring document retrieval
 
-Core CI enables `SHIN_CONTEXT_TEST_BENCHMARKS`. The `shin-context-benchmark-smoke`
+Core CI and `make check` enable `SHIN_CONTEXT_TEST_BENCHMARKS`.
+The `shin-context-benchmark-smoke`
 test compares compact answer hashes, checks peak memory and exercises the
 prepared field estimate with an allocated ASCII probe. To run it locally,
 configure with `-DSHIN_CONTEXT_TEST_BENCHMARKS=ON`, build the default targets

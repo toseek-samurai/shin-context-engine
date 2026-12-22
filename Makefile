@@ -28,9 +28,11 @@ HERMES ?= hermes
 all: core
 
 core:
-	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE=Release $(CMAKE_FLAGS)
+	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE=Release $(CMAKE_FLAGS) $(CORE_TEST_FLAGS)
 	$(CMAKE) --build "$(BUILD_DIR)" --parallel "$(BUILD_JOBS)"
 
+# The profiling driver recompiles selected Core sources with its own dependencies.
+check: CORE_TEST_FLAGS := -DSHIN_CONTEXT_TEST_BENCHMARKS=ON
 check: core
 	$(CTEST) --test-dir "$(BUILD_DIR)" --output-on-failure
 

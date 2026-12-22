@@ -47,8 +47,13 @@ Before tagging a Core or Observer change, also build the native Observer with
 source discovery and MCP enabled and run its complete CTest suite with
 `--parallel 4 --output-on-failure --no-tests=error --output-junit <external-report>`.
 On macOS use the Monitor and local-kit options from
-[the kit build procedure](local-kit.md#build-the-package).
-This matches the source-test workload in CI. Focused tests are regression proof;
+[the kit build procedure](local-kit.md#build-the-package). For the local
+pre-tag check, also pass `-DSHIN_CONTEXT_TEST_BENCHMARKS=ON` and confirm
+`shin-context-benchmark-smoke` ran. Core CI builds the measurement drivers
+separately from Observer. The profiling driver recompiles selected Core files
+with its own include paths. [Core checks](../tests/README.md#run-checks)
+cover that configuration independently.
+Focused tests are regression proof;
 the full suite also covers the service, MCP, lifecycle and installer contracts.
 The `shin-context-source-profiles` test also runs the strict self-profile checks
 in disposable storage. CI keeps its explicit step to retain the same proof files;

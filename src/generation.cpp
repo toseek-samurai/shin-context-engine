@@ -7,6 +7,7 @@
 #include "incremental_sources.h"
 #include "document_lifecycle.h"
 #include "compact_terms.h"
+#include "generated_postings.h"
 #include "generated_io.h"
 #include "snapshot_verification.h"
 #include "source_read.h"

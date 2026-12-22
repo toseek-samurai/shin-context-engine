@@ -1,4 +1,5 @@
 #include "compact_terms.h"
+#include "generated_postings.h"
 #include "context_internal.h"
 #include "generated_io.h"
 #include "generated_row_decoder.h"

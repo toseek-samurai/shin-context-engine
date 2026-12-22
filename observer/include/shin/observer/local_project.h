@@ -1,5 +1,6 @@
 #pragma once
 #include "observer.h"
+#include <chrono>
 #include <vector>
 #include <algorithm>
 
@@ -21,6 +22,15 @@ struct LocalLiveQualification {
     std::string verified;
     bool reused = false;
     std::string startup_snapshot;
+    // Only a replacement reader can wait here. The service supplies the
+    // committed snapshot and the matching live qualification on its own pipe.
+    using WarmCache = std::function<void(std::chrono::steady_clock::time_point)>;
+    std::function<std::pair<std::string, std::string>(const WarmCache&)> await_publication;
+    std::string committed_cache_seal;
+#ifdef __APPLE__
+    // Only for a partial read after a complete stale observation of this head.
+    std::string selection_inventory;
+#endif
 };
 struct LocalProjectRequest {
     std::string command;

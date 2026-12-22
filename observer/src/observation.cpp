@@ -75,7 +75,9 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
                 } else {
                     transfer.reset();
                     lock = core::lock_index_for_read(config.out_dir);
-                    snapshot = core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
+                    snapshot = current
+                        ? core::load_refresh_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes)
+                        : core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
                 }
             }
         }

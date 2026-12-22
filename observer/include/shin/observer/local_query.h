@@ -1,16 +1,19 @@
 #pragma once
 #include "local_project.h"
+#include <string_view>
 
-namespace shin::context { struct Profile; class GeneratedSnapshot; class GenerationAdmission; }
+namespace shin::context { struct Profile; class GeneratedSnapshot; class GenerationAdmission; struct PreloadedSourceCache; }
 
 namespace shin::observer {
 Json source_coverage_summary(const Json& manifest);
 Json source_coverage_from_doctor(const Json& doctor);
 struct LocalReaderQualification {
     std::shared_ptr<const shin::context::GeneratedSnapshot> snapshot;
-    const shin::context::GenerationAdmission* admission = nullptr;
+    std::shared_ptr<const shin::context::GenerationAdmission> admission;
     bool prepare_source_discovery = true;
     std::function<void(const std::string&)> progress;
+    shin::context::PreloadedSourceCache* preloaded_cache = nullptr;
+    std::string_view committed_seal = {};
 };
 // One serial, process-owned reader. Preparation is admitted by local_project;
 // Full readers require qualification; retained readers require the explicit
@@ -24,9 +27,13 @@ public:
     LocalQuerySession(const LocalQuerySession&) = delete;
     LocalQuerySession& operator=(const LocalQuerySession&) = delete;
     bool observed_unchanged();
+    // A scheduling hint only. Never admits a lookup or establishes freshness.
+    bool idle_change_pending();
     bool can_retain_sources() const;
-    // A null selection yields to ordinary admission without delivering evidence.
-    Json execute(const LocalProjectRequest& request, bool selected_only = false);
+    enum class ReadMode { current, notify_on_edit, selected_only };
+    // A deferred lookup returns null before delivering any evidence.
+    Json execute(const LocalProjectRequest& request, ReadMode mode = ReadMode::current,
+                 std::string_view selection_inventory = {});
     Json description() const;
 private:
     struct Impl;

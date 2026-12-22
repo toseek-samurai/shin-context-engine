@@ -31,9 +31,11 @@ companions after shared Core changes. Keep test databases, generated publication
 identities and telemetry outside source inputs. An explicit build does not
 authorize installation or changes to any running service.
 
-For release version changes, synchronize `developmentLane.coreVersion` and
-`developmentLane.observerSourceVersion` in `docs/machine/shin-development-v1.json`
-with the component version files. Before tagging, run both
+For a Core version change, keep `VERSION`, `project.version` in the
+[product manifest](machine/shin-context-engine.manifest.json) and
+`developmentLane.coreVersion` in the [development policy](machine/shin-development-v1.json)
+in sync. For Observer, match `developmentLane.observerSourceVersion` to
+`observer/VERSION`. Leave historical contract baselines intact. Before tagging, run both
 `shin-context-universality` and `shin-context-codex-skill`; the latter also checks
 the root agent-entry byte budget after maintenance-policy edits.
 Budgeted `AGENTS.md` and `SKILL.md` entrypoints use LF on every platform so
@@ -96,10 +98,11 @@ candidate is tagged. Label screenshots and controls from unreleased source
 explicitly so the current preview's capabilities stay clear.
 
 The [documentation index](README.md) owns the current platform capability matrix.
-Keep download pins in README, local-kit and Windows guides aligned only after
-publication. UI actions must describe the supported platform and package owner:
-native Updater, Homebrew and Windows MSI have different lifecycles. A source
-feature, hosted render or successful build alone is not installed-platform proof.
+Use the [post-publication checklist](releasing.md#after-publication) for the
+README, platform guides, CI badge and tap. UI actions must describe the
+supported platform and package owner. Native Updater, Homebrew and Windows
+MSI have different lifecycles. Verify installed behavior separately from
+source builds and hosted rendering.
 Release notes retain their historical version; current guides must not call an
 already shipped feature unreleased. Contract baseline identities are explained
 in the [machine documentation guide](machine/README.md).

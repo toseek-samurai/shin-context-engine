@@ -96,13 +96,18 @@ std::map<std::string, SourceState> current_document_sources(const RuntimeOptions
     return result;
 }
 
-FileFingerprint audit_source_text(const std::string& path, const FileMetadata& metadata,
-                                  const std::string& content, DoctorSourceAudit& audit) {
-    FileFingerprint fingerprint{metadata, fnv1a64(content)};
-    const auto hit = source_range_secret(content, path);
-    if (hit.found) audit.findings.push_back({path, fingerprint.content_hash, hit.kind});
-    ++audit.scanned_files;
-    return fingerprint;
+struct TextAudit {
+    std::string hash;
+    SecretScanHit hit;
+
+    void record(const std::string& path, DoctorSourceAudit& audit) const {
+        if (hit.found) audit.findings.push_back({path, hash, hit.kind});
+        ++audit.scanned_files;
+    }
+};
+
+TextAudit audit_source_text(const std::string& path, const std::string& content) {
+    return {fnv1a64(content), source_range_secret(content, path)};
 }
 
 std::map<std::string, SourceState> current_source_fact_sources(
@@ -127,7 +132,9 @@ std::map<std::string, SourceState> current_source_fact_sources(
             if (content.size() != metadata.byte_count ||
                 source_file_metadata(full_path, "verify-source-metadata") != metadata)
                 throw_source_changed_during_verification("verify-source-metadata");
-            fingerprint = audit_source_text(path, metadata, content, *audit);
+            auto checked = audit_source_text(path, content);
+            checked.record(path, *audit);
+            fingerprint = {metadata, std::move(checked.hash)};
         } else {
             fingerprint = source_fingerprint_file(full_path, "read-source-content", &metadata);
             if (audit) ++audit->excluded_files;
@@ -135,7 +142,7 @@ std::map<std::string, SourceState> current_source_fact_sources(
         states[index] = {path, "scanned", fingerprint.content_hash,
                          fingerprint.metadata.byte_count, fingerprint.metadata, true};
     };
-    // Like the automatic doctor scan, retain at most one full source body.
+    // The capped fallback retains at most one full source body.
     if (audit) {
         for (std::size_t i = 0; i < paths.paths.size(); ++i) observe(i);
     } else parallel_for_indices(paths.paths.size(), observe, kMaxVerificationReaders);
@@ -153,33 +160,26 @@ struct Selection {
 };
 
 Selection select_worktree(const RuntimeOptions& options, const char* operation,
-                          const ProjectFiles::TextVisitor& visit = {}) {
+                          const ProjectFiles::TextVisitor& visit = {},
+                          const std::function<void()>& checkpoint = {},
+                          ProjectFiles::Scan mode = ProjectFiles::Scan::full) {
     if (options.profile.automatic_project_files) {
-        auto project = ProjectFiles::scan(options.profile, options.root, visit);
+        auto project = ProjectFiles::scan(options.profile, options.root, visit, checkpoint, mode);
         return {std::move(project.documents), std::move(project.sources), std::move(project.exclusions)};
     }
     auto documents = observe_source(operation, [&] { return enumerate_source_paths(options.profile, options.root); });
     return {std::move(documents), enumerate_source_fact_paths(options.profile, options.root), {}};
 }
 
-Selection observed_selection(const WorktreeInventory& inventory) {
-    Selection result;
-    result.documents.reserve(inventory.documents.size());
-    result.facts.paths.reserve(inventory.source_facts.size());
-    for (const auto& entry : inventory.documents) result.documents.push_back(entry.first);
-    for (const auto& entry : inventory.source_facts) result.facts.paths.push_back(entry.first);
-    result.facts.candidate_file_count = inventory.source_fact_candidate_files;
-    result.facts.capped_file_count = inventory.source_fact_capped_files;
-    return result;
-}
-
 void verify_inventory_stable(const RuntimeOptions& options,
-                             const CurrentInventory& inventory,
-                             const Selection& before) {
+                             const CurrentInventory& inventory) {
     const auto after = select_worktree(options, "enumerate-source-entry");
-    if (after.documents != before.documents || after.facts.paths != before.facts.paths ||
-        after.facts.candidate_file_count != before.facts.candidate_file_count ||
-        after.facts.capped_file_count != before.facts.capped_file_count) {
+    // Both selections are sorted by path. Compare the fresh enumeration
+    // directly with the observed keys, without duplicating either path list.
+    if (!std::ranges::equal(after.documents, std::views::keys(inventory.documents)) ||
+        !std::ranges::equal(after.facts.paths, std::views::keys(inventory.source_facts)) ||
+        after.facts.candidate_file_count != inventory.source_fact_candidate_files ||
+        after.facts.capped_file_count != inventory.source_fact_capped_files) {
         throw_source_changed_during_verification("enumerate-source-entry");
     }
     require_worktree_metadata_stable(options, inventory);
@@ -188,20 +188,33 @@ void verify_inventory_stable(const RuntimeOptions& options,
 void verify_source_metadata(const RuntimeOptions& options, const WorktreeInventory& inventory) {
     if (options.profile.automatic_project_files && !inventory.exclusions.current(options.root))
         throw_source_changed_during_verification("verify-project-exclusions");
-    auto verify_states = [&](const std::map<std::string, SourceState>& states) {
-        for (const auto& [path, state] : states) {
-            try {
-                if (!state.has_metadata || source_file_metadata(
-                        options.root / path, "verify-source-metadata") != state.metadata) {
-                    throw_source_changed_during_verification("verify-source-metadata");
-                }
-            } catch (const CliError&) {
-                throw;
-            }
-        }
+    // A document can also supply source facts. Check both expectations
+    // against one live stat in this pass. Never carry it across a fence.
+    struct Check {
+        const std::string& path;
+        const FileMetadata& expected;
     };
-    verify_states(inventory.documents);
-    verify_states(inventory.source_facts);
+    const auto verify = [&](Check check) {
+        if (source_file_metadata(options.root / check.path, "verify-source-metadata") != check.expected)
+            throw_source_changed_during_verification("verify-source-metadata");
+    };
+    // Borrow the ordered keys until the workers join. Use the text reader
+    // ceiling here too: two independent output streams can still be active.
+    const auto workers = std::min(ProjectFiles::max_text_workers,
+                                  worker_count_for_items(inventory.source_facts.size(), 512));
+    std::vector<Check> checks;
+    if (workers > 1) checks.reserve(inventory.source_facts.size());
+    inventory.for_each_file([&](const auto& entry, const WorktreeSourceState* other) {
+        const auto& [path, state] = entry;
+        if (!state.has_metadata || (other && (!other->has_metadata || other->metadata != state.metadata)))
+            throw_source_changed_during_verification("verify-source-metadata");
+        if (workers > 1) checks.push_back({path, state.metadata});
+        else verify({path, state.metadata});
+    });
+    if (!checks.empty())
+        parallel_for_worker_indices(checks.size(), workers, [&](unsigned, std::size_t index) {
+            verify(checks[index]);
+        });
 }
 
 CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
@@ -209,10 +222,20 @@ CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSou
     CurrentInventory inventory;
     ProjectFiles::TextVisitor visit;
     if (audit && options.profile.automatic_project_files) {
-        visit = [&](const std::string& path, const FileMetadata& metadata, const std::string& content) {
-            auto fingerprint = audit_source_text(path, metadata, content, *audit);
-            inventory.source_facts.emplace(path, SourceState{path, "scanned", std::move(fingerprint.content_hash),
-                metadata.byte_count, metadata, true});
+        visit = [&](std::span<const ProjectFiles::VerifiedText> batch) {
+            // The bounded reads have joined. Borrow their buffers and keep the
+            // same two-worker ceiling. Only the caller updates the shared audit.
+            std::vector<TextAudit> checked(batch.size());
+            const auto workers = std::min(ProjectFiles::max_text_workers, worker_count_for_items(batch.size(), 8));
+            parallel_for_indices(batch.size(), [&](std::size_t i) {
+                checked[i] = audit_source_text(batch[i].path, batch[i].content);
+            }, workers);
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                const auto& item = batch[i];
+                checked[i].record(item.path, *audit);
+                inventory.source_facts.emplace(item.path, SourceState{item.path, "scanned",
+                    std::move(checked[i].hash), item.metadata.byte_count, item.metadata, true});
+            }
         };
     }
     const auto selection = select_worktree(options, "enumerate-source-root", visit);
@@ -240,7 +263,7 @@ CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSou
     inventory.source_fact_capped_files = selection.facts.capped_file_count;
     if (unchanged_source_membership && unchanged_source_membership())
         require_worktree_metadata_stable(options, inventory);
-    else verify_inventory_stable(options, inventory, selection);
+    else verify_inventory_stable(options, inventory);
     return inventory;
 }
 
@@ -423,7 +446,7 @@ void require_worktree_metadata_stable(const RuntimeOptions& options, const Workt
 }
 
 void require_worktree_stable(const RuntimeOptions& options, const WorktreeInventory& inventory) {
-    verify_inventory_stable(options, inventory, observed_selection(inventory));
+    verify_inventory_stable(options, inventory);
 }
 
 std::string worktree_metadata_payload(const WorktreeInventory& inventory) {
@@ -441,11 +464,15 @@ std::string worktree_metadata_payload(const WorktreeInventory& inventory) {
         });
 }
 
-WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options) {
-    auto selection = select_worktree(options, "enumerate-source-entry");
+WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options,
+                                                       const std::function<void()>& checkpoint) {
+    auto selection = select_worktree(options, "enumerate-source-entry", {}, checkpoint,
+                                     ProjectFiles::Scan::reconciliation);
+    std::size_t checked = 0;
     auto payload = metadata_payload(selection.documents, selection.facts.paths, selection.exclusions,
         selection.facts.candidate_file_count, selection.facts.capped_file_count,
         [&](const std::string& path, bool, bool) {
+            if (checkpoint && checked++ % 64 == 0) checkpoint();
             return source_file_metadata(options.root / path, "verify-source-metadata");
         });
     if (options.profile.automatic_project_files && !selection.exclusions.current(options.root))

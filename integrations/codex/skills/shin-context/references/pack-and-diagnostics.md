@@ -51,7 +51,7 @@ from source and the generated index:
 
 Then request one deduplicated Agent Context Pack:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <consumer-root> --out-dir <output> pack --input <task-request.json> --projection compact --require-current --strict
 ```
 
@@ -102,7 +102,7 @@ of launching unrelated processes. Require the parent and every child
 
 When a profile-owned path should have appeared but did not, use:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <consumer-root> --out-dir <output> diagnose '<task query>' --expected-path <relative/path> --require-current
 ```
 

@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -48,11 +49,77 @@ std::string column(sqlite3_stmt* stmt, int index) {
     const auto* text = sqlite3_column_text(stmt, index);
     return text ? reinterpret_cast<const char*>(text) : "";
 }
+
+// The shared writer lease is short. Never retain a database handle between
+// polls or compare connection-local PRAGMA data_version values across opens.
+// The main database's change counter is four bytes at offset 24 in
+// rollback journal mode (sqlite.org/fileformat.html#file_change_counter).
+// Read it through the already checked VFS handle while holding the lease.
+using ChangeCounter = std::array<unsigned char, 4>;
+std::optional<ChangeCounter> journal_revision(sqlite3* db) {
+    sqlite3_file* file = nullptr;
+    ChangeCounter counter{};
+    if (sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file) != SQLITE_OK ||
+        !file || !file->pMethods || !file->pMethods->xRead ||
+        file->pMethods->xRead(file, counter.data(), 4, 24) != SQLITE_OK) return {};
+    return counter;
+}
+
+// Statistics only. A change of writer, session evidence, wall clock or
+// retention window always returns to the regular transaction and projection.
+struct ActivityWindow {
+    std::optional<ChangeCounter> revision;
+    std::int64_t checked_at = 0, expires = 0;
+    std::string usage_key;
+
+    bool current(sqlite3* db, std::int64_t now, const std::string& key) const {
+        return revision && now >= checked_at && now < expires && usage_key == key &&
+               journal_revision(db) == revision;
+    }
+
+    void capture(sqlite3* db, std::int64_t now, const Json& usage, std::string key) {
+        checked_at = now;
+        revision = journal_revision(db);
+        usage_key = std::move(key);
+        // The fixed cap limits reuse even on a system with no new calls.
+        expires = now + 60000;
+        const auto expire = [&](std::int64_t at, std::int64_t age) {
+            if (at > now) expires = now;
+            else if (at >= 0) expires = std::min(expires, at + age + 1);
+        };
+        for (const auto* table : {"calls", "losses"}) {
+            const auto range = "SELECT min(at_ms),max(at_ms) FROM " + std::string(table);
+            auto dates = prepare(db, range.c_str());
+            require_sql(db, sqlite3_step(dates.get()) == SQLITE_ROW);
+            if (sqlite3_column_type(dates.get(), 0) != SQLITE_NULL) {
+                expire(sqlite3_column_int64(dates.get(), 0), retention_ms);
+                if (sqlite3_column_int64(dates.get(), 1) > now) expires = now;
+            }
+        }
+        if (scalar(db, "PRAGMA freelist_count") > 0 && scalar(db, "PRAGMA auto_vacuum") == 2) expires = now;
+        if (!usage.is_object() || !usage.contains("context_events")) return;
+        // Episode ends and starts use different inclusive/exclusive tests
+        // at the moving retention boundary. Recalculate on either edge.
+        const auto boundary = [&](std::int64_t at) {
+            if (at >= now - retention_ms && at <= now) expires = std::min(expires, at + retention_ms);
+            if (at >= now) expires = now;
+        };
+        const auto updated = usage.value("updated_at_ms", std::int64_t{0});
+        boundary(updated);
+        if (updated >= now - 900000) expire(updated, 900000);
+        for (const auto& event : usage.at("context_events").value("events", Json::array()))
+            boundary(event.at("at_ms").get<std::int64_t>());
+        const auto codex = usage.value("sources", Json::object()).value("codex", Json::object());
+        const auto success = codex.value("last_success_unix_ms", Json());
+        if (success.is_number_integer() && success >= now - 900000)
+            expire(success.get<std::int64_t>(), 900000);
+    }
+};
 }
 
 class LocalMcpActivity::Impl {
 public:
-    Impl(fs::path input, bool input_collect) : directory(std::move(input)), collect(input_collect),
+    Impl(fs::path input, Mode input_mode) : directory(std::move(input)), mode(input_mode),
         worker([this](std::stop_token stop) { run(stop); }) {}
     ~Impl() { worker.request_stop(); wake.notify_all(); worker.join(); }
     void append(const Json& input) {
@@ -110,10 +177,10 @@ public:
         return result;
     }
 private:
-    Json summarize(sqlite3* db) {
+    Json summarize(sqlite3* db, std::int64_t now, const Json& usage) {
         Json result{{"schema_version", "shin.mcp-activity.v1"}, {"status", "ready"},
             {"scope", "retained-mcp-tool-calls"}, {"retention_days", 7}, {"row_limit", 10000},
-            {"captured_at_ms", now_ms()}, {"calls", Json::object()}, {"outcomes", Json::object()},
+            {"captured_at_ms", now}, {"calls", Json::object()}, {"outcomes", Json::object()},
             {"client_receipt", "not-observed"}, {"historical_backfill", false},
             {"service_executions_are_separate", true}, {"retry_pending", false}, {"model_attribution", "caller-reported-not-verified"}};
         auto meta = prepare(db, "SELECT coverage_start_ms,pruned_calls FROM meta WHERE singleton=1");
@@ -123,7 +190,6 @@ private:
         result["dropped_updates"] = scalar(db, "SELECT coalesce(sum(dropped),0) FROM losses");
         result["unconfirmed_updates"] = scalar(db, "SELECT coalesce(sum(unconfirmed),0) FROM losses");
         result["loss_scope"] = "retained-writer-reports";
-        const auto now = now_ms();
         result["window_start_ms"] = std::max(result.at("coverage_start_ms").get<std::int64_t>(),now-retention_ms);
         if (result.at("pruned_calls_since_creation").get<std::int64_t>() > 0)
             result["window_start_ms"] = std::max(result.at("window_start_ms").get<std::int64_t>(),scalar(db,"SELECT coalesce(min(at_ms),0) FROM calls"));
@@ -153,9 +219,6 @@ private:
             "sum(model_id='') FROM calls WHERE session_id<>'' AND at_ms>=?1 AND at_ms<=?2 "
             "GROUP BY session_id ORDER BY max(at_ms) DESC,session_id LIMIT 9");
         sqlite3_bind_int64(sessions.get(), 1, now-retention_ms); sqlite3_bind_int64(sessions.get(), 2, now);
-        Json usage;
-        if (collect) try { usage = read_model_usage(directory.parent_path()/"usage/state.json",now); }
-        catch (const std::exception&) { usage = {{"status","unavailable"}}; }
         result["session_rows"] = Json::array();
         while ((rc = sqlite3_step(sessions.get())) == SQLITE_ROW) {
             const auto id = column(sessions.get(), 0);
@@ -199,7 +262,7 @@ private:
             sqlite3_bind_int64(models.get(), 2, now-retention_ms); sqlite3_bind_int64(models.get(), 3, now);
             while ((detail_rc = sqlite3_step(models.get())) == SQLITE_ROW) row["models"][column(models.get(),0)] = sqlite3_column_int64(models.get(),1);
             require_sql(db, detail_rc == SQLITE_DONE);
-            if (collect) {
+            if (mode == Mode::sessions) {
                 auto observations = prepare(db, "SELECT at_ms,method,outcome,write_state,purpose,project_id,read_file_id,read_version_id "
                     "FROM calls WHERE session_id=?1 AND at_ms>=?2 AND at_ms<=?3 ORDER BY at_ms,call_id LIMIT 10000");
                 sqlite3_bind_text(observations.get(),1,id.c_str(),-1,SQLITE_TRANSIENT);
@@ -223,7 +286,70 @@ private:
         if (result["session_rows"].size() > 8) result["session_rows"].erase(8);
         return result;
     }
+    void flush(sqlite3* raw, const std::string& writer) {
+        // Take one bounded batch. A failed/unknown commit is
+        // not replayed; each call ID is unique and terminal rows immutable.
+        std::deque<Json> batch;
+        std::uint64_t batch_drops, batch_unknown;
+        bool commit_pending = false;
+        { std::lock_guard lock(mutex); batch.swap(queue); batch_drops = dropped; batch_unknown = unconfirmed; }
+        try {
+            sql(raw, "BEGIN IMMEDIATE");
+            auto insert = prepare(raw, "INSERT INTO calls(call_id,at_ms,method,outcome,write_state,project_id,session_id,model_id,service_request_id,error_code,"
+                "duration_ms,purpose,task_id,intent,parent_request_id,generation_id,read_file_id,read_version_id,query_file_ids) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19) "
+                "ON CONFLICT(call_id) DO UPDATE SET outcome=excluded.outcome,write_state=excluded.write_state,"
+                "project_id=excluded.project_id,session_id=excluded.session_id,model_id=excluded.model_id,"
+                "service_request_id=excluded.service_request_id,error_code=excluded.error_code,duration_ms=excluded.duration_ms,"
+                "purpose=excluded.purpose,task_id=excluded.task_id,intent=excluded.intent,"
+                "parent_request_id=excluded.parent_request_id,generation_id=excluded.generation_id,"
+                "read_file_id=excluded.read_file_id,read_version_id=excluded.read_version_id,"
+                "query_file_ids=excluded.query_file_ids WHERE calls.outcome='unfinished'");
+            for (const auto& row : batch) {
+                int index = 1;
+                for (const auto* key : {"call_id", "at_ms", "method", "outcome", "write_state", "project_id", "session_id", "model_id", "service_request_id", "error_code", "duration_ms", "purpose", "task_id", "intent", "parent_request_id", "generation_id", "read_file_id", "read_version_id", "query_file_ids"}) {
+                    const auto& value = row.at(key);
+                    const int bound = value.is_string() ? sqlite3_bind_text(insert.get(), index, value.get_ref<const std::string&>().c_str(), -1, SQLITE_TRANSIENT) :
+                        value.is_null() ? sqlite3_bind_null(insert.get(), index) :
+                        value.is_number_integer() ? sqlite3_bind_int64(insert.get(), index, value.get<std::int64_t>()) :
+                        sqlite3_bind_double(insert.get(), index, value.get<double>());
+                    require_sql(raw, bound == SQLITE_OK); ++index;
+                }
+                require_sql(raw, sqlite3_step(insert.get()) == SQLITE_DONE && sqlite3_reset(insert.get()) == SQLITE_OK);
+            }
+            auto age = prepare(raw, "DELETE FROM calls WHERE at_ms<?1");
+            sqlite3_bind_int64(age.get(), 1, now_ms() - retention_ms); require_sql(raw, sqlite3_step(age.get()) == SQLITE_DONE);
+            auto pruned = sqlite3_changes(raw);
+            sql(raw, "DELETE FROM calls WHERE call_id IN (SELECT call_id FROM calls ORDER BY at_ms DESC,call_id LIMIT -1 OFFSET 10000)");
+            pruned += sqlite3_changes(raw);
+            if (pruned) {
+                auto meta = prepare(raw, "UPDATE meta SET pruned_calls=pruned_calls+?1 WHERE singleton=1");
+                sqlite3_bind_int(meta.get(), 1, pruned);
+                require_sql(raw, sqlite3_step(meta.get()) == SQLITE_DONE);
+            }
+            if (batch_drops || batch_unknown) {
+                auto loss = prepare(raw, "INSERT INTO losses VALUES(?1,?2,?3,?4) ON CONFLICT(writer) DO UPDATE SET "
+                    "at_ms=excluded.at_ms,dropped=max(dropped,excluded.dropped),unconfirmed=max(unconfirmed,excluded.unconfirmed)");
+                sqlite3_bind_text(loss.get(), 1, writer.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(loss.get(), 2, now_ms());
+                sqlite3_bind_int64(loss.get(), 3, static_cast<sqlite3_int64>(batch_drops));
+                sqlite3_bind_int64(loss.get(), 4, static_cast<sqlite3_int64>(batch_unknown));
+                require_sql(raw, sqlite3_step(loss.get()) == SQLITE_DONE);
+            }
+            auto loss_age = prepare(raw, "DELETE FROM losses WHERE at_ms<?1");
+            sqlite3_bind_int64(loss_age.get(), 1, now_ms() - retention_ms); require_sql(raw, sqlite3_step(loss_age.get()) == SQLITE_DONE);
+            sql(raw, "DELETE FROM losses WHERE writer IN (SELECT writer FROM losses ORDER BY at_ms DESC,writer LIMIT -1 OFFSET 10000)");
+            commit_pending = true;
+            sql(raw, "COMMIT");
+        } catch (...) {
+            std::lock_guard lock(mutex);
+            if (commit_pending) unconfirmed += batch.size(); else dropped += batch.size();
+            throw;
+        }
+        sql(raw, "PRAGMA incremental_vacuum(32)");
+    }
     void run(std::stop_token stop) {
+        ActivityWindow window;
         std::optional<Clock::time_point> stop_deadline;
         std::unique_ptr<LocalHistoryFiles> files;
         bool checked = false;
@@ -235,6 +361,17 @@ private:
             for (;;) {
                 if (stop.stop_requested() && !stop_deadline) stop_deadline = Clock::now() + std::chrono::seconds(2);
                 try {
+                    // Host state can change independently of MCP calls. Read
+                    // it outside the writer lease, retaining no project totals.
+                    const auto observed_at = now_ms();
+                    Json usage;
+                    if (mode == Mode::sessions) {
+                        try {
+                            usage = read_model_usage(directory.parent_path() / "usage/state.json", observed_at);
+                            usage.erase("projects");
+                        } catch (const std::exception&) { usage = {{"status","unavailable"}}; }
+                    }
+                    const auto key = mode == Mode::sessions ? digest(usage.dump()) : std::string();
                     StateStore lease(directory, true, identity);
                     if (!files) files = std::make_unique<LocalHistoryFiles>(directory);
                     files->check();
@@ -281,68 +418,32 @@ private:
                     }
                     sql(raw, "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-512; PRAGMA max_page_count=8192;");
                     require(scalar(raw, "PRAGMA page_size") == 4096 && scalar(raw, "PRAGMA max_page_count") == 8192);
-                    // Take one bounded batch. A failed/unknown commit is
-                    // not replayed; each call ID is unique and terminal rows immutable.
-                    std::deque<Json> batch;
-                    std::uint64_t batch_drops, batch_unknown;
-                    bool commit_pending = false;
-                    { std::lock_guard lock(mutex); batch.swap(queue); batch_drops = dropped; batch_unknown = unconfirmed; }
-                    try {
-                        sql(raw, "BEGIN IMMEDIATE");
-                        auto insert = prepare(raw, "INSERT INTO calls(call_id,at_ms,method,outcome,write_state,project_id,session_id,model_id,service_request_id,error_code,"
-                            "duration_ms,purpose,task_id,intent,parent_request_id,generation_id,read_file_id,read_version_id,query_file_ids) "
-                            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19) "
-                            "ON CONFLICT(call_id) DO UPDATE SET outcome=excluded.outcome,write_state=excluded.write_state,"
-                            "project_id=excluded.project_id,session_id=excluded.session_id,model_id=excluded.model_id,"
-                            "service_request_id=excluded.service_request_id,error_code=excluded.error_code,duration_ms=excluded.duration_ms,"
-                            "purpose=excluded.purpose,task_id=excluded.task_id,intent=excluded.intent,"
-                            "parent_request_id=excluded.parent_request_id,generation_id=excluded.generation_id,"
-                            "read_file_id=excluded.read_file_id,read_version_id=excluded.read_version_id,"
-                            "query_file_ids=excluded.query_file_ids WHERE calls.outcome='unfinished'");
-                        for (const auto& row : batch) {
-                            int index = 1;
-                            for (const auto* key : {"call_id", "at_ms", "method", "outcome", "write_state", "project_id", "session_id", "model_id", "service_request_id", "error_code", "duration_ms", "purpose", "task_id", "intent", "parent_request_id", "generation_id", "read_file_id", "read_version_id", "query_file_ids"}) {
-                                const auto& value = row.at(key);
-                                const int bound = value.is_string() ? sqlite3_bind_text(insert.get(), index, value.get_ref<const std::string&>().c_str(), -1, SQLITE_TRANSIENT) :
-                                    value.is_null() ? sqlite3_bind_null(insert.get(), index) :
-                                    value.is_number_integer() ? sqlite3_bind_int64(insert.get(), index, value.get<std::int64_t>()) :
-                                    sqlite3_bind_double(insert.get(), index, value.get<double>());
-                                require_sql(raw, bound == SQLITE_OK); ++index;
-                            }
-                            require_sql(raw, sqlite3_step(insert.get()) == SQLITE_DONE && sqlite3_reset(insert.get()) == SQLITE_OK);
-                        }
-                        auto age = prepare(raw, "DELETE FROM calls WHERE at_ms<?1");
-                        sqlite3_bind_int64(age.get(), 1, now_ms() - retention_ms); require_sql(raw, sqlite3_step(age.get()) == SQLITE_DONE);
-                        auto pruned = sqlite3_changes(raw);
-                        sql(raw, "DELETE FROM calls WHERE call_id IN (SELECT call_id FROM calls ORDER BY at_ms DESC,call_id LIMIT -1 OFFSET 10000)");
-                        pruned += sqlite3_changes(raw);
-                        if (pruned) {
-                            auto meta = prepare(raw, "UPDATE meta SET pruned_calls=pruned_calls+?1 WHERE singleton=1");
-                            sqlite3_bind_int(meta.get(), 1, pruned);
-                            require_sql(raw, sqlite3_step(meta.get()) == SQLITE_DONE);
-                        }
-                        if (batch_drops || batch_unknown) {
-                            auto loss = prepare(raw, "INSERT INTO losses VALUES(?1,?2,?3,?4) ON CONFLICT(writer) DO UPDATE SET "
-                                "at_ms=excluded.at_ms,dropped=max(dropped,excluded.dropped),unconfirmed=max(unconfirmed,excluded.unconfirmed)");
-                            sqlite3_bind_text(loss.get(), 1, writer.c_str(), -1, SQLITE_TRANSIENT);
-                            sqlite3_bind_int64(loss.get(), 2, now_ms());
-                            sqlite3_bind_int64(loss.get(), 3, static_cast<sqlite3_int64>(batch_drops));
-                            sqlite3_bind_int64(loss.get(), 4, static_cast<sqlite3_int64>(batch_unknown));
-                            require_sql(raw, sqlite3_step(loss.get()) == SQLITE_DONE);
-                        }
-                        auto loss_age = prepare(raw, "DELETE FROM losses WHERE at_ms<?1");
-                        sqlite3_bind_int64(loss_age.get(), 1, now_ms() - retention_ms); require_sql(raw, sqlite3_step(loss_age.get()) == SQLITE_DONE);
-                        sql(raw, "DELETE FROM losses WHERE writer IN (SELECT writer FROM losses ORDER BY at_ms DESC,writer LIMIT -1 OFFSET 10000)");
-                        commit_pending = true;
-                        sql(raw, "COMMIT");
-                    } catch (...) {
+                    bool idle = false;
+                    if (mode == Mode::sessions && !retry_pending) {
                         std::lock_guard lock(mutex);
-                        if (commit_pending) unconfirmed += batch.size(); else dropped += batch.size();
-                        throw;
+                        idle = queue.empty() && !dropped && !unconfirmed;
                     }
-                    sql(raw, "PRAGMA incremental_vacuum(32)");
-                    auto summary = summarize(raw); files->check();
-                    { std::lock_guard lock(mutex); cached = std::move(summary); retry_pending = false; }
+                    if (idle && window.current(raw, observed_at, key)) {
+                        files->check();
+                        std::lock_guard lock(mutex);
+                        cached["captured_at_ms"] = window.checked_at = observed_at;
+                        cached["window_start_ms"] = std::max(cached.at("window_start_ms").get<std::int64_t>(), observed_at - retention_ms);
+                    } else {
+                        flush(raw, writer);
+                        Json summary;
+                        if (mode == Mode::writer) {
+                            summary = {{"schema_version", "shin.mcp-activity.v1"}, {"status", "ready"}};
+                        } else {
+                            // Include rows queued while the journal was opening.
+                            const auto now = now_ms();
+                            if (mode == Mode::sessions) window.capture(raw, now, usage, key);
+                            summary = summarize(raw, now, usage);
+                        }
+                        files->check();
+                        std::lock_guard lock(mutex);
+                        cached = std::move(summary);
+                        retry_pending = false;
+                    }
                 } catch (const Error& error) {
                     if (files) files->check(); // Never reacquire a substituted database.
                     const auto* failure = dynamic_cast<const SqlError*>(&error);
@@ -360,7 +461,7 @@ private:
                 if (stop.stop_requested()) wake.wait_for(lock, std::chrono::milliseconds(50));
                 else if (retry_pending) wake.wait_for(lock, std::chrono::seconds(2), [&] { return stop.stop_requested(); });
                 else if (queue.empty()) {
-                    if (collect) wake.wait_for(lock, std::chrono::seconds(2), [&] { return stop.stop_requested() || !queue.empty(); });
+                    if (mode == Mode::sessions) wake.wait_for(lock, std::chrono::seconds(2), [&] { return stop.stop_requested() || !queue.empty(); });
                     else wake.wait(lock, [&] { return stop.stop_requested() || !queue.empty(); });
                 }
                 if (!queue.empty() && !stop.stop_requested())
@@ -373,7 +474,7 @@ private:
         }
     }
     fs::path directory;
-    bool collect;
+    Mode mode;
     mutable std::mutex mutex;
     std::condition_variable wake;
     std::deque<Json> queue;
@@ -382,7 +483,7 @@ private:
     Json cached{{"schema_version", "shin.mcp-activity.v1"}, {"status", "starting"}};
     std::jthread worker;
 };
-LocalMcpActivity::LocalMcpActivity(fs::path directory, bool collect) : impl(std::make_unique<Impl>(std::move(directory), collect)) {}
+LocalMcpActivity::LocalMcpActivity(fs::path directory, Mode mode) : impl(std::make_unique<Impl>(std::move(directory), mode)) {}
 LocalMcpActivity::~LocalMcpActivity() = default;
 void LocalMcpActivity::append(const Json& call) { impl->append(call); }
 Json LocalMcpActivity::snapshot() const { return impl->snapshot(); }

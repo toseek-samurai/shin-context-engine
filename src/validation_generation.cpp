@@ -33,12 +33,23 @@ std::shared_ptr<ValidationGeneration> ValidationGeneration::for_refresh(
 }
 
 std::string ValidationGeneration::start_refresh(const RuntimeOptions& options, const WorktreeInventory& expected) {
+    return open(options, &expected, nullptr);
+}
+
+std::string ValidationGeneration::start_qualification(const RuntimeOptions& options, PublicationObservation observation) {
+    if (!observation.sources || !worktree_observation_complete(observation.sources->inventory)) changed();
+    return open(options, nullptr, &observation);
+}
+
+std::string ValidationGeneration::open(const RuntimeOptions& options, const WorktreeInventory* expected,
+                                       PublicationObservation* observation) {
     const std::lock_guard guard(mutex_);
     verify_binding(options);
     if (opened_ || generated_ || disabled_ || !audit_) changed();
-    // Independent opening read after generation. This hashes every input,
-    // compares it with the build's source set and collects doctor's evidence.
-    GenerationAdmission baseline(options, nullptr, true, &expected);
+    // Either read after a staged build or consume the observer's complete
+    // post-build read. Both paths enforce the same binding and metadata.
+    GenerationAdmission baseline(options, observation ? &observation->snapshot : nullptr, true, expected, {},
+                                 observation ? std::move(observation->sources) : nullptr);
     sources_ = std::move(baseline.sources_);
     audit_ = std::move(baseline.source_audit_);
     opened_ = true;
@@ -88,22 +99,25 @@ void ValidationGeneration::verify_inputs(const RuntimeOptions& options, bool clo
         }
     }
     fence();
-    std::map<std::string, FileFingerprint> files;
-    for (const auto* states : {&sources_.documents, &sources_.source_facts})
-        for (const auto& [path, state] : *states) {
-            const FileFingerprint expected{state.metadata, state.content_hash};
-            const auto [entry, inserted] = files.emplace(path, expected);
-            if (!inserted && (entry->second.metadata != expected.metadata ||
-                              entry->second.content_hash != expected.content_hash)) changed();
-        }
-    std::vector<std::pair<std::string, FileFingerprint>> selected(files.begin(), files.end());
+    // Both inventories stay immutable under mutex_ through the worker join.
+    // Merge in path order without copying all path names, hashes and stamps.
+    std::vector<const WorktreeInventory::Selection::value_type*> selected;
+    selected.reserve(sources_.source_facts.size() + sources_.documents.size());
+    sources_.for_each_file([&](const auto& entry, const WorktreeSourceState* other) {
+        if (other && (other->metadata != entry.second.metadata ||
+                      other->content_hash != entry.second.content_hash)) changed();
+        selected.push_back(&entry);
+    });
+    // The closing byte pass shares admission's file-reader ceiling even
+    // when the host advertises many more hardware threads.
     parallel_for_indices(selected.size(), [&](std::size_t index) {
-        const auto& [path, expected] = selected[index];
+        const auto& [path, expected] = *selected[index];
         const auto current = fingerprint_file(root_ / path);
         if (current.metadata != expected.metadata || current.content_hash != expected.content_hash) changed();
-    });
+    }, kMaxVerificationReaders);
+    ++full_passes_;
     hash_files_ += selected.size();
-    for (const auto& [path, expected] : selected) { (void)path; hash_bytes_ += expected.metadata.byte_count; }
+    for (const auto* entry : selected) hash_bytes_ += entry->second.metadata.byte_count;
     fence();
     verification_ms_ += elapsed_ms_since(started);
 }
@@ -128,16 +142,21 @@ std::shared_ptr<const GeneratedOutput> ValidationGeneration::acquire(const Runti
         if (!worktree_observation_complete(sources_)) {
             disabled_ = true; fallback_reason_ = "incomplete-source-observation"; return {};
         }
-        for (const auto& [path, state] : sources_.source_facts) { (void)state; fact_paths_.push_back(path); }
-        if (retool_) retool_environment_ = retool_generation_environment(root_, fact_paths_);
+        if (retool_) {
+            fact_paths_.reserve(sources_.source_facts.size());
+            for (const auto& source : sources_.source_facts) fact_paths_.push_back(source.first);
+            retool_environment_ = retool_generation_environment(root_, fact_paths_);
+        }
         auto generated = std::make_shared<const GeneratedOutput>(generate_outputs(options.profile, root_, nullptr, options.incremental_sources.get()));
         // Dependencies come from the newly computed expectation, never from a
         // possibly stale/forged index. A previously broken target matters too.
         const auto found = generated->files.find((kGeneratedDir / "links.jsonl").generic_string());
         if (found != generated->files.end()) {
-            std::istringstream stream(found->second);
-            for (std::string line; std::getline(stream, line);) {
-                const auto link = decode_generated_link_row(line);
+            std::string_view remaining = found->second;
+            while (!remaining.empty()) {
+                const auto end = remaining.find('\n');
+                const auto link = decode_generated_link_row(remaining.substr(0, end));
+                remaining.remove_prefix(end == remaining.npos ? remaining.size() : end + 1);
                 if ((link.kind == "markdown-link" || link.kind == "path-reference") &&
                     (link.status == "ok" || link.status == "broken")) {
                     const auto [entry, inserted] = links_.emplace(link.resolved_path, link.status == "ok");
@@ -169,7 +188,8 @@ Json ValidationGeneration::metrics() const {
     const std::lock_guard guard(mutex_);
     return {{"policy", "invocation-local-expected-generation-v1"}, {"reuses", reuses_},
         {"invalidations", invalidations_}, {"inventory_checks", inventory_checks_},
-        {"metadata_only_files", rechecked_metadata_files_}, {"verified_source_files", hash_files_}, {"verified_source_bytes", hash_bytes_},
+        {"full_passes", full_passes_}, {"metadata_only_files", rechecked_metadata_files_},
+        {"verified_source_files", hash_files_}, {"verified_source_bytes", hash_bytes_},
         {"verification_ms", verification_ms_}, {"retained_bytes", generated_ ? generated_->generated_bytes : 0},
         {"fallback_reason", fallback_reason_}};
 }

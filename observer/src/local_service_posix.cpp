@@ -361,10 +361,11 @@ int local_refresh_worker() {
     LocalRefreshWorker refresh;
     for (;;) {
         pollfd input{STDIN_FILENO, POLLIN, 0};
-        const auto available = ::poll(&input, 1, 1000);
+        // Commands and parent disconnects arrive on this socket. Request
+        // deadlines run only while handling a frame.
+        const auto available = ::poll(&input, 1, -1);
         if (available < 0 && errno == EINTR) continue;
         if (available < 0 || (input.revents & (POLLHUP | POLLERR | POLLNVAL))) return 0;
-        if (!available) continue;
         ::alarm(static_cast<unsigned>(LocalRefreshDeadline::operation_limit.count()));
         Json result;
         try {
@@ -401,7 +402,10 @@ int local_resident_worker() {
     try {
         require_peer(STDIN_FILENO);
         const auto payload = parse_json(read_frame(STDIN_FILENO, request_limit, Clock::now() + std::chrono::seconds(2)));
-        resident = std::make_unique<LocalResidentWorker>(payload);
+        resident = std::make_unique<LocalResidentWorker>(payload, [](Clock::time_point handoff) {
+            write_frame(STDOUT_FILENO, "{\"kind\":\"preloaded\"}\n", std::min(handoff, Clock::now() + std::chrono::seconds(2)));
+            return parse_json(read_frame(STDIN_FILENO, request_limit, handoff));
+        });
         write_frame(STDOUT_FILENO, resident->ready().dump() + '\n',
             Clock::now() + std::chrono::seconds(2));
     } catch (const std::exception& error) {

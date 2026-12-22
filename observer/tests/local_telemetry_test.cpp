@@ -528,7 +528,10 @@ int telemetry_scenario() {
                     {"source_cache_builds", 1}, {"source_read_scan_ms", 20.0}, {"source_chunking_ms", 5.0},
                     {"source_index_ms", 7.0}, {"source_persist_ms", 3.0},
                     {"source_freshness_ms", 11.0}, {"source_terminology_ms", 2.0}, {"source_routing_ms", 0.0},
+                    {"source_membership_ms", 1.0}, {"source_inputs_ms", 6.0}, {"source_outputs_ms", 3.0},
+                    {"qualification_projection_ms", 4.0}, {"qualification_freshness_ms", 2.0},
                     {"source_transfer_ms", 111.123456789}, {"source_transfer_verify_ms", 22.123456789},
+                    {"source_transfer_inputs_ms", 10.5}, {"source_transfer_walks", 4u},
                     {"source_transfer_snapshot_ms", 33.123456789}, {"validation_generation_runs", 1},
                     {"validation_reuses", 3}, {"validation_verified_source_files", 99999},
                     {"validation_verified_source_bytes", 999999999},
@@ -561,8 +564,20 @@ int telemetry_scenario() {
                 unknown_duration.at("work").at("trigger") != "periodic") return 46;
             over_bound.refresh_result("/private/project", {{"outcome", "success"},
                 {"work", {{"trigger", "/private"}, {"interactive", 2}, {"temporary_worker", 1},
-                          {"queue_ms", -1}, {"watch_write_ms", "/private"}, {"cpu_busy_pct", 101}}}});
+                          {"queue_ms", -1}, {"watch_write_ms", "/private"}, {"cpu_busy_pct", 101},
+                          {"parallelism_limit", 999u}, {"validation_full_passes", -1},
+                          {"validation_drain_timeouts", 0.5}, {"validation_drain_pending", 65536u},
+                          {"validation_peer_checks", "yes"}, {"validation_source_events", "/private"},
+                          {"validation_watch_unavailable", true}, {"source_peer_checks", -1},
+                          {"source_membership_walks", 65536u}, {"source_transfer_walks", 0.5},
+                          {"source_transfer_inputs_ms", -1.0}, {"metadata_open_ms", -1},
+                          {"metadata_verify_ms", "/private"}, {"metadata_close_ms", true}}}});
             if (!over_bound.snapshot().at("refresh_diagnostics").back().at("work").empty()) return 47;
+            const Json idle_work{{"idle_checkpoint_hit", true}, {"metadata_reconciliation_ms", 8.0},
+                {"metadata_open_ms", 0.5}, {"metadata_verify_ms", 5.25}, {"metadata_close_ms", 1.75}};
+            over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"phase", "current"},
+                {"work", idle_work}});
+            if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != idle_work) return 101;
             const auto current = diagnostics.snapshot().at("refresh_diagnostics");
             if (current.size() != 4 || current[0]["error_code"] != current[1]["error_code"] ||
                 current[2]["last_stage"] != "qualification-doctor" ||
@@ -573,7 +588,12 @@ int telemetry_scenario() {
                 !current[0]["active_ms"].is_null() || !current[0]["sleep_ms"].is_null() ||
                 current[3]["active_ms"] != 90.0 || current[3]["sleep_ms"] != 60000.0 ||
                 current[0]["work"] != Json{{"idle_checkpoint_miss", "observation-unavailable"}} ||
-                current[3]["work"].size() != 40 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"].size() != 47 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"]["source_transfer_inputs_ms"] != 10.5 ||
+                current[3]["work"]["source_transfer_walks"] != 4u ||
+                current[3]["work"]["source_membership_ms"] != 1.0 || current[3]["work"]["source_inputs_ms"] != 6.0 ||
+                current[3]["work"]["source_outputs_ms"] != 3.0 || current[3]["work"]["qualification_projection_ms"] != 4.0 ||
+                current[3]["work"]["qualification_freshness_ms"] != 2.0 ||
                 current[3]["work"]["source_freshness_ms"] != 11.0 ||
                 current[3]["work"]["source_terminology_ms"] != 2.0 ||
                 current[3]["work"]["source_routing_ms"] != 0.0 ||
@@ -597,6 +617,15 @@ int telemetry_scenario() {
             peaks["observation-stability"] = std::uint64_t{22222222222222};
             large["trigger"] = "change";
             large["temporary_worker"] = true;
+            large["parallelism_limit"] = 4u;
+            large["validation_full_passes"] = 2u;
+            large["validation_drain_timeouts"] = 1u;
+            large["validation_drain_pending"] = 3u;
+            large["validation_peer_checks"] = 2u;
+            large["validation_source_events"] = 4u;
+            large["validation_watch_unavailable"] = 1u;
+            large["source_peer_checks"] = 1u;
+            large["source_membership_walks"] = 2u;
             large["queue_ms"] = 112.123456789;
             if (large.dump().size() <= kRefreshWorkLimitBytes) return 98;
             over_bound.refresh_result("/private/project", {{"outcome", "error"}, {"work", large},
@@ -604,6 +633,12 @@ int telemetry_scenario() {
             const auto trimmed = over_bound.snapshot().at("refresh_diagnostics").back().at("work");
             if (trimmed.dump().size() > kRefreshWorkLimitBytes || !trimmed.value("truncated", false) ||
                 trimmed.at("trigger") != "change" || !trimmed.at("temporary_worker").get<bool>() ||
+                trimmed.at("parallelism_limit") != 4u ||
+                trimmed.at("validation_full_passes") != 2u || trimmed.at("validation_drain_timeouts") != 1u ||
+                trimmed.at("validation_drain_pending") != 3u || trimmed.at("validation_peer_checks") != 2u ||
+                trimmed.at("validation_source_events") != 4u || trimmed.at("validation_watch_unavailable") != 1u ||
+                trimmed.at("source_peer_checks") != 1u || trimmed.at("source_membership_walks") != 2u ||
+                trimmed.at("validation_verified_source_files") != large.at("validation_verified_source_files") ||
                 trimmed.at("worker_rss_peak_bytes").at("observation-inventory") != peaks.at("observation-inventory") ||
                 trimmed.at("worker_rss_peak_bytes").at("observation-snapshot") != peaks.at("observation-snapshot"))
                 return 99;

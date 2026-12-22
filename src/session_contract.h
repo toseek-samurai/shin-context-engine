@@ -22,6 +22,9 @@ struct SessionEvaluationOptions {
     std::set<std::string> trusted_producers;
     // Native host policy only; never populated from a checkpoint or CLI input.
     std::set<std::string> trusted_receipt_documents;
+    // Borrowed from this worker's qualification, never from a retained snapshot.
+    const GenerationAdmission* admission = nullptr;
+    IndexFreshness assess_freshness(const RuntimeOptions& options, const WorktreeInventory& inventory) const;
 };
 
 struct SessionCommandOptions : SessionEvaluationOptions {

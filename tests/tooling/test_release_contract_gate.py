@@ -49,6 +49,19 @@ OTHER_CONTRACTS = [
 ]
 
 
+class CheckoutMetadataTests(unittest.TestCase):
+    """Exercise the actual checkout before the fixture tests substitute versions."""
+
+    def test_current_component_versions(self):
+        project = json.loads((ROOT / MACHINE).read_text())["project"]
+        lane = json.loads((ROOT / POLICY).read_text())["developmentLane"]
+        core = (ROOT / "VERSION").read_text().strip()
+        self.assertEqual(project["version"], core, "product manifest must identify this Core")
+        if project["status"] == "development":
+            self.assertEqual(lane["coreVersion"], core)
+            self.assertEqual(lane["observerSourceVersion"], (ROOT / "observer/VERSION").read_text().strip())
+
+
 class ReleaseContractGateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="shin-release-gate-test-")

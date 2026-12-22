@@ -20,7 +20,10 @@ state, generated indexes, or machine-specific paths. Preserve third-party
 copyright notices and licenses. Contributions are submitted under Apache-2.0
 unless explicitly agreed otherwise; see [LICENSE](LICENSE).
 
-Build prerequisites and component scope are described in [README](README.md).
+Start with the [platform matrix](docs/README.md#capabilities-by-platform)
+and [build prerequisites](docs/building.md). Check the
+[maintenance guide](docs/agent-maintenance.md) before changing a contract,
+a package or its documentation.
 The [test directory guide](tests/README.md) explains test ownership and commands.
 Run the affected component's CTest suite. Shared Core changes require companion
 checks as well. Keep original limits and negative assertions; do not skip a

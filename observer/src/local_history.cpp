@@ -3,7 +3,7 @@
 #include "shin/observer/local_registry.h"
 #include "shin/observer/local_service_platform.h"
 #include "shin/observer/observer.h"
-#include "local_refresh_stages.h"
+#include "shin/observer/local_refresh_stages.h"
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
@@ -20,6 +20,7 @@
 namespace shin::observer {
 namespace {
 constexpr std::int64_t retention_ms = 7LL * 24 * 3600 * 1000;
+constexpr std::int64_t hour_ms = 3600000;
 constexpr std::uintmax_t max_bytes = 32U * 1024U * 1024U;
 using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
@@ -58,6 +59,26 @@ std::int64_t scalar(sqlite3* db, const char* sql) {
     require_sql(db, sqlite3_step(stmt.get()) == SQLITE_ROW);
     return sqlite3_column_int64(stmt.get(), 0);
 }
+
+// All three lower bounds are inclusive. A row on the boundary still
+// contributes until the following millisecond. An hour rollover also shifts
+// the 24-hour refresh projection even if no events were appended.
+std::int64_t next_history_change(sqlite3* db, std::int64_t now, const Json& summary) {
+    if (summary.at("future_rows") != 0 ||
+        (scalar(db, "PRAGMA freelist_count") > 0 && scalar(db, "PRAGMA auto_vacuum") == 2)) return now;
+    auto next = now - now % hour_ms + hour_ms;
+    const auto expire = [&](std::int64_t at, std::int64_t span) {
+        if (at >= 0 && at <= now) next = std::min(next, at + span + 1);
+    };
+    if (!summary.at("oldest_at_ms").is_null()) expire(summary.at("oldest_at_ms").get<std::int64_t>(), retention_ms);
+    auto first = prepare(db, "SELECT (SELECT min(at_ms) FROM events WHERE at_ms>=?1),"
+                            "(SELECT min(hour_ms) FROM refresh_hourly)");
+    require_sql(db, sqlite3_bind_int64(first.get(), 1, now - hour_ms) == SQLITE_OK && sqlite3_step(first.get()) == SQLITE_ROW);
+    if (sqlite3_column_type(first.get(), 0) != SQLITE_NULL) expire(sqlite3_column_int64(first.get(), 0), hour_ms);
+    if (sqlite3_column_type(first.get(), 1) != SQLITE_NULL) expire(sqlite3_column_int64(first.get(), 1), retention_ms);
+    return next;
+}
+
 std::string column(sqlite3_stmt* stmt, int index) {
     const auto* value = sqlite3_column_text(stmt, index);
     return value ? reinterpret_cast<const char*>(value) : "";
@@ -418,9 +439,25 @@ private:
                     require(scalar(raw, "PRAGMA page_size") == 4096 && scalar(raw, "PRAGMA max_page_count") == 8192, "history-size-policy");
 
                     std::int64_t last_capture = 0;
+                    std::int64_t next_change = 0, previous_version = -1;
                     bool rebuild_searches = true;
                     for (;;) {
                         files.check();
+                        // This version is connection-local. Always start with a
+                        // full pass on open/recovery and after another writer.
+                        const auto version_now = scalar(raw, "PRAGMA data_version");
+                        const auto checked_at = now_ms();
+                        if (version_now != previous_version || checked_at < last_capture) rebuild_searches = true;
+                        if (!rebuild_searches && checked_at < next_change) {
+                            files.check();
+                            std::unique_lock lock(mutex);
+                            if (queue.empty()) {
+                                cached["captured_at_ms"] = last_capture = checked_at;
+                                if (stop.stop_requested()) break;
+                                wake.wait_for(lock, std::chrono::seconds(2), [&] { return stop.stop_requested(); });
+                                continue;
+                            }
+                        }
                         std::deque<Json> batch;
                         {
                             std::lock_guard lock(mutex);
@@ -527,6 +564,8 @@ private:
                         }
                         execute(raw, "PRAGMA incremental_vacuum(32)");
                         auto summary = summarize(raw, now);
+                        next_change = next_history_change(raw, now, summary);
+                        previous_version = version_now;
                         // Memory samples and idle file checks do not change query history.
                         // Recheck the time window on clock rollback or future-dated rows.
                         if (now < last_capture) rebuild_searches = true;

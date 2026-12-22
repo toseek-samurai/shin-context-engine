@@ -16,7 +16,7 @@
     "stable Server 2.0 release"
   ],
   "currentContract": "docs/machine/shin-observer-outbox-v1.json",
-  "delivery": "Separate observer/CMakeLists.txt and observer/VERSION. Links native Core and OpenSSL Crypto, not Server, libpqxx, HTTP or a scripting wrapper. Existing Core CLI remains the local retrieval/publication tool; no second ranker or CLI subprocess is embedded.",
+  "delivery": "Separate observer/CMakeLists.txt and observer/VERSION. Uses native Core with OpenSSL Crypto on macOS and Linux and native cryptography on Windows. Existing Core CLI remains the local retrieval/publication tool; no second ranker or CLI subprocess is embedded.",
   "configuration": {
     "schema": "shin.observer-config.v1",
     "exactFields": [
@@ -74,7 +74,7 @@
     ],
     "responses": "shin.observer-response.v1, explicit Observer/Core versions and development stability. sample and watch return the committed state; status returns a metadata-only wrapper. Failures are bounded JSON on stderr, exit 1. Successful sample may contain an error/stale/incomplete observation: process success means state was recorded, not source readiness.",
     "watchBehavior": "One binding and one non-overlapping sample per process. Periodic exact rescan, then the configured wait; no per-sample stdout stream or background installation. Optional --samples is 1..1000; omitted watch runs until SIGINT/SIGTERM. Lock-free signal flag is checked between samples and during short waits. An ongoing Core scan is not forcibly interrupted.",
-    "localRetrieval": "Use the existing Core CLI with exactly the same profile/root/profile-dir/out-dir for search, Brief, Pack, Impact, ready and explicit build. No Server or Git round trip. Observer has no native retrieval socket, warm query cache, MCP or automatically executed next command in this slice."
+    "localRetrieval": "Use the existing Core CLI with exactly the same profile/root/profile-dir/out-dir for search, Brief, Pack, Impact, ready and explicit build. No Server or Git round trip. These standalone sampling commands do not open a retrieval socket or execute a suggested next command. The managed shin-ce service and its MCP adapter have separate contracts in mcp-service-v1.json."
   },
   "observation": {
     "states": [

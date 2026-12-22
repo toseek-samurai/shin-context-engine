@@ -8,7 +8,7 @@ When the current repository explicitly names a reviewed
 `shin.profile-routing.v1` config and the task may belong to another project or
 component, ask for a route before retrieval:
 
-```bash
+```text
 <shin-bin> suggest-profile --config <routing-config> --from-root <consumer-root> '<task query>'
 ```
 
@@ -26,7 +26,7 @@ When one task explicitly crosses several adopted repositories, use a reviewed
 `shin.federation.v1` config and query their already published indexes without
 merging them:
 
-```bash
+```text
 <shin-bin> federated-brief --config <federation.json> '<task query>' --require-current
 ```
 
@@ -39,7 +39,7 @@ cross-project route.
 When a reviewed federation also provides a release quality suite, validate it
 before trusting the route after profile or engine changes:
 
-```bash
+```text
 <shin-bin> federated-eval --config <federation.json> --suite <federation.eval.json> --strict
 ```
 
@@ -55,7 +55,7 @@ When an agent must verify whether a repository or profile change altered the
 context for one reviewed implementation task, retain the previous output root,
 publish the candidate output root, and run:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <consumer-root> pack-diff --from <old-output> --to <new-output> --input <task-request.json> --require-current --strict
 ```
 

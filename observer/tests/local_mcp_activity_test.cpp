@@ -60,7 +60,7 @@ int main() try {
         call["outcome"] = "tool-error"; journal.append(call);
     }
     {
-        LocalMcpActivity reopened(directory, true);
+        LocalMcpActivity reopened(directory, LocalMcpActivity::Mode::sessions);
         await([&] { return reopened.snapshot().value("attempts", 0) == 256; });
         check(reopened.snapshot().at("outcomes").value("success", 0) == 1, "terminal duplicate changed its outcome");
     }
@@ -88,7 +88,7 @@ int main() try {
     fs::permissions(legacy_path,fs::perms::owner_read|fs::perms::owner_write);
 #endif
     {
-        LocalMcpActivity upgraded(legacy_dir,true);
+        LocalMcpActivity upgraded(legacy_dir, LocalMcpActivity::Mode::sessions);
         await([&] { return upgraded.snapshot().value("attempts",0) == 1; });
         const auto row = upgraded.snapshot().at("session_rows").at(0);
         check(row.at("analysis").at("reads").at("unknown_reads") == 1,"legacy read was guessed or deleted");
@@ -105,7 +105,7 @@ int main() try {
         await([&] { return upgraded.snapshot().value("attempts",0) == 3; });
     }
     {
-        LocalMcpActivity journal(f.base / "read-origins", true);
+        LocalMcpActivity journal(f.base / "read-origins", LocalMcpActivity::Mode::sessions);
         const Json query{{"call_id", digest("query")}, {"service_request_id", digest("request")}, {"at_ms", at},
             {"session_id", digest("chat")}, {"project_id", digest("project")}, {"generation_id", digest("generation")},
             {"method", "query"}, {"outcome", "success"}, {"write_state", "written"},
@@ -131,27 +131,76 @@ int main() try {
     {
         ensure_private_directory(f.base/"usage");
         StateStore usage(f.base/"usage",true);
+        const Json codex{{"state","available"},{"attempted_at_unix_ms",at+3},{"last_success_unix_ms",at+3},
+            {"from","2026-10-01"},{"to","2026-10-02"},{"source_records",2},{"unassigned_sessions",0},
+            {"skipped_sessions",0},{"skipped_reasons",Json::object()},{"adapter_version","shin-native-v1"}};
         Json markers = Json::array({
             {{"event_id",digest("turn-start")},{"session_id",digest("chat")},{"at_ms",at-1},{"kind","turn-start"}},
             {{"event_id",digest("turn-end")},{"session_id",digest("chat")},{"at_ms",at+2},{"kind","turn-finish"}}});
         usage.save({{"schema_version","shin.registered-usage.v1"},
             {"snapshot",{{"schema_version","shin.model-usage.v3"},{"config_sha256",digest("fixture-config")},
                 {"updated_at_unix_ms",at+3},{"projects",Json::array({{{"id","p"},{"name","Fixture"},
-                    {"workspace_keys",Json::array({digest("workspace")})}}})},{"sources",Json::object()},{"buckets",Json::array()}}},
+                    {"workspace_keys",Json::array({digest("workspace")})}}})},{"sources",{{"codex",codex}}},{"buckets",Json::array()}}},
             {"context_events",{{"schema_version","shin.context-events.v1"},{"source","codex"},{"events",markers},{"omitted",0},{"complete",true}}}});
     }
     {
-        LocalMcpActivity reopened(legacy_dir,true);
+        LocalMcpActivity reopened(legacy_dir, LocalMcpActivity::Mode::sessions);
         await([&] { return reopened.snapshot().value("attempts",0) == 3; });
         check(reopened.snapshot().at("session_rows")[0].at("analysis").at("reads").at("reads") == 2,"reopen changed read accounting");
         const auto episodes = reopened.snapshot().at("session_rows")[0].at("analysis").at("episodes");
         check(episodes.size() == 1 && episodes[0].at("reads").at("reads") == 2,"registered host events were not joined in the background");
+        check(reopened.snapshot().at("session_rows")[0].at("analysis").at("host_markers_complete") == true,
+              "fresh host markers missing");
+        ensure_private_directory(f.base/"usage-health");
+        {
+            StateStore health(f.base/"usage-health",true);
+            health.save({{"error","usage-unavailable"}});
+        }
+        await([&] {
+            return reopened.snapshot().at("session_rows")[0].at("analysis").at("host_markers_complete") == false;
+        }, "host health changed without a new MCP call");
         sqlite3* reader = nullptr;
         check(sqlite3_open(legacy_path.string().c_str(),&reader) == SQLITE_OK,"open upgraded fixture");
         sqlite3_stmt* stmt = nullptr;
         check(sqlite3_prepare_v2(reader,"SELECT count(*) FROM calls WHERE method='inspect' AND read_file_id<>''",-1,&stmt,nullptr) == SQLITE_OK &&
             sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt,0) == 0,"inspection incorrectly recorded a file read");
         sqlite3_finalize(stmt); sqlite3_close(reader);
+    }
+    const auto shared = f.base/"shared";
+    {
+        LocalMcpActivity writer(shared, LocalMcpActivity::Mode::writer);
+        writer.append({{"call_id",digest("peer")},{"method","query"},{"at_ms",at},
+                       {"outcome","unfinished"},{"write_state","unobserved"}});
+    }
+    {
+        LocalMcpActivity collector(shared, LocalMcpActivity::Mode::sessions);
+        await([&] { return collector.snapshot().value("attempts",0) == 1; });
+        check(collector.snapshot().at("outcomes").value("unfinished",0) == 1, "writer missed the initial row");
+        // Same call ID, same timestamp, same row count. Only the committed
+        // contents change, followed by an expiry with no further writes.
+        {
+            StateStore lease(shared, true);
+            sqlite3* raw = nullptr;
+#ifdef _WIN32
+            const char* vfs = "shin-private-history-win-v1";
+#else
+            const char* vfs = nullptr;
+#endif
+            const auto file = (shared / "telemetry.sqlite").u8string();
+            check(sqlite3_open_v2(reinterpret_cast<const char*>(file.c_str()), &raw,
+                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, vfs) == SQLITE_OK, "open second activity writer");
+            std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+            check(sqlite3_exec(raw, "UPDATE calls SET outcome='success',write_state='written'", nullptr, nullptr, nullptr) == SQLITE_OK,
+                  "complete peer call");
+        }
+        await([&] { return collector.snapshot().value("written",0) == 1; }, "idle collector missed a peer commit");
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        collector.append({{"call_id",digest("aging")},{"method","query"},{"at_ms",now - 7LL * 86400000 + 3300},
+                          {"outcome","success"},{"write_state","written"}});
+        await([&] { return collector.snapshot().value("attempts",0) == 2; });
+        await([&] { return collector.snapshot().value("pruned_calls_since_creation",0) == 1; },
+              "idle collector did not expire an old call");
+        check(collector.snapshot().at("attempts") == 1, "wrong retained count after expiry");
     }
     const auto path = directory / "telemetry.sqlite";
     {
@@ -167,7 +216,7 @@ int main() try {
     check(sqlite3_exec(db, seed.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, "seed retained calls");
     sqlite3_close(db);
     {
-        LocalMcpActivity bounded(directory, true);
+        LocalMcpActivity bounded(directory, LocalMcpActivity::Mode::sessions);
         await([&] { return bounded.snapshot().value("attempts", 0) == 10000; });
         check(bounded.snapshot().at("pruned_calls_since_creation").get<unsigned>() >= 262, "age/cap pruning missing");
         std::unique_ptr<StateStore> guard;

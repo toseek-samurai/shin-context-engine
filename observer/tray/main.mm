@@ -295,24 +295,6 @@ void draw_icon(Icon icon, ImVec2 origin, float size, ImVec4 color) {
         {0, 0}, {1, 1}, ImGui::GetColorU32(color));
 }
 
-NSImage* tray_logo() {
-    NSURL* url = [NSBundle.mainBundle URLForResource:@"ShinTrayTemplate" withExtension:@"png"];
-    CGImageSourceRef source = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr) : nullptr;
-    if (!source) return nil;
-    // Decode only a tiny thumbnail, never the full brand artwork into tray RAM.
-    NSDictionary* options = @{(__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
-        (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize:@64,
-        (__bridge NSString*)kCGImageSourceShouldCacheImmediately:@YES};
-    CGImageRef thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
-    CFRelease(source);
-    if (!thumbnail) return nil;
-    NSImage* image = [[NSImage alloc] initWithCGImage:thumbnail size:NSMakeSize(20, 20)];
-    CGImageRelease(thumbnail);
-    [image setTemplate:YES];
-    image.accessibilityDescription = NSLocalizedString(@"Shin Monitor", nil);
-    return image;
-}
-
 NSString* diagnostic_text_content(std::string_view value) {
     NSString* text = [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding];
     return text ? text : ui_text("Cannot read the report text: invalid UTF-8 encoding.");
@@ -1349,12 +1331,12 @@ bool platform_offers_native_removal() {
     self.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
     self.item.autosaveName = @"ShinMonitor";
     self.item.visible = YES;
-    self.statusLogo = tray_logo();
+    self.statusLogo = shin_tray_logo([NSBundle.mainBundle URLForResource:@"ShinTrayTemplate" withExtension:@"png"]);
     if (!self.statusLogo)
         self.statusLogo = [NSImage imageWithSystemSymbolName:@"circle.hexagongrid.fill" accessibilityDescription:@"Shin Monitor"];
     self.statusLogo.size = NSMakeSize(20, 20);
     [self.statusLogo setTemplate:YES];
-    self.statusUpdateLogo = shin_status_image(self.statusLogo, true);
+    self.statusUpdateLogo = shin_update_image(self.statusLogo);
     shin_status_presentation(self.item, self.statusLogo);
     self.item.button.target = self;
     self.item.button.action = @selector(toggle:);

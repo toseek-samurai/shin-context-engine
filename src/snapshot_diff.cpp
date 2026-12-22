@@ -242,7 +242,7 @@ int run_snapshot_diff(const std::vector<std::string>& args) {
 
         const VerifiedSnapshot from = load_verified_snapshot(options.from);
         const VerifiedSnapshot to = load_verified_snapshot(options.to);
-        identical = from.manifest_content == to.manifest_content;
+        identical = from.manifest_content() == to.manifest_content();
         const bool same_snapshot_id = from.snapshot_id == to.snapshot_id;
         const bool compatible = from.schema_version == to.schema_version &&
                                 from.generator_version == to.generator_version &&

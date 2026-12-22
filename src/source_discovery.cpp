@@ -9,7 +9,6 @@
 #include "source_cache.h"
 #include "source_cache_sqlite.h"
 #include "incremental_index.h"
-#include <cstring>
 #include "source_context.h"
 #include "source_implementation.h"
 #include "source_query_plan.h"
@@ -1493,8 +1492,21 @@ void validate_source_discovery_query_budget(const std::string& query) {
     (void)prepare_source_query(db.get(), query);
 }
 
+struct PreloadedSourceCache {
+    SteadyClock::time_point deadline;
+    Database database{nullptr, sqlite3_close};
+    std::string (*digest)(const std::string&) = nullptr;
+    std::string seal;
+};
+
 struct SourceDiscoveryIndex::Impl {
-    Impl(RuntimeOptions value, const fs::path& cache_directory, const GenerationAdmission* preparation_admission);
+    struct Opening {
+        const GenerationAdmission* admission;
+        const std::function<bool()>& candidate_membership;
+        PreloadedSourceCache* preloaded;
+        std::string_view committed_seal;
+    };
+    Impl(RuntimeOptions value, const fs::path& cache_directory, const Opening& opening);
     Json query(const RuntimeOptions& binding, const std::vector<std::string>& queries,
                std::optional<SourceContextScope> scope = {}, bool at_snapshot = false);
     void persist_published_cache(const RuntimeOptions& destination, const fs::path& cache_directory,
@@ -1504,7 +1516,6 @@ struct SourceDiscoveryIndex::Impl {
                                const std::function<void()>& verify_before, const std::function<void()>& verify_after);
     void require_snapshot_binding(const RuntimeOptions& destination, const VerifiedSnapshot& snapshot) const;
     Json preparation_metrics() const;
-    void configure(sqlite3* db);
     void build_file_routes(sqlite3* raw);
     void build_source_chunks(sqlite3* raw);
     void build_index(sqlite3* raw, bool update);
@@ -1521,9 +1532,9 @@ struct SourceDiscoveryIndex::Impl {
                             bool distinct_paths_first, bool workspace_configuration, const SourceOperationQuery* operation,
                             const SourcePreference& preference, FileRefinementWork& work, Json& coverage);
     bool restore(const SourceCache& cache, const Json& binding, const Json& schema,
-                 const std::map<std::string, std::string>& sources);
+                 const std::map<std::string, std::string>& sources, const Opening& opening);
     void persist(SourceCache& cache, const Json& binding);
-    IndexFreshness validate_current(const GenerationAdmission* preparation_admission = nullptr);
+    IndexFreshness validate_current(const Opening* opening = nullptr);
     void check_time(const char* stage = "source search") const {
         if (SteadyClock::now() >= deadline) discovery_timeout(stage);
     }
@@ -1569,9 +1580,12 @@ struct SourceDiscoveryIndex::Impl {
     std::size_t successful_queries = 0;
     double preparation_ms = 0, read_scan_ms = 0, chunking_ms = 0, sql_index_ms = 0, persist_ms = 0;
     double freshness_ms = 0, terminology_ms = 0, routing_ms = 0;
+    AdmissionTimings freshness_checks;
+    AdmissionTimings transfer_checks;
     double transfer_ms = 0, transfer_verify_ms = 0, transfer_snapshot_ms = 0;
     bool invalidated = false;
     bool persisted_cache = false;
+    bool cache_preloaded = false;
     std::string cache_status = "disabled";
 };
 
@@ -1624,7 +1638,7 @@ void SourceDiscoveryIndex::seed_update(const RuntimeOptions& options, const fs::
                                        const std::string& snapshot, const std::string& seal) {
     if (!options.incremental_sources || !options.profile.automatic_project_files || seal.size() != 64) return;
     auto& delta = *options.incremental_sources;
-    SourceCache cache(directory, fnv1a64(source_cache_identity(options).dump()).substr(8), false);
+    SourceCache cache(directory, fnv1a64(source_cache_identity(options).dump()).substr(8), SourceCache::Open::preserve_pending);
     auto seed = std::make_shared<SourceCacheSeed>();
     sqlite3* raw = nullptr;
     const auto opened = sqlite3_open_v2("", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr);
@@ -1657,7 +1671,14 @@ void SourceDiscoveryIndex::seed_update(const RuntimeOptions& options, const fs::
     }
 }
 
-void SourceDiscoveryIndex::Impl::configure(sqlite3* db) {
+namespace {
+void set_sql_deadline(sqlite3* db, SteadyClock::time_point& deadline) {
+    sqlite3_progress_handler(db, 1000, [](void* pointer) {
+        return SteadyClock::now() >= *static_cast<const SteadyClock::time_point*>(pointer) ? 1 : 0;
+    }, &deadline);
+}
+
+void configure(sqlite3* db, SteadyClock::time_point& deadline) {
     // SQLite owns the temporary file and spills pages instead of retaining the
     // complete FTS image. This is a page-cache target, not a total RSS promise.
     execute(db, "PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE");
@@ -1665,9 +1686,7 @@ void SourceDiscoveryIndex::Impl::configure(sqlite3* db) {
     sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, 16384);
     require(sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) == SQLITE_OK &&
             sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK, "source-discovery-sql");
-    sqlite3_progress_handler(db, 1000, [](void* pointer) {
-        return SteadyClock::now() >= *static_cast<const SteadyClock::time_point*>(pointer) ? 1 : 0;
-    }, &deadline);
+    set_sql_deadline(db, deadline);
     // Query vocabulary must never enter a serialized/published source cache,
     // including a prepared generation transferred after a validation query.
     execute(db, kQueryVocabulary);
@@ -1676,22 +1695,82 @@ void SourceDiscoveryIndex::Impl::configure(sqlite3* db) {
                 "CREATE VIRTUAL TABLE temp.stem_vocab USING fts5vocab(query_stems, 'instance');");
 }
 
-bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& binding, const Json& schema,
-                                         const std::map<std::string, std::string>& admitted_sources) {
+Database temporary_database(SteadyClock::time_point& deadline, bool initialize) {
     sqlite3* raw = nullptr;
     const auto opened = sqlite3_open_v2("", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr);
-    Database loaded(raw, sqlite3_close);
+    Database db(raw, sqlite3_close);
     require(opened == SQLITE_OK, "source-discovery-sql");
-    configure(raw);
-    const auto copy = copy_source_cache(cache, raw, deadline);
-    cache_status = copy == SourceCacheCopy::missing ? "created" : "rebuilt";
-    if (copy != SourceCacheCopy::copied) return false;
+    configure(raw, deadline);
+    if (initialize) {
+        execute(raw, "PRAGMA page_size=4096; PRAGMA max_page_count=65536;"
+                     "CREATE VIRTUAL TABLE chunks USING fts5(body, tokenize='porter unicode61');"
+                     "CREATE TABLE cache_meta(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);");
+        execute(raw, SourceCache::segment_schema);
+    }
+    return db;
+}
+
+void verify_cache_integrity(sqlite3* raw, const Json& schema) {
+    require(database_schema(raw) == schema, "source-cache-schema");
+    auto health = prepare(raw, "PRAGMA quick_check(1)");
+    require(sqlite3_step(health.get()) == SQLITE_ROW && column_text(health.get(), 0) == "ok" &&
+            sqlite3_step(health.get()) == SQLITE_DONE, "source-cache-integrity");
+    execute(raw, "INSERT INTO chunks(chunks) VALUES('integrity-check')");
+}
+}
+
+std::shared_ptr<PreloadedSourceCache> preload_source_cache(
+    const RuntimeOptions& options, const fs::path& directory,
+    std::string (*digest)(const std::string&), SteadyClock::time_point deadline) {
+    if (!options.profile.automatic_project_files || !digest || SteadyClock::now() >= deadline) return {};
+    const auto key = fnv1a64(source_cache_identity(options).dump()).substr(8);
+    auto prepared = std::make_shared<PreloadedSourceCache>();
+    prepared->deadline = deadline;
+    prepared->digest = digest;
+    auto& db = prepared->database;
+    db = temporary_database(prepared->deadline, false);
+    {
+        // Never recover pending writes or hold the private image lock while
+        // waiting for the publisher's final receipt.
+        SourceCache cache(directory, key, SourceCache::Open::existing);
+        const auto copy = copy_source_cache(cache, db.get(), deadline, [&](std::size_t size, const auto& read) {
+            prepared->seal = source_image_seal(digest, size, read);
+            return SteadyClock::now() < deadline;
+        });
+        if (copy != SourceCacheCopy::copied) return {};
+    }
+    const auto schema = temporary_database(prepared->deadline, true);
+    verify_cache_integrity(db.get(), database_schema(schema.get()));
+    return prepared;
+}
+
+bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& binding, const Json& schema,
+                                         const std::map<std::string, std::string>& admitted_sources, const Opening& opening) {
+    Database loaded(nullptr, sqlite3_close);
+    auto* early = opening.preloaded;
+    if (early && early->database && opening.admission && !opening.committed_seal.empty() &&
+        early->seal == opening.committed_seal) {
+        // Same bytes in the preloaded copy, the committed receipt and a new
+        // pinned read. The current profile, header and every row are checked below.
+        bool same = false;
+        cache.read_image([&](std::size_t size, const auto& read) {
+            same = source_image_seal(early->digest, size, read) == opening.committed_seal;
+        });
+        require(same, "source-cache-file-changed");
+        loaded = std::move(early->database);
+        set_sql_deadline(loaded.get(), deadline);
+    }
+    const bool warmed = bool(loaded);
+    if (!warmed) {
+        if (early) early->database.reset();
+        loaded = temporary_database(deadline, false);
+        const auto copy = copy_source_cache(cache, loaded.get(), deadline);
+        cache_status = copy == SourceCacheCopy::missing ? "created" : "rebuilt";
+        if (copy != SourceCacheCopy::copied) return false;
+    }
+    auto* raw = loaded.get();
     try {
-        require(database_schema(raw) == schema, "source-cache-schema");
-        auto health = prepare(raw, "PRAGMA quick_check(1)");
-        require(sqlite3_step(health.get()) == SQLITE_ROW && column_text(health.get(), 0) == "ok" &&
-                sqlite3_step(health.get()) == SQLITE_DONE, "source-cache-integrity");
-        execute(raw, "INSERT INTO chunks(chunks) VALUES('integrity-check')");
+        if (!warmed) verify_cache_integrity(raw, schema);
         auto header = prepare(raw, "SELECT payload FROM cache_meta WHERE id=0");
         require(sqlite3_step(header.get()) == SQLITE_ROW, "source-cache-binding");
         const auto saved = Json::parse(column_text(header.get(), 0));
@@ -1750,6 +1829,8 @@ bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& b
     } catch (const CliError&) { return false; }
       catch (const Json::exception&) { return false; }
     database = std::move(loaded);
+    cache_preloaded = warmed;
+    cache_status = "restored";
     return true;
 }
 
@@ -2203,24 +2284,17 @@ void SourceDiscoveryIndex::Impl::persist(SourceCache& cache, const Json& binding
     execute(database.get(), "COMMIT;");
     if (!partitioned) execute(database.get(), "INSERT INTO chunks(chunks) VALUES('optimize');");
     execute(database.get(), "INSERT INTO chunks(chunks) VALUES('integrity-check');");
-    sqlite3_int64 size = 0;
-    std::unique_ptr<unsigned char, decltype(&sqlite3_free)> bytes(sqlite3_serialize(database.get(), "main", &size, 0), sqlite3_free);
-    require(bytes && size > 0 && static_cast<std::uint64_t>(size) <= SourceCache::maximum_bytes, "source-cache-size");
     check_time("cache serialization");
-    const std::string_view image(reinterpret_cast<const char*>(bytes.get()), static_cast<std::size_t>(size));
-    cache.save(image);
-    if (partitioned) {
-        auto& delta = *options.incremental_sources;
-        delta.seal = source_image_seal(delta.digest, image.size(), [&](std::size_t offset, std::span<char> block) {
-            std::memcpy(block.data(), image.data() + offset, block.size());
-        });
-    }
+    auto* delta = partitioned ? options.incremental_sources.get() : nullptr;
+    auto seal = save_source_cache(database.get(), cache, deadline, delta ? &delta->digest : nullptr);
+    if (delta) delta->seal = std::move(seal);
 }
 
-SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_directory,
-                                 const GenerationAdmission* preparation_admission)
+SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_directory, const Opening& opening)
     : options(std::move(value)), profile_hash(profile_config_hash(options.profile)) {
     const auto started = SteadyClock::now();
+    require(!opening.candidate_membership || (!opening.admission && cache_directory.empty() && options.generation_admission),
+            "source-discovery-invalid-binding");
     require(options.root.is_absolute() && options.out_root.is_absolute() &&
             options.root.lexically_normal() == options.root && options.out_root.lexically_normal() == options.out_root &&
             (options.profile.config_source.empty() || fs::path(options.profile.config_source).is_absolute()),
@@ -2245,7 +2319,7 @@ SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_dir
     if (file_routing) require(options.profile.automatic_project_files, "source-discovery-binding-mismatch");
     const auto check_freshness = [&] {
         const auto check_started = SteadyClock::now();
-        (void)validate_current(preparation_admission);
+        (void)validate_current(&opening);
         freshness_ms += elapsed_ms_since(check_started);
     };
     check_freshness();
@@ -2253,16 +2327,8 @@ SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_dir
     deadline = SteadyClock::now() + std::chrono::seconds(30);
     require(sqlite3_threadsafe() != 0, "source-discovery-sqlite-threading");
     const auto fresh_database = [&]() {
-        sqlite3* raw = nullptr;
-        const int opened = sqlite3_open_v2("", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr);
-        database.reset(raw);
-        require(opened == SQLITE_OK, "source-discovery-sql");
-        configure(raw);
-        execute(raw, "PRAGMA page_size=4096; PRAGMA max_page_count=65536;"
-                     "CREATE VIRTUAL TABLE chunks USING fts5(body, tokenize='porter unicode61');"
-                     "CREATE TABLE cache_meta(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);");
-        execute(raw, SourceCache::segment_schema);
-        return raw;
+        database = temporary_database(deadline, true);
+        return database.get();
     };
     auto* raw = fresh_database();
     std::unique_ptr<SourceCache> cache;
@@ -2298,8 +2364,7 @@ SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_dir
     const Json binding = source_cache_binding(options, profile_hash, snapshot_id);
     if (!cache_directory.empty()) {
         cache = std::make_unique<SourceCache>(cache_directory, fnv1a64(identity.dump()).substr(8));
-        if (restore(*cache, binding, database_schema(raw), sources)) {
-            cache_status = "restored";
+        if (restore(*cache, binding, database_schema(raw), sources, opening)) {
             persisted_cache = true;
             check_freshness();
             check_time("cache restore");
@@ -2316,7 +2381,7 @@ SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_dir
         if (partitioned && delta->seed && delta->seed->routed == file_routing &&
             assign_source_ranges(*delta, true)) {
             auto seed = std::move(delta->seed);
-            configure(seed->db.get());
+            configure(seed->db.get(), deadline);
             require(database_schema(seed->db.get()) == database_schema(raw), "source-cache-schema");
             execute(seed->db.get(), "PRAGMA max_page_count=65536");
             build_index(seed->db.get(), true);
@@ -2356,12 +2421,17 @@ SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_dir
     // publish a new generation, which the next query then refuses to reuse.
 }
 
-IndexFreshness SourceDiscoveryIndex::Impl::validate_current(const GenerationAdmission* preparation_admission) {
+IndexFreshness SourceDiscoveryIndex::Impl::validate_current(const Opening* opening) {
     require(!invalidated, "source-discovery-invalidated");
     try {
         check_profile();
-        const auto* admission = preparation_admission ? preparation_admission : options.generation_admission.get();
-        auto freshness = admission ? admission->assess(options) : assess_source_discovery_freshness(options);
+        const auto* admission = opening && opening->admission ? opening->admission : options.generation_admission.get();
+        const auto freshness = [&] {
+            if (!admission) return assess_source_discovery_freshness(options);
+            if (opening && opening->candidate_membership)
+                return admission->assess_candidate(options, freshness_checks, opening->candidate_membership);
+            return admission->assess(options, opening ? &freshness_checks : nullptr);
+        }();
         require_current_index_or_throw(freshness);
         require(freshness.snapshot_id == snapshot_id, "source-discovery-snapshot-changed");
         check_profile();
@@ -2408,28 +2478,45 @@ void SourceDiscoveryIndex::Impl::persist_published_cache(const RuntimeOptions& d
                                                           const fs::path& cache_directory,
                                                           PublicationObservation* closing_read) {
     persist_checked_cache(destination, cache_directory, [&] {
-        const auto candidate_freshness = validate_current();
-        require(destination.generation_admission->assess(destination).snapshot_id == snapshot_id,
-                "source-discovery-snapshot-changed");
+        const auto& candidate = *options.generation_admission;
+        const auto& published = *destination.generation_admission;
+        if (!closing_read) {
+            validate_current();
+            require(published.assess(destination).snapshot_id == snapshot_id,
+                    "source-discovery-snapshot-changed");
+        }
         const auto verification_started = SteadyClock::now();
-        options.generation_admission->verify_content_together(options, *destination.generation_admission, destination);
+        try {
+            if (closing_read) {
+                // The destination was bound to this candidate under both
+                // publication locks. The joint check opens with both bindings,
+                // a complete shared inventory and both output trees.
+                check_profile();
+                require(candidate.snapshot_ == snapshot_id && published.snapshot_ == snapshot_id,
+                        "source-discovery-snapshot-changed");
+            }
+            candidate.verify_content_together(options, published, destination, nullptr, &transfer_checks);
+            if (closing_read) check_profile();
+        } catch (...) {
+            if (closing_read) invalidated = true;
+            throw;
+        }
         transfer_verify_ms = elapsed_ms_since(verification_started);
         const auto snapshot_started = SteadyClock::now();
-        require(candidate_freshness.snapshot_id == snapshot_id, "source-discovery-snapshot-changed");
         if (closing_read) {
             // Both checks independently hash both copies. This manifest
             // comes from the bounded load that bound the destination.
             require_snapshot_binding(destination, closing_read->snapshot);
         } else {
-            RetrievalSession published(destination, RetrievalSessionOpenMode::verified_snapshot);
-            require(published.freshness().snapshot_id == snapshot_id, "source-discovery-snapshot-changed");
-            require(source_bindings(destination.profile, published.manifest()) == sources,
+            RetrievalSession session(destination, RetrievalSessionOpenMode::verified_snapshot);
+            require(session.freshness().snapshot_id == snapshot_id, "source-discovery-snapshot-changed");
+            require(source_bindings(destination.profile, session.manifest()) == sources,
                     "source-discovery-binding-mismatch");
         }
         transfer_snapshot_ms = elapsed_ms_since(snapshot_started);
     }, [&] {
         options.generation_admission->verify_content_together(options, *destination.generation_admission, destination,
-            closing_read ? &closing_read->sources : nullptr);
+            closing_read ? &closing_read->sources : nullptr, &transfer_checks);
     });
 }
 
@@ -2448,6 +2535,7 @@ void SourceDiscoveryIndex::Impl::persist_checked_cache(const RuntimeOptions& des
             "source-discovery-binding-mismatch");
     deadline = SteadyClock::now() + std::chrono::seconds(30);
     transfer_ms = transfer_verify_ms = transfer_snapshot_ms = 0;
+    transfer_checks = {};
     const auto transfer_started = SteadyClock::now();
     // A failed bootstrap check concerns this index itself. A refusal of a
     // different destination before writing need not retire the candidate.
@@ -2481,13 +2569,18 @@ Json SourceDiscoveryIndex::Impl::preparation_metrics() const {
     return {{"files", files}, {"source_bytes", total_bytes}, {"chunks", chunks},
             {"cache_status", persisted_cache && cache_status == "disabled" ? "persisted" : cache_status},
             {"index_builds", cache_status == "restored" || incremental ? 0 : 1},
+            {"cache_preloaded", cache_preloaded},
             {"incremental", incremental}, {"reused_files", reused_files}, {"reused_chunks", reused_chunks},
             {"reused_extractions", options.incremental_sources ? options.incremental_sources->reused() : 0},
             {"reused_documents", options.incremental_sources ? options.incremental_sources->reused_documents : 0},
             {"read_scan_ms", read_scan_ms}, {"chunking_ms", chunking_ms},
             {"freshness_ms", freshness_ms}, {"terminology_ms", terminology_ms}, {"routing_ms", routing_ms},
+            {"membership_ms", freshness_checks.membership_ms}, {"inputs_ms", freshness_checks.inputs_ms},
+            {"membership_walks", freshness_checks.membership_walks},
+            {"outputs_ms", freshness_checks.outputs_ms},
             {"sql_index_ms", sql_index_ms}, {"persist_ms", persist_ms},
             {"preparation_ms", preparation_ms}, {"transfer_ms", transfer_ms},
+            {"transfer_inputs_ms", transfer_checks.inputs_ms}, {"transfer_walks", transfer_checks.membership_walks},
             {"transfer_verify_ms", transfer_verify_ms}, {"transfer_snapshot_ms", transfer_snapshot_ms}};
 }
 
@@ -2715,8 +2808,11 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
 }
 
 SourceDiscoveryIndex::SourceDiscoveryIndex(RuntimeOptions options, const fs::path& cache_directory,
-                                           const GenerationAdmission* preparation_admission)
-    : impl_(std::make_unique<Impl>(std::move(options), cache_directory, preparation_admission)) {}
+                                           const GenerationAdmission* preparation_admission,
+                                           const std::function<bool()>& candidate_membership,
+                                           PreloadedSourceCache* preloaded, std::string_view committed_seal)
+    : impl_(std::make_unique<Impl>(std::move(options), cache_directory,
+                                   Impl::Opening{preparation_admission, candidate_membership, preloaded, committed_seal})) {}
 SourceDiscoveryIndex::~SourceDiscoveryIndex() = default;
 Json SourceDiscoveryIndex::query(const RuntimeOptions& binding, const std::vector<std::string>& queries) {
     return impl_->query(binding, queries);
@@ -2738,7 +2834,7 @@ std::shared_ptr<const GenerationAdmission> SourceDiscoveryIndex::persist_publish
     require(candidate.generation_admission && !destination.generated_snapshot && generated_index_available(destination),
             "source-discovery-binding-mismatch");
     PublicationObservation observed;
-    observed.snapshot = load_verified_snapshot(destination.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes);
+    observed.snapshot = load_refresh_snapshot(destination.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes);
     require(observed.snapshot.snapshot_id == expected_snapshot, "source-discovery-snapshot-changed");
     destination.generation_admission = candidate.generation_admission->bind_published_copy(
         candidate, destination, observed.snapshot);

@@ -72,6 +72,32 @@ void verify(Connection& db, int events) {
     check(db.number("SELECT count(*) FROM events") == events, "event replay or lost queued event");
     check(db.number("SELECT count(DISTINCT run) FROM events") == 1, "SQL retry changed the service-run identity");
 }
+void idle_windows() {
+    Fixture fixture;
+    LocalHistory history(fixture.root);
+    const auto first = ready(history).at("captured_at_ms").get<std::int64_t>();
+    // A second connection can change rows without an in-process append.
+    // The one-hour graph and the seven-day journal must age independently.
+#ifdef _WIN32
+    Connection writer(fixture.root, "shin-private-history-win-v1");
+#else
+    Connection writer(fixture.root);
+#endif
+    const auto cutoff = first + 5500;
+    const auto insert = "INSERT INTO events(run,at_ms,kind,project,phase,method,outcome,duration) VALUES"
+        "('test'," + std::to_string(cutoff - 3600000) + ",'request','fixture','current','query','response-ready',13),"
+        "('test'," + std::to_string(cutoff - 7LL * 86400000) + ",'request','fixture','current','query','response-ready',12)";
+    writer.sql(insert.c_str());
+    const auto active = wait(history, [](const auto& s) { return s.value("rows", 0) == 2; });
+    check(active.at("minute_timeline").size() == 1, "external request missing from current hour");
+    check(history.chart_snapshot(true).at("project_searches").at(0).at("searches") == 2,
+          "external query was not included in project charts");
+    const auto aged = wait(history, [&](const auto& s) { return s.value("captured_at_ms", 0LL) > cutoff; });
+    check(aged.at("minute_timeline").empty() && aged.at("rows") == 1 && aged.at("pruned_current_run") == 1,
+          "idle history missed a moving window boundary");
+    check(history.chart_snapshot(true).at("project_searches").at(0).at("searches") == 1,
+          "expired query remained in project charts");
+}
 void busy_recovery() {
     Fixture fixture; LocalHistory history(fixture.root); seed(history);
     Connection other(fixture.root); other.sql("BEGIN IMMEDIATE"); event(history, "failed-batch");
@@ -213,6 +239,7 @@ int main() try {
 #endif
     const auto run = [](const char* name, auto test) { std::cout << name << std::endl; test(); };
     run("busy recovery", busy_recovery);
+    run("idle history change and expiry", idle_windows);
     run("startup busy recovery", startup_busy_recovery);
     run("commit failure is not replayed", commit_failure_is_not_replayed);
     run("full recovery", full_recovery);

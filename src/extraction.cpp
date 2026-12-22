@@ -1,5 +1,6 @@
 #include "context_internal.h"
 #include "project_files.h"
+#include "execution_io.h"
 #include "incremental_sources.h"
 #include "source_read.h"
 #include "source_routing.h"
@@ -1645,6 +1646,7 @@ SourceFactPathResult enumerate_source_fact_paths(const Profile& profile, const f
 
 static bool load_source_fact_content(const Profile& profile,
                               const fs::path& root,
+                              const std::optional<SourceReadBatch>& batch,
                               const std::string& path,
                               SourceFactSource& source,
                               std::string& content) {
@@ -1661,7 +1663,7 @@ static bool load_source_fact_content(const Profile& profile,
         return false;
     }
     content = profile.automatic_project_files
-        ? read_project_text(root, path, static_cast<std::size_t>(profile.source_fact_max_file_bytes))
+        ? read_project_text(*batch, path, static_cast<std::size_t>(profile.source_fact_max_file_bytes))
         : read_file(full_path);
     source.byte_count = content.size();
     source.content_hash = fnv1a64(content);
@@ -1672,7 +1674,7 @@ static bool load_source_fact_content(const Profile& profile,
 void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  const std::string& path, const std::string& content,
                                  std::vector<FactRow>& rows, SourceRelationInputs& relations,
-                                 const SourceMembership& selected_paths, bool file_routing) {
+                                 const SourceMembership& selected_paths, bool file_routing, SyntaxChunking* routing) {
     const std::vector<std::string> lines = split_lines(content);
     const std::string ext = extension_of(path);
     const auto structured = structure_language(path, content);
@@ -1704,12 +1706,13 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
             scan_retool_source_facts(profile, root, path, content, lines, rows, relations, selected_paths);
         }
     }
+    const bool inspect = !language.empty() && (language == "java" || language == "ts" ||
+        language == "c" || language == "cpp" || language == "objc" || language == "objcpp" || !structured.empty());
+    if (routing && !inspect) *routing = chunk_source_syntax(content, path);
     if (!language.empty()) {
         SyntaxFacts syntax;
-        if (language == "java" || language == "ts" || language == "c" || language == "cpp" ||
-            language == "objc" || language == "objcpp" ||
-            !structured.empty()) {
-            syntax = inspect_source_syntax(content, path);
+        if (inspect) {
+            syntax = inspect_source_syntax(content, path, routing);
             apply_syntax_source_facts(profile, path, syntax, lines, language, rows, relations, selected_paths);
         }
         enrich_language_source_facts(profile, path, language, lines, syntax, rows);
@@ -1753,7 +1756,8 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
 }
 
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
-                                            const SourceFactPathResult& paths, IncrementalSources* reuse) {
+                                            const SourceFactPathResult& paths, IncrementalSources* reuse,
+                                            std::vector<FactRow> document_facts) {
     SourceFactBuildResult result;
     const bool large_corpus = profile.automatic_project_files && exceeds_eager_source_work(paths);
     result.file_routing = profile.automatic_project_files && needs_source_file_routing(paths);
@@ -1761,10 +1765,12 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     result.candidate_file_count = paths.candidate_file_count;
     result.capped_file_count = paths.capped_file_count;
     std::vector<std::string> configurations(paths.paths.size());
+    std::optional<SourceReadBatch> batch;
+    if (profile.automatic_project_files && !paths.paths.empty()) batch.emplace(root);
     auto scan_path = [&](std::size_t index, const std::string& path, std::vector<FactRow>& rows,
                          SourceFactSource& source, SourceRelationInputs& relations) -> bool {
         std::string content;
-        if (!load_source_fact_content(profile, root, path, source, content)) return false;
+        if (!load_source_fact_content(profile, root, batch, path, source, content)) return false;
         const auto hash = reuse ? reuse->digest(content) : std::string{};
         source.redaction_reason = redact_source(content, path).reason;
         // Even on a cache hit, resolve aliases against this generation's
@@ -1776,14 +1782,20 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
                                     rows, relations, source.routing_terms, chunks)) {
             SourceMembership::Observations dependencies;
             const SourceMembership membership(paths.paths, reuse ? &dependencies : nullptr);
-            if (result.file_routing) source.routing_terms = source_routing_terms(path, content, chunks);
-            inspect_source_fact_content(profile, root, path, content, rows, relations, membership, large_corpus);
+            SyntaxChunking routing;
+            inspect_source_fact_content(profile, root, path, content, rows, relations, membership, large_corpus,
+                                        result.file_routing ? &routing : nullptr);
+            if (result.file_routing) {
+                chunks = routing.chunks.size();
+                source.routing_terms = source_routing_terms(path, content, routing);
+            }
             if (reuse) reuse->remember(index, result.file_routing, large_corpus, dependencies,
                                        rows, relations, source.routing_terms, chunks);
         }
         // Use the masked bytes already in this scan, including on an
         // extraction hit. Rebind test descriptions after resolving links.
         collect_source_descriptions(source, content, rows);
+        if (reuse) reuse->project_sealed_facts(index, path, rows);
         if (result.file_routing) {
             source_chunks.fetch_add(chunks, std::memory_order_relaxed);
             const auto bytes = source.routing_terms.size();
@@ -1802,6 +1814,7 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
         scan_status[index] = scan_path(index, paths.paths[index], rows_by_file[index], sources_by_file[index],
                                       relations_by_file[index]) ? 1 : 2;
     });
+    batch.reset();
     if (reuse) reuse->finish();
     result.file_routing = large_corpus || source_chunks.load() > kSourceIndexRows;
     if (result.file_routing && !large_corpus) {
@@ -1818,8 +1831,12 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     }
     if (!result.file_routing && routing_bytes.load() > 0)
         for (auto& source : sources_by_file) std::string{}.swap(source.routing_terms);
-    std::size_t total_rows = 0;
+    // Flatten directly into the final document-first order. Moving a second
+    // large array after resolving the graph keeps both buffers live at once.
+    const auto prefix = document_facts.size();
+    std::size_t total_rows = prefix;
     for (const auto& rows : rows_by_file) total_rows += rows.size();
+    result.rows = std::move(document_facts);
     result.rows.reserve(total_rows);
     result.sources.reserve(sources_by_file.size());
     for (std::size_t index = 0; index < rows_by_file.size(); ++index) {
@@ -1828,13 +1845,16 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
         } else if (scan_status[index] == 2) {
             ++result.skipped_large_file_count;
         }
-        std::vector<FactRow>& rows = rows_by_file[index];
+        // Release this file's row storage as soon as its contents move.
+        // The graph only needs the flattened rows and relation inputs.
+        auto rows = std::move(rows_by_file[index]);
         result.rows.insert(result.rows.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
         result.sources.push_back(std::move(sources_by_file[index]));
     }
+    const auto source_rows = std::span(result.rows).subspan(prefix);
     if (std::find(profile.source_fact_extractors.begin(), profile.source_fact_extractors.end(), "retool") !=
         profile.source_fact_extractors.end()) {
-        finalize_retool_source_facts(profile, result.rows);
+        finalize_retool_source_facts(profile, source_rows);
     }
     std::set<std::string> indexed_paths;
     for (const auto& source : result.sources) {
@@ -1843,7 +1863,7 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     // A partially observed module cannot prove that a competing star
     // export is absent. Re-evaluate this even for reused extractions.
     std::set<std::string> partial;
-    for (const auto& row : result.rows)
+    for (const auto& row : source_rows)
         if (row.record_type.ends_with("-syntax-incomplete")) partial.insert(row.path);
     for (const auto& source : result.sources)
         if (!source.redaction_reason.empty()) partial.insert(source.path);

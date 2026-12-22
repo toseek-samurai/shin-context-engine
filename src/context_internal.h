@@ -3,6 +3,7 @@
 #include "context_types.h"
 #include "authority.h"
 #include "retrieval_session.h"
+#include <span>
 
 #ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
 #include "brief_profile.h"
@@ -31,6 +32,17 @@ std::string trim(std::string value);
 std::string to_lower(std::string value);
 bool contains_ascii_case_insensitive(std::string_view haystack, std::string_view lower_needle) noexcept;
 bool portable_identifier_valid(std::string_view value) noexcept;
+// Limit parallel work dispatched by this thread for one operation. A nested
+// scope can only reduce its caller's allowance. Independent readers keep theirs.
+class ScopedWorkerLimit {
+public:
+    explicit ScopedWorkerLimit(unsigned limit) noexcept;
+    ~ScopedWorkerLimit();
+    ScopedWorkerLimit(const ScopedWorkerLimit&) = delete;
+    ScopedWorkerLimit& operator=(const ScopedWorkerLimit&) = delete;
+private:
+    unsigned previous_;
+};
 unsigned int worker_count_for_items(std::size_t item_count, std::size_t target_items_per_worker = 1);
 // Share the admission reader limit across the other file verification
 // passes. CPU count alone over-subscribes filesystem lookups on large trees.
@@ -232,7 +244,8 @@ bool verification_level_valid(std::string_view value) noexcept;
 SourceFactPathResult enumerate_source_fact_paths(const Profile& profile, const fs::path& root);
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root);
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
-                                            const SourceFactPathResult& paths, IncrementalSources* reuse = nullptr);
+                                            const SourceFactPathResult& paths, IncrementalSources* reuse = nullptr,
+                                            std::vector<FactRow> document_facts = {});
 SourceScanCorpus build_source_scan_corpus(const Profile& profile, const fs::path& root);
 void add_source_fact_row(std::vector<FactRow>& rows,
                          const Profile& profile,
@@ -246,6 +259,7 @@ void add_source_fact_row(std::vector<FactRow>& rows,
                          const std::string& authority_level = "source-fact",
                          int end_line = -1);
 struct SyntaxFacts;
+struct SyntaxChunking;
 void enrich_language_source_facts(const Profile& profile,
                                   const std::string& path,
                                   const std::string& language,
@@ -259,7 +273,8 @@ class SourceMembership;
 void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  const std::string& path, const std::string& content,
                                  std::vector<FactRow>& rows, SourceRelationInputs& relations,
-                                 const SourceMembership& selected_paths, bool file_routing = false);
+                                 const SourceMembership& selected_paths, bool file_routing = false,
+                                 SyntaxChunking* routing = nullptr);
 void apply_syntax_source_facts(const Profile& profile, const std::string& path,
                                const SyntaxFacts& syntax, const std::vector<std::string>& lines,
                                std::string& language, std::vector<FactRow>& rows,
@@ -273,7 +288,7 @@ void scan_retool_source_facts(const Profile& profile,
                               std::vector<FactRow>& rows,
                               SourceRelationInputs& relations,
                               const SourceMembership& selected_paths);
-void finalize_retool_source_facts(const Profile& profile, std::vector<FactRow>& rows);
+void finalize_retool_source_facts(const Profile& profile, std::span<FactRow> rows);
 DiscoveryResult discover_project(const fs::path& root, const ProjectFiles* project = nullptr);
 
 GeneratedOutput generate_outputs(const Profile& profile,
@@ -495,7 +510,7 @@ int run_adoption_plan(const fs::path& root,
                       const std::optional<std::string>& candidate_profile_id,
                       const std::vector<std::string>& args);
 bool published_projection_matches(const RuntimeOptions& options);
-int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args);
+int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args, double* projection_ms = nullptr);
 DoctorResult inspect_generated_kb_health(const RuntimeOptions& options, bool strict);
 int run_context(const RuntimeOptions& options, const std::vector<std::string>& args);
 int run_brief(const RuntimeOptions& options, const std::vector<std::string>& args);

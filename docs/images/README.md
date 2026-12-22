@@ -179,9 +179,13 @@ offer and simulated download progress.
 
 ## Project logo
 
+The [menu bar template](../../observer/tray/assets/README.md) is a separate
+monochrome asset. The dashboard captures above omit the macOS menu bar.
+
 `shin-logo.png` is the existing Shin project mark. PNG text metadata records
 Shin Context Engine, Anton Petropavlovskiy and Apache-2.0. It contains no source
 file paths or inherited EXIF/XMP metadata. The original pixel stream is preserved.
+
 ## Platform badges
 
 `platform-macos.svg`, `platform-linux.svg` and `platform-windows.svg` are local,
@@ -191,12 +195,12 @@ They contain no remote resources, scripts, screenshots or embedded fonts.
 
 ## Repository social preview
 
-`social-preview.png` is the 1280×640 Sand card intended for GitHub repository
+[`social-preview.png`](social-preview.png) is the 1280×640 Sand card intended for GitHub repository
 link previews. It is project artwork, not an application screenshot or a
 performance measurement. Its PNG metadata identifies Shin Context Engine,
 Anton Petropavlovskiy and Apache-2.0; it contains no inherited EXIF or XMP.
 
-The editable source is `social-preview.svg`, which references the unchanged
+The editable source is [`social-preview.svg`](social-preview.svg), which references the unchanged
 `shin-logo.png` in this directory. It uses Avenir Next when available, with
 Segoe UI and sans-serif fallbacks; fonts are not embedded or fetched remotely.
 To regenerate, serve this directory locally, open the SVG in a browser and

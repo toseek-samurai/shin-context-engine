@@ -43,7 +43,22 @@ the job and test step for the selected run and attempt. A failed or missing
 check blocks publication. Inspect the job diagnostics and rerun failed jobs
 for an infrastructure failure. Source fixes need a new preview.
 
-### Verify the macOS deployment target
+## After publication
+
+1. Match the tag, commit, run and attempts to the signed platform receipts.
+   Check the public assets, including installers, Updater, archives and
+   checksum files. A successful job on one platform proves only that platform.
+2. Once the complete preview is available, update [README](../README.md),
+   the [documentation index](README.md), the [macOS kit](local-kit.md),
+   [Linux downloads](building.md#linux-and-wsl2-terminal-tools) and
+   [Windows downloads](windows-desktop.md#download-a-preview). Keep the CI
+   badge and its link on the same tag and run. Recheck any source-only notes
+   against the tagged source. Preserve older release notes and capture dates.
+3. Check the [Homebrew tap](homebrew.md) separately. Its workflow tests the
+   source build on Apple Silicon and Intel before advancing the formula.
+   An installed keg can still be older than the published native kit.
+
+## Verify the macOS deployment target
 
 The macOS 26 build checks every shipped executable and dylib against the
 macOS 15.0 baseline, including the independent Updater. To exercise the
@@ -60,7 +75,7 @@ publisher together, and verify selection with an older launcher. The new
 reader recognizes a `-min26.0` suffix immediately before `.zip` as a macOS
 26.0 requirement. The publisher continues to emit only the 15.0 names.
 
-### Retry a preview
+## Retry a preview
 
 If preparation created the tag but failed to start CI, start **Release preview**
 again from main with Notes empty. With no new commits it resumes the same tag,

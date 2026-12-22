@@ -9,5 +9,6 @@ inline constexpr std::string_view kSourceRoutingFile = "docs/kb/generated/source
 bool exceeds_eager_source_work(const SourceFactPathResult& paths);
 bool needs_source_file_routing(const SourceFactPathResult& paths);
 std::string source_search_projection(std::string_view text);
-std::string source_routing_terms(const std::string& path, const std::string& content, std::size_t& chunks);
+struct SyntaxChunking;
+std::string source_routing_terms(const std::string& path, const std::string& content, const SyntaxChunking& plan);
 } // namespace shin::context

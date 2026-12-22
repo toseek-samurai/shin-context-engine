@@ -1,15 +1,18 @@
 # Building from source
 
-For a complete managed macOS source build, including Monitor, use the
-[project Homebrew tap](homebrew.md).
+Choose the build that matches what you want to test.
 
-For the complete macOS application, follow the [local kit guide](local-kit.md).
-Core can be built alone for development or embedding. Linux and WSL2 can also
-build the local service, CLI, terminal monitor and MCP without the desktop app.
-Native Windows development builds provide Core, Observer, CLI, MCP and a
-Win32/DX11 Monitor; their scope is described in the [Windows guide](windows-desktop.md).
-See the [capability matrix](README.md#capabilities-by-platform) for setup and
-update differences between these routes.
+| Goal | Build or install |
+| --- | --- |
+| Work on retrieval or embed the library | [Core](#core) |
+| Build the native macOS kit, including Monitor and Updater | [Local kit build](local-kit.md#build-the-package) |
+| Install a macOS source build managed by Homebrew | [Project tap](homebrew.md) |
+| Build CLI, MCP, service and TUI tools | [Linux and WSL2](#linux-and-wsl2-terminal-tools) |
+| Build native Windows tools and the Win32/DX11 Monitor | [Windows x64](#native-windows-development-builds) |
+
+Check the [platform matrix](README.md#capabilities-by-platform) for installation
+and update ownership. For release qualification, see
+[continuous integration](#continuous-integration) and [ThreadSanitizer](#threadsanitizer).
 
 ## Dependencies
 
@@ -22,6 +25,7 @@ CMake downloads pinned dependencies and checks their hashes.
 
 Core links [RE2 2025-11-05](https://github.com/google/re2/tree/2025-11-05)
 and checksum-pinned [Abseil 20260817.0](https://github.com/abseil/abseil-cpp/tree/20260817.0) statically for secret scanning.
+Index generation also uses Abseil's `InlinedVector` for short posting lists.
 They require no additional runtime installation. CMake
 verifies both source archives and includes their licenses in packaged tools;
 upstream tests and utilities are excluded from the product build.
@@ -296,8 +300,9 @@ also requires the thread check. The Core-only targets remain available.
 
 The instrumented service, embedded Core and workers exercise refresh, reader
 replacement, snapshot-bound reads, simultaneous project startup and disconnects.
-Native tests cover the coordinator, telemetry, MCP activity and concurrent
-first use of the same Core snapshot's row offset directory. Workers keep
+Native tests cover the coordinator, filesystem notifications, telemetry,
+MCP activity and concurrent first use of the same Core snapshot's row offset
+directory. Workers keep
 their restricted environment and closed stderr. Only the test build embeds a
 report destination. A report in `tsan-report.<pid>` fails the check even if
 the parent recovered. See `Testing/Temporary/LastTest.log` in the build tree.

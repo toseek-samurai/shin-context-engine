@@ -34,6 +34,7 @@ class McpTests(unittest.TestCase):
     receive = service.LocalServiceTests.receive
     hold_reader = service.LocalServiceTests.hold_reader
     wait_service_state = service.LocalServiceTests.wait_service_state
+    workspace = service.LocalServiceTests.workspace
 
     def activity_rows(self):
         path = self.home / 'mcp-history/telemetry.sqlite'
@@ -1212,6 +1213,12 @@ class McpTests(unittest.TestCase):
             resumed = self.tool(child, 'shin_resume', args, timeout=8)
             self.assertTrue(resumed['ok'], resumed)
             self.assertEqual(resumed['revision'], saved['revision'])
+            for result in (saved, resumed):
+                self.assertEqual(result['work_performed']['full_generations'], 0)
+                self.assertGreaterEqual(result['session_evaluation_ms'], 0)
+            self.assertEqual(resumed['session']['index_freshness']['mode'], 'qualified-generation-live-inputs')
+            self.assertEqual(resumed['session']['continuation_pack']['freshness_scope'], 'session-qualified-generation')
+            self.assertEqual(resumed['session']['snapshot_id'], saved['snapshot_id'])
             after = self.raw('service-status')['result']
             retained = next(r for r in after['resident_projects'] if r['root'] == str(self.root))
             self.assertEqual(retained['pid'], reader['pid'])
@@ -1312,6 +1319,31 @@ class McpTests(unittest.TestCase):
         self.assertEqual(result['error']['code'], 'session-checkpoint-not-found', result)
         self.wait_service_state(lambda s: s['query_workers'] == 0 and s['waiting_requests'] == 0)
         self.assertFalse((self.home / 'sessions').exists())
+
+    def test_session_work_preserves_one_slot_for_queries(self):
+        other = self.base / 'another-project'
+        other.mkdir()
+        (other / 'README.md').write_text('# Second project\n')
+        (other / 'limits.js').write_text('export function readLimit() { return 99; }\n')
+        self.init(root=other)
+        self.roots.append(other)
+        self.start()
+        notes = {'session_id': 'a' * 64, 'session': {'task_id': 'b' * 64, 'task': 'Review current limits'}}
+        self.assertEqual(self.raw('resume', live_qualification='a' * 64, **notes)['error']['code'],
+                         'service-request-invalid')
+        lock_path = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
+        with self.connect() as first:
+            with (lock_path / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                first.sendall((json.dumps(self.frame('resume', **notes)) + '\n').encode())
+                self.wait_service_state(lambda state: state['query_workers'] == 1)
+                refused = self.raw('resume', root=other, **notes)
+                self.assertEqual(refused['error']['code'], 'service-busy', refused)
+                self.assertFalse(refused['error']['diagnostic']['execution_started'])
+                answer = self.raw('query', root=other, query='readLimit')
+                self.assertTrue(answer['ok'], answer)
+                self.assertIn('return 99;', answer['result']['source_context'])
+            self.assertEqual(self.receive(first)['error']['code'], 'session-checkpoint-not-found')
 
     def test_concurrent_checkpoint_replacements_keep_exact_revision_and_fifo(self):
         self.start()
@@ -2251,8 +2283,7 @@ class McpTests(unittest.TestCase):
         catalog = self.tool(client, 'shin_projects', {})['projects']
         project = next(row['project'] for row in catalog if row['root'] == str(self.root))
         sibling = next(row['project'] for row in catalog if row['root'] == str(other))
-        workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
-        with (workspace / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             (self.root / 'limits.js').write_text('export function readLimit() { return 97; }\n')
             self.wait_service_state(lambda state: not any(row['root'] == str(self.root)
@@ -2290,6 +2321,36 @@ class McpTests(unittest.TestCase):
             for p in state['qualified_projects']), timeout=12)
         self.assertEqual(self.tool(client, 'shin_read', follow)['error']['code'], 'source-snapshot-mismatch')
         self.assertIn('return 97;', self.tool(client, 'shin_query', {'project': project, 'query': 'readLimit'})['source_context'])
+
+    def test_managed_selection_retries_a_busy_publication_before_retrieval(self):
+        (self.root / 'stable.js').write_text('export const violetHarbor = 4301;\n')
+        self.init()
+        self.start()
+        client = self.adapter()
+        previous = self.tool(client, 'shin_query', {'query': 'violetHarbor'})
+        self.assertTrue(previous['ok'], previous)
+        control = self.workspace() / 'index/docs/kb'
+        with (control / '.shin-context-writer.lock').open('a+b') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            (self.root / 'limits.js').write_text('export function readLimit() { return 92; }\n')
+            self.wait_service_state(lambda s: any(p.get('verified_source_selection')
+                for p in s['telemetry']['project_states']), timeout=10)
+            # Keep the writer blocked while the separate publication lock
+            # briefly denies the first admission. No new head can rescue it.
+            with (control / '.shin-context.lock').open('a+b') as index:
+                fcntl.flock(index, fcntl.LOCK_EX)
+                request = self.send(client, 'tools/call', {'name': 'shin_query',
+                    'arguments': {'query': 'violetHarbor'}})
+                self.wait_service_state(lambda s: s['waiting_requests'] == 1 and s['query_workers'] == 0)
+                self.assertFalse(select.select([client.stdout], [], [], .15)[0])
+            response = self.response(client, request, timeout=3)['result']
+            result = json.loads(response['content'][0]['text'])
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['snapshot_id'], previous['snapshot_id'])
+            self.assertEqual(result['query_scope'], 'verified-unchanged-sources')
+            self.assertIn('4301', result['source_context'])
+            self.assertNotIn('return 7;', json.dumps(result))
+            self.assertEqual(self.raw('service-status')['result']['waiting_requests'], 0)
 
     def test_active_edits_retry_and_recover_in_same_mcp_session(self):
         fixture = self.permanent_route(managed=True)

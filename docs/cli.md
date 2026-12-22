@@ -13,6 +13,11 @@ Use English for search questions. Keep exact identifiers, paths and error
 messages in their original spelling. Changing the display language in Monitor
 or `shin-ce stats` leaves retrieval unchanged.
 
+For a slow first query, start with [project readiness](#project-readiness-and-coverage).
+For several projects, see [parallel MCP searches](#parallel-mcp-searches).
+For a short response, [read numbered fragments](#read-numbered-fragments)
+from the same search. For saved task notes, see [sessions and recovery](#sessions-and-optional-recovery-notes).
+
 Native Windows ZIP/MSI previews and source builds provide the same retrieval
 CLI/MCP contracts, with `.exe` binaries. The terminal dashboard, automatic client
 setup, agent-history collection and update installation have platform limits;
@@ -33,12 +38,8 @@ On macOS and Linux, open the dark Sand terminal dashboard:
 shin-ce stats
 ```
 
-The four-section navigation described here is included in preview dev.66 and
-later. The multilingual terminal interface uses the Sand theme and line charts.
-
-The Sand dashboard is included in preview dev.39 and later; Sessions arrived in
-dev.45. Updates and the graph improvements below are included in dev.49 and later.
-See the [native screen gallery](tui.md), including compact layouts.
+The multilingual dashboard has four sections and line charts. See the
+[terminal gallery](tui.md) for examples, including compact layouts.
 
 For a portable kit, pass `--home /absolute/path/to/private-data`. An installed
 kit uses its recorded home. The monitor reconnects automatically when the
@@ -54,7 +55,7 @@ one hour and 24 hours. Retained request counts are per minute/hour, while memory
 and search time are interval averages. Missing observations stay gaps. Monitor
 and TUI join memory points only when adjacent minute buckets identify the same
 service run. Hourly memory buckets appear as individual points.
-Since dev.141, the UI retrieves saved chart measurements separately when a
+The UI retrieves saved chart measurements separately when a
 large service status response shortens its history.
 
 In the [Projects tab](tui.md#projects), `ready` covers warm and on-demand readers.
@@ -154,11 +155,22 @@ collection is performed by the TUI. Partial, stale, and missing measurements
 remain explicit. Project management and cleanup use the existing CLI commands;
 outside explicit update actions, the dashboard observes existing state.
 
-### Project readiness and coverage
+## Project readiness and coverage
 
 `status` describes the current project. `service-status` lists all projects in
 the selected service, their search and observer states, recent memory usage,
 active queries, and request counters for the current run. Omit `--text` for JSON.
+
+| What you see | What to do |
+| --- | --- |
+| **Ready**, reader on standby | Send the query. Shin loads the reader on demand. |
+| **Verified files** | Use the returned unchanged lines. Search again after refresh before concluding a caller is missing. |
+| `state=preparing` and `query_available=true` | Submit one useful `shin_query`. Let it wait for readiness. |
+| `service-busy` | Let the active calls finish. Retry a useful read once if it is still needed. |
+| `refresh-timeout` | Background verification ran out of time. Shin retries. Follow the [recovery guidance](native-client-setup.md#queries-during-preparation-and-refresh). |
+| Partial coverage or a documentation warning | Open the project details to see omissions, hidden ranges or broken links. Use the verified evidence that remains available. |
+
+### Project scope and coverage
 
 Query responses include `source_scope`. For managed projects,
 `selection=automatic-project-text` describes discovery throughout the selected
@@ -174,12 +186,9 @@ to the project root. `project_files.overlong_paths` counts each skipped file
 or pruned directory once. Shortening that path brings it back into scope on
 the next scan if the other selection rules allow it.
 
-Text status distinguishes missing measurements from zero and preparing or
-standby readers from blocked projects. A standby project is still observed; its
-search reader warms when needed. Monitor shows **Ready** for both warm
-and on-demand readers. The first request
-can take longer when the reader loads on demand. **Verified files** means that search
-coverage is temporarily limited while indexing continues.
+Text status distinguishes missing measurements from zero. Monitor shows
+**Ready** for both warm and on-demand readers. A standby project is still
+observed. Its first query can take longer while the reader loads.
 
 For a managed project, `project_quality=automatic` identifies the kit's checks
 and `readiness_scope=automatic-project-files` identifies the selected folder.
@@ -192,6 +201,8 @@ Other lines remain available. The diagnostic lists up to eight filenames,
 subject to its byte limit. Here `omitted_files` counts additional names
 left out of that list. Check the rule beside each hidden range before
 drawing conclusions about the surrounding code.
+
+### Standalone Core quality checks
 
 On an explicitly attached standalone profile route, a search miss can return `local_ready=true`
 and `retrieval_ready=true` with `canonical_ready=false`, `project_quality=degraded`
@@ -207,7 +218,7 @@ additional `retrieval_ready` field distinguishes a quality-only failure from a
 retrieval blocker. Admission is computed before diagnostics are truncated; a
 missing diagnostic entry never grants access.
 
-Since preview dev.39, Shin keeps verified partial context available when a previously
+Shin keeps verified partial context available when a previously
 qualified canonical route exceeds its approved source-file count or per-file byte limit. The
 response has `retrieval_ready=true`, `canonical_ready=false` and
 `source_coverage.reason=source-observation-limited`, with source counts from the
@@ -219,7 +230,9 @@ Snapshot corruption, changed authority and unsupported policy remain refusals.
 Monitor and the terminal explain this partial state; the copied diagnostic
 includes the bounded inventory counts.
 
-From dev.142, quiet projects with a private Shin index and healthy native
+### Automatic refresh and reader preparation
+
+Quiet projects with a private Shin index and healthy native
 observation can go up to a minute between scheduled reconciliations. File events
 advance the scheduled check. Periodic checks cover missed notifications.
 
@@ -238,20 +251,30 @@ apply. The service never repeats checkpoint writes.
 
 A pending read wakes an idle project's background qualification and gets
 priority for the next available worker. The service can refresh two distinct
-projects concurrently when CPU and memory allow. Other due projects keep
+projects concurrently when CPU, memory and storage conditions allow. Other due projects keep
 their round-robin turns. Each project retains a single writer, source checks,
-failure backoff and publication authority. CLI reader admission waits at most five
-seconds, within the existing 30-second request budget. If preparation is still in
-progress, the call returns `project-updating` while background work continues.
-`service-status` reports this bound as `admission_wait_limit_ms`.
-Its `refresh_workers` and `peak_refresh_workers` fields count active refreshes
-and their peak since service start. `max_refresh_workers` is the upper bound.
-`refresh_pair_budget_bytes` is the combined memory budget at the last admission
-check, or null before a measurement. A nonempty `refresh_pair_refusal` explains
-why pending work is running serially. It does not indicate a project failure.
+failure backoff and publication authority.
+
+CLI reader admission waits up to five seconds within the 30-second request
+budget. `admission_wait_limit_ms` reports the admission limit. If preparation
+continues, the CLI returns `project-updating`. The reason
+`waiting-for-qualification` means Shin is still checking the index.
+`reader-preparing` means the index qualified and the reader is warming.
+
+In `service-status`, `refresh_workers` counts active refreshes and
+`peak_refresh_workers` records the peak since startup. `max_refresh_workers`
+is the upper bound. `refresh_pair_budget_bytes` is the combined memory budget
+at the last admission check, or null before a measurement. A nonempty
+`refresh_pair_refusal` explains why pending work is running serially.
 A reader scheduling hint remains valid for at most 30 seconds after the initial
 request, allowing qualification to finish after an unrelated refresh releases the
 publisher. It neither extends the caller's wait nor overrides failure backoff.
+
+**Development build after dev.167.** While a refresh is active,
+`waiting-for-qualification` can include `active_refresh_stage` and
+`refresh_elapsed_ms`. The latter measures the whole background operation,
+including time before the request arrived. Under CPU or storage pressure,
+`work.parallelism_limit` reports a reduction in parallel work for that refresh.
 
 ## Monitor and CLI
 
@@ -266,13 +289,13 @@ and a quick status panel in the notification area. Open a journal row for its
 details, or open **Project settings** for a project's technical report. In the TUI,
 the journal is under **Activity → Journal**.
 
-| In Monitor | In the CLI today |
+| In Monitor | In the CLI or TUI |
 | --- | --- |
 | Projects · Readiness and partial coverage | `shin-ce status --text` |
 | Overview · Service health, recent RAM and request counts | `shin-ce service-status --text` |
 | Journal / Response time details: detailed request telemetry and retained history summaries | TUI Activity / Response time with recent/history and traffic filters; `shin-ce service-status` JSON |
 | Journal / Shin requests: recorded calls and session details | TUI Activity / Journal; `shin-ce service-status` JSON |
-| Projects: add a folder and connect coding agents | `shin-ce project-add --root /absolute/path/to/project`; follow the reviewed client setup procedure for agent connections |
+| Projects: add a folder and connect coding agents | `shin-ce project-add --root /absolute/path/to/project`; [review agent access](native-client-setup.md#connect-from-the-cli) |
 | Storage inventory and cleanup plan | TUI Storage or `shin-ce storage-status` JSON; cleanup remains a separate command requiring the reported revision |
 | Journal / Agent tokens: model usage | TUI Activity / Agents reads automatic enrolled-project collection; `--usage-file` remains an explicit override |
 
@@ -394,7 +417,7 @@ Check the recorded lines before changing code. The separate
 `--symbol` to page through the file's other links, including tests and imports.
 See [the MCP equivalent](native-client-setup.md#find-jsx-usages).
 
-### Usage and service history
+## Usage and service history
 
 Shin's usage collector observes supported local client usage records. It is not
 required for indexing or retrieval. On macOS and Linux, adding a project enables
@@ -414,6 +437,11 @@ a failed batch is never blindly replayed. In service-status JSON,
 counts observations whose COMMIT was not acknowledged. Monitor marks either as a
 history gap. `retry_pending`, `recovery_attempts` and `recoveries` describe recovery
 for the current service run; missing observations are not reconstructed.
+
+In the development build after dev.167, idle history checks can reuse an
+unchanged summary. The two-second checks still observe new commits, expiring
+events and changes in registered client activity. Adapter processes only write
+their own journal entries. The service produces the cross-client report.
 
 ### Interpreting service activity
 
@@ -485,7 +513,24 @@ worker exceeded its own deadline. Follow the recovery guidance and continue
 useful work with direct sources.
 No polling or manual index rebuild is needed. CLI project status keeps its
 existing waiting behavior. Query/inspect/read tools accept `diagnostic: true`
-for explicit probes.
+for explicit probes. In the development build after dev.167, a resident
+reader also returns `verification_phases_ms` for these probes.
+`notifications` measures the final filesystem event fence, `source_bytes`
+measures selected file verification, and `projection` measures response
+assembly. These intervals are part of `phase_ms.final_verification`.
+`notification_wait_ms` measures the two required delivery checks separately.
+Each of `admission` and `final` includes a `total`. On macOS, `serialization`
+measures waiting for the stream lock, `native` measures the synchronous
+FSEvents call and `callbacks` measures draining the dispatch queue after
+that call. When delivery is delayed on an automatic project, `bounded_wait`
+shows the time spent waiting for the drain and `inventory` shows the
+independent worktree verification. If this check's own drain completes
+during enumeration, `interrupted_inventory` measures the discarded work
+instead. The drain can finish after the wait, so its internal times are
+zero on either path. The total can exceed the
+20 ms wait because it includes checking the live inventory. All intervals
+are included in the corresponding phase totals.
+The journal retains only the aggregate request timings.
 
 Two project failures have different recovery steps.
 
@@ -499,20 +544,26 @@ Two project failures have different recovery steps.
   If the latest kit still reports the limit, copy the report. Keep the
   project files and exclusions unchanged.
 
-### Requests during contention (dev.45)
+## Requests during contention
 
-A brief overlap between requests for one project now uses a bounded FIFO admission
-queue. Waiting does not occupy another project's execution slot. The existing
-limits remain two executing requests, four waiting requests and eight connections.
-A ready reader's execution queue waits at most 500 ms; native cold preparation
-defaults to five seconds and MCP queries use a 20-second preparation wait.
-Reader readiness and completed requests wake admission
-immediately. Transitioning from cold preparation to an occupied execution slot
-also caps that phase at 500 ms. Repeated internal checks never extend a deadline.
+The service accepts eight connections, up to two executing requests and
+four waiting requests. Waiting leaves execution slots available. A busy
+reader or execution slot has a 500 ms queue limit. Preparing a reader has a
+separate deadline of five seconds for native requests and up to 20 seconds
+for MCP queries. These limits apply to the service. The adapter also has a queue
+per connection.
+
+**Development build after dev.167.** During refresh, a request waiting for
+the new snapshot keeps its place while the current reader handles eligible
+searches and pinned reads of verified, unchanged files. Requests eligible
+for the same reader run in arrival order. The service counts all intervals
+waiting for a busy reader or execution slot against the same 500 ms. Waiting
+for publication or a new snapshot uses the original preparation deadline.
+Internal retries never renew either budget.
 
 ### Parallel MCP searches
 
-Starting with dev.160, an agent can send four `shin_query` requests on
+An agent can send four `shin_query` requests on
 one connection, each with its own `project`. The adapter runs two source
 operations at a time and queues two more in arrival order. Keep each
 result's `mcp_snapshot` with its project for follow-up reads. The connection
@@ -525,28 +576,19 @@ the service. For example, after eight seconds in the queue, the service has
 up to 12 seconds to prepare the reader. Search and response time are separate.
 Other source operations keep their 500 ms queue limit.
 
-If the agent still runs the dev.159 adapter, send cold searches in pairs
-until you can [upgrade and reconnect Shin](native-client-setup.md#after-an-upgrade).
-That adapter also limits queued searches to 500 ms.
+Cancellation, expiry and disconnection release a waiting request's slot.
+The journal distinguishes a full adapter, a full queue and an expired wait.
+A `service-busy` response can include `shin.local-service-admission.v1`
+metadata identifying contention on one project, a global execution limit
+or a full waiting queue. Let current calls finish before trying a useful
+read again. There is no need to poll or repair the index.
 
-Cancelled, expired and disconnected waiters release their slots. The MCP
-journal distinguishes a full adapter, a full queue and an expired wait.
-If the adapter reports a capacity error, let outstanding calls finish and
-retry the affected request once.
+A peer's cancellation leaves other waiting requests intact. Shin checks
+lifecycle, authority and freshness again before dispatch. A query or path
+read interrupted by reader replacement may be admitted once more within
+its original deadline. The service never replays a checkpoint write.
 
-A persistent `service-busy` response can include `shin.local-service-admission.v1` metadata
-identifying project contention, global execution pressure or a full waiting queue.
-This is not a project validation failure. Continue useful direct-source work and,
-if still needed after current calls finish, make one useful query for that project.
-Neither polling nor manual index repair is required.
-
-A queued request is executed at most once. Disconnecting a waiter releases its
-slot. A peer's cancellation does not cancel another waiting request; transient
-reader loss preserves its original deadline. Lifecycle, publication authority and
-snapshot/source freshness are rechecked before dispatch, so queuing cannot make
-an old snapshot usable again.
-
-### Sessions and optional recovery notes (dev.45)
+## Sessions and optional recovery notes
 
 Open **Journal** in Monitor for all projects, or **Project log** inside a project
 to filter its recorded calls. Rows show local time, outcome and recorded duration,
@@ -605,6 +647,8 @@ that interval. Existing rows without labels stay unknown. All retained calls are
 analysed in the background; the displayed episode limit does not sample their
 counts. Repeated reads may be useful and do not measure wasted work or forgetting.
 
+### Save and resume a task
+
 For a useful stopping point, `shin_checkpoint` accepts the selected project,
 actual `session_id`, a stable `task_key`, current `task`, concise `progress`, and
 one to four focused `queries`. Optional `paths` and `next_steps` preserve a small
@@ -612,14 +656,26 @@ explicit handoff. `shin_resume` takes the same binding and current objective.
 Notes live outside the project in the recorded data home's private `sessions`
 directory. Replacing a saved note requires its returned `expected_revision`.
 
-Session operations use an independent worker after project qualification:
-a cold or busy source reader does not prevent saving or resuming notes.
-Authority, freshness, source
-and snapshot checks still apply, within the existing execution/deadline limits.
-`session_preparation` reports the worker's measured preparation stages. A refusal
-with `execution_started=false` means the operation did not start; an uncertain
-transport outcome requires inspecting `shin_resume` before replacing a
-checkpoint with its exact revision.
+Session operations use an independent worker after project qualification.
+There is no need to warm the search reader first. Authority, freshness,
+source, snapshot and capacity checks still apply. A refusal with
+`execution_started=false` means this attempt did not start. If delivery is
+uncertain, inspect the saved note with `shin_resume` before replacing it
+with its exact revision.
+
+**Development build after dev.167.** Search can run alongside a save or
+resume for the same project. If the session reports `project-updating`,
+an active search can still return independently verified sources.
+At most one of the two execution slots can run session work across all
+projects. Session requests for one project stay in order. A second session request can receive `service-busy`
+after the 500 ms execution wait.
+
+The worker verifies the qualified generation without rebuilding it on every
+handoff. `work_performed.full_generations` counts full generations during both
+preparation and evaluation, including work to qualify a missing receipt.
+`session_preparation` reports the stages and whether the structural checks were
+reused (`live_checks_reused`). `session_evaluation_ms` measures the subsequent
+note operation.
 
 Resume reuses Core's age, objective and worktree checks. Review its flags and
 current evidence before continuing; a note is a caller assertion. Core readiness
@@ -630,7 +686,7 @@ context queries keep their existing fast path. Missing or refused checkpoints
 are optional: continue with a useful current-code query and preserve saved state.
 See the [recovery contract](machine/local-session-recovery-v1.json).
 
-### Session and model attribution (dev.14)
+### Session and model attribution
 
 For unfamiliar code in enrolled projects, agents use Shin first; known files and
 symbols can be read directly. If retrieval fails or is insufficient, continue
@@ -659,11 +715,11 @@ The native usage collector can separately read model names from client history;
 those names do not identify the model behind a particular MCP call. Supplying a
 default model in shared client configuration would also mislabel model switches.
 
-### Release update checks (macOS)
+## Release update checks (macOS)
 
-These commands belong to the native kit. Homebrew packages use `brew upgrade`;
-Windows Monitor uses reviewed MSI installation with UAC and its own helper;
-these native installation commands belong to macOS.
+Use these commands with the native macOS kit. For other packages, follow
+[Homebrew upgrades](homebrew.md#upgrade) or the
+[Windows MSI procedure](windows-desktop.md#monitor-setup-and-updates).
 
 `shin-ce update-check [--prefix DIR]` reads the public releases feed and returns
 an eligible newer kit with an opaque `revision`. It performs no installation.
@@ -686,11 +742,11 @@ retrieval checks remain enforced while the service prepares it.
 
 `update-acknowledge --revision REVIEW_HASH` explicitly acknowledges a saved result
 only after the installed payload is verified and its native recovery journal is
-complete. Monitor exposes this through **Last update result…**. Stale review
+complete. In Monitor, open **About Shin → Last update**. Stale review
 hashes or a pending recovery remain refusals; acknowledgement never repairs an
 index or replays an installation.
 
-### Windows MSI project preparation
+## Windows MSI project preparation
 
 Windows provides `shin-ce prepare-projects [--home DIR] [--check]`.
 After a successful MSI installation, it prepares enrolled folders with the
@@ -700,7 +756,7 @@ runs as the normal desktop user and records failures per project in the private
 or outdated completion. Detached projects stay detached. See the [Windows guide](windows-desktop.md#monitor-setup-and-updates)
 for the MSI completion action and unattended installation boundaries.
 
-### Agent access and live catalogs
+## Agent access and live catalogs
 
 `shin-ce client-targets --root /path/to/project` adds an `access_state` for each
 detected settings destination: `configured`, `not-configured`,

@@ -5,14 +5,14 @@
   "title": "Optional Observer Desktop Integration",
   "summary": "Keep desktop status and management controls as optional adapters around the local Observer and Core contracts. Platform-specific setup and update capabilities are documented separately.",
   "ownership": {
-    "core": "Owns profile selection, indexing, retrieval, and evidence schemas.",
+    "core": "Owns project-file discovery, standalone profile selection, indexing, retrieval and evidence schemas.",
     "observer": "Owns local source observation, state, and explicit delivery.",
     "desktop": "Owns user-facing status, command dispatch, and display of typed results."
   },
   "interaction": {
-    "statusView": "Show selected route, observation age, queue state, and typed errors.",
-    "queryView": "Context retrieval is available through CLI and MCP. The current Monitor displays readiness, projects, activity and settings; it does not provide an interactive source-query view.",
-    "actions": "Project enrollment, agent configuration, storage cleanup, profile approval and update installation remain explicit operations. Available graphical actions differ by platform; Windows currently checks releases and opens download links without installing them."
+    "statusView": "Overview shows service status and charts. Projects shows registered folders, readiness, coverage and actions. The footer opens Journal, Settings and About Shin.",
+    "queryView": "Use CLI or MCP to retrieve context. Monitor displays service observations and diagnostics.",
+    "actions": "Enrollment, agent access, cleanup and installation require explicit actions. About Shin offers update checks for native installations. Native macOS uses the independent Updater. Homebrew owns formula upgrades. Windows Monitor verifies the MSI and hands installation to Windows Installer with UAC. Portable ZIP replacement is manual."
   },
   "safety": [
     "Closing a window does not imply source mutation or queue acknowledgement.",

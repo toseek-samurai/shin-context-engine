@@ -5,6 +5,7 @@
 #include "context_internal.h"
 #include "generated_io.h"
 #include "generated_snapshot.h"
+#include "generation_admission.h"
 #include "snapshot_verification.h"
 #include "local_source_relevance.h"
 #include "source_discovery.h"
@@ -57,6 +58,42 @@ constexpr std::uintmax_t selected_bytes_limit = 16U * 1024U * 1024U;
 constexpr std::size_t selected_files_limit = 64;
 
 using SourceBindings = std::map<std::string, const Json*>;
+
+// Only explicit diagnostic probes time the individual final checks. These
+// intervals stay in the response, outside retained activity and history.
+struct VerificationTiming {
+    core::SteadyClock::time_point last;
+    Json stages;
+    void mark(const char* stage) {
+        const auto now = core::SteadyClock::now();
+        stages[stage] = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+    }
+};
+
+Json notification_wait_ms(const LocalChanges::FlushTiming& t) {
+    Json result{{"total", t.total_ms}};
+#ifdef __APPLE__
+    result["serialization"] = t.serialized_ms;
+    result["native"] = t.native_ms;
+    result["callbacks"] = t.callbacks_ms;
+    if (t.inventory_ms > 0 || t.interrupted_ms > 0) {
+        result["bounded_wait"] = t.bounded_wait_ms;
+        if (t.inventory_ms > 0) result["inventory"] = t.inventory_ms;
+        else result["interrupted_inventory"] = t.interrupted_ms;
+    }
+#endif
+    return result;
+}
+
+// A partial read uses the publisher's observation of the changed tree,
+// never the qualification of the old snapshot held by the reader.
+struct ReadWindow {
+    bool selected_only = false;
+    std::optional<std::uint64_t> epoch;
+    std::string_view selection_inventory;
+};
+
 void collect_paths(const Json& value, const SourceBindings& sources, std::set<std::string>& selected) {
     if (value.is_array()) {
         for (const auto& entry : value) collect_paths(entry, sources, selected);
@@ -89,6 +126,9 @@ struct LocalQuerySession::Impl {
     core::ProjectIgnoreBinding exclusions;
     std::map<std::string, std::string> ignore_file_digests;
     std::uint64_t epoch = 0;
+#ifdef __APPLE__
+    std::string qualified_inventory;
+#endif
     double prepared_ms = 0;
     std::uint64_t requests = 0;
     std::int64_t prepared_at_ms = 0;
@@ -162,7 +202,17 @@ struct LocalQuerySession::Impl {
         }
         if (!partial && qualification.prepare_source_discovery) {
             stage("reader-source-cache");
-            discovery = std::make_unique<core::SourceDiscoveryIndex>(options, cache, qualification.admission);
+            discovery = std::make_unique<core::SourceDiscoveryIndex>(options, cache, qualification.admission.get(),
+                std::function<bool()>{}, qualification.preloaded_cache, qualification.committed_seal);
+#ifdef __APPLE__
+            if (qualification.admission && options.profile.automatic_project_files && options.profile.bootstrap_only &&
+                config.profile == "generic-source" && status.value("readiness_scope", "") == "automatic-project-files")
+                qualified_inventory = qualification.admission->source_metadata_digest(digest);
+#endif
+        } else if (!partial) {
+            // Only the single-use session worker owns this admission beyond
+            // setup. Neither the resident reader nor the snapshot retains it.
+            options.generation_admission = std::move(qualification.admission);
         }
         if (qualification.prepare_source_discovery && fs::exists(cache)) {
             std::size_t entries = 0;
@@ -185,13 +235,76 @@ struct LocalQuerySession::Impl {
         return files;
     }
 
-    void guard(std::optional<std::uint64_t> selected_epoch = {}) {
+    bool confirm_delivery(ReadWindow* read, LocalChanges::FlushTiming* wait) {
+#ifdef __APPLE__
+        if (read && !qualified_inventory.empty() && (!read->selected_only || !read->selection_inventory.empty())) {
+            const auto start = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
+            std::function<bool()> delivered;
+            if (changes->flush_for_query(delivered, wait)) return true;
+
+            // A timeout or an earlier drain in flight grants nothing.
+            // Re-enumerate every eligible path, document
+            // role, exclusion and file stamp under the publication lock.
+            const auto before = changes->sequence();
+            if (read->selected_only && !read->epoch) read->epoch = before;
+            if (before != read->epoch.value_or(epoch)) return false;
+            const auto checking = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
+            struct Delivered {};
+            bool interrupted = false;
+            try {
+                const auto observed = core::observe_worktree_metadata(options, [&] {
+                    if (delivered && delivered()) throw Delivered{};
+                });
+                const auto expected = read->selected_only ? read->selection_inventory : std::string_view(qualified_inventory);
+                if (observed.payload.empty() || digest(observed.payload) != expected) return false;
+            } catch (const Delivered&) {
+                // This request's own synchronous drain and callback queue
+                // have both finished. Discard the partial scan in full.
+                interrupted = true;
+            } catch (const core::CliError&) {
+                return false;
+            }
+            if (wait) {
+                (interrupted ? wait->interrupted_ms : wait->inventory_ms) = core::elapsed_ms_since(checking);
+                wait->total_ms = core::elapsed_ms_since(start);
+            }
+            if (!changes->healthy() || changes->sequence() != before) return false;
+            verify_authority();
+            if (!exclusions.revision.empty() && verified_ignore_files() != ignore_file_digests) return false;
+            return true;
+        }
+#else
+        (void)read;
+#endif
+        changes->flush(wait);
+        return true;
+    }
+
+    bool guard(ReadWindow* read = nullptr, VerificationTiming* timing = nullptr,
+               bool defer_on_edit = false, LocalChanges::FlushTiming* wait = nullptr) {
+        // An unchanged-source selection owns one request-local epoch. Open
+        // it before checking authority, never advance it on the closing
+        // guard, and never replace the qualified epoch of this reader.
+        const bool opening = read && read->selected_only && !read->epoch;
+        if (opening) {
+            if (!confirm_delivery(read, wait))
+                throw Error("project-updating", "Cannot establish a stable source selection.");
+            if (!read->epoch) read->epoch = changes->sequence();
+        }
         verify_authority();
+        if (timing) timing->mark("authority");
         if (!exclusions.revision.empty() && verified_ignore_files() != ignore_file_digests)
             throw Error("project-updating", "Project exclusions changed; preparing a fresh generation.");
-        changes->flush();
-        if (!changes->healthy() || (!partial && changes->sequence() != selected_epoch.value_or(epoch)))
+        if (timing) timing->mark("exclusions");
+        const bool confirmed = opening || confirm_delivery(read, wait);
+        if (!changes->healthy())
             throw Error("project-updating", "Source observation changed; background preparation is in progress.");
+        const auto expected = read && read->epoch ? *read->epoch : epoch;
+        if (!confirmed || (!partial && changes->sequence() != expected)) {
+            if (defer_on_edit) return false;
+            throw Error("project-updating", "Source observation changed; background preparation is in progress.");
+        }
+        if (timing) timing->mark("notifications");
         const auto paths = core::expected_generated_relative_files(options);
         core::verify_snapshot_filesystem(config.out_dir, {paths.begin(), paths.end()});
         for (const auto& [path, metadata] : artifacts)
@@ -200,9 +313,12 @@ struct LocalQuerySession::Impl {
         for (const auto& [path, metadata] : cache_files)
             if (core::file_metadata(path) != metadata)
                 throw Error("project-updating", "Derived search cache changed; background preparation is in progress.");
+        if (timing) timing->mark("artifacts");
         for (const auto& [path, exists] : links)
             if (!partial && core::observed_link_exists(options.profile.automatic_project_files, config.root, path) != exists)
                 throw Error("project-updating", "A generation dependency changed; background preparation is in progress.");
+        if (timing) timing->mark("links");
+        return true;
     }
 
 };
@@ -221,6 +337,17 @@ bool LocalQuerySession::observed_unchanged() {
     return impl_->changes->healthy() && impl_->changes->sequence() == impl_->epoch;
 }
 
+bool LocalQuerySession::idle_change_pending() {
+#ifdef __APPLE__
+    // FSEvents delivers on its own queue. An idle tick can consume the
+    // notification token without synchronously draining the system daemon.
+    // Request admission and final verification still flush the stream.
+    if (!impl_->partial)
+        return !impl_->changes->healthy() || impl_->changes->sequence() != impl_->epoch;
+#endif
+    return !observed_unchanged();
+}
+
 bool LocalQuerySession::can_retain_sources() const {
     return !impl_->partial && impl_->discovery && impl_->changes->healthy() &&
         impl_->options.profile.automatic_project_files && impl_->options.profile.bootstrap_only &&
@@ -236,6 +363,8 @@ Json LocalQuerySession::description() const {
         result["documentation_warnings"] = impl_->status.at("readiness").value("documentation_warnings", 0);
     result["source_scope"] = impl_->status.at("source_scope");
     if (can_retain_sources()) result["refresh_selection"] = true;
+    if (impl_->discovery && impl_->discovery->preparation_metrics().value("cache_preloaded", false))
+        result["source_cache_preloaded"] = true;
     if (impl_->partial) {
         result["retained_profile"] = true;
         result["profile_revision"] = impl_->status.at("profile_revision");
@@ -243,8 +372,9 @@ Json LocalQuerySession::description() const {
     return result;
 }
 
-Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selected_only) {
+Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mode, std::string_view selection_inventory) {
     auto& state = *impl_;
+    const bool selected_only = mode == ReadMode::selected_only;
     if (request.root != state.config.root) throw Error("service-project-denied", "Resident project binding differs.");
     if (selected_only && (!can_retain_sources() || (request.command != "query" &&
         !(request.command == "read" && !request.path.empty() && request.record.empty()))))
@@ -262,15 +392,18 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
     const auto generations = core::generation_execution_count();
     const auto publication = selected_only ? shin::generated_io::IndexLock::try_read(state.config.out_dir) :
                                              core::lock_index_for_read(state.config.out_dir);
-    if (!publication) return nullptr;
+    if (!publication)
+        throw Error("selection-publication-busy", "The publication lock is busy. No selection was attempted.");
     // The published epoch is never advanced. Fence a single selection with
     // a fresh watch token while keeping all authority and artifact checks.
-    std::optional<std::uint64_t> selected_epoch;
-    if (selected_only) {
-        state.changes->flush();
-        selected_epoch = state.changes->sequence();
-    }
-    state.guard(selected_epoch);
+    ReadWindow window;
+    window.selected_only = selected_only;
+    window.selection_inventory = selection_inventory;
+    auto* read = request.command == "status" ? nullptr : &window;
+    LocalChanges::FlushTiming admission_wait, final_wait;
+    if (!state.guard(read, nullptr, mode == ReadMode::notify_on_edit && can_retain_sources(),
+                     request.diagnostic ? &admission_wait : nullptr))
+        return nullptr;
     const double admission_ms = core::elapsed_ms_since(started);
     auto result = state.status;
     result["command"] = request.command;
@@ -294,7 +427,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
         result["retrieval_ready"] = true;
         result["next_action"] = "use-verified-sources-only";
         result["freshness_contract"]["mode"] = "refresh-selected-sources";
-        result["freshness_contract"]["observation_epoch"] = *selected_epoch;
+        result["freshness_contract"]["observation_epoch"] = *window.epoch;
         result["source_coverage"] = {{"state", "partial"}, {"reason", "project-updating"},
             {"notice", "Indexing changes. Only verified unchanged source text is included. New or changed files, document conclusions and relationships may be missing. Do not infer absence."}};
     } else if (fs::exists(state.workspace / "watch")) {
@@ -394,6 +527,8 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
     } else if (request.command != "status") throw Error("service-method-denied", "Resident reader only serves project reads.");
     const double retrieval_ms = core::elapsed_ms_since(retrieval_started);
     const auto verification_started = core::SteadyClock::now();
+    VerificationTiming verification{verification_started, nullptr};
+    auto* timing = request.diagnostic ? &verification : nullptr;
     if (selected_only && (paths.empty() || (request.command == "read" && !paths.contains(request.path))))
         return nullptr;
     if (paths.size() > selected_files_limit) throw Error("selected-source-budget", "Selected source verification exceeds its file budget.");
@@ -408,6 +543,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
         (void)core::read_bound_source(state.config.root, path, binding.at("content_hash"), selected_bytes_limit);
         observed.emplace(path, before);
     }
+    if (timing) timing->mark("source_bytes");
     LocalContextDelivery delivery(result, state.config);
     if (request.command == "query" && state.partial)
         result["source_context"] = "Partial approved context: use the verified document evidence and snapshot-bound file reads. New or changed sources are not included.";
@@ -419,10 +555,12 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
         result["source_context"] = "Source omitted: current bytes do not match the approved snapshot.";
         result["native_read_complete"] = false;
     } else if (request.command == "inspect" || request.command == "read") delivery.followup(source, request.source_range);
-    state.guard(selected_epoch);
+    if (timing) timing->mark("projection");
+    state.guard(read, timing, false, timing ? &final_wait : nullptr);
     for (const auto& [path, metadata] : observed)
         if (core::profile_path_contains_symlink(state.config.root, path) || core::file_metadata(state.config.root / path) != metadata)
             core::throw_file_changed_during_verification(state.config.root / path);
+    if (timing) timing->mark("source_stability");
     if (state.partial) {
         auto& coverage = result["source_coverage"];
         coverage["omitted_files"] = omitted.size();
@@ -459,6 +597,12 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, bool selecte
         const auto file = journal_file_id(request.path);
         result["work_performed"]["read_identity"] = {{"file_id",file},
             {"version_id",digest(file + ":" + state.sources.at(request.path)->at("content_hash").get<std::string>())}};
+    }
+    if (timing) {
+        timing->mark("accounting");
+        result["verification_phases_ms"] = std::move(timing->stages);
+        result["notification_wait_ms"] = {{"admission", notification_wait_ms(admission_wait)},
+                                           {"final", notification_wait_ms(final_wait)}};
     }
     result["phase_ms"] = {{"admission", admission_ms}, {"retrieval", retrieval_ms},
         {"documents", document_ms}, {"source", source_ms}, {"source_collection", collection_ms},

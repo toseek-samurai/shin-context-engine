@@ -13,11 +13,19 @@ struct AuditedWorktree {
     DoctorSourceAudit audit;
 };
 
-// Fresh reads captured during a checked cache transfer. Only the receiver
-// holding the same publication lock may consume this observation.
+// Fresh reads captured during observation or a checked cache transfer. Only
+// the receiver holding the same publication lock may consume this observation.
 struct PublicationObservation {
     VerifiedSnapshot snapshot;
     std::unique_ptr<AuditedWorktree> sources;
+};
+
+// Caller-owned totals for source-cache preparation. No state on a shared reader.
+struct AdmissionTimings {
+    double membership_ms = 0;
+    double inputs_ms = 0;
+    double outputs_ms = 0;
+    unsigned membership_walks = 0;
 };
 
 // A process-local checkpoint for idle reconciliation under uninterrupted native
@@ -82,12 +90,21 @@ public:
     // collects the live source audit. Only a completed pass can return it.
     std::size_t verify_content_together(const RuntimeOptions& options,
         const GenerationAdmission& other, const RuntimeOptions& other_options,
-        std::unique_ptr<AuditedWorktree>* capture = nullptr) const;
+        std::unique_ptr<AuditedWorktree>* capture = nullptr, AdmissionTimings* timings = nullptr) const;
     VerifiedSnapshot verify_and_load_snapshot(const RuntimeOptions& options, std::uintmax_t max_bytes,
                                               std::uintmax_t max_file_bytes) const;
-    IndexFreshness assess(const RuntimeOptions& options) const;
+    IndexFreshness assess(const RuntimeOptions& options, AdmissionTimings* timings = nullptr) const;
+    // Session workers are separate from preparation. Recheck the live bytes
+    // against the same admission while the session holds its publication lock.
+    IndexFreshness assess_session(const RuntimeOptions& options, const WorktreeInventory& observed) const;
     void verify_content(const RuntimeOptions& options) const;
+    // Final check of an already current automatic project, under the same
+    // publication lock. Only a proven source race can supersede this check.
+    void verify_refresh_content(const RuntimeOptions& options) const;
     std::unique_ptr<const IdleGenerationCheckpoint> idle_checkpoint(IdleGenerationCheckpoint::Digest digest) const;
+    // Process-local comparison value for a complete admitted worktree. It
+    // carries no permission to use a snapshot or skip selected-file checks.
+    std::string source_metadata_digest(IdleGenerationCheckpoint::Digest digest) const;
     const DoctorSourceAudit* doctor_source_audit(const RuntimeOptions& options) const;
     // Equality of two independently observed automatic generations, including
     // file identities and the live secret audit. Empty means not comparable.
@@ -105,11 +122,19 @@ private:
     // Never expose this provisional binding before joint byte verification.
     friend class SourceDiscoveryIndex;
     friend class ValidationGeneration;
+    // Borrowed synchronously for a candidate's cache construction only.
+    // No observer from this check is retained by either admission.
+    IndexFreshness assess_candidate(const RuntimeOptions& options, AdmissionTimings& timings,
+                                    const std::function<bool()>& membership) const;
     std::shared_ptr<const GenerationAdmission> bind_published_copy(
         const RuntimeOptions& source, const RuntimeOptions& destination, const VerifiedSnapshot& snapshot) const;
     void verify_unchanged(const RuntimeOptions& options, bool complete_inventory = false) const;
+    void verify_with_membership(const RuntimeOptions& options, const std::function<bool()>& membership,
+                                AdmissionTimings* timings) const;
+    IndexFreshness verified_freshness() const;
     void verify_binding(const RuntimeOptions& options) const;
-    void verify_sources(const RuntimeOptions& options, bool complete_inventory = false) const;
+    void verify_sources(const RuntimeOptions& options, const std::function<bool()>& membership,
+                        AdmissionTimings* timings = nullptr) const;
     void verify_outputs(const RuntimeOptions& options) const;
     void verify_snapshot_bytes(const VerifiedSnapshot& snapshot) const;
     void append_source_files(std::map<fs::path, FileFingerprint>& files) const;
@@ -119,6 +144,7 @@ private:
     std::optional<DoctorSourceAudit> source_audit_;
     WorktreeInventory sources_;
     std::map<std::string, FileFingerprint> outputs_;
+    std::shared_ptr<const std::string> refresh_manifest_;
     std::map<std::string, bool> links_;
     Json retool_environment_;
     bool retool_ = false;

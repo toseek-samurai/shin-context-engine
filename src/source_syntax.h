@@ -73,7 +73,6 @@ std::string_view structure_language(std::string_view path, std::string_view cont
 bool source_program_path(std::string_view path);
 bool source_script_path(std::string_view path);
 bool source_native_path(std::string_view path);
-SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path);
 
 // Relative byte offsets into a bounded, masked prefix at a known Python
 // declaration. The docstring and the first statement are separate evidence.
@@ -91,6 +90,7 @@ struct SyntaxChunk {
 };
 
 struct SyntaxChunking {
+    static constexpr std::size_t default_bytes = 1024, default_chunks = 4096;
     bool supported = false;
     bool syntax_complete = false;
     bool coverage_complete = false;
@@ -98,8 +98,14 @@ struct SyntaxChunking {
     std::vector<SyntaxChunk> chunks;
 };
 
+// A file-first index needs both views of the same masked input. Only the
+// parse is shared. Traversal budgets and completion flags remain independent.
+SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path,
+                                  SyntaxChunking* routing = nullptr);
+
 // Byte-exact, contiguous pieces; fallback and coverage are independent of syntax.
 SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view path,
-                                  std::size_t max_bytes = 1024, std::size_t max_chunks = 4096);
+                                  std::size_t max_bytes = SyntaxChunking::default_bytes,
+                                  std::size_t max_chunks = SyntaxChunking::default_chunks);
 
 }  // namespace shin::context

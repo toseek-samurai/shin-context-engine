@@ -144,13 +144,16 @@ LocalRefreshPool::Slot* LocalRefreshPool::try_start(const LocalProjectRequest& r
     // project's checkpoint down with it. Keeping the primary resident still
     // costs memory, so apply the same reservation as a concurrent pair.
     auto& primary = slots_[0];
+    const bool constrained = !pressure_.reason(now).empty();
     const bool isolate = !primary.run && primary.worker && !slots_[1].run &&
         (intent.cause == RefreshCause::publication || intent.cause == RefreshCause::retry ||
-         (intent.cause == RefreshCause::change && !pressure_.reason(now).empty())) &&
+         (intent.cause == RefreshCause::change && constrained)) &&
         RefreshCapacity::sample().refusal(primary.worker->rss_bytes(), 0).empty();
     auto& slot = primary.run || isolate ? slots_[1] : primary;
     if (slot.run) throw Error("project-busy", "Both refresh workers are occupied.");
     auto run = std::make_unique<RefreshRun>(request);
+    run->constrained = constrained;
+    if (constrained) run->work["parallelism_limit"] = RefreshPressure::constrained_workers;
     run->work["trigger"] = intent.name();
     run->work["interactive"] = intent.interactive;
     run->work["temporary_worker"] = &slot != &primary;

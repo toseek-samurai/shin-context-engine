@@ -1,16 +1,13 @@
 # Shin Tray Mark
 
-ShinTrayTemplate.png is a transparent monochrome adaptation of the owner-provided
-shin-symbol-boldest-sand-glow.png, generated with the built-in image_gen tool on
-2026-10-08. The original artwork is preserved on the owner's Desktop, not required
-at runtime. No external logo service or generated-image directory is referenced
-by the app. macOS renders the alpha mask as a light/dark adaptive template.
+[ShinTrayTemplate.png](ShinTrayTemplate.png) is a transparent monochrome
+adaptation of the project owner's `shin-symbol-boldest-sand-glow.png`.
+It was generated with image_gen on 2026-10-08. The simplified mark keeps
+the four-point star, stem and leaves inside one ring. Wide gaps keep the
+shapes legible at menu bar size. macOS tints the alpha mask for light and
+dark appearances.
 
-Prompt: Preserve the centered four-point concave star, vertical stem and two
-upward side curves/leaf bowl. Simplify the double outer ring to one bold circle
-for18-20pt menu-bar use. Remove glow, gradients, beige and opaque background.
-Use solid black strokes, generous gaps, rounded joins, centered symmetric geometry
-and a genuinely transparent background; no text, mockup or second variant.
-
-The generated1254px image is decoded at64px with ImageIO, then displayed at20pt.
+ImageIO decodes the 1254 px image as a 64 px thumbnail for a 20 pt template.
+When an update is available, the [status item](../status_item.h) draws
+an upward arrow in the top right of the same template. The status item keeps its square slot in both states.
 Status and command icons are runtime SF Symbols, not generated bitmap assets.

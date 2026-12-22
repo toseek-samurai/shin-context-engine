@@ -59,6 +59,27 @@ int main() {
         pending["reason"] = "waiting-for-qualification";
         check(bounded_admission_diagnostic(pending).is_null(), "inconsistent qualification evidence accepted");
         pending["context_qualified"] = false;
+        auto active = pending;
+        active["active_refresh_stage"] = "source-cache-transfer";
+        active["refresh_elapsed_ms"] = 23000;
+        check(local_mcp_recovery("project-updating", active, "query").at("diagnostic") == active,
+              "qualification wait lost the active background stage");
+        active["verified_source_selection"] = true;
+        check(bounded_admission_diagnostic(active) == active, "stage hid verified selection from a status probe");
+        for (const auto& change : Json::array({{{"active_refresh_stage", "/private/path"}},
+                {{"active_refresh_stage", 12}}, {{"refresh_elapsed_ms", -1}}, {{"refresh_elapsed_ms", 180001}},
+                {{"refresh_elapsed_ms", 0.2}}, {{"path", "/private/path"}}})) {
+            auto unsafe = active; unsafe.update(change);
+            check(bounded_admission_diagnostic(unsafe).is_null(), "unbounded background evidence accepted");
+        }
+        for (const auto* field : {"active_refresh_stage", "refresh_elapsed_ms"}) {
+            auto incomplete = active; incomplete.erase(field);
+            check(bounded_admission_diagnostic(incomplete).is_null(), "partial stage diagnostic accepted");
+        }
+        active.erase("verified_source_selection");
+        active["reason"] = "reader-preparing";
+        active["context_qualified"] = true;
+        check(bounded_admission_diagnostic(active).is_null(), "ordinary warming acquired an unrelated refresh stage");
         const auto retry = local_mcp_recovery("refresh-timeout", pending, "status");
         check(retry.at("retry_after_ms") == 0 && retry.at("next_action") == "query-once-with-bounded-readiness-wait",
               "a confirmed retry slot must offer one useful query");

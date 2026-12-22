@@ -90,7 +90,7 @@ Create a bounded `shin.session-draft.v1` input. Reuse an explicit reviewed
 
 Capture using the resolved binary and argument vector:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <root> --out-dir <out-dir> checkpoint --input <external-draft.json> --task-id <task-id> --thread-id <thread-id>
 ```
 
@@ -104,7 +104,7 @@ payloads, raw tool output, and large evidence fragments do not belong here.
 
 After an interruption or return to the same task:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <root> --out-dir <out-dir> resume --checkpoint <external-checkpoint.json> --task-id <task-id> --thread-id <thread-id> --require-current
 ```
 

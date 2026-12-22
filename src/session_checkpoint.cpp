@@ -65,9 +65,10 @@ Json evaluate_checkpoint(const RuntimeOptions& input_options, const SessionEvalu
     const Json comparison = compare_worktree(options, session.manifest(), inventory, 32);
     const bool complete = worktree_observation_complete(inventory);
     bool current = comparison.at("current").get<bool>() && complete;
-    if (current) {
-        const IndexFreshness freshness = assess_index_freshness(options, true);
-        current = freshness.current && freshness.fully_verified && freshness.snapshot_id == session.freshness().snapshot_id;
+    if (current || command.admission) {
+        const IndexFreshness freshness = command.assess_freshness(options, inventory);
+        current = current && freshness.current && freshness.fully_verified &&
+                  freshness.snapshot_id == session.freshness().snapshot_id;
     }
     if (command.require_current && !current) {
         throw_index_error("checkpoint-index-not-current", "Checkpoint requires a complete current index.");

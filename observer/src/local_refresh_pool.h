@@ -39,6 +39,7 @@ struct RefreshRun {
     LocalSuspendObservation suspension;
     Json work = Json::object(), phases = Json::object(), rss_peaks = Json::object();
     std::string stage;
+    bool constrained = false;
     std::uint64_t peak = 0;
     double elapsed_ms = 0.0;
     void sample(const LocalWorkerProcess& worker, Clock::time_point now) noexcept;
@@ -61,6 +62,7 @@ public:
     };
     bool available(const RefreshIntent& intent, bool readers_busy);
     bool primary_idle() const { return !slots_[0].run; }
+    bool both_active() const { return slots_[0].run && slots_[1].run; }
     bool retains(std::uint64_t generation) const {
         return slots_[0].worker && slots_[0].generation == generation;
     }

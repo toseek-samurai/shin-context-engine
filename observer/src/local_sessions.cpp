@@ -63,6 +63,7 @@ Json local_session_operation(const core::RuntimeOptions& options, const fs::path
     const auto parent = request.home / "sessions";
     const auto slot = parent / digest(binding.dump());
     core::SessionEvaluationOptions command;
+    command.admission = options.generation_admission.get();
     command.task_id = request.task_id; command.thread_id = request.session_id;
     if (request.command == "resume") command.current_task = request.session_task;
     command.jobs = 1;

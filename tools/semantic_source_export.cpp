@@ -274,7 +274,7 @@ void export_sources(const fs::path& root, const fs::path& out, bool chunks, bool
             ++count;
         }
     }
-    if (read_file(out / kGeneratedDir / "manifest.json") != snapshot.manifest_content) {
+    if (read_file(out / kGeneratedDir / "manifest.json") != snapshot.manifest_content()) {
         throw std::runtime_error("Publication changed during export");
     }
     std::cout << Json({{"type", "complete"}, {"records", count}, {"source_files", by_path.size()},

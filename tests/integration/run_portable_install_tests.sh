@@ -128,6 +128,20 @@ while IFS= read -r relative; do
   fi
 done < <("$jq_bin" -r '.layout.thirdPartyLicenses[]' "$distribution")
 
+# Also catch notices that ship without appearing in the distribution contract.
+# The optional Linux allocator has its own notice outside the default layout.
+"$jq_bin" -r '.layout.thirdPartyLicenses[]' "$distribution" >"$work_root/declared-notices.txt"
+if [[ -f "$share_root/shin-core-allocator.json" ]]; then
+  "$jq_bin" -er '.nativeCompanions.optionalCoreAllocator.license | ltrimstr("share/shin-context/")' \
+    "$distribution" >>"$work_root/declared-notices.txt"
+fi
+LC_ALL=C sort "$work_root/declared-notices.txt" >"$work_root/expected-notices.txt"
+(cd "$share_root" && find licenses -type f -print) | LC_ALL=C sort >"$work_root/installed-notices.txt"
+if ! diff -u "$work_root/expected-notices.txt" "$work_root/installed-notices.txt"; then
+  echo "portable license inventory differs from its distribution contract" >&2
+  exit 1
+fi
+
 # Reject every undeclared profile, including future development-only profiles.
 "$jq_bin" -r '.layout.genericProfiles[] | split("/")[-1]' "$distribution" | LC_ALL=C sort >"$work_root/expected-profiles.txt"
 for profile in "$profile_dir"/*.json; do basename "$profile"; done | LC_ALL=C sort >"$work_root/installed-profiles.txt"

@@ -32,7 +32,6 @@ a Python plugin does not replace it.
 
 Handoff and correlation: [session guidance](references/session-and-execution.md).
 
-
 On failure, follow `recovery`; use `shin_help` if advertised.
 
 Keep parallel project calls independent; label evidence by root/workspace. A
@@ -42,8 +41,8 @@ refusal; it does not grant re-enrollment or permission to alter client settings.
 
 The service updates granted indexes automatically, including uncommitted files
 and non-Git projects. A standby project remains observed and wakes its reader on
-demand; it does not require another init. Freshness combines background
-qualification and selected-source checks, not a synchronous whole-corpus scan.
+demand; it does not require another init. Freshness includes background qualification and
+selected-source checks. Delayed events can require an inventory scan.
 For `source_coverage.state=partial`, report omissions and use verified context
 when `retrieval_ready=true`, even if `canonical_ready=false`. Do not claim full
 coverage. Use the visible lines of protected files. Changed/deleted files remain withheld until qualified refresh.
@@ -53,10 +52,10 @@ Grant, binding and route conflicts require owner review. The service follows
 file moves and edits. Report engine misses with the original query and expected
 evidence, and continue authorized source work.
 
-A preparing status is pending: submit the useful `shin_query`. It waits up to
-20 seconds inside one call. No manual sleeps or status polling. After that wait
-expires or a real blocker appears, use direct sources; return at a useful
-checkpoint. No call quotas.
+When `query_available=true` during preparation, submit one useful `shin_query`.
+Allow up to 20 seconds for readiness, including queue time. Avoid polling
+or manual sleeps. On timeout or a blocker, use authorized direct sources.
+Return at a useful checkpoint. No call quotas.
 Use the installed kit and the verified root and home. To register a project,
 the owner selects its folder and the agents that may use it. Shin discovers
 eligible text automatically. Project `.gitignore` rules apply. A root `.shinignore` can override them.

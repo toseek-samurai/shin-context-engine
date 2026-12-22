@@ -1,5 +1,5 @@
 #pragma once
-#include "local_refresh_stages.h"
+#include "shin/observer/local_refresh_stages.h"
 #include "local_refresh_recovery.h"
 #include <algorithm>
 #include <chrono>

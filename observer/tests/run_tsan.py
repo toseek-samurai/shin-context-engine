@@ -7,8 +7,13 @@ import sys
 
 
 CASES = (
+    'test_search_admitted_while_same_project_session_is_running',
+    'test_session_refresh_preserves_active_search',
+    'test_queued_selection_keeps_original_preparation_wait',
+    'test_publication_wait_is_not_execution_contention',
     'test_unchanged_policy_event_retains_one_query_and_snapshot',
     'test_unchanged_sources_during_automatic_refresh',
+    'test_verified_reads_progress_while_earlier_requests_need_the_new_generation',
     'test_queued_read_never_bypasses_snapshot_freshness',
     'test_superseded_refresh_parks_reader_until_a_new_stale_observation',
     'test_startup_reader_can_qualify_while_another_publication_is_locked',

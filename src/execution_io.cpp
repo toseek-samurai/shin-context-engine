@@ -33,7 +33,7 @@ private:
 }
 
 std::string read_regular_file(const fs::path& root, const std::string& relative_path,
-                              std::size_t maximum_bytes, bool source) {
+                              std::size_t maximum_bytes, bool source, [[maybe_unused]] int pinned = -1) {
     if (!profile_relative_path_valid(relative_path)) unavailable();
 #ifdef _WIN32
     try {
@@ -50,22 +50,24 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
         if (source) throw_source_observation_error("read-source-content", {error, std::generic_category()});
         unavailable();
     };
-    Descriptor directory(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    if (directory.get() < 0) io_failure(errno);
+    Descriptor directory(pinned < 0 ? ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1);
+    int parent = pinned < 0 ? directory.get() : pinned;
+    if (parent < 0) io_failure(errno);
     const fs::path relative(relative_path);
 #if defined(__APPLE__) && defined(O_NOFOLLOW_ANY)
     // Resolve every relative component under the pinned root in one syscall.
     // O_NOFOLLOW alone protects only the leaf. Never retry a refusal with it.
-    Descriptor file(::openat(directory.get(), relative_path.c_str(),
+    Descriptor file(::openat(parent, relative_path.c_str(),
                              O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK));
 #else
     for (const fs::path& component : relative.parent_path()) {
-        const int child = ::openat(directory.get(), component.c_str(),
+        const int child = ::openat(parent, component.c_str(),
                                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (child < 0) io_failure(errno);
         directory.replace(child);
+        parent = child;
     }
-    Descriptor file(::openat(directory.get(), relative.filename().c_str(),
+    Descriptor file(::openat(parent, relative.filename().c_str(),
                              O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
 #endif
     struct stat status {};
@@ -100,7 +102,7 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
     // the leaf. Recheck the type and identity in either case, then fence the
     // original named path too (the pinned directory might have moved).
     struct stat after {};
-    const bool unsafe = ::fstatat(directory.get(), relative_path.c_str(), &after, AT_SYMLINK_NOFOLLOW_ANY) != 0 ||
+    const bool unsafe = ::fstatat(parent, relative_path.c_str(), &after, AT_SYMLINK_NOFOLLOW_ANY) != 0 ||
         !S_ISREG(after.st_mode) || after.st_dev != status.st_dev || after.st_ino != status.st_ino;
 #else
     const bool unsafe = profile_path_contains_symlink(root, relative_path);
@@ -114,6 +116,46 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
 }
 
 }  // namespace
+
+struct SourceReadBatch::Directory {
+    fs::path root;
+#ifndef _WIN32
+    Descriptor pin;
+    struct stat identity {};
+
+    explicit Directory(const fs::path& path)
+        : root(path), pin(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) {
+        if (pin.get() < 0 || ::fstat(pin.get(), &identity) != 0)
+            throw_source_observation_error("read-source-content", {errno, std::generic_category()});
+    }
+    void verify() const {
+        struct stat current {};
+        if (::lstat(root.c_str(), &current) != 0)
+            throw_source_observation_error("read-source-metadata", {errno, std::generic_category()});
+        if (!S_ISDIR(current.st_mode) || current.st_dev != identity.st_dev || current.st_ino != identity.st_ino)
+            throw_source_changed_during_verification("verify-source-metadata");
+    }
+#else
+    explicit Directory(const fs::path& path) : root(path) {}
+#endif
+};
+
+SourceReadBatch::SourceReadBatch(const fs::path& root) : directory_(std::make_unique<Directory>(root)) {}
+SourceReadBatch::~SourceReadBatch() = default;
+
+std::string SourceReadBatch::read(const std::string& path, std::size_t maximum_bytes) const {
+#ifdef _WIN32
+    return read_bounded_source_file(directory_->root, path, maximum_bytes);
+#else
+    directory_->verify();
+    // A pinned directory does not grant continued permission to read it.
+    if (::faccessat(directory_->pin.get(), ".", R_OK | X_OK, AT_EACCESS) != 0)
+        throw_source_observation_error("read-source-content", {errno, std::generic_category()});
+    auto content = read_regular_file(directory_->root, path, maximum_bytes, true, directory_->pin.get());
+    directory_->verify();
+    return content;
+#endif
+}
 
 std::string read_execution_file(const fs::path& root, const std::string& relative_path, std::size_t maximum_bytes) {
     return read_regular_file(root, relative_path, maximum_bytes, false);

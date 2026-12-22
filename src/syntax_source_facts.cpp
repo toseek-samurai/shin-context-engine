@@ -232,6 +232,10 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
             }
         }
     }
+    // Minified sources can put hundreds of declarations on one long line.
+    // Keep only the last fully redacted, bounded preview for this file.
+    std::optional<std::pair<int, int>> preview_range;
+    std::string preview;
     for (const SyntaxDeclaration& declaration : syntax.declarations) {
         if (language == "yaml" && declaration.kind != "http-operation") continue;
         const bool has_enriched_fact = (language == "csharp" || language == "kotlin" || declaration.kind == "arrow-function") &&
@@ -244,11 +248,14 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
                      (language == "kotlin" && row.record_type == "kotlin-" + declaration.kind));
             });
         if (!has_enriched_fact) {
-            const std::string header = cpp_family ? declaration.header : preview_from_line_range(lines,
-                static_cast<std::size_t>(declaration.start_line - 1),
-                static_cast<std::size_t>(declaration.line), 420);
+            const auto range = std::pair{declaration.start_line, declaration.line};
+            if (!cpp_family && preview_range != range) {
+                preview = preview_from_line_range(lines, static_cast<std::size_t>(declaration.start_line - 1),
+                                                  static_cast<std::size_t>(declaration.line), 420);
+                preview_range = range;
+            }
             add_source_fact_row(rows, profile, path, declaration.line, language, declaration.kind,
-                                declaration.name, header);
+                                declaration.name, cpp_family ? declaration.header : preview);
             set_syntax_range(rows.back(), declaration);
             if (cpp_family || profile.automatic_project_files)
                 rows.back().id += "-b" + std::to_string(declaration.byte_offset);

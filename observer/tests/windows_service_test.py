@@ -230,6 +230,10 @@ def scenario(base):
             assert not saved['work_performed']['source_reader_warmed'], saved
             resumed = mcp.tool('shin_resume', session)
             assert resumed['ok'] and resumed['revision'] == saved['revision'], resumed
+            for result in (saved, resumed):
+                assert result['work_performed']['full_generations'] == 0, result
+                assert result['session_evaluation_ms'] >= 0, result
+            assert resumed['session']['index_freshness']['mode'] == 'qualified-generation-live-inputs', resumed
             assert {row['root']: row['pid'] for row in status()['resident_projects']} == readers
         finally:
             mcp.close()

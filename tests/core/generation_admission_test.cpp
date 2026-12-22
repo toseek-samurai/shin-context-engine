@@ -1,5 +1,7 @@
 #include "context_internal.h"
 #include "generation_admission.h"
+#include "validation_generation.h"
+#include "incremental_sources.h"
 #include "snapshot_verification.h"
 #include "generated_io.h"
 
@@ -24,6 +26,21 @@ template<class Action> void refuses(Action action) {
     try { action(); }
     catch (const CliError&) { return; }
     throw std::runtime_error("changed generation accepted");
+}
+
+void scoped_worker_limit() {
+    const auto normal = worker_count_for_items(64);
+    try {
+        ScopedWorkerLimit serial(1);
+        ScopedWorkerLimit nested(8);
+        expect(worker_count_for_items(64) == 1, "nested worker limit widened its parent");
+        unsigned independent = 0;
+        std::jthread reader([&] { independent = worker_count_for_items(64); });
+        reader.join();
+        expect(independent == normal, "background limit leaked into an independent reader");
+        throw std::logic_error("end of refresh");
+    } catch (const std::logic_error&) {}
+    expect(worker_count_for_items(64) == normal, "failed refresh left a worker limit behind");
 }
 
 void staged_blocks(const fs::path& base) {
@@ -55,6 +72,76 @@ void staged_blocks(const fs::path& base) {
            "missing clone source did not fall back to writing expected bytes");
 }
 
+void idle_membership(const fs::path& base, const fs::path& registry) {
+    // No watcher is running. Compare the idle observation with a fresh
+    // inventory after each edit, before the full scan can prime any new names.
+    RuntimeOptions options;
+    options.root = fs::canonical(base) / "idle-membership";
+    options.profile = make_profile("generic-source", registry);
+    const auto dir = options.root / "pkg" / "src";
+    const auto file = dir / "main.js";
+    write(file, "one\n");
+    write(dir / "guide.md", "# Topic\n");
+    write(dir / "opaque.dat", std::string("a\0b", 3));
+    const auto observe = [&] {
+        const auto idle = observe_worktree_metadata(options);
+        const auto full = observe_worktree(options);
+        expect(!idle.payload.empty() && idle.payload == worktree_metadata_payload(full),
+               "idle selection differs from the full inventory");
+        return idle;
+    };
+    const auto before = observe();
+    expect(before.fact_paths.size() == 2 && observe().payload == before.payload, "unstable idle metadata");
+
+    const auto stamp = fs::last_write_time(file);
+    write(file, "two\n");
+    fs::last_write_time(file, stamp);
+    expect(observe().payload != before.payload, "same-length edit with restored mtime was missed");
+    const auto binary = dir / "opaque.dat";
+    const auto old = fs::last_write_time(binary);
+    write(binary, "abc");
+    fs::last_write_time(binary, old);
+    expect(observe().fact_paths.size() == 3, "binary classification outlived a changed stamp");
+
+    // A case-only rename can leave the old spelling resolvable.
+    fs::rename(file, dir / "temporary");
+    fs::rename(dir / "temporary", dir / "Main.js");
+    const auto renamed = observe();
+    expect(renamed.fact_paths.front() == "pkg/src/Main.js", "stale directory spelling");
+    fs::rename(dir / "Main.js", dir / "other.js");
+    expect(observe().payload != renamed.payload, "equal-count rename was missed");
+    write(dir / "new.js", "new");
+    expect(observe().fact_paths.size() == 4, "new member was missed");
+    fs::remove(dir / "new.js");
+    expect(observe().fact_paths.size() == 3, "deleted member was retained");
+    write(dir / ".gitignore", "other.js\n");
+    expect(observe().fact_paths.size() == 2, "new nested ignore rule was missed");
+    write(options.root / ".shinignore", "!pkg/src/other.js\n");
+    expect(observe().fact_paths.size() == 3, "explicit inclusion was missed");
+    fs::remove(dir / ".gitignore");
+    fs::remove(options.root / ".shinignore");
+    const auto saved = dir / "other.js";
+#ifndef _WIN32
+    fs::remove(saved);
+    fs::create_symlink(binary, saved);
+    expect(observe().fact_paths.size() == 2, "symlink replaced a regular member");
+    fs::remove(saved);
+    write(saved, "original");
+#endif
+    const auto prior = observe();
+    fs::rename(options.root, base / "previous-root");
+    write(saved, "replaced");
+    expect(observe().payload != prior.payload, "a replacement root inherited old members");
+    for (int i = 0; i < 130; ++i) write(dir / ("entry-" + std::to_string(i)), "data");
+    const auto populated = observe();
+    unsigned calls = 0;
+    const auto interrupted = observe_worktree_metadata(options, [&] {
+        if (++calls == 2) write(saved, "changed during enumeration");
+    });
+    expect(calls >= 4 && interrupted.payload != populated.payload &&
+           interrupted.payload == observe().payload, "checkpoint callback lost a concurrent change");
+}
+
 void automatic_audit(const fs::path& base, const fs::path& registry) {
     RuntimeOptions options;
     options.root = base / "automatic";
@@ -76,6 +163,33 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
            audit.findings.front().content_hash == observed.source_facts.at("a-first.js").content_hash,
            "shared text observation keeps the exact inventory and audited source binding");
 
+    // Interleaved, overlapping and trailing entries stay in path order.
+    // The closing hash pass borrows the original records until its join.
+    WorktreeInventory mixed;
+    for (const auto* path : {"a", "c", "e"}) mixed.documents[path] = {};
+    for (const auto* path : {"b", "c", "d"}) mixed.source_facts[path] = {};
+    std::string paths;
+    mixed.for_each_file([&](const auto& entry, const WorktreeSourceState* other) {
+        paths += entry.first;
+        const auto& files = mixed.source_facts.contains(entry.first) ? mixed.source_facts : mixed.documents;
+        expect(&entry.second == &files.at(entry.first) &&
+               other == (entry.first == "c" ? &mixed.documents.at("c") : nullptr),
+               "inventory union lost the source or document expectation");
+    });
+    expect(paths == "abcde", "inventory union duplicated or skipped a path");
+
+    // A file can belong to both selections. Neither expectation may
+    // shadow a missing or changed stamp in the other one.
+    for (bool document : {false, true}) {
+        auto inconsistent = observed;
+        auto& record = (document ? inconsistent.documents : inconsistent.source_facts).at("README.md");
+        ++record.metadata.byte_count;
+        refuses([&] { require_worktree_metadata_stable(options, inconsistent); });
+        record.metadata = observed.documents.at("README.md").metadata;
+        record.has_metadata = false;
+        refuses([&] { require_worktree_metadata_stable(options, inconsistent); });
+    }
+
     options.profile.source_fact_max_files = 2;
     const auto capped = observe_worktree(options);
     audit = {};
@@ -87,20 +201,292 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
     // Cross both batch bounds, with a binary file and a large individual
     // read between small files. Cached classification must not skip the audit.
     options.profile.source_fact_max_files = 512;
-    for (int i = 0; i < 280; ++i)
-        write(options.root / "batch" / ("module-" + std::to_string(i)), "value = 1\n");
+    std::vector<std::string> flagged{"a-first.js"};
+    for (int i = 0; i < 280; ++i) {
+        const auto path = "batch/module-" + std::to_string(i) + ".js";
+        if (i % 11 == 0) flagged.push_back(path);
+        write(options.root / path, i % 11 == 0
+            ? "const sample" + std::to_string(i) + " = '" + fixture + "';\n" : "value = 1\n");
+    }
+    std::sort(flagged.begin(), flagged.end());
     write(options.root / "batch/empty", "");
     write(options.root / "batch/large", std::string(530 * 1024, ' '));
     write(options.root / "batch/another.data", std::string("x\0", 2));
+    struct Interrupted {};
+    unsigned checkpoints = 0;
+    try {
+        (void)observe_worktree_metadata(options, [&] {
+            if (++checkpoints == 2) throw Interrupted{};
+        });
+        throw std::runtime_error("interrupted observation returned a partial inventory");
+    } catch (const Interrupted&) {}
+    const auto metadata = observe_worktree_metadata(options);
+    expect(metadata.fact_paths.size() == 285 && metadata.payload == worktree_metadata_payload(observe_worktree(options)),
+           "interrupting a walk changed the next complete metadata observation");
     for (int attempt = 0; attempt < 2; ++attempt) {
         audit = {};
         const auto batched = observe_worktree(options, &audit);
         const auto ordinary = observe_worktree(options);
         expect(batched.source_facts == ordinary.source_facts && batched.documents == ordinary.documents &&
                batched.source_facts.size() == 285 && audit.scanned_files == 285 &&
-               audit.findings.size() == 1 && audit.findings.front().path == "a-first.js",
+               audit.findings.size() == flagged.size(),
                "batched observation lost a file, included binary data or bypassed the audit");
+        for (std::size_t i = 0; i < flagged.size(); ++i) {
+            const auto& finding = audit.findings[i];
+            expect(finding.path == flagged[i] && !finding.rule.empty() &&
+                   finding.rule == audit.findings.front().rule &&
+                   finding.content_hash == ordinary.source_facts.at(flagged[i]).content_hash,
+                   "batched audit changed the order, rule or source binding of a finding");
+        }
     }
+}
+
+void refresh_mismatch_evidence(const RuntimeOptions& options, const std::string& certificate) {
+    // Inject the ambiguous parallel verifier failures through the existing
+    // observation callback. The second inventory must use the real filesystem,
+    // never that callback. No wall-clock race or diagnostic text matching.
+    const auto extra = options.root / "concurrent.js";
+    const auto selected = options.root / "src/value.js";
+    enum class Fault { none, mismatch, mid_read, missing, denied, missing_output };
+    auto fault = Fault::none;
+    const auto admission = GenerationAdmission::reuse(options, certificate, nullptr, [&] {
+        if (fault == Fault::none) return true;
+        if (fault == Fault::mid_read) throw_file_changed_during_verification(selected);
+        if (fault == Fault::missing || fault == Fault::missing_output || fault == Fault::denied)
+            throw fs::filesystem_error("Injected open failure", fault == Fault::missing_output ?
+                options.out_root / kGeneratedDir / "documents.jsonl" : selected,
+                std::make_error_code(fault == Fault::denied ? std::errc::permission_denied :
+                                     std::errc::no_such_file_or_directory));
+        throw_index_error("generation-admission-changed", "Injected verifier mismatch.");
+    });
+    expect(bool(admission), "refresh evidence fixture was not admitted");
+    admission->verify_refresh_content(options);
+    const auto refusal = [&](const char* expected) {
+        try { admission->verify_refresh_content(options); }
+        catch (const CliError& error) {
+            expect(error.code() == expected, "refresh inferred a source race without matching evidence");
+            return;
+        }
+        throw std::runtime_error("failed refresh admitted a generation");
+    };
+    for (const auto kind : {Fault::mismatch, Fault::mid_read, Fault::missing}) {
+        fault = kind;
+        refusal("generation-admission-changed");
+        write(extra, "export const concurrent = 1;\n");
+        refusal("file-changed-during-verification");
+        fs::remove(extra);
+    }
+    write(extra, "export const concurrent = 1;\n");
+    for (const auto kind : {Fault::denied, Fault::missing_output}) {
+        fault = kind;
+        try { admission->verify_refresh_content(options); }
+        catch (const fs::filesystem_error&) { continue; }
+        throw std::runtime_error("source edit hid an unrelated filesystem error");
+    }
+    fs::remove(extra);
+}
+
+void streamed_link_checks(RuntimeOptions options, const fs::path& root, std::map<std::string, std::string> files) {
+    options.out_root = root;
+    const auto links = (kGeneratedDir / "links.jsonl").generic_string();
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    const auto link = [](const std::string& kind, const std::string& path) {
+        return Json{{"path", "README.md"}, {"line", 1}, {"kind", kind}, {"text", "label"},
+                    {"target", path}, {"resolved_path", path}, {"status", "broken"}}.dump();
+    };
+    // Span multiple reads, including a split UTF-8 character, a delimiter
+    // at a block boundary, a duplicate dependency and no final newline.
+    constexpr std::size_t block = 64 * 1024;
+    auto first = link("markdown-link", "missing-first");
+    const auto label = first.find("label");
+    first.replace(label, 5, std::string(block - 1 - label, 'a') + "\xc3\xa9" + std::string(block, 'b'));
+    first.resize(3 * block - 1, ' ');
+    const auto last = link("path-reference", "missing-last");
+    files.at(links) = first + "\n" + link("markdown-link", "missing-first") + "\r\n" + last;
+    auto description = parse_json_text(files.at(manifest), "fixture");
+    description["row_counts"]["links"] = 3;
+    for (auto& file : description.at("outputs")) if (file.at("path") == links) file["rows"] = 3;
+    for (auto& file : description.at("generated_file_integrity").at("files")) {
+        if (file.at("path") != links) continue;
+        file["bytes"] = files.at(links).size();
+        file["content_hash"] = fnv1a64(files.at(links));
+    }
+    files.at(manifest) = description.dump();
+    shin::generated_io::publish_snapshot(root, kGeneratedDir, files);
+    const auto lock = lock_index_for_read(root);
+    const auto certificate = generation_fingerprint(options);
+    auto snapshot = load_verified_snapshot(root);
+    const auto proof = GenerationAdmission::reuse(options, certificate, &snapshot);
+    expect(bool(proof), "split link records changed the generation identity");
+    for (const auto* target : {"missing-first", "missing-last"}) {
+        fs::create_directory(options.root / target);
+        refuses([&] { proof->verify_content(options); });
+        fs::remove(options.root / target);
+        proof->verify_content(options);
+    }
+    // Replacing only the supplied digest must be rejected during the read,
+    // even when the actual graph is syntactically valid and unchanged.
+    snapshot.fingerprints.at(links).content_hash = fnv1a64("wrong graph");
+    refuses([&] { GenerationAdmission::reuse(options, certificate, &snapshot); });
+    for (const auto& invalid : {first + "\n\n" + last, first + "\n" + last.substr(0, last.size() - 1)}) {
+        write(root / links, invalid);
+        refuses([&] { (void)generation_fingerprint(options); });
+    }
+}
+
+void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::map<std::string, std::string> files) {
+    options.out_root = root;
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    auto description = parse_json_text(files.at(manifest), "fixture");
+    constexpr auto size = static_cast<std::size_t>(kConcurrentSnapshotBytes);
+    const auto facts = (kGeneratedDir / "facts.jsonl").generic_string();
+    const auto docs = (kGeneratedDir / "documents.jsonl").generic_string();
+    for (auto& entry : description.at("generated_file_integrity").at("files")) {
+        const auto key = entry.at("path").get<std::string>();
+        if (key != facts && key != docs) continue;
+        auto& content = files.at(key);
+        content.resize(key == facts ? size : size / 2, ' ');
+        entry["bytes"] = content.size();
+        entry["content_hash"] = fnv1a64(content);
+    }
+    files.at(manifest) = description.dump();
+    shin::generated_io::publish_snapshot(root, kGeneratedDir, files);
+    std::uintmax_t bytes = 0;
+    for (const auto& entry : files) bytes += entry.second.size();
+    expect(bytes > size + size / 2, "large snapshot fixture missing artifacts");
+    const auto ordered = load_verified_snapshot(root, bytes, size);
+    const auto refresh = load_refresh_snapshot(root, bytes, size);
+    expect(ordered.snapshot_id == refresh.snapshot_id && ordered.fingerprints.size() == refresh.fingerprints.size(),
+           "refresh changed the verified snapshot");
+    for (const auto& [path, value] : ordered.fingerprints) {
+        const auto& actual = refresh.fingerprints.at(path);
+        expect(value.metadata == actual.metadata && value.content_hash == actual.content_hash,
+               "refresh bound an artifact to the wrong metadata or bytes");
+    }
+    refuses([&] { load_refresh_snapshot(root, bytes - 1, size); });
+    refuses([&] { load_refresh_snapshot(root, bytes, size - 1); });
+    {
+        const auto lock = lock_index_for_read(root);
+        const auto certificate = generation_fingerprint(options);
+        refresh_mismatch_evidence(options, certificate);
+        const auto proof = GenerationAdmission::reuse(options, certificate, &refresh);
+        expect(proof && proof->verify_and_load_snapshot(options, bytes, size).snapshot_id == ordered.snapshot_id,
+               "sharing the reader budget changed admission");
+        const auto independent = GenerationAdmission::reuse(options, certificate);
+        expect(independent && independent->fingerprint() == proof->fingerprint(),
+               "parallel hashing changed the ordered admission identity");
+        independent->verify_content(options);
+        refuses([&] { proof->verify_and_load_snapshot(options, bytes - 1, size); });
+        const ScopedWorkerLimit reduced(4);
+        expect(proof->verify_and_load_snapshot(options, bytes, size).snapshot_id == ordered.snapshot_id,
+               "reduced parallelism changed snapshot admission");
+        const auto owner = std::this_thread::get_id();
+        const auto quiet = [&] {
+            expect(std::this_thread::get_id() == owner, "source monitor left its owner thread");
+            return true;
+        };
+        const auto reader = GenerationAdmission::reuse(options, certificate, &refresh, quiet, true);
+        expect(bool(reader), "automatic reader refused the verified snapshot");
+        std::unique_ptr<AuditedWorktree> live;
+        const auto count = reader->verify_content_together(options, *proof, options, &live);
+        expect(live && live->audit.scanned_files == live->inventory.source_facts.size() &&
+               count == refresh.fingerprints.size() + live->inventory.source_facts.size(),
+               "closing verification lost an input or output");
+        auto altered = refresh;
+        auto text = altered.manifest_content();
+        text[0] = ' ';
+        altered.manifest_bytes = std::make_shared<const std::string>(std::move(text));
+        refuses([&] { GenerationAdmission::reuse(options, certificate, &altered, quiet, true); });
+        refuses([&] { proof->verify_and_load_snapshot(options, bytes - 1, size); });
+        refuses([&] { proof->verify_and_load_snapshot(options, bytes, size - 1); });
+    }
+    write(root / kGeneratedDir / "extra", "unexpected");
+    refuses([&] { load_refresh_snapshot(root, bytes, size); });
+    fs::remove(root / kGeneratedDir / "extra");
+    for (const auto& path : {facts, docs}) {
+        const auto certificate = generation_fingerprint(options);
+        const auto stamp = fs::last_write_time(root / path);
+        auto damaged = files.at(path);
+        damaged.back() = '!';
+        write(root / path, damaged);
+        fs::last_write_time(root / path, stamp);
+        refuses([&] { load_refresh_snapshot(root, bytes, size); });
+        expect(!GenerationAdmission::reuse(options, certificate),
+               "large-file ordering skipped a same-length change in an artifact");
+        write(root / path, files.at(path));
+        expect(load_refresh_snapshot(root, bytes, size).snapshot_id == ordered.snapshot_id,
+               "failed refresh contaminated a subsequent verification");
+    }
+}
+
+void doctor_streams(RuntimeOptions options, const fs::path& root, const GeneratedOutput& output) {
+    options.out_root = root;
+    shin::generated_io::publish_snapshot(root, kGeneratedDir, output.files);
+    const auto dir = root / kGeneratedDir;
+    const auto fact = Json{{"id", "shared"}, {"path", "src/value.js"}, {"line", 1},
+        {"evidence_kind", "reference-document"}, {"verification_level", "declared"},
+        {"identifier_terms", Json::array({"value"})}}.dump();
+    write(dir / "decisions.jsonl", fact + "\n");
+    write(dir / "facts.jsonl", fact + "\n" + fact + std::string(kConcurrentSnapshotBytes, ' ') + "\n");
+    write(dir / "terms.lex", "damaged");
+    const auto lock = lock_index_for_read(root);
+    options.validation_generation = std::make_shared<ValidationGeneration>(options);
+    for (const unsigned limit : {1u, 2u}) {
+        const ScopedWorkerLimit workers(limit);
+        const auto report = inspect_generated_kb_health(options, true);
+        expect(report.counts.duplicate_fact_ids == 1 && report.counts.facts == 2 &&
+               report.counts.decisions == 1, "doctor mixed record namespaces or skipped a duplicate");
+        const auto issue = [&](std::string_view id) {
+            return std::find_if(report.issues.begin(), report.issues.end(), [&](const auto& row) { return row.id == id; });
+        };
+        const auto duplicate = issue("duplicate-fact-id");
+        expect(duplicate != report.issues.end() && issue("invalid-compact-terms") < duplicate,
+               "doctor lost or reordered simultaneous lexical and fact errors");
+    }
+}
+
+void check_fact_prefix(const RuntimeOptions& options) {
+    const auto paths = enumerate_source_fact_paths(options.profile, options.root);
+    const auto expected = build_source_fact_rows(options.profile, options.root, paths);
+    expect(!expected.rows.empty(), "missing fixture source facts");
+    FactRow prefix;
+    prefix.path = "README.md";
+    prefix.id = "document-first";
+    prefix.record_type = "document";
+    const auto merged = build_source_fact_rows(options.profile, options.root, paths, nullptr, {prefix});
+    expect(merged.rows.size() == expected.rows.size() + 1 && merged.rows.front() == prefix &&
+           std::equal(expected.rows.begin(), expected.rows.end(), merged.rows.begin() + 1),
+           "merging document rows changed the prefix or extracted facts");
+    const auto empty = build_source_fact_rows(options.profile, options.root, {}, nullptr, {prefix});
+    expect(empty.rows.size() == 1 && empty.rows.front() == prefix && empty.sources.empty(),
+           "empty source set lost the document prefix");
+}
+
+void check_metadata_batches(RuntimeOptions options, const fs::path& directory) {
+    options.root = directory;
+    WorktreeInventory files;
+    for (int i = 0; i < 520; ++i) {
+        const auto name = "unit-" + std::to_string(1000 + i) + ".js";
+        write(directory / name, "old");
+        auto& state = files.source_facts[name];
+        state.path = name;
+        state.metadata = file_metadata(directory / name);
+        state.has_metadata = true;
+    }
+    const auto last = files.source_facts.rbegin()->first;
+    files.documents.emplace(last, files.source_facts.at(last));
+    for (unsigned cap : {1u, 2u}) {
+        ScopedWorkerLimit workers(cap);
+        require_worktree_metadata_stable(options, files);
+        auto stale = files;
+        ++stale.documents.at(last).metadata.byte_count;
+        refuses([&] { require_worktree_metadata_stable(options, stale); });
+        stale = files;
+        stale.source_facts.at(last).has_metadata = false;
+        refuses([&] { require_worktree_metadata_stable(options, stale); });
+    }
+    write(directory / last, "changed");
+    refuses([&] { require_worktree_metadata_stable(options, files); });
 }
 
 void test(const fs::path& base, const fs::path& registry) {
@@ -119,7 +505,12 @@ void test(const fs::path& base, const fs::path& registry) {
     write(options.root / "target.bin", "present");
     write(options.root / "src/value.js", "export function value() { return 7; }\n");
     write(options.root / "apps/CRM/screen/main.rsx", "<App><Text id=\"label\" /></App>\n");
+    check_fact_prefix(options);
+    check_metadata_batches(options, base / "metadata");
     const auto output = generate_outputs(options.profile, options.root);
+    streamed_link_checks(options, base / "streamed-links", output.files);
+    doctor_streams(options, base / "doctor-streams", output);
+    refresh_snapshot_checks(options, base / "large-index", output.files);
     shin::generated_io::publish_snapshot(options.out_root, kGeneratedDir, output.files);
     const auto lock = lock_index_for_read(options.out_root);
     const auto certificate = generation_fingerprint(options);
@@ -137,6 +528,25 @@ void test(const fs::path& base, const fs::path& registry) {
     expect(generation_execution_count() == count + 2, "audit commands reused the receipt");
 
     const auto verified = load_verified_snapshot(options.out_root);
+    {
+        auto refresh = options;
+        refresh.incremental_sources = std::make_shared<IncrementalSources>(
+            [](const std::string& text) { return fnv1a64(text); });
+        auto supplied = verified;
+        const auto admission = GenerationAdmission::reuse(refresh, certificate, &supplied);
+        expect(bool(admission), "refresh could not admit verified manifest bytes");
+        auto replaced = supplied.manifest_content();
+        replaced.back() = replaced.back() == ' ' ? '\n' : ' ';
+        supplied.manifest_bytes = std::make_shared<const std::string>(std::move(replaced));
+        // A matching ID and metadata cannot substitute for exact manifest bytes.
+        refuses([&] { GenerationAdmission::reuse(refresh, certificate, &supplied); });
+        AdmissionTimings timings;
+        expect(admission->assess(refresh, &timings).current && timings.inputs_ms >= 0 &&
+               timings.outputs_ms >= 0, "replacing a caller's snapshot altered the admitted generation");
+        write(refresh.out_root / kGeneratedDir / "unexpected", "extra");
+        refuses([&] { admission->assess(refresh, &timings); });
+        fs::remove(refresh.out_root / kGeneratedDir / "unexpected");
+    }
     auto reused = GenerationAdmission::reuse(options, certificate, &verified);
     expect(bool(reused) && reused->fingerprint() == proof->fingerprint(), "observed byte reuse changed admission");
     expect(reused->reused_output_files() == expected_generated_relative_files(options).size() &&
@@ -199,7 +609,7 @@ void test(const fs::path& base, const fs::path& registry) {
     proof->verify_observed_content(options, verified, inventory);
     constexpr auto budget = 4U * 1024 * 1024;
     const auto saved = proof->verify_and_load_snapshot(options, budget, budget);
-    expect(saved.snapshot_id == verified.snapshot_id && saved.manifest_content == verified.manifest_content,
+    expect(saved.snapshot_id == verified.snapshot_id && saved.manifest_content() == verified.manifest_content(),
            "qualification did not verify the exact manifest");
     refuses([&] { proof->verify_and_load_snapshot(options, 16, budget); });
     refuses([&] { proof->verify_and_load_snapshot(options, budget, 16); });
@@ -414,8 +824,10 @@ int main(int argc, char** argv) {
     const auto base = std::filesystem::temp_directory_path() /
         ("generation-admission-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
+        scoped_worker_limit();
         test(base, argv[1]);
         automatic_audit(base, argv[1]);
+        idle_membership(base, argv[1]);
         std::filesystem::remove_all(base);
         std::cout << "generation admission boundaries passed\n";
         return 0;

@@ -1,5 +1,11 @@
 # Documentation and platform support
 
+[Install and connect](#installation-and-everyday-use) ·
+[Compare platforms](#capabilities-by-platform) ·
+[Check project status](cli.md#project-readiness-and-coverage) ·
+[See the interface](images/README.md) ·
+[Development](#development-and-evidence)
+
 ## Current preview
 
 [Download preview dev.167](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.167)
@@ -14,8 +20,9 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-**After upgrading**, [reconnect Shin once](native-client-setup.md#after-an-upgrade)
-in running MCP clients to load the new `shin_read` option. Shin rebuilds indexes in the
+When upgrading to dev.167 from an earlier adapter,
+[reconnect Shin once](native-client-setup.md#after-an-upgrade) in running
+MCP clients to load numbered `shin_read` requests. Shin rebuilds indexes in the
 background and keeps registered projects, exclusions, history and agent access.
 
 - [Read numbered fragments](cli.md#read-numbered-fragments) when the first
@@ -83,16 +90,16 @@ MCP connection.
 
 ## Desktop layout
 
-Starting with dev.136, Monitor opens on **Overview** or **Projects**. The footer opens **Journal**,
+Monitor has two main tabs, **Overview** and **Projects**. The footer opens **Journal**,
 **Settings** and **About Shin**. Select a project to see its search metrics,
 agent access and settings. The journal leads to call details, response timing
 and agent token history.
 
-The macOS menu bar panel uses the dark Sand palette, 14 px body text and a
-standard width of 520 px. Short pages fit their contents up to 680 px and longer
-views scroll. Windows provides a notification-area quick panel and a resizable
-desktop Monitor that remembers its placement. The terminal uses Sand with
-Activity navigation.
+The macOS Sand panel fits its contents within the available screen space.
+Its standard size is up to 520 × 680 points, or 400 × 560 in compact view.
+Longer pages scroll. Windows has a notification-area panel and a resizable
+desktop Monitor that remembers its placement. The terminal puts response
+times, agent usage and the journal under **Activity**.
 
 [macOS screenshots](images/README.md#macos-monitor) ·
 [Windows screenshots](images/README.md#windows-monitor) ·
@@ -117,7 +124,7 @@ dashboard does not imply that every platform has the same setup and update tools
 | Automatic agent token-history collection | Codex, OpenCode, Hermes | Codex, OpenCode, Hermes | Codex, OpenCode, Hermes | Codex, OpenCode, Hermes |
 | Storage management | Monitor and CLI | Monitor and CLI | CLI; TUI inspection | Monitor and CLI |
 | Release checks | Automatic or manual | Homebrew commands | No automatic release download | Automatic or manual in Monitor |
-| Update installation | Independent Updater, Monitor or CLI/TUI | `brew upgrade` | Replace the terminal archive or rebuild source tools | Reviewed MSI installation with UAC |
+| Update installation | Independent Updater, Monitor or CLI/TUI | `brew upgrade` | Replace the terminal archive or rebuild source tools | Monitor and UAC for MSI. Replace portable ZIPs manually. |
 | Remove installation | [Reviewed removal in Monitor](local-kit.md#remove-shin-from-monitor) | [`brew uninstall`](homebrew.md#remove) | Remove the extracted terminal archive | Windows Installer for MSI, remove the extracted kit for ZIP |
 | Background startup at login | Opt-in native service registration | `brew services` | No built-in OS service registration | MSI machine host supervises unelevated user runtimes |
 
@@ -159,9 +166,30 @@ Finish action, saved results and unattended installation behavior.
 
 ## Development and evidence
 
+**Working source after dev.167.** The following changes apply to a build
+from the updated source. The preview links above still point to dev.167.
+
+- [Refresh scheduling](architecture.md#refresh-scheduling) limits parallel
+  work under CPU or storage pressure. [Diagnostics](cli.md#automatic-refresh-and-reader-preparation)
+  distinguish the time a caller waited from the time a refresh has been running.
+- [Reader preparation](architecture.md#reader-preparation) and
+  [incremental indexing](architecture.md#incremental-indexing) share verified
+  work within a kit. A new kit still rebuilds derived state.
+- [Checkpoint and resume](cli.md#save-and-resume-a-task) can run alongside a
+  search for the same project. A session failure leaves an active search
+  subject to its own freshness checks.
+- On macOS an available update also adds an arrow to the
+  [menu bar icon](local-kit.md#update-an-existing-kit).
+
+### Maintainer resources
+
 - [Architecture](architecture.md), [domain glossary](../GLOSSARY.md), [contributing](../CONTRIBUTING.md) and [test ownership](../tests/README.md).
 - [Agent maintenance](agent-maintenance.md) covers managed discovery, authority and Core qualification.
-- [Machine-readable contracts](machine/README.md): source identities and protocol boundaries.
+- [Machine-readable contracts](machine/README.md) cover source identities and protocol boundaries.
+- [Prepare and verify a preview](releasing.md) and check [Homebrew distribution](homebrew.md).
+- [MCP agent instructions](../integrations/mcp/skills/shin-context/SKILL.md) accompany native clients.
+  The [client hook](../integrations/client-hooks/README.md) and
+  [semantic experiments](../integrations/semantic/README.md) are optional source integrations.
 - [Third-party notices](../THIRD_PARTY.md) and [security reporting](../SECURITY.md).
 
 Current guides describe the supported routes above. Files in `releases/` are

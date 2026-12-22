@@ -72,14 +72,20 @@ class PrivateCache {
 public:
     using ReadRange = std::function<void(std::size_t, std::span<char>)>;
     using ReadImage = std::function<void(std::size_t, const ReadRange&)>;
+    using Write = std::function<void(std::string_view)>;
+    using WriteImage = std::function<void(const Write&)>;
 
-    PrivateCache(const std::filesystem::path& directory, const std::string& key, bool recover_pending = true);
+    PrivateCache(const std::filesystem::path& directory, const std::string& key, bool recover_pending = true,
+                 bool create = true);
     ~PrivateCache();
     PrivateCache(const PrivateCache&) = delete;
     PrivateCache& operator=(const PrivateCache&) = delete;
     std::optional<std::string> load(std::size_t maximum_bytes) const;
     bool read_image(std::size_t maximum_bytes, const ReadImage& visit) const;
-    void save(std::string_view bytes) const;
+    void save_image(std::size_t size, const WriteImage& produce) const;
+    void save(std::string_view bytes) const {
+        save_image(bytes.size(), [&](const Write& write) { write(bytes); });
+    }
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

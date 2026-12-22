@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::size_t kMaxSourceBytes = 1024U * 1024U;
 constexpr std::size_t kMaxChunkSourceBytes = 2U * 1024U * 1024U;
+static_assert(kMaxSourceBytes <= UINT32_MAX && kMaxSourceBytes <= kMaxChunkSourceBytes);
 constexpr std::size_t kMaxSyntaxNodes = 200000;
 constexpr std::size_t kMaxProgressCallbacks = 100000;
 constexpr uint32_t kInputChunkBytes = 4096;
@@ -650,25 +651,37 @@ bool source_program_path(std::string_view path) {
     return language == "python" || language == "kotlin" || language == "groovy" || language == "csharp";
 }
 
-SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path) {
+namespace {
+struct ParsedSource {
+    ParseInput input;
+    std::string_view structure;
+    SyntaxLanguage language;
+    TreePtr tree{nullptr, ts_tree_delete};
+
+    ParsedSource(std::string_view content, std::string_view path)
+        : input{content}, structure(structure_language(path, content)) {
+        const auto extension = syntax_extension(path);
+        language = structure.empty() ? syntax_language(extension) : SyntaxLanguage::Structure;
+        if (language == SyntaxLanguage::Unsupported || content.size() > kMaxSourceBytes) return;
+        tree = structure.empty() ? select_syntax_tree(input, language, extension) :
+                                   parse_syntax_tree(input, structure_grammar(structure));
+    }
+
+    SyntaxFacts facts(std::string_view path) const;
+    SyntaxChunking partition(std::size_t max_bytes, std::size_t max_chunks) const;
+};
+
+SyntaxFacts ParsedSource::facts(std::string_view path) const {
     SyntaxFacts facts;
-    const auto extension = syntax_extension(path);
-    const auto structure = structure_language(path, content);
-    SyntaxLanguage language = structure.empty() ? syntax_language(extension) : SyntaxLanguage::Structure;
     if (language == SyntaxLanguage::Unsupported) return facts;
     facts.supported = true;
     facts.language = structure.empty() ? syntax_tag(language) : std::string(structure);
-    if (content.size() > kMaxSourceBytes || content.size() > UINT32_MAX) return facts;
-
-    ParseInput input{content};
-    TreePtr tree = structure.empty() ? select_syntax_tree(input, language, extension) :
-                                       parse_syntax_tree(input, structure_grammar(structure));
     if (!tree || input.cancelled) return facts;
-
+    const auto content = input.content;
     facts.complete = true;
-    if (structure.empty()) facts.language = syntax_tag(language);
+    auto visited = input.syntax_nodes;
     std::size_t optional_gaps = 0;
-    visit_tree(facts, tree.get(), language, content, path, input.syntax_nodes, optional_gaps);
+    visit_tree(facts, tree.get(), language, content, path, visited, optional_gaps);
     const bool only_optional_gaps = facts.complete && optional_gaps && optional_gaps == facts.error_nodes;
     if (facts.error_nodes != 0) facts.complete = false;
     if ((language == SyntaxLanguage::Java || facts.language == "csharp") && facts.complete)
@@ -680,24 +693,11 @@ SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view pat
     return facts;
 }
 
-SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view path,
-                                  std::size_t max_bytes, std::size_t max_chunks) {
-    if (max_bytes < 4 || max_bytes > 65536 || max_chunks == 0 || max_chunks > 16384)
-        throw std::invalid_argument("Invalid syntax chunk budget.");
+SyntaxChunking ParsedSource::partition(std::size_t max_bytes, std::size_t max_chunks) const {
     SyntaxChunking result;
-    const auto extension = syntax_extension(path);
-    const auto structure = structure_language(path, content);
-    auto language = structure.empty() ? syntax_language(extension) : SyntaxLanguage::Structure;
+    const auto content = input.content;
     result.supported = language != SyntaxLanguage::Unsupported;
     if (content.size() > kMaxChunkSourceBytes) return result;
-    ParseInput input{content};
-    // Larger reviewed source files use bounded text windows. Parser node and
-    // progress limits, including its 1 MiB input ceiling, remain unchanged.
-    TreePtr tree(nullptr, ts_tree_delete);
-    if (result.supported && content.size() <= kMaxSourceBytes) {
-        tree = structure.empty() ? select_syntax_tree(input, language, extension) :
-                                   parse_syntax_tree(input, structure_grammar(structure));
-    }
     result.visited_nodes = input.syntax_nodes;
     result.syntax_complete = tree && !input.cancelled && !ts_node_has_error(ts_tree_root_node(tree.get()));
     const auto emit = [&](std::size_t begin, std::size_t end, bool fallback) {
@@ -781,6 +781,21 @@ SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view pa
     }
     result.coverage_complete = true;
     return result;
+}
+
+}  // namespace
+
+SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path, SyntaxChunking* routing) {
+    const ParsedSource parsed(content, path);
+    if (routing) *routing = parsed.partition(SyntaxChunking::default_bytes, SyntaxChunking::default_chunks);
+    return parsed.facts(path);
+}
+
+SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view path,
+                                  std::size_t max_bytes, std::size_t max_chunks) {
+    if (max_bytes < 4 || max_bytes > 65536 || max_chunks == 0 || max_chunks > 16384)
+        throw std::invalid_argument("Invalid syntax chunk budget.");
+    return ParsedSource(content, path).partition(max_bytes, max_chunks);
 }
 
 }  // namespace shin::context

@@ -103,6 +103,12 @@ A status with `query_available=true` and `next_action=shin_query` permits one us
 query while `local_ready=false`. `project_state=qualified` with
 `reader_state=warming` means its in-memory reader is starting.
 `project_state=refreshing` with `reader_state=waiting-for-qualification` means
-background qualification is pending. Submit the useful query once; it waits
-automatically for up to 20 seconds. Status polling and manual sleeps add no
-readiness proof. Real blockers keep their typed error and recovery guidance.
+background qualification is pending. Submit the useful query once. The
+20-second readiness budget includes time queued in the adapter. Search and
+delivery take additional time. Do not poll or sleep.
+
+If `verified_source_selection=true`, use the unchanged sources Shin verifies.
+A missing caller or definition remains inconclusive until the refresh finishes.
+`service-busy` indicates contention. Let active calls finish before retrying
+a useful read once. `refresh-timeout` refers to the background check. Follow
+the typed recovery advice and use authorized direct sources if needed.

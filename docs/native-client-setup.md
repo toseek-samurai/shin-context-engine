@@ -5,15 +5,131 @@ package, and Windows Monitor. The CLI provides the reviewed setup workflow
 on macOS, Linux and Windows. See the [Windows guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/windows-desktop.md)
 for MSI and portable-kit ownership.
 
+[Set up in Monitor](#in-monitor) · [Use the CLI](#connect-from-the-cli) ·
+[Check agent access](#the-agent-still-shows-the-old-project-list) ·
+[Upgrade](#after-an-upgrade) · [Try a query](#getting-useful-context)
+
+## Automatic setup
+
+Register a folder once. Shin follows eligible new and moved files automatically.
+Project `.gitignore` files supply the default rules. A root `.shinignore` can
+override them. No project profile, marker or evaluation suite is required.
+Grant each agent access separately. Installing optional instructions has its
+own [review](#managed-instruction-updates).
+
+### In Monitor
+
+1. For the first folder, select **Set up Shin…**. To add another folder,
+   open **Projects → Add project…**. Choose the folder and follow the
+   preparation stages. For a folder already listed, open **Projects**,
+   select it and choose **Project settings → Agent access**.
+2. Select the agents and settings files that should have access. On Windows,
+   select **Review connections** first. Confirm **Connect selected agents**.
+   **Check project** tests local readiness independently of agent access.
+3. After the first connection, reload Shin in the agent. Use the same step
+   when replacing a static `--root` configuration. Restart the agent only
+   if it has no reconnect action.
+4. For an existing live connection, call `shin_projects` again to see the
+   new folder. Pass its returned selector to `shin_status`. No restart is
+   needed when the approved root list alone changes.
+
+Monitor shows **Access not configured**, **Access configured**,
+**Connection needs review** or a reconnect notice. These labels describe
+the settings Shin found. A successful query confirms that the agent can
+use the connection.
+
+If **Connection needs review** appears, [check the existing Shin entry](#an-existing-shin-entry-conflicts).
+
+Each live connection reads only its selected agent/profile's `shin` settings.
+Connecting a project for Codex does not grant it to Hermes or another profile.
+Removing a root or disabling that entry revokes access on the next call; an
+in-flight result is withheld if its grant disappears. Invalid, missing or unsafe
+settings fail closed. Manual exports remain explicit, static root lists.
+
+### Supported agents and settings
+
+The list detects settings directories and, on macOS, installed applications.
+It shows the exact destination path. Detection does not modify files or select
+agents on your behalf. Undetected supported agents can be configured for later use.
+**Choose settings file…** selects an existing custom configuration.
+
+| Agent | Default destination |
+| --- | --- |
+| Codex | `~/.codex/config.toml`, respecting `CODEX_HOME` |
+| Claude Code | `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` |
+| OpenCode | `~/.config/opencode/opencode.jsonc` when present, otherwise `opencode.json`; respects `XDG_CONFIG_HOME` and `OPENCODE_CONFIG` |
+| Command Code | `~/.commandcode/mcp.json` (user scope) |
+| Hermes | `~/.hermes/config.yaml`, respecting `HERMES_HOME`; named profiles under `~/.hermes/profiles` are listed separately |
+
+Choose the profile you actually use. Project-specific or centrally managed client
+settings can take precedence over these user settings. Connecting a Hermes
+profile does not switch the active profile or configure its siblings.
+For Rider, Junie or another client without an automatic writer, use the
+[manual export instructions](#special-cases). Shin leaves IDE settings files alone.
+
+Existing Shin roots, other servers, model/provider settings and permissions are
+retained. If the same `shin` entry uses another executable or data home, Shin
+reports a conflict rather than taking it over. An existing disabled matching
+entry is enabled when explicitly selected. Repeating the operation is a no-op.
+Comments outside changed values and unrelated source text are retained.
+
+All selected files are checked before writing begins. Each changed existing file
+gets a private copy under its parent's `.shin-backups` directory. On POSIX,
+backups use mode 0600 and replacements retain file permission bits; Windows uses
+owner-private ACL checks and atomic replacement. Changed revisions, symlinks, hardlinks,
+foreign ownership and writable-by-others files are refused. Invalid or ambiguous
+formats, including YAML anchors, aliases and merge keys, are preserved for manual
+review. Configuration files are bounded to 256 KiB.
+Settings folders must also be owned by the user and writable only by that user.
+For an `unsafe-directory` refusal, review the folder's ownership and write
+permissions or choose a private settings location, then preview again. Shin
+does not change existing folder permissions automatically.
+If a file changes during the write phase, earlier successful targets stay configured
+and the UI reports where it stopped. Retry safely after reviewing that conflict;
+already configured targets are not duplicated. Restore a backup only after stopping
+the affected client and reviewing changes made since that backup.
+
+### Connect from the CLI
+
+From a registered project, list the detected agents, review the proposed change
+and apply its exact revision. The same commands work on macOS, Linux and Windows.
+
+```sh
+shin-ce client-targets
+shin-ce client-connect --client codex --root /path/to/project
+# Review the returned destination and revision, then apply that exact plan:
+shin-ce client-connect --client codex --root /path/to/project --revision REVISION
+```
+
+Use `--config /absolute/path/to/settings` for a specific profile or custom file.
+Portable kits also need `--home` pointing to the same data home used for `init`.
+The commands do not enroll projects, run other clients, or print existing secrets.
+
+Both desktop Monitors use `client-connect-batch`
+for selected agents. It reads a UTF-8 JSON list from standard input. Each entry
+names `client` and `config`. Review returns the results in selection order.
+Applying with `--apply` requires the returned `revision` on every entry. If a file
+changes after review, the result includes earlier successes and the failed entry.
+Later files stay untouched.
+
+A read-only export remains available for manual integrations:
+
+```sh
+shin-ce mcp-config --client codex --root /path/to/project --text
+shin-ce mcp-config --client opencode --root /path/to/project --text
+shin-ce mcp-config --client rider --root /path/to/project --text
+```
+
 ## After an upgrade
 
 1. **Check indexing.** Shin rebuilds indexes in the background. The installer
    records how many projects were pending when it finished. Open **Projects**
    or run `shin-ce service-status --text` for live progress. A `current` project
    with a `standby` reader can take a query and warm up on demand.
-2. **Reconnect running agents.** Reload the **Shin** MCP connection once
-   to pick up the new adapter, including after `mcp-protocol-changed`.
-   Restart a client only if it has no reconnect action.
+2. **Check the running MCP connection.** A compatible native macOS update
+   can keep the connection open. Reconnect Shin once to load a changed adapter
+   or tool schema, including after `mcp-protocol-changed`. Reconnect after a
+   Windows MSI replacement. Restart the client only if it has no reconnect action.
 3. **Verify access.** Call `shin_projects`, select the exact folder and run
    `shin_status`. The service lists registered folders. Each agent sees its
    own approved roots. If a folder is missing, check **Project settings →
@@ -24,7 +140,7 @@ for MSI and portable-kit ownership.
 Use **Review instructions…** for the first installation of the optional
 `shin-context` skill for [Codex](#codex-instruction-updates) or
 [Claude Code](#claude-code). Connecting MCP alone never installs a skill.
-Starting with dev.159, Shin checks previously approved files against its
+Shin checks previously approved files against its
 ownership receipt and the bundled version at the following times.
 
 | Installation | When Shin checks previously approved instructions |
@@ -51,120 +167,7 @@ JSON reports a separate `agent_skills` outcome for each client. Use
 `shin-ce codex-skill` or `shin-ce claude-skill` for a read-only check.
 An open agent session can keep instructions it has already loaded.
 
-## Automatic setup
-
-Manual configuration remains available for clients without automatic writers.
-On Windows, **Review connections** precedes the final connection confirmation.
-
-Native Monitor shows project preparation stages and elapsed time.
-macOS keeps setup visible from folder selection through
-the result, with failures displayed inline for review and retry. Windows shows
-preparation stages in its management page.
-
-1. On a fresh installation, open **Set up Shin…**. Otherwise use
-   **Settings → Connect projects and agents…**. Choose a project folder. Shin connects it
-   and starts the local service, including on a fresh installation.
-2. Select the agents that should have access, then click **Connect selected agents**.
-   For a client with named settings, select the settings you actually use.
-3. The live catalog introduced in dev.109 lets connected agents refresh their
-   allowed project list on the next `shin_projects` call. Ask for `shin_status`
-   with that project's returned selector.
-   **Check project** checks local search readiness, separately from agent access.
-
-Monitor's connection list shows **Access not configured**, **Access configured**
-with a live project list, **Connection needs review**, or the one-time reconnect
-notice for older connections. These labels describe reviewed settings, not proof
-that a model has called Shin. Initial MCP activation and migration from older static
-`--root` configurations still require the host to load the new connection once:
-use its MCP reconnect/reload action, or restart that agent if it has no such action.
-Released previews without this live-catalog mechanism retain their reconnect step.
-
-If **Connection needs review** appears, [check the existing Shin entry](#an-existing-shin-entry-conflicts).
-
-Each live connection reads only its selected agent/profile's `shin` settings.
-Connecting a project for Codex does not grant it to Hermes or another profile.
-Removing a root or disabling that entry revokes access on the next call; an
-in-flight result is withheld if its grant disappears. Invalid, missing or unsafe
-settings fail closed. Manual exports remain explicit, static root lists.
-
-In dev.136 and later, open **Projects → project → Project settings → Agent access**
-to connect agents to an existing project on macOS or Windows.
-The list detects settings directories and, on macOS, installed applications.
-It shows the exact destination path. Detection does not modify files or select
-agents on your behalf. Undetected supported agents can be configured for later use.
-**Choose settings file…** selects an existing custom configuration.
-
-| Agent | Default destination |
-| --- | --- |
-| Codex | `~/.codex/config.toml`, respecting `CODEX_HOME` |
-| Claude Code (dev.135 and later) | `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` |
-| OpenCode | `~/.config/opencode/opencode.jsonc` when present, otherwise `opencode.json`; respects `XDG_CONFIG_HOME` and `OPENCODE_CONFIG` |
-| Command Code | `~/.commandcode/mcp.json` (user scope) |
-| Hermes | `~/.hermes/config.yaml`, respecting `HERMES_HOME`; named profiles under `~/.hermes/profiles` are listed separately |
-
-Choose the profile you actually use. Project-specific or centrally managed client
-settings can take precedence over these user settings. Connecting a Hermes
-profile does not switch the active profile or configure its siblings.
-Rider/Junie and other clients do not yet have automatic writers; use the manual
-export and [special-case instructions](#special-cases) below for those hosts. Shin does not edit a running IDE's private XML files.
-
-Existing Shin roots, other servers, model/provider settings and permissions are
-retained. If the same `shin` entry uses another executable or data home, Shin
-reports a conflict rather than taking it over. An existing disabled matching
-entry is enabled when explicitly selected. Repeating the operation is a no-op.
-Comments outside changed values and unrelated source text are retained.
-
-All selected files are checked before writing begins. Each changed existing file
-gets a private copy under its parent's `.shin-backups` directory. On POSIX,
-backups use mode 0600 and replacements retain file permission bits; Windows uses
-owner-private ACL checks and atomic replacement. Changed revisions, symlinks, hardlinks,
-foreign ownership and writable-by-others files are refused. Invalid or ambiguous
-formats, including YAML anchors, aliases and merge keys, are preserved for manual
-review. Configuration files are bounded to 256 KiB.
-Settings folders must also be owned by the user and writable only by that user.
-For an `unsafe-directory` refusal, review the folder's ownership and write
-permissions or choose a private settings location, then preview again. Shin
-does not change existing folder permissions automatically.
-If a file changes during the write phase, earlier successful targets stay configured
-and the UI reports where it stopped. Retry safely after reviewing that conflict;
-already configured targets are not duplicated. Restore a backup only after stopping
-the affected client and reviewing changes made since that backup.
-
-On macOS, Linux and Windows, the CLI exposes discovery and the same two-step write contract:
-
-```sh
-shin-ce client-targets
-shin-ce client-connect --client codex --root /path/to/project
-# Review the returned destination and revision, then apply that exact plan:
-shin-ce client-connect --client codex --root /path/to/project --revision REVISION
-```
-
-Use `--config /absolute/path/to/settings` for a specific profile or custom file.
-Portable kits also need `--home` pointing to the same data home used for `init`.
-The commands do not enroll projects, run other clients, or print existing secrets.
-
-Starting with preview dev.111, both desktop Monitors use `client-connect-batch`
-for selected agents. It reads a UTF-8 JSON list from standard input. Each entry
-names `client` and `config`. Review returns the results in selection order.
-Applying with `--apply` requires the returned `revision` on every entry. If a file
-changes after review, the result includes earlier successes and the failed entry.
-Later files stay untouched.
-
-A read-only export remains available for manual integrations:
-
-```sh
-shin-ce mcp-config --client codex --root /path/to/project --text
-shin-ce mcp-config --client opencode --root /path/to/project --text
-shin-ce mcp-config --client rider --root /path/to/project --text
-```
-
 ## Codex instruction updates
-
-Project setup discovers text under the selected folder
-automatically. Project `.gitignore` files supply the default rules. A root `.shinignore` can override them.
-The service picks up eligible new and moved files during refresh. Registering or
-refactoring a project requires no project profile, marker or eval suite. MCP access
-and the installation of agent instructions each have their own review.
 
 The published packages ship a selected, byte-checked `shin-context` skill bundle.
 Monitor's Codex row shows instruction status separately from MCP access. Use
@@ -220,23 +223,16 @@ over user settings. Monitor reports and preserves an existing `shin` entry in
 either location. It also preserves other MCP servers and custom skill edits.
 
 For terminal-only installs, use `shin-ce client-connect --client claude` with
-the [reviewed CLI workflow](#automatic-setup). To install or update the skill,
+the [reviewed CLI workflow](#connect-from-the-cli). To install or update the skill,
 run `shin-ce claude-skill`, then `shin-ce claude-skill --revision REVISION`.
 Use `--config-dir DIR` for an explicit Claude Code home.
 
-For dev.134 or earlier, run the following from an enrolled project using the
-installed, PATH-visible adapter:
-
-```sh
-claude mcp add --transport stdio --scope local shin -- "$(command -v shin-mcp)" --root "$(pwd -P)"
-```
-
-Client format references: [Codex](https://developers.openai.com/codex/mcp),
+For client-specific details, see the MCP guides for
+[Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli),
 [Claude Code](https://code.claude.com/docs/en/mcp#user-scope),
 [OpenCode](https://opencode.ai/docs/mcp-servers/),
-[Command Code](https://commandcode.ai/docs/mcp),
-[Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp),
-[Rider AI Assistant](https://www.jetbrains.com/help/ai-assistant/mcp.html).
+[Command Code](https://commandcode.ai/docs/mcp) and
+[Hermes](https://hermesagent.com/docs/user-guide/features/mcp).
 
 ## Special cases
 
@@ -252,15 +248,15 @@ For a portable installation, add `--home /absolute/path/to/private-data`.
 The export supplies the installed package's executable and matching data-home
 arguments; keep both when adding the server to your client.
 
-- **Rider AI Assistant:** open Settings → Tools → AI Assistant → Model Context
-  Protocol, add a STDIO server and paste the exported configuration. Choose the
-  intended project scope and apply. See the
+- In **Rider AI Assistant**, open **Settings → Tools → AI Assistant → Model
+  Context Protocol (MCP)**, add a STDIO server and paste the export. Select
+  the intended scope and apply. See the
   [AI Assistant MCP guide](https://www.jetbrains.com/help/ai-assistant/mcp.html).
-- **Junie:** use Settings → Tools → Junie → MCP Settings, or merge the `shin`
-  server entry into `.junie/mcp/mcp.json` for the project. The IDE settings page
-  saves user-wide configuration to `~/.junie/mcp/mcp.json`. Preserve existing
-  server entries. See the [Junie IDE guide](https://junie.jetbrains.com/docs/junie-ide-plugin.html)
-  for the controls supported by your installed version.
+- For **Junie**, merge the `shin` entry into `~/.junie/mcp/mcp.json` for your
+  user account or `.junie/mcp/mcp.json` for this project. Preserve other
+  servers and keep private paths out of shared files. If the host already
+  provides Shin, check its settings before adding a second entry. See
+  [Junie's MCP configuration guide](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html).
 
 These are separate client integrations. Rider's **MCP Server** page exposes IDE
 features to other agents; it does not connect an agent to Shin.
@@ -288,16 +284,14 @@ using that host's STDIO settings.
 ### An existing Shin entry conflicts
 
 Compare the agent's `shin_projects` list with `shin-ce service-status --text`.
-The service registers up to 16 projects. Since dev.160 a connection can save up
+The service registers up to 16 projects. A connection can save up
 to 64 approved paths within 32 KiB. A saved path does not enroll a project
 or give the agent access to a detached folder.
 
 If setup reports `client-config-limit`, it leaves the settings file unchanged.
 Long paths can fill the catalog before it reaches 64 entries. Review the
 agent's `--root` entries and confirm which folders should retain access
-before removing obsolete entries. On dev.159, a detached folder could still
-occupy one of 16 slots and cause `client-config-conflict`. Upgrade and
-reconnect Shin before retrying setup.
+before removing obsolete entries.
 
 Compare the existing executable, `--home` and all `--root` arguments with the
 installation you intend to use. If both installations are needed, create a
@@ -332,7 +326,7 @@ as well as Shin. Restoring client settings does not remove a project from Shin.
 
 The kit includes `bin/shin-mcp`, a native stdio MCP server. Manual exports serve
 only the explicit startup roots and use local project bindings under the selected
-data home. Since dev.109, automatic writers bind the adapter to the selected
+data home. Automatic writers bind the adapter to the selected
 agent's live settings. Neither mode provides login,
 selects a project implicitly or authorizes publication.
 
@@ -549,8 +543,9 @@ When `shin_status` reports `state=preparing`, submit the useful `shin_query`.
 `project_state=qualified` and `reader_state=warming` mean the verified context
 remains available for an on-demand reader. `project_state=refreshing` and
 `reader_state=waiting-for-qualification` mean background qualification is pending.
-The query waits automatically for up to 20 seconds for a current reader. There
-is no manual sleep or status polling. Clients that supply a progress token can
+The query can spend up to 20 seconds waiting for readiness, including time
+in the adapter queue. Search and response delivery take additional time.
+There is no need to sleep or poll. Clients that supply a progress token can
 display elapsed-time notifications; cancellation releases the pending request.
 A pending status has no snapshot or source evidence. After the query deadline or
 a real policy/permission blocker, direct-source work remains available.
@@ -663,9 +658,9 @@ handoff. Do not repeat broad queries to increase usage counts, or treat a missin
 result as proof that a file does not exist. A valid fresh response proves its
 source checks, not relevance, context consumption or task success.
 
-## Context recovery (dev.45)
+## Context recovery
 
-Codex, OpenCode, Command Code, Hermes and manually configured MCP clients receive
+Codex, Claude Code, OpenCode, Command Code, Hermes and manually configured MCP clients receive
 the same native server instructions and tool descriptions. Check the connected
 server's advertised tools: an older kit or the historical Python plugin may not
 offer `shin_checkpoint` / `shin_resume`. Current native macOS adapters resume
@@ -684,6 +679,9 @@ available; an old connection's selector or snapshot does not establish identity.
 still require review; `ready_without_review` requires both continuation readiness
 and no outstanding review. Saved next steps do not authorize their execution.
 Replacing notes requires the exact reviewed `expected_revision`.
+If a checkpoint response is lost, use `shin_resume` to check what was saved
+before attempting a replacement. A refusal with `execution_started=false`
+means that attempt did not start. Never replay a write automatically.
 
 When tools or the binding are unavailable, use a useful current-code query.
 Missing notes do not require re-enrollment, another chat ID, settings changes or

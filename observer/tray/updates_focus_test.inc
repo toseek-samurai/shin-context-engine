@@ -364,10 +364,11 @@ int native_update_tests(int argc, char** argv) {
             app.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
             NSImage* logo = [NSImage imageWithSystemSymbolName:@"circle.fill" accessibilityDescription:@"Shin Monitor"];
             logo.size = NSMakeSize(20, 20); [logo setTemplate:YES];
-            NSImage* badge = shin_status_image(logo, true);
+            NSImage* badge = shin_update_image(logo);
             for (int i = 0; i < 20; ++i) {
                 shin_status_presentation(app.item, i % 2 ? logo : badge);
                 update_require(app.item.length == NSSquareStatusItemLength && !app.item.button.title.length &&
+                    app.item.button.image == (i % 2 ? logo : badge) &&
                     app.item.button.imagePosition == NSImageOnly && app.item.button.image.isTemplate &&
                     [app.item.button.image.accessibilityDescription isEqualToString:logo.accessibilityDescription] &&
                     NSEqualSizes(app.item.button.image.size, NSMakeSize(20, 20)), "update badge changed the status slot");

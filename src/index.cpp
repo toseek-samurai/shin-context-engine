@@ -893,8 +893,6 @@ bool should_use_generated_index(const RuntimeOptions& options) {
     return fs::exists(status);
 }
 
-constexpr long long kMaxGeneratedIndexRowBytes = 64LL * 1024LL * 1024LL;
-
 static void append_bounded_line_bytes(std::string& line,
                                       const char* data,
                                       std::size_t bytes,
@@ -1002,9 +1000,12 @@ void for_each_jsonl_line_if_exists(const fs::path& path, const std::function<voi
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        const std::string compact = trim(line);
-        if (!compact.empty()) {
-            handle(compact);
+        if (line.empty()) continue;
+        if (!is_ascii_space(line.front()) && !is_ascii_space(line.back())) {
+            handle(line);
+        } else {
+            const std::string compact = trim(line);
+            if (!compact.empty()) handle(compact);
         }
     }
 }

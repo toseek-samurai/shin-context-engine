@@ -148,7 +148,7 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
         if (key != (kGeneratedDir / "manifest.json").generic_string() && !verified.files.contains(key))
             throw_index_error("index-unavailable", "A complete generated index is required for resident loading.");
     }
-    std::uintmax_t total = verified.manifest_content.size();
+    std::uintmax_t total = verified.manifest_content().size();
     if (total > limits.maximum_file_bytes || total > limits.maximum_payload_bytes)
         throw CliError("snapshot-memory-budget-exceeded", "resource", "Snapshot exceeds its memory budget.",
                        1, false, "Use a smaller snapshot or review the explicit load budget.");
@@ -167,7 +167,7 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     else result->manifest_ = verified.manifest;
     result->id_ = verified.snapshot_id;
     if (!loaded) {
-        append(verified.manifest_content);
+        append(verified.manifest_content());
         for (const auto& [key, entry] : verified.files) {
             const auto actual = stream_snapshot_file(result->options_.out_root / key, entry.bytes, append);
             if (actual.content_hash != entry.content_hash)
@@ -176,7 +176,7 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     }
     result->backing_ = std::move(backing);
     result->backing_->seal();
-    std::size_t offset = verified.manifest_content.size();
+    std::size_t offset = verified.manifest_content().size();
     result->files_.emplace((kGeneratedDir / "manifest.json").generic_string(), result->backing_->view(0, offset));
     for (const auto& [key, entry] : verified.files) {
         const auto bytes = result->backing_->view(offset, static_cast<std::size_t>(entry.bytes));
@@ -185,13 +185,7 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
             result->row_indexes_.try_emplace(key, bytes);
         offset += bytes.size();
     }
-    const auto manifest_path = result->options_.out_root / kGeneratedDir / "manifest.json";
-    std::string_view manifest_bytes = verified.manifest_content;
-    (void)stream_snapshot_file(manifest_path, manifest_bytes.size(), [&](std::string_view bytes) {
-        if (!manifest_bytes.starts_with(bytes))
-            throw_index_error("snapshot-integrity-failed", "Snapshot manifest changed while loading.");
-        manifest_bytes.remove_prefix(bytes.size());
-    });
+    verify_manifest_bytes(result->options_.out_root, verified.manifest_content());
     result->payload_bytes_ = total;
     if (admission) *admission = std::move(*loaded);
     return result;

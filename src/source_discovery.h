@@ -4,6 +4,12 @@
 namespace shin::context {
 struct SnapshotLoadLimits;
 struct PublicationObservation;
+struct PreloadedSourceCache;
+// An opaque temporary SQLite copy, never a reader. A publisher hint may
+// schedule this work, but only a committed receipt can admit the copy.
+std::shared_ptr<PreloadedSourceCache> preload_source_cache(
+    const RuntimeOptions& options, const fs::path& directory,
+    std::string (*digest)(const std::string&), std::chrono::steady_clock::time_point deadline);
 // Informational profile scope, bounded for agent delivery; never a readiness
 // verdict or an assertion that every project file has been searched.
 Json source_discovery_scope(const Profile& profile);
@@ -17,8 +23,12 @@ class SourceDiscoveryIndex {
 public:
     // A resident can borrow its current preparation admission. The caller
     // owns the publication lock and still verifies the complete content.
+    // An incremental writer may instead borrow its live membership probe
+    // for construction. It never becomes part of the reader or publication.
     explicit SourceDiscoveryIndex(RuntimeOptions options, const fs::path& cache_directory = {},
-                                  const GenerationAdmission* preparation_admission = nullptr);
+                                  const GenerationAdmission* preparation_admission = nullptr,
+                                  const std::function<bool()>& candidate_membership = {},
+                                  PreloadedSourceCache* preloaded = nullptr, std::string_view committed_seal = {});
     // Private automatic writer only. An absent or damaged prior image falls
     // back to generating all sources under the ordinary admission checks.
     static void seed_update(const RuntimeOptions& options, const fs::path& cache_directory,

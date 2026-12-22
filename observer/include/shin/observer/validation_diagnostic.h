@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include "shin/observer_protocol.h"
+#include "local_refresh_stages.h"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -126,9 +127,12 @@ inline nlohmann::json bounded_validation_diagnostic(const nlohmann::json& input)
 inline nlohmann::json bounded_admission_diagnostic(const nlohmann::json& input) {
     using J = nlohmann::json;
     const bool selecting = input.contains("verified_source_selection");
-    if (selecting && (input.size() != 11 || input.at("verified_source_selection") != true ||
-        input.value("reason", J()) != "waiting-for-qualification")) return nullptr;
-    const auto fields = input.size() - selecting;
+    const bool active = input.contains("active_refresh_stage");
+    if (active != input.contains("refresh_elapsed_ms")) return nullptr;
+    if (selecting && input.at("verified_source_selection") != true) return nullptr;
+    if ((active || selecting) && (!input.contains("reason") || input.at("reason") != "waiting-for-qualification"))
+        return nullptr;
+    const auto fields = input.size() - selecting - (active ? 2 : 0);
     if (!input.is_object() || (fields != 9 && fields != 10) || input.value("schema_version",J()) != "shin.local-service-admission.v1" ||
         input.value("execution_started",J()) != false) return nullptr;
     const auto reason = input.value("reason",J());
@@ -143,6 +147,9 @@ inline nlohmann::json bounded_admission_diagnostic(const nlohmann::json& input) 
         const auto n = input.value(key,J());
         return n.is_number_integer() && n >= 0 && n <= maximum;
     };
+    if (active && (!input.at("active_refresh_stage").is_string() ||
+        !local_refresh_stage(input.at("active_refresh_stage").get_ref<const std::string&>()) ||
+        !count("refresh_elapsed_ms", 180000))) return nullptr;
     if (!count("query_workers",2) || !count("max_query_workers",2) ||
         !count("waiting_requests",4) || !count("max_waiting_requests",4) ||
         !count("wait_limit_ms",20000) || !count("execution_wait_limit_ms",500) ||

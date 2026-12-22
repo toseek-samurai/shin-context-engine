@@ -12,7 +12,13 @@ struct SnapshotFile {
 
 struct VerifiedSnapshot {
     fs::path out_root;
-    std::string manifest_content;
+    // A refresh admission can keep the verified bytes without retaining the
+    // parsed manifest or making a second copy. Never shared across kits.
+    std::shared_ptr<const std::string> manifest_bytes;
+    const std::string& manifest_content() const {
+        if (!manifest_bytes) throw std::logic_error("Missing verified manifest");
+        return *manifest_bytes;
+    }
     Json manifest = Json::object();
     std::string snapshot_id;
     std::string schema_version;
@@ -40,7 +46,19 @@ VerifiedSnapshot load_verified_snapshot(
     std::uintmax_t maximum_payload_bytes = std::numeric_limits<std::uintmax_t>::max(),
     std::uintmax_t maximum_file_bytes = std::numeric_limits<std::uintmax_t>::max(),
     const std::function<void(std::string_view)>& consume = {});
+// Callers must reserve these reader slots. Ordered byte consumers always
+// use load_verified_snapshot.
+inline constexpr unsigned kRefreshSnapshotReaders = 4;
+inline constexpr std::uintmax_t kConcurrentSnapshotBytes = 8 * 1024 * 1024;
+// Each job owns one result slot. Serialize the completed set in the input
+// order, irrespective of the order in which large artifacts were hashed.
+void hash_snapshot_artifacts(const std::vector<std::uintmax_t>& sizes,
+                             const std::function<void(std::size_t)>& hash_one);
+VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root,
+                                       std::uintmax_t maximum_payload_bytes,
+                                       std::uintmax_t maximum_file_bytes);
 void verify_snapshot_manifest_file(const fs::path& out_root);
+void verify_manifest_bytes(const fs::path& out_root, std::string_view expected);
 void verify_snapshot_filesystem(const fs::path& out_root, const std::set<std::string>& expected_files);
 Json verified_snapshot_description(const VerifiedSnapshot& snapshot);
 

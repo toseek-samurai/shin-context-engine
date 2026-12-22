@@ -8,5 +8,6 @@ FetchContent_Declare(shin_sqlite
 FetchContent_MakeAvailable(shin_sqlite)
 add_library(shin-sqlite STATIC "${shin_sqlite_SOURCE_DIR}/sqlite3.c")
 target_include_directories(shin-sqlite SYSTEM PUBLIC "${shin_sqlite_SOURCE_DIR}")
-target_compile_definitions(shin-sqlite PRIVATE SQLITE_ENABLE_FTS5 SQLITE_THREADSAFE=1)
+# Stream the private search image from SQLite's pager under defensive mode.
+target_compile_definitions(shin-sqlite PRIVATE SQLITE_ENABLE_FTS5 SQLITE_THREADSAFE=1 SQLITE_ENABLE_DBPAGE_VTAB)
 add_library(SQLite::SQLite3 ALIAS shin-sqlite)

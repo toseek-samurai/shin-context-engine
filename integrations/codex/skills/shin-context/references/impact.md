@@ -6,7 +6,7 @@ canonical output. A read does not migrate or manually rebuild a managed index.
 
 Use the reviewed profile, root and canonical external index:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <consumer-root> --out-dir <output> impact --limit 24 --depth 1
 ```
 

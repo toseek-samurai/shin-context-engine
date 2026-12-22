@@ -6,6 +6,7 @@
 #include "snapshot_verification.h"
 #include "local_source_relevance.h"
 #include "local_refresh_resources.h"
+#include <atomic>
 #include <utility>
 #ifdef __APPLE__
 #include <array>
@@ -26,6 +27,7 @@ struct CurrentObservation {
     bool transferred = false;
     std::unique_ptr<shin::generated_io::IndexLock> lock;
     std::optional<shin::context::VerifiedSnapshot> snapshot;
+    std::shared_ptr<const shin::context::GeneratedSnapshot> reader;
     std::unique_ptr<shin::context::AuditedWorktree> sources;
     std::function<bool()> membership;
 };
@@ -128,10 +130,15 @@ public:
             watched.profile = options.profile;
             const std::vector<fs::path> roots{options.root, options.out_root, workspace};
             changes_ = std::make_unique<LocalChanges>(local_refresh_monitor_roots(roots, true),
-                [watched = std::move(watched), workspace](const fs::path& path, bool directory) {
+                [watched = std::move(watched), workspace, &source_changed = source_changed_](
+                        const fs::path& path, bool directory) {
                     // A coalesced macOS stream also delivers uncertain ancestor
                     // events. They must invalidate the selected source subtree.
-                    if (directory && local_path_below(watched.root, path)) return true;
+                    if ((directory && local_path_below(watched.root, path)) ||
+                        local_source_relevant(watched, path, directory)) {
+                        source_changed.store(true, std::memory_order_release);
+                        return true;
+                    }
                     const auto generated = watched.out_root / core::kGeneratedDir;
                     if (local_path_below(path, generated) || (directory && local_path_below(generated, path))) return true;
                     const auto control = generated.parent_path();
@@ -143,8 +150,7 @@ public:
                         const auto base = workspace / input;
                         if (local_path_below(path, base) || (directory && local_path_below(base, path))) return true;
                     }
-                    if (path == workspace / "state.json") return true;
-                    return local_source_relevant(watched, path, directory);
+                    return path == workspace / "state.json";
                 }, std::function<void()>{}, local_refresh_monitor_roots(roots));
             // WatchRoot can pin every ancestor of several roots. A failed or
             // expensive monitor must release those handles before full Core IO.
@@ -158,7 +164,11 @@ public:
                 return miss("descriptor-budget");
             }
         }
-        changes_->flush();
+        // Start before the opening inventory. Keep source events sticky for
+        // this entire attempt, independently of our own staging activity.
+        source_changed_.store(false, std::memory_order_release);
+        LocalChanges::FlushTiming opening, closing;
+        changes_->flush(&opening);
         attempt_epoch_ = changes_->sequence();
         if (!checkpoint_ || !changes_->healthy() || attempt_epoch_ != qualified_epoch_) {
             if (!changes_->healthy()) observation_unavailable();
@@ -168,8 +178,10 @@ public:
         }
         try {
             const auto lock = core::lock_index_for_read(options.out_root);
+            const auto verifying = std::chrono::steady_clock::now();
             checkpoint_->verify(options);
-            changes_->flush();
+            const auto verified = std::chrono::steady_clock::now();
+            changes_->flush(&closing);
             if (!changes_->healthy() || changes_->sequence() != qualified_epoch_) {
                 if (!changes_->healthy()) observation_unavailable();
                 reset_checkpoint();
@@ -189,9 +201,18 @@ public:
             if (result.contains("recovered")) result["recovered"] = "";
             result["refresh_work"] = {{"idle_checkpoint_hit", true}, {"metadata_reconciliation_ms", elapsed},
                 {"source_content_reverified", false}, {"generated_content_reverified", false}};
-            if (result.dump(2).size() + 1 > 65536) {
+            const auto bytes = result.dump(2).size() + 1;
+            if (bytes > 65536) {
                 reset_checkpoint();
                 return miss("response-budget");
+            }
+            // Never let optional timings crowd out the worker diagnostics
+            // or turn a valid checkpoint into a full qualification.
+            if (bytes + 512 <= 65536) {
+                auto& work = result["refresh_work"];
+                work["metadata_open_ms"] = opening.total_ms;
+                work["metadata_verify_ms"] = std::chrono::duration<double, std::milli>(verified - verifying).count();
+                work["metadata_close_ms"] = closing.total_ms;
             }
             return true;
         } catch (const std::exception&) {
@@ -202,6 +223,14 @@ public:
         }
     }
 
+    // A fresh drain can confirm source membership only. A workspace event
+    // still invalidates the idle checkpoint through the original epoch.
+    bool confirm_sources() const noexcept {
+        if (!changes_ || source_changed_.load(std::memory_order_acquire)) return false;
+        const auto before = changes_->sequence();
+        return changes_->membership_since(before) == LocalChanges::Membership::quiet &&
+               !source_changed_.load(std::memory_order_acquire);
+    }
     void remember(const shin::context::RuntimeOptions& options, const Json& result) {
         if (!changes_ || !options.generation_admission || !result.value("ok", false) || result.value("phase", "") != "current" ||
             result.value("recovery_pending", false) || result.value("rebuilt", false) ||
@@ -241,6 +270,8 @@ private:
         checkpoint_.reset();
         std::string{}.swap(result_);
     }
+    // Must outlive the callback owned by changes_.
+    std::atomic<bool> source_changed_{true};
     std::unique_ptr<LocalChanges> changes_;
     std::unique_ptr<const shin::context::IdleGenerationCheckpoint> checkpoint_;
     std::string result_;

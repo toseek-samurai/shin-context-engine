@@ -109,14 +109,23 @@ bool portable_identifier_valid(std::string_view value) noexcept {
     return last != '-' && last != '_' && last != '.';
 }
 
+namespace {
+thread_local unsigned worker_limit = std::numeric_limits<unsigned>::max();
+}
+
+ScopedWorkerLimit::ScopedWorkerLimit(unsigned limit) noexcept : previous_(worker_limit) {
+    worker_limit = std::clamp(limit, 1u, previous_);
+}
+
+ScopedWorkerLimit::~ScopedWorkerLimit() {
+    worker_limit = previous_;
+}
+
 unsigned int worker_count_for_items(std::size_t item_count, std::size_t target_items_per_worker) {
     if (item_count <= 1) {
         return 1;
     }
-    unsigned int hardware_threads = std::thread::hardware_concurrency();
-    if (hardware_threads == 0) {
-        hardware_threads = 1;
-    }
+    const auto hardware_threads = std::clamp(std::thread::hardware_concurrency(), 1u, worker_limit);
     const std::size_t items_per_worker = std::max<std::size_t>(1, target_items_per_worker);
     const std::size_t useful_workers = (item_count - 1) / items_per_worker + 1;
     return static_cast<unsigned int>(std::min<std::size_t>(hardware_threads, useful_workers));

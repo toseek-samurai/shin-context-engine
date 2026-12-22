@@ -2,8 +2,11 @@
 #include "generation_admission.h"
 #include "context_internal.h"
 #include "generated_io.h"
+#include "generated_snapshot.h"
 #include "generated_row_decoder.h"
 #include "snapshot_verification.h"
+#include <exception>
+#include <future>
 
 namespace shin::context {
 namespace {
@@ -40,14 +43,63 @@ void verify_links(const RuntimeOptions& options, const Links& links) {
         if (observed_link_exists(options.profile.automatic_project_files, options.root, path) != exists) changed();
 }
 
+// The graph can be much larger than the set of paths whose existence
+// affects generation. Keep only a split row and the distinct dependencies.
+std::map<std::string, bool> read_link_dependencies(const RuntimeOptions& options,
+                                                   const fs::path& path, const FileFingerprint& expected) {
+    std::map<std::string, bool> dependencies;
+    std::string partial;
+    const auto decode = [&](std::string_view line) {
+        auto link = decode_generated_link_row(line);
+        if ((link.kind == "markdown-link" || link.kind == "path-reference") &&
+            (link.status == "ok" || link.status == "broken"))
+            dependencies.try_emplace(std::move(link.resolved_path), false);
+    };
+    const auto observed = stream_snapshot_file(path, expected.metadata.byte_count, [&](std::string_view bytes) {
+        while (!bytes.empty()) {
+            const auto newline = bytes.find('\n');
+            const auto part = bytes.substr(0, newline);
+            if (part.size() > static_cast<std::size_t>(kMaxGeneratedIndexRowBytes) - partial.size())
+                throw_index_error("index-corrupt", "Generated JSONL row exceeds its byte limit.");
+            if (newline == bytes.npos) {
+                partial.append(part);
+                break;
+            }
+            if (partial.empty()) decode(part);
+            else {
+                partial.append(part);
+                decode(partial);
+                partial.clear();
+            }
+            bytes.remove_prefix(newline + 1);
+        }
+    });
+    if (observed.metadata != expected.metadata || observed.content_hash != expected.content_hash) changed();
+    if (!partial.empty()) decode(partial);
+    // Do not consult paths from the stream until it matches the admission.
+    // The closing fence probes all dependencies again, including broken links.
+    for (auto& [target, exists] : dependencies)
+        exists = observed_link_exists(options.profile.automatic_project_files, options.root, target);
+    return dependencies;
+}
+
 std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files,
-                         const std::function<void()>& load_snapshot = {}) {
+                         const std::function<void()>& load_snapshot = {},
+                         unsigned workers = kMaxVerificationReaders) {
     // Many concurrent opens of small files contend for filesystem resources.
     // The bounded snapshot stream shares the same reader budget and starts
     // first so its largest artifact does not become a serial tail.
     std::vector<const std::map<fs::path, FileFingerprint>::value_type*> selected;
     selected.reserve(files.size());
     for (const auto& entry : files) selected.push_back(&entry);
+    // The two published trees can sort after thousands of small sources.
+    // Front-load only large streams, without sorting the entire inventory.
+    const auto small = std::partition(selected.begin(), selected.end(), [](const auto* entry) {
+        return entry->second.metadata.byte_count >= kConcurrentSnapshotBytes;
+    });
+    std::sort(selected.begin(), small, [](const auto* a, const auto* b) {
+        return a->second.metadata.byte_count > b->second.metadata.byte_count;
+    });
     parallel_for_indices(selected.size() + (load_snapshot ? 1 : 0), [&](std::size_t index) {
         if (load_snapshot) {
             if (index == 0) return load_snapshot();
@@ -56,7 +108,7 @@ std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files,
         const auto& [path, expected] = *selected[index];
         const auto current = fingerprint_file(path);
         if (current.metadata != expected.metadata || current.content_hash != expected.content_hash) changed();
-    }, kMaxVerificationReaders);
+    }, workers);
     return selected.size();
 }
 } // namespace
@@ -80,8 +132,22 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
     verify_snapshot_filesystem(out_root_, {paths.begin(), paths.end()});
     if (observed_snapshot && (observed_snapshot->out_root != out_root_ ||
         observed_snapshot->fingerprints.size() != paths.size())) changed();
+    std::vector<FileFingerprint> measured;
+    if (!observed_snapshot) {
+        measured.resize(paths.size());
+        std::vector<std::uintmax_t> sizes;
+        sizes.reserve(paths.size());
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            measured[i].metadata = file_metadata(out_root_ / paths[i]);
+            sizes.push_back(measured[i].metadata.byte_count);
+        }
+        hash_snapshot_artifacts(sizes, [&](auto i) {
+            measured[i] = fingerprint_file(out_root_ / paths[i], measured[i].metadata);
+        });
+    }
     Json output_identity = Json::array();
-    for (const auto& path : paths) {
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto& path = paths[i];
         FileFingerprint value;
         if (observed_snapshot) {
             const auto found = observed_snapshot->fingerprints.find(path);
@@ -90,22 +156,13 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
             value = found->second;
             reused_output_bytes_ += value.metadata.byte_count;
             ++reused_output_files_;
-        } else value = fingerprint_file(out_root_ / path);
+        } else value = std::move(measured[i]);
         output_identity.push_back({{"path", path}, {"bytes", value.metadata.byte_count}, {"hash", value.content_hash}});
         if (path == (kGeneratedDir / "manifest.json").generic_string()) snapshot_ = value.content_hash;
         outputs_.emplace(path, std::move(value));
     }
-    // The exact audit certified the dependency list together with all its input
-    // and output bytes. Re-probe its external existence dependencies, not the
-    // document parser. An uncertified/altered list can never match the receipt.
-    std::istringstream links(read_file(out_root_ / kGeneratedDir / "links.jsonl"));
-    for (std::string line; std::getline(links, line);) {
-        const auto link = decode_generated_link_row(line);
-        if (link.kind == "markdown-link" || link.kind == "path-reference") {
-            if (link.status == "ok" || link.status == "broken")
-                links_[link.resolved_path] = observed_link_exists(options.profile.automatic_project_files, root_, link.resolved_path);
-        }
-    }
+    const auto links_path = (kGeneratedDir / "links.jsonl").generic_string();
+    links_ = read_link_dependencies(options, out_root_ / links_path, outputs_.at(links_path));
     for (const auto& extractor : options.profile.source_fact_extractors) {
         if (extractor != "language" && extractor != "retool")
             throw_index_error("generation-admission-unsupported", "Extractor dependency closure is not known.");
@@ -120,6 +177,12 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
     fingerprint_ = fnv1a64(identity.dump());
     identity.erase("out_root");
     portable_fingerprint_ = fnv1a64(identity.dump());
+    // During automatic reader preparation the verified manifest is already
+    // owned by the current observation. Share its immutable bytes until the
+    // final check, just as a publisher does. No parsed manifest is retained.
+    if (observed_snapshot && !options.generated_snapshot &&
+        (options.incremental_sources || (audit_automatic_sources && options.profile.automatic_project_files)))
+        refresh_manifest_ = observed_snapshot->manifest_bytes;
     verify_unchanged(options);
 }
 
@@ -149,9 +212,15 @@ const DoctorSourceAudit* GenerationAdmission::doctor_source_audit(const RuntimeO
     return &*source_audit_;
 }
 
-std::string GenerationAdmission::audit_identity(IdleGenerationCheckpoint::Digest digest) const {
-    if (!source_audit_ || !worktree_observation_complete(sources_)) return {};
+std::string GenerationAdmission::source_metadata_digest(IdleGenerationCheckpoint::Digest digest) const {
+    if (!worktree_observation_complete(sources_)) return {};
     const auto metadata = worktree_metadata_payload(sources_);
+    return metadata.empty() ? std::string{} : digest(metadata);
+}
+
+std::string GenerationAdmission::audit_identity(IdleGenerationCheckpoint::Digest digest) const {
+    if (!source_audit_) return {};
+    const auto metadata = source_metadata_digest(digest);
     if (metadata.empty()) return {};
     Json output = Json::array();
     for (const auto& [path, entry] : outputs_) {
@@ -162,7 +231,7 @@ std::string GenerationAdmission::audit_identity(IdleGenerationCheckpoint::Digest
     Json findings = Json::array();
     for (const auto& finding : source_audit_->findings)
         findings.push_back({finding.path, finding.content_hash, finding.rule});
-    return digest(Json::array({fingerprint_, digest(metadata), output, links_, source_audit_->scanned_files,
+    return digest(Json::array({fingerprint_, metadata, output, links_, source_audit_->scanned_files,
                                source_audit_->excluded_files, findings}).dump());
 }
 
@@ -249,29 +318,76 @@ void GenerationAdmission::verify_binding(const RuntimeOptions& options) const {
     verify_generation_binding(options, root_, out_root_, profile_hash_);
 }
 
-void GenerationAdmission::verify_sources(const RuntimeOptions& options, bool complete_inventory) const {
-    if (!complete_inventory && unchanged_source_membership_ && unchanged_source_membership_())
-        require_worktree_metadata_stable(options, sources_);
-    else require_worktree_stable(options, sources_);
+void GenerationAdmission::verify_sources(const RuntimeOptions& options, const std::function<bool()>& membership,
+                                         AdmissionTimings* timings) const {
+    const auto started = timings ? SteadyClock::now() : SteadyClock::time_point{};
+    const bool quiet = membership && membership();
+    const auto checked = timings ? SteadyClock::now() : SteadyClock::time_point{};
+    if (timings) timings->membership_ms += std::chrono::duration<double, std::milli>(checked - started).count();
+    if (quiet) require_worktree_metadata_stable(options, sources_);
+    else {
+        if (timings) ++timings->membership_walks;
+        require_worktree_stable(options, sources_);
+    }
     verify_links(options, links_);
     if (retool_ && retool_generation_environment(root_, fact_paths(sources_)) != retool_environment_) changed();
+    if (timings) timings->inputs_ms += elapsed_ms_since(checked);
 }
 
 void GenerationAdmission::verify_outputs(const RuntimeOptions& options) const {
-    const auto paths = expected_generated_relative_files(options);
-    verify_snapshot_filesystem(out_root_, {paths.begin(), paths.end()});
+    if (refresh_manifest_ && !options.generated_snapshot) {
+        // The constructor parsed the layout. Reuse it only for the exact same
+        // bytes, with a fresh filesystem walk and all original stamps.
+        std::set<std::string> paths;
+        for (const auto& entry : outputs_) paths.insert(entry.first);
+        verify_snapshot_filesystem(out_root_, paths);
+        verify_manifest_bytes(out_root_, *refresh_manifest_);
+    } else {
+        const auto paths = expected_generated_relative_files(options);
+        verify_snapshot_filesystem(out_root_, {paths.begin(), paths.end()});
+    }
     for (const auto& [path, value] : outputs_)
         if (file_metadata(out_root_ / path) != value.metadata) changed();
 }
 
 void GenerationAdmission::verify_unchanged(const RuntimeOptions& options, bool complete_inventory) const {
-    verify_binding(options);
-    verify_sources(options, complete_inventory);
-    verify_outputs(options);
+    if (complete_inventory) verify_with_membership(options, {}, nullptr);
+    else verify_with_membership(options, unchanged_source_membership_, nullptr);
 }
 
-IndexFreshness GenerationAdmission::assess(const RuntimeOptions& options) const {
-    verify_unchanged(options);
+void GenerationAdmission::verify_with_membership(const RuntimeOptions& options,
+                                                  const std::function<bool()>& membership,
+                                                  AdmissionTimings* timings) const {
+    verify_binding(options);
+    verify_sources(options, membership, timings);
+    const auto started = timings ? SteadyClock::now() : SteadyClock::time_point{};
+    verify_outputs(options);
+    if (timings) timings->outputs_ms += elapsed_ms_since(started);
+}
+
+IndexFreshness GenerationAdmission::assess(const RuntimeOptions& options, AdmissionTimings* timings) const {
+    verify_with_membership(options, unchanged_source_membership_, timings);
+    return verified_freshness();
+}
+
+IndexFreshness GenerationAdmission::assess_candidate(const RuntimeOptions& options, AdmissionTimings& timings,
+                                                      const std::function<bool()>& membership) const {
+    if (options.generation_admission.get() != this || !options.incremental_sources || options.generated_snapshot ||
+        !options.profile.automatic_project_files || !options.profile.bootstrap_only || !source_audit_ ||
+        !unchanged_source_membership_ || !membership) changed();
+    verify_with_membership(options, membership, &timings);
+    return verified_freshness();
+}
+
+IndexFreshness GenerationAdmission::assess_session(const RuntimeOptions& options,
+                                                    const WorktreeInventory& observed) const {
+    if (!options.generated_snapshot || options.generated_snapshot->id() != snapshot_ ||
+        !worktree_observation_complete(observed) || !same_inventory(sources_, observed)) changed();
+    verify_content(options);
+    return verified_freshness();
+}
+
+IndexFreshness GenerationAdmission::verified_freshness() const {
     IndexFreshness result;
     result.status = "current";
     result.mode = "qualified-generation-live-inputs";
@@ -350,13 +466,78 @@ void GenerationAdmission::verify_content(const RuntimeOptions& options) const {
     verify_unchanged(options, true);
 }
 
+void GenerationAdmission::verify_refresh_content(const RuntimeOptions& options) const {
+    if (!options.profile.automatic_project_files) return verify_content(options);
+    std::exception_ptr source_race;
+    try {
+        verify_content(options);
+        return;
+    } catch (const CliError& error) {
+        if (error.code() != "generation-admission-changed" &&
+            error.code() != "file-changed-during-verification") throw;
+        if (error.code() == "file-changed-during-verification" && error.diagnostic().is_object() &&
+            error.diagnostic().value("stage", "") == "source-inventory")
+            source_race = std::current_exception();
+    } catch (const fs::filesystem_error& error) {
+        // An editor may replace an admitted input between stat and open.
+        if (error.code() != std::errc::no_such_file_or_directory && error.code() != std::errc::not_a_directory)
+            throw;
+        const auto path = error.path1().lexically_relative(root_).generic_string();
+        if (!sources_.documents.contains(path) && !sources_.source_facts.contains(path)) throw;
+    }
+
+    // The byte pass covers both inputs and outputs. An ambiguous mismatch
+    // needs independent evidence, without the native membership shortcut.
+    if (!source_race) {
+        try {
+            require_worktree_stable(options, sources_);
+        } catch (const CliError& error) {
+            if (error.code() != "file-changed-during-verification") throw;
+            source_race = std::current_exception();
+        }
+        if (!source_race) changed();
+    }
+
+    // A confirmed edit must not hide a concurrent publication change.
+    // Only this failed attempt pays for an output-only byte pass.
+    try {
+        verify_binding(options);
+        verify_outputs(options);
+        std::map<fs::path, FileFingerprint> outputs;
+        append_output_files(outputs);
+        verify_files(outputs);
+        verify_outputs(options);
+        verify_links(options, links_);
+        verify_binding(options);
+    } catch (const CliError& error) {
+        if (error.code() == "file-changed-during-verification") changed();
+        throw;
+    }
+    std::rethrow_exception(source_race);
+}
+
 VerifiedSnapshot GenerationAdmission::verify_and_load_snapshot(
     const RuntimeOptions& options, std::uintmax_t max_bytes, std::uintmax_t max_file_bytes) const {
     verify_unchanged(options);
     std::map<fs::path, FileFingerprint> files;
     append_source_files(files);
     VerifiedSnapshot snapshot;
-    verify_files(files, [&] { snapshot = load_verified_snapshot(out_root_, max_bytes, max_file_bytes); });
+    // The first worker owns the snapshot task. Reserve only its additional
+    // readers, so source and output streams together stay within the same cap.
+    static_assert(kRefreshSnapshotReaders < kMaxVerificationReaders);
+    const bool large_snapshot = std::thread::hardware_concurrency() >= kMaxVerificationReaders &&
+        std::any_of(outputs_.begin(), outputs_.end(), [](const auto& entry) {
+            return entry.second.metadata.byte_count >= kConcurrentSnapshotBytes;
+        });
+    const auto budget = worker_count_for_items(kMaxVerificationReaders);
+    const auto snapshot_readers = large_snapshot && budget == kMaxVerificationReaders ? kRefreshSnapshotReaders : 1u;
+    verify_files(files, [&] {
+        // A smaller budget serializes the nested reads, without switching
+        // off the refresh loader's inventory and closing metadata checks.
+        const ScopedWorkerLimit nested(snapshot_readers);
+        snapshot = large_snapshot ? load_refresh_snapshot(out_root_, max_bytes, max_file_bytes)
+                                  : load_verified_snapshot(out_root_, max_bytes, max_file_bytes);
+    }, budget - (snapshot_readers - 1));
     verify_snapshot_bytes(snapshot);
     verify_unchanged(options, true);
     return snapshot;
@@ -364,7 +545,7 @@ VerifiedSnapshot GenerationAdmission::verify_and_load_snapshot(
 
 std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& options,
     const GenerationAdmission& other, const RuntimeOptions& other_options,
-    std::unique_ptr<AuditedWorktree>* capture) const {
+    std::unique_ptr<AuditedWorktree>* capture, AdmissionTimings* timings) const {
     if (capture) capture->reset();
     // Sharing a live inventory walk requires equal observations, including
     // metadata and external dependencies, not just the portable content digest.
@@ -376,7 +557,7 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
     const auto verify_both = [&] {
         verify_binding(options);
         other.verify_binding(other_options);
-        verify_sources(options, true);
+        verify_sources(options, {}, timings);
         verify_outputs(options);
         other.verify_outputs(other_options);
     };
@@ -384,16 +565,34 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
     std::map<fs::path, FileFingerprint> files;
     // Each source path occurs once. The two output trees must each be
     // checked against their own stamps and bytes, even on clone-capable disks.
+    const bool audit_sources = capture && options.profile.automatic_project_files &&
+        unchanged_source_membership_ && unchanged_source_membership_();
+    if (!audit_sources) append_source_files(files);
+    append_output_files(files);
+    other.append_output_files(files);
     std::unique_ptr<AuditedWorktree> live;
-    if (capture && options.profile.automatic_project_files &&
-        unchanged_source_membership_ && unchanged_source_membership_()) {
+    std::future<std::size_t> outputs;
+    if (audit_sources) {
+        // Keep the native observation and the bounded text audit on their
+        // owner thread. Only independent output hashes can run alongside it.
+        // Two readers can start the largest artifact of each copy. Leave
+        // the rest of the host available while parsing and auditing sources.
+        constexpr unsigned output_readers = 2;
+        static_assert(ProjectFiles::max_text_workers + output_readers <= kMaxVerificationReaders);
+        if (worker_count_for_items(kMaxVerificationReaders) >= ProjectFiles::max_text_workers + output_readers &&
+            std::any_of(files.begin(), files.end(), [](const auto& entry) {
+                return entry.second.metadata.byte_count >= kConcurrentSnapshotBytes;
+            })) {
+            outputs = std::async([&files] {
+                return verify_files(files, {}, output_readers);
+            });
+        }
         live = std::make_unique<AuditedWorktree>();
         live->inventory = observe_worktree(options, &live->audit, unchanged_source_membership_);
         if (!same_inventory(sources_, live->inventory) || !worktree_observation_complete(live->inventory)) changed();
-    } else append_source_files(files);
-    append_output_files(files);
-    other.append_output_files(files);
-    const auto verified_files = verify_files(files) + (live ? live->inventory.source_facts.size() : 0);
+    }
+    const auto verified_files = (outputs.valid() ? outputs.get() : verify_files(files)) +
+        (live ? live->inventory.source_facts.size() : 0);
     verify_both();
     if (capture) *capture = std::move(live);
     return verified_files;

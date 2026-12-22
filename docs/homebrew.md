@@ -46,14 +46,14 @@ shin-monitor
 `shin-monitor` opens the tray application. `shin-ce stats` opens the terminal
 monitor. Both interfaces are multilingual. Use Monitor's project setup
 to select detected agents and connect them, or follow the
-[CLI connection procedure](native-client-setup.md#automatic-setup).
+[CLI connection procedure](native-client-setup.md#connect-from-the-cli).
 Existing agent settings are preserved by the native review/apply flow.
 [Claude Code setup](native-client-setup.md#claude-code) is available with the
 dev.135 formula or newer.
 
 The installed commands are `shin-context`, `shin-ce`, `shin-observer`, `shin-mcp`,
-`shin-usage` and `shin-monitor`. MCP configurations and default profile bindings
-use the stable `opt` prefix, not a particular Cellar version.
+`shin-usage` and `shin-monitor`. Keep the stable `opt` path in MCP settings
+so a formula upgrade can switch packages without changing the connection path.
 
 ### Tap trust
 

@@ -2,7 +2,8 @@
 #include "shin/observer/observer.h"
 #include <algorithm>
 #include "shin/observer/local_project.h"
-#include "local_refresh_stages.h"
+#include "shin/observer/local_refresh_stages.h"
+#include "local_refresh_policy.h"
 #include "local_refresh_recovery.h"
 #include <array>
 #include <cmath>
@@ -48,8 +49,12 @@ void bound_refresh_work(Json& work, const std::string& last_stage) {
     // Even maximum-width counters must leave room for the trigger and cause.
     Json brief{{"truncated", true}};
     for (const auto* key : {"worker_rss_peak_bytes", "trigger", "interactive", "temporary_worker",
-            "queue_ms", "watch_write_ms", "cpu_busy_pct", "idle_checkpoint_hit", "idle_checkpoint_miss",
-            "idle_observation_failure", "idle_checkpoint_dropped"})
+            "queue_ms", "watch_write_ms", "cpu_busy_pct", "parallelism_limit", "idle_checkpoint_hit", "idle_checkpoint_miss",
+            "idle_observation_failure", "idle_checkpoint_dropped", "source_files",
+            "validation_verified_source_files", "validation_metadata_only_files", "validation_full_passes",
+            "validation_drain_timeouts", "validation_drain_pending", "validation_peer_checks",
+            "validation_source_events", "validation_watch_unavailable", "source_peer_checks", "source_membership_walks",
+            "source_transfer_walks"})
         if (work.contains(key)) brief[key] = work.at(key);
     work = std::move(brief);
 }
@@ -149,7 +154,8 @@ void bound_local_service_status(Json& status) {
 
 void LocalTelemetry::open_history(const fs::path& directory, const fs::path& mcp_directory) {
     history = std::make_unique<LocalHistory>(directory);
-    mcp_activity = std::make_unique<LocalMcpActivity>(mcp_directory.empty() ? directory.parent_path() / "mcp-history" : mcp_directory, true);
+    mcp_activity = std::make_unique<LocalMcpActivity>(mcp_directory.empty() ? directory.parent_path() / "mcp-history" : mcp_directory,
+                                                      LocalMcpActivity::Mode::sessions);
 }
 void LocalTelemetry::close_history() { history.reset(); mcp_activity.reset(); }
 
@@ -428,15 +434,19 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         "source_cache_builds", "source_reused_files", "source_reused_chunks", "source_reused_extractions", "source_reused_documents",
         "source_read_scan_ms", "source_chunking_ms", "source_index_ms", "source_persist_ms",
         "source_freshness_ms", "source_terminology_ms", "source_routing_ms",
+        "source_membership_ms", "source_inputs_ms", "source_outputs_ms",
         "qualification_reused_output_bytes", "qualification_reused_output_files",
         "qualification_snapshot_ms", "qualification_generation_ms", "qualification_profile_ms",
         "qualification_doctor_ms", "qualification_adoption_ms",
+        "qualification_projection_ms", "qualification_freshness_ms",
         "qualification_fingerprint_ms", "qualification_ready_ms",
         "validation_profile-check_ms", "validation_check_ms", "validation_doctor_ms", "validation_vacuum_ms",
         "validation_eval_ms", "validation_pack-eval_ms", "validation_adoption-check_ms",
         "source_transfer_ms", "source_transfer_verify_ms", "source_transfer_snapshot_ms",
+        "source_transfer_inputs_ms",
         "validation_generation_runs", "validation_reuses", "validation_verified_source_files", "validation_verified_source_bytes",
-        "metadata_reconciliation_ms", "worker_elapsed_ms", "queue_ms", "watch_write_ms"};
+        "metadata_reconciliation_ms", "metadata_open_ms", "metadata_verify_ms", "metadata_close_ms",
+        "worker_elapsed_ms", "queue_ms", "watch_write_ms"};
     Json work = Json::object();
     const auto supplied_work = report.value("work", Json());
     if (supplied_work.is_object()) {
@@ -450,6 +460,16 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         if (hit.is_boolean()) work["idle_checkpoint_hit"] = hit;
         const auto cpu = supplied_work.value("cpu_busy_pct", Json());
         if (cpu.is_number() && cpu >= 0 && cpu <= 100) work["cpu_busy_pct"] = cpu;
+        const auto limit = supplied_work.value("parallelism_limit", Json());
+        if (limit.is_number_unsigned() && limit == RefreshPressure::constrained_workers)
+            work["parallelism_limit"] = limit;
+        for (const auto* key : {"validation_full_passes", "validation_drain_timeouts", "validation_drain_pending",
+                                "validation_peer_checks", "validation_source_events", "validation_watch_unavailable",
+                                "source_peer_checks", "source_membership_walks", "source_transfer_walks"}) {
+            const auto count = supplied_work.find(key);
+            if (count != supplied_work.end() && count->is_number_unsigned() && *count <= 65535u)
+                work[key] = *count;
+        }
         const auto trigger = diagnostic_code(supplied_work.value("trigger", Json()));
         if (trigger == "enrollment" || trigger == "initial" || trigger == "change" ||
             trigger == "publication" || trigger == "retry" || trigger == "periodic") work["trigger"] = trigger;

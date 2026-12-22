@@ -29,6 +29,9 @@ public:
         std::int64_t first = 0;
         std::size_t count = 0, bytes = 0, indexed = 0, fallback = 0;
         bool redacted = false;
+        // Invocation-local only. Never loaded from or written to the image.
+        bool document_owner = false;
+        std::string projection;
     };
     using Files = std::map<std::string, File>;
     struct SegmentPlan {
@@ -39,16 +42,25 @@ public:
         };
         std::vector<Range> ranges;
         std::vector<int> old_to_new;
-        std::vector<unsigned char> retained;
+        // Dense input row -> final publication ID when some ranges are reused.
+        std::vector<int> fresh_ids;
     };
-    // Resolve segments after global ordering, caps and relationship decoration.
-    // A fresh plan is built independently by each generation.
-    SegmentPlan plan_facts(const std::vector<FactRow>& rows);
+    // Call after the final consumers of all rows. Only unmatched facts need
+    // to survive into term collection and JSON rendering.
+    SegmentPlan plan_facts(std::vector<FactRow>& rows);
+    // Once current extraction and description binding are complete, a
+    // source-only owner may already have its final, independently verified
+    // segment. Keep the ordering, provenance and glossary inputs until merge.
+    void project_sealed_facts(std::size_t index, const std::string& path,
+                              std::vector<FactRow>& rows);
     void seal_segments(const std::string& facts, const std::string& terms);
     void load_segments(const fs::path& root, std::size_t fact_bytes, std::size_t term_bytes,
                        const std::string& fact_hash, const std::string& term_hash);
+    // Under the old publication lock, replace verified heap buffers with
+    // identical, private copy-on-write views where the volume supports it.
+    std::size_t share_segments(const fs::path& root, const fs::path& staging);
     void release_segments();
-    std::string_view previous_terms() const { return prior_terms_; }
+    std::string_view previous_terms() const { return prior_terms_.view(); }
     std::string facts_sha256, terms_sha256;
     std::size_t fact_bytes = 0, term_bytes = 0;
     std::size_t retained_segments = 0;
@@ -76,7 +88,15 @@ public:
     Files previous, next;
     std::string seal;
 private:
-    std::string prior_facts_, prior_terms_;
+    struct SegmentBytes {
+        std::string heap;
+        std::shared_ptr<const char> clone;
+        std::size_t length = 0;
+        std::string_view view() const {
+            return clone ? std::string_view(clone.get(), length) : std::string_view(heap);
+        }
+    };
+    SegmentBytes prior_facts_, prior_terms_;
     std::size_t prior_rows_ = 0;
     std::vector<File*> output_;
     std::atomic<std::size_t> retained_{0}, reused_{0};

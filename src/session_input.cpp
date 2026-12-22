@@ -1,6 +1,7 @@
 #include "context_internal.h"
 #include "session_contract.h"
 #include "generated_snapshot.h"
+#include "generation_admission.h"
 
 namespace shin::context {
 namespace {
@@ -232,6 +233,12 @@ RuntimeOptions canonical_session_options(const RuntimeOptions& options) {
         canonical.generated_snapshot = options.generated_snapshot;
     }
     return canonical;
+}
+
+IndexFreshness SessionEvaluationOptions::assess_freshness(const RuntimeOptions& options,
+                                                          const WorktreeInventory& inventory) const {
+    if (admission) return admission->assess_session(options, inventory);
+    return assess_index_freshness(options, true);
 }
 
 std::unique_ptr<RetrievalSession> open_session_evaluation(const RuntimeOptions& input) {

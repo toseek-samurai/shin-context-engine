@@ -28,7 +28,7 @@
     "write": "Private owner-only StateStore, allocation/writer leases, inode and binding checks, atomic pending/fsync/rename. Existing notes require their exact expected_revision for replacement. Malformed/replaced state is preserved and refused; there is no silent reset or automatic deletion.",
     "privacy": "Explicit notes are private local content, not numerical telemetry. Core secret screening remains in force. No note bodies, query text, raw session IDs or task keys enter the MCP activity journal. Nothing is uploaded."
   },
-  "cost": "Only explicit checkpoint/resume invoke Core worktree assessment. Ordinary resident query/read/inspect freshness and publication authority are unchanged. Core CLI index-mutation suggestions are replaced with native background-qualification guidance; they never authorize manual rebuild of a managed index.",
+  "cost": "In the development build after dev.167, explicit session operations can run alongside reads using one of two execution slots. A worker with a matching admission verifies complete membership and live source and output bytes. The continuation pack reports session-qualified-generation for that path. Missing receipts still require qualification. work_performed.full_generations counts actual generations across preparation and evaluation. session_preparation.live_checks_reused identifies structural check reuse. session_evaluation_ms measures the note operation after preparation. Ordinary query/read/inspect freshness and publication authority are unchanged. Only native background qualification can rebuild a managed index.",
   "observation": {
     "intent": "Optional caller labels explore, context-recovery or follow-up on ordinary project calls. Checkpoint and resume use fixed purposes. These are not host lifecycle facts.",
     "hostMarkers": "Registered Codex history only: explicit compacted, task_started, task_complete, turn_aborted and turn_context records. Turn completion does not establish user task success. No markers are inferred from token gaps, elapsed time, query text or a topic classifier.",
@@ -38,11 +38,12 @@
   },
   "presentation": {
     "surfaces": [
-      "Monitor Activity / Journal",
+      "Monitor / Journal",
       "shin-ce stats Activity / Journal"
     ],
     "maximumSessions": 8,
     "timelinePerSession": 8,
+    "desktopDisplay": "Monitor merges calls and host markers into at most six visible events per session. See mcp-activity-v1.json for the separate display and retention limits.",
     "successfulQueryTimesPerSession": 8,
     "models": "Per-call model_id remains caller-reported and unknown when absent. Host-history model labels are displayed separately and never assigned to individual MCP calls.",
     "latency": "Time to the next retained successful query start after an explicit compaction marker is shown only for an observed interval with no reported journal losses. It is not receipt latency, recovery completion or task quality.",

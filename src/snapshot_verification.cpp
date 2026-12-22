@@ -218,6 +218,19 @@ fs::path canonical_snapshot_root(const std::string& value,
     return canonical;
 }
 
+void hash_snapshot_artifacts(const std::vector<std::uintmax_t>& sizes,
+                             const std::function<void(std::size_t)>& hash_one) {
+    if (sizes.size() < 2 || *std::max_element(sizes.begin(), sizes.end()) < kConcurrentSnapshotBytes) {
+        for (std::size_t i = 0; i < sizes.size(); ++i) hash_one(i);
+        return;
+    }
+    std::vector<std::size_t> order;
+    order.reserve(sizes.size());
+    for (std::size_t i = 0; i < sizes.size(); ++i) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](auto a, auto b) { return sizes[a] > sizes[b]; });
+    parallel_for_indices(order.size(), [&](auto i) { hash_one(order[i]); }, kRefreshSnapshotReaders);
+}
+
 FileFingerprint stream_snapshot_file(const fs::path& path, std::uintmax_t expected_bytes,
                                      const std::function<void(std::string_view)>& consume) {
     const auto metadata = file_metadata(path);
@@ -262,10 +275,23 @@ FileFingerprint stream_snapshot_file(const fs::path& path, std::uintmax_t expect
     return {metadata, hash.digest()};
 }
 
-VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
-                                        std::uintmax_t maximum_payload_bytes,
-                                        std::uintmax_t maximum_file_bytes,
-                                        const std::function<void(std::string_view)>& consume) {
+void verify_manifest_bytes(const fs::path& out_root, std::string_view expected) {
+    const auto path = out_root / kGeneratedDir / "manifest.json";
+    (void)stream_snapshot_file(path, expected.size(), [&](std::string_view bytes) {
+        if (!expected.starts_with(bytes))
+            throw_index_error("snapshot-integrity-failed", "Snapshot manifest changed while loading.");
+        expected.remove_prefix(bytes.size());
+    });
+    if (!expected.empty())
+        throw_index_error("snapshot-integrity-failed", "Snapshot manifest is incomplete.");
+}
+
+namespace {
+VerifiedSnapshot verify_snapshot(const fs::path& out_root,
+                                 std::uintmax_t maximum_payload_bytes,
+                                 std::uintmax_t maximum_file_bytes,
+                                 const std::function<void(std::string_view)>& consume,
+                                 unsigned readers) {
     if (shin::generated_io::publication_in_progress(out_root)) {
         throw CliError(
             "publication-incomplete", "index",
@@ -448,23 +474,61 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
     }
     std::set<std::string> expected_files = expected_integrity_paths;
     expected_files.insert((kGeneratedDir / "manifest.json").generic_string());
-    if (consume) {
+    // Decide only after validating the complete manifest and both budgets.
+    // Each reader holds one streaming buffer, regardless of artifact size.
+    const bool concurrent = !consume && readers > 1 && snapshot.files.size() > 1 &&
+        payload_bytes - manifest_bytes >= kConcurrentSnapshotBytes;
+    if (consume || concurrent) {
         verify_snapshot_filesystem(out_root, expected_files);
-        consume(manifest_content);
+        if (consume) consume(manifest_content);
     }
-    for (const auto& [path, file] : snapshot.files) {
-        const fs::path full_path = out_root / path;
+    const auto verify_file = [&](const SnapshotFile& file) {
+        const fs::path full_path = out_root / file.path;
         require_regular_snapshot_file(full_path, "Generated snapshot file");
         auto actual = stream_snapshot_file(full_path, file.bytes, consume);
         if (actual.content_hash != file.content_hash)
             throw_index_error("snapshot-integrity-failed",
-                              "Generated snapshot file does not match its manifest: " + path, false);
-        snapshot.fingerprints.emplace(path, std::move(actual));
+                              "Generated snapshot file does not match its manifest: " + file.path, false);
+        return actual;
+    };
+    if (concurrent) {
+        std::vector<const SnapshotFile*> order;
+        order.reserve(snapshot.files.size());
+        for (const auto& entry : snapshot.files) order.push_back(&entry.second);
+        std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->bytes > b->bytes; });
+        std::vector<FileFingerprint> verified(order.size());
+        parallel_for_indices(order.size(), [&](std::size_t i) {
+            verified[i] = verify_file(*order[i]);
+        }, readers);
+        for (std::size_t i = 0; i < order.size(); ++i)
+            snapshot.fingerprints.emplace(order[i]->path, std::move(verified[i]));
+    } else {
+        for (const auto& [path, file] : snapshot.files)
+            snapshot.fingerprints.emplace(path, verify_file(file));
     }
     verify_snapshot_filesystem(out_root, expected_files);
-    snapshot.manifest_content = std::move(manifest_content);
+    if (concurrent) {
+        for (const auto& [path, fingerprint] : snapshot.fingerprints)
+            if (file_metadata(out_root / path) != fingerprint.metadata)
+                throw_index_error("snapshot-integrity-failed", "Snapshot artifact changed while loading.");
+    }
+    snapshot.manifest_bytes = std::make_shared<const std::string>(std::move(manifest_content));
     snapshot.manifest = std::move(manifest);
     return snapshot;
+}
+} // namespace
+
+VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
+                                        std::uintmax_t maximum_payload_bytes,
+                                        std::uintmax_t maximum_file_bytes,
+                                        const std::function<void(std::string_view)>& consume) {
+    return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, consume, 1);
+}
+
+VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root, std::uintmax_t maximum_payload_bytes,
+                                       std::uintmax_t maximum_file_bytes) {
+    static_assert(kRefreshSnapshotReaders <= kMaxVerificationReaders);
+    return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, {}, kRefreshSnapshotReaders);
 }
 
 Json verified_snapshot_description(const VerifiedSnapshot& snapshot) {

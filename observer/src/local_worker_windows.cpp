@@ -71,7 +71,11 @@ int local_resident_worker() {
     {
         WorkerDeadline bound(60000);
         try {
-            resident = std::make_unique<LocalResidentWorker>(parse_json(input.read_frame(8192, deadline(2))));
+            const auto payload = parse_json(input.read_frame(8192, deadline(2)));
+            resident = std::make_unique<LocalResidentWorker>(payload, [&](Clock::time_point handoff) {
+                output.write_frame("{\"kind\":\"preloaded\"}", 128 * 1024, std::min(handoff, deadline(2)));
+                return parse_json(input.read_frame(8192, handoff));
+            });
             output.write_frame(resident->ready().dump(), 128 * 1024, deadline(2));
         } catch (const std::exception& error) {
             const auto* observer = dynamic_cast<const Error*>(&error);

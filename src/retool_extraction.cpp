@@ -1211,7 +1211,7 @@ void scan_retool_source_facts(const Profile& profile,
     }
 }
 
-void finalize_retool_source_facts(const Profile& profile, std::vector<FactRow>& rows) {
+void finalize_retool_source_facts(const Profile& profile, std::span<FactRow> rows) {
     std::unordered_map<std::string, std::string> block_by_uuid;
     for (const FactRow& row : rows) {
         if (row.record_type != "retool-workflow-block") {

@@ -70,7 +70,69 @@ void copy_bootstrap_notices(Json& result, const Json& readiness) {
     if (readiness.contains("source_coverage")) result["source_coverage"] = readiness.at("source_coverage");
 }
 
-std::function<bool()> source_membership_observation(const core::RuntimeOptions& options);
+struct SourceWatch {
+    std::shared_ptr<LocalChanges> changes;
+    std::uint64_t epoch = 0;
+
+    std::function<bool()> hint() const {
+        if (!changes) return {};
+        return [watch = *this] {
+            return watch.changes->membership_since(watch.epoch) == LocalChanges::Membership::quiet;
+        };
+    }
+};
+
+SourceWatch watch_sources(const core::RuntimeOptions& options);
+std::function<bool()> source_membership_observation(const core::RuntimeOptions& options) {
+    return watch_sources(options).hint();
+}
+
+// One candidate only. A slow drain can defer the first hint, but it must
+// never supply one. Only the independent opening audit establishes a baseline.
+struct ValidationObservation {
+    using Membership = LocalChanges::Membership;
+    const SourceWatch& source;
+    const LocalRefreshSession* attempt;
+    unsigned timeouts = 0, pending = 0, confirmed = 0, changed = 0, unavailable = 0;
+
+    Membership probe() {
+        const auto state = source.changes ? source.changes->membership_since(source.epoch) : Membership::unavailable;
+        switch (state) {
+        case Membership::quiet: break;
+        case Membership::changed: ++changed; break;
+        case Membership::unavailable: ++unavailable; break;
+        case Membership::timed_out: ++timeouts; break;
+        case Membership::pending: ++pending; break;
+        }
+        return state;
+    }
+
+    bool can_open_audit() {
+        const auto state = probe();
+        // start_refresh reads and compares the full inventory without any
+        // event shortcut. A busy watch may recover during that read.
+        return state == Membership::quiet || state == Membership::pending || state == Membership::timed_out;
+    }
+
+    bool quiet() {
+        const auto state = probe();
+        if (state != Membership::pending) return state == Membership::quiet;
+        // An earlier call is still draining. Spend this call's single
+        // wait on the independent watch that predates the opening read.
+        if (!attempt || !attempt->confirm_sources() || !source.changes->healthy() ||
+            source.changes->sequence() != source.epoch) return false;
+        ++confirmed;
+        return true;
+    }
+
+    void record(Json& work) const {
+        if (timeouts) work["validation_drain_timeouts"] = timeouts;
+        if (pending) work["validation_drain_pending"] = pending;
+        if (confirmed) work["validation_peer_checks"] = confirmed;
+        if (changed) work["validation_source_events"] = changed;
+        if (unavailable) work["validation_watch_unavailable"] = unavailable;
+    }
+};
 
 Json bootstrap_readiness(const core::RuntimeOptions& input_options,
                          const std::function<void(const std::string&)>& progress = {},
@@ -117,6 +179,17 @@ Json bootstrap_readiness(const core::RuntimeOptions& input_options,
     return result;
 }
 
+// Only an independent closing byte pass can transfer its audit to admission.
+// Without it the original full inventory and output verification still runs.
+std::shared_ptr<const core::GenerationAdmission> admit_validation(
+    const core::RuntimeOptions& options, const Config& config, const std::string& before,
+    const std::function<bool()>& membership, std::unique_ptr<core::AuditedWorktree> closed) {
+    if (!closed) return core::GenerationAdmission::reuse(options, before, nullptr, membership);
+    const auto lock = core::lock_index_for_read(options.out_root);
+    const auto snapshot = core::load_refresh_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes);
+    return core::GenerationAdmission::reuse(options, before, &snapshot, membership, true, std::move(closed));
+}
+
 struct PublishedQualification {
     // Returned only after publication, cache transfer and the source/authority
     // fences complete. There is no separate, potentially inconsistent cache flag.
@@ -133,7 +206,8 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                        const std::function<void()>& accept_revision = {},
                        const std::function<void(const std::string&)>& progress = {},
                        const std::string& marker = {}, const Json& previous = nullptr,
-                       std::unique_ptr<core::AuditedWorktree> expected = {}) {
+                       std::unique_ptr<core::AuditedWorktree> expected = {},
+                       const LocalRefreshSession* attempt = nullptr) {
     refresh_progress(progress, "observation");
     // Only a complete, live observation from this tick can seed the expected
     // inventory. Generation independently re-reads and compares it below.
@@ -162,10 +236,10 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                 throw Error("refresh-base-changed", "Damaged publication changed before preparation.");
             base = repair->snapshot;
         } else {
-            const auto published = core::load_verified_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes);
+            const auto published = core::load_refresh_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes);
             base = published.snapshot_id;
             if (!grant && previous.is_object() && previous.at("snapshot_id") == base &&
-                previous.at("manifest_sha256") == digest(published.manifest_content))
+                previous.at("manifest_sha256") == digest(published.manifest_content()))
                 core::SourceDiscoveryIndex::seed_update(options, config.state_dir / "source-cache", base,
                                                         previous.at("source_image_seal"));
         }
@@ -174,6 +248,12 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                                     {}, grant ? StorageUse::exclusive : StorageUse::private_refresh);
     RefreshCandidate candidate(workspace);
     const bool incremental = !grant && !repair && options.incremental_sources && options.incremental_sources->seed;
+#ifdef __APPLE__
+    if (incremental) {
+        const auto lock = core::lock_index_for_read(options.out_root);
+        options.incremental_sources->share_segments(options.out_root, candidate.path);
+    }
+#endif
     shin::generated_io::StagingReuse staged;
     auto prepared_options = options;
     prepared_options.out_root = candidate.path;
@@ -196,33 +276,38 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                                                                 generated.files, options.out_root);
         } else shin::generated_io::publish_snapshot(candidate.path, core::kGeneratedDir, generated.files);
     }
+    const auto source_watch = grant ? SourceWatch{} : watch_sources(options);
     refresh_progress(progress, "candidate-inputs");
     std::vector<std::string> validation_args{"--strict", "--summary"};
     if (grant && !marker.empty()) {
         validation_args.push_back("--marker");
         validation_args.push_back(marker);
     }
-    const auto observed = !grant ? source_membership_observation(options) : std::function<bool()>{};
-    const bool share_inventory = incremental && observed && observed();
+    const auto observed = source_watch.hint();
+    ValidationObservation validation{source_watch, nullptr};
+    const bool audit_inventory = incremental && options.profile.automatic_project_files && validation.can_open_audit();
     std::unique_ptr<core::AuditedWorktree> closed;
     const auto before_validation = prepare_with_source_fence(verify_authority, source_fence, [&] {
-        if (!share_inventory) return core::generation_fingerprint(prepared_options, &inventory);
-        prepared_options.validation_generation = core::ValidationGeneration::for_refresh(prepared_options, observed);
-        return prepared_options.validation_generation->start_refresh(prepared_options, inventory);
+        if (!audit_inventory) return core::generation_fingerprint(prepared_options, &inventory);
+        prepared_options.validation_generation = core::ValidationGeneration::for_refresh(
+            prepared_options, [&validation] { return validation.quiet(); });
+        auto fingerprint = prepared_options.validation_generation->start_refresh(prepared_options, inventory);
+        validation.attempt = attempt;
+        return fingerprint;
     });
     if (!grant) {
         // Native events can request an earlier exact fence. Missing events
         // cannot waive the complete fences around validation and publication.
-        prepared_options.validation_checkpoint = [&, observed] {
+        prepared_options.validation_checkpoint = [&] {
             verify_authority();
-            if (observed && !observed()) source_fence();
+            if (observed && !validation.quiet()) source_fence();
         };
     }
     refresh_progress(progress, "candidate-validation");
     auto checked = prepare_with_source_fence(verify_authority, source_fence, [&] {
         return grant ? core_result([&] { return validate_refresh_candidate(prepared_options, config.profile_dir,
                            validation_args, verify_authority, source_fence, progress); }) :
-                       bootstrap_readiness(prepared_options, progress, share_inventory ? &closed : nullptr);
+                       bootstrap_readiness(prepared_options, progress, audit_inventory ? &closed : nullptr);
     });
     prepared_options.validation_checkpoint = {};
     prepared_options.validation_generation.reset();
@@ -236,21 +321,19 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                     validation_diagnostic(checked));
     }
     refresh_progress(progress, "validation-generation");
-    if (closed) {
-        const auto lock = core::lock_index_for_read(candidate.path);
-        const auto snapshot = core::load_verified_snapshot(candidate.path, config.max_snapshot_bytes, config.max_file_bytes);
-        prepared_options.generation_admission = core::GenerationAdmission::reuse(
-            prepared_options, before_validation, &snapshot, observed, true, std::move(closed));
-    } else {
-        prepared_options.generation_admission = core::GenerationAdmission::reuse(
-            prepared_options, before_validation, nullptr, observed);
-    }
+    const bool audited_candidate = closed && validation.attempt;
+    prepared_options.generation_admission = admit_validation(
+        prepared_options, config, before_validation, observed, std::move(closed));
     if (!prepared_options.generation_admission)
         throw Error("qualification-inputs-changed", "Candidate dependencies changed during strict validation.");
     refresh_progress(progress, grant ? "candidate-source-cache" : "source-cache");
     std::unique_ptr<core::SourceDiscoveryIndex> prepared_source_index;
+    ValidationObservation cache_watch{source_watch, validation.attempt};
     prepare_with_source_fence(verify_authority, source_fence, [&] {
-        prepared_source_index = std::make_unique<core::SourceDiscoveryIndex>(prepared_options);
+        std::function<bool()> membership;
+        if (audited_candidate) membership = [&cache_watch] { return cache_watch.quiet(); };
+        prepared_source_index = std::make_unique<core::SourceDiscoveryIndex>(
+            prepared_options, fs::path{}, nullptr, membership);
     });
     core::require_worktree_stable(options, inventory);
     verify_authority();
@@ -263,12 +346,12 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         const auto lock = core::lock_index_for_read(options.out_root);
         if (directory_identity(options.out_root, true) != output_identity ||
             (repair ? inspect_snapshot_repair(config, base) != *repair :
-                core::load_verified_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id != base))
+                core::load_refresh_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id != base))
             throw Error("refresh-base-changed", "The active generation changed during preparation.");
     }
     verify_authority();
     const auto source_lock = core::lock_index_for_read(candidate.path);
-    const auto candidate_snapshot = core::load_verified_snapshot(candidate.path, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id;
+    const auto candidate_snapshot = core::load_refresh_snapshot(candidate.path, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id;
     const auto cloned = prepared_options.generation_admission->publish_staged_copy(prepared_options, options, [&] {
         source_fence();
         verify_authority();
@@ -288,7 +371,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
             return prepared_source_index->persist_published_copy(options, candidate_snapshot,
                 {config.max_snapshot_bytes, config.max_file_bytes}, cache, closing_read);
         }
-        if (core::load_verified_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id != candidate_snapshot)
+        if (core::load_refresh_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes).snapshot_id != candidate_snapshot)
             throw Error("query-snapshot-changed", "Published head differs from its strictly validated candidate.");
         auto published_options = options;
         published_options.generation_admission = prepared_options.generation_admission->published_copy(prepared_options, options);
@@ -305,6 +388,8 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         {"source_reused_documents", metrics.at("reused_documents")},
         {"source_read_scan_ms", metrics.at("read_scan_ms")}, {"source_chunking_ms", metrics.at("chunking_ms")},
         {"source_index_ms", metrics.at("sql_index_ms")}, {"source_persist_ms", metrics.at("persist_ms")}};
+    validation.record(work);
+    if (cache_watch.confirmed) work["source_peer_checks"] = cache_watch.confirmed;
     if (const auto& segments = options.incremental_sources) {
         work["retained_source_segments"] = segments->retained_segments;
         work["reused_fact_segments"] = segments->reused_fact_segments;
@@ -313,10 +398,10 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         work["copied_term_records"] = segments->copied_postings;
         work["remapped_fact_postings"] = segments->remapped_postings;
     }
-    for (const auto* key : {"freshness_ms", "terminology_ms", "routing_ms",
-                            "transfer_ms", "transfer_verify_ms", "transfer_snapshot_ms"})
+    for (const auto* key : {"freshness_ms", "membership_ms", "membership_walks", "inputs_ms", "outputs_ms", "terminology_ms", "routing_ms",
+                            "transfer_ms", "transfer_verify_ms", "transfer_snapshot_ms", "transfer_inputs_ms", "transfer_walks"})
         work[std::string("source_") + key] = metrics.at(key);
-    for (const auto* key : {"generation_runs", "reuses", "verified_source_files", "verified_source_bytes"})
+    for (const auto* key : {"generation_runs", "reuses", "full_passes", "verified_source_files", "verified_source_bytes"})
         if (checked.contains("preparation")) work[std::string("validation_") + key] = checked.at("preparation").at(key);
     if (checked.contains("preparation"))
         work["validation_metadata_only_files"] = checked.at("preparation").value("metadata_only_files", 0ULL);
@@ -613,7 +698,7 @@ std::optional<Json> load_qualification(const fs::path& workspace) {
     return saved;
 }
 
-std::function<bool()> source_membership_observation(const core::RuntimeOptions& options) {
+SourceWatch watch_sources(const core::RuntimeOptions& options) {
     try {
         if (!local_refresh_descriptor_headroom(kRefreshActiveDescriptorReserve)) return {};
         auto policy = options;
@@ -627,10 +712,7 @@ std::function<bool()> source_membership_observation(const core::RuntimeOptions& 
         changes->flush();
         if (!changes->healthy()) return {};
         const auto epoch = changes->sequence();
-        return [changes = std::move(changes), epoch] {
-            try { changes->flush(); return changes->healthy() && changes->sequence() == epoch; }
-            catch (...) { return false; }
-        };
+        return {std::move(changes), epoch};
     } catch (...) { return {}; } // Optional reuse; full native verification remains the fallback.
 }
 
@@ -662,7 +744,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
     refresh_progress(progress, "qualification-cache");
     options.generation_admission.reset();
     if (reader_snapshot) reader_snapshot->reset();
-    if (live) { live->verified.clear(); live->reused = false; }
+    if (live) { live->verified.clear(); live->reused = false; live->committed_cache_seal.clear(); }
     const auto membership = current ? current->membership :
         (reader_snapshot || ((candidate || fresh_generation) && options.incremental_sources)) ?
             source_membership_observation(options) : std::function<bool()>{};
@@ -673,6 +755,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
         m.measure("qualification_snapshot_ms", [&] {
             if (current) {
                 observed = std::move(current->snapshot);
+                if (reader_snapshot) materialized = std::move(current->reader);
             } else if (reader_snapshot) {
                 core::RuntimeOptions route;
                 route.root = options.root;
@@ -697,7 +780,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
         for (const auto* field : {"resource_check", "warnings", "warning_budget"})
             if (candidate->validation.contains(field)) resource[field] = candidate->validation.at(field);
         saved = Json{{"key", key}, {"snapshot_id", snapshot.snapshot_id},
-            {"manifest_sha256", digest(snapshot.manifest_content)},
+            {"manifest_sha256", digest(snapshot.manifest_content())},
             {"generation_fingerprint", candidate->admission->fingerprint()},
             {"qualified_at_ms", now_ms()}, {"resource", std::move(resource)},
             {"quality_warning", local_quality_warning(candidate->validation)}};
@@ -713,7 +796,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
         if (!observed) observe_snapshot();
         const auto& snapshot = *observed;
         if (saved->at("snapshot_id") == snapshot.snapshot_id &&
-            saved->at("manifest_sha256") == digest(snapshot.manifest_content)) {
+            saved->at("manifest_sha256") == digest(snapshot.manifest_content())) {
             options.generation_admission = m.measure("qualification_generation_ms", [&] {
                 return core::GenerationAdmission::reuse(options, saved->at("generation_fingerprint"),
                     &snapshot, membership, options.profile.automatic_project_files,
@@ -741,6 +824,8 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                 identity = live_check_identity(options, binding, config, revision, *saved);
             bool ok = check("profile-check", "qualification_profile_ms", [&] { return core::run_profile_check(options, {"--strict"}); });
             const bool same = !identity.empty() && identity == live->prior;
+            if (live && live->await_publication && !same)
+                throw Error("project-updating", "Preload does not match the publisher's current qualification.");
             if (same) {
                 const auto& manifest = materialized ? materialized->manifest() : snapshot.manifest;
                 notices["documentation_warnings"] = manifest.value("broken_local_link_count", 0);
@@ -748,7 +833,11 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                 if (!coverage.is_null()) notices["source_coverage"] = coverage;
                 checks.push_back({{"id", "doctor"}, {"ok", true}, {"reused", true}});
             } else {
-                ok = check("doctor", "qualification_doctor_ms", [&] { return core::run_doctor(options, {"--strict"}); }) && ok;
+                double projection_ms = 0;
+                ok = check("doctor", "qualification_doctor_ms", [&] {
+                    return core::run_doctor(options, {"--strict"}, &projection_ms);
+                }) && ok;
+                m.values["qualification_projection_ms"] = projection_ms;
             }
             if (binding.value("marker", Json("")) != "") {
                 const auto adopted = m.measure("qualification_adoption_ms", [&] { return core_result([&] { return core::run_adoption_check(options.root, config.profile_dir,
@@ -761,7 +850,9 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
             if (ok) {
                 Json result{{"schema_version", "shin.local-qualified-readiness.v1"}, {"ok", saved->at("quality_warning").is_null()}, {"ready", saved->at("quality_warning").is_null()},
                 {"retrieval_ready", true}, {"quality_warning", saved->at("quality_warning")},
-                {"freshness", core::index_freshness_json(options.generation_admission->assess(options))},
+                {"freshness", m.measure("qualification_freshness_ms", [&] {
+                    return core::index_freshness_json(options.generation_admission->assess(options));
+                })},
                 {"snapshot_id", snapshot.snapshot_id}, {"diagnostic_ids", Json::array()}, {"live_checks", checks},
                 {"quality_reuse", {{"reused", !candidate.has_value()}, {"cache_status", candidate ? "published-candidate" : "hit"}, {"scope", "exact-qualified-generation"},
                     {"qualified_at_ms", saved->at("qualified_at_ms")}}},
@@ -770,6 +861,8 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                     {"validation_passed", saved->at("quality_warning").is_null()}, {"worktree_current", true}}}};
                 result.update(notices);
                 if (live) { live->verified = std::move(identity); live->reused = same; }
+                if (same && live->await_publication)
+                    live->committed_cache_seal = saved->value("source_image_seal", "");
                 if (reader_snapshot) *reader_snapshot = std::move(materialized);
                 return result;
             }
@@ -778,21 +871,38 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
     }
     // A startup reader can join the verified current generation only. Its
     // publisher owns regeneration, recovery and the exact refusal otherwise.
-    if (live && !live->startup_snapshot.empty())
+    if (live && (!live->startup_snapshot.empty() || live->await_publication))
         throw Error("project-updating", "Startup qualification requires the background worker.");
     options.generation_admission.reset();
     if (options.validation_checkpoint) options.validation_checkpoint();
     std::string before;
     std::exception_ptr capture_error;
-    try { before = m.measure("qualification_fingerprint_ms", [&] { return core::generation_fingerprint(options); }); }
-    catch (const core::CliError&) { capture_error = std::current_exception(); }
-    auto result = m.measure("qualification_ready_ms", [&] { return options.profile.bootstrap_only ? bootstrap_readiness(options, progress) :
+    // A missing receipt and a new kit both require independent generation.
+    // Keep its inventory local to this invocation, as for a staged refresh.
+    auto validation = options;
+    const bool share_inventory = options.profile.bootstrap_only && options.profile.automatic_project_files &&
+        !candidate && !observed && current && current->lock && current->snapshot && current->sources &&
+        membership && membership();
+    std::unique_ptr<core::AuditedWorktree> closed;
+    try {
+        before = m.measure("qualification_fingerprint_ms", [&] {
+            if (!share_inventory) return core::generation_fingerprint(options);
+            validation.validation_generation = core::ValidationGeneration::for_refresh(options, membership);
+            return validation.validation_generation->start_qualification(options,
+                {std::move(*current->snapshot), std::move(current->sources)});
+        });
+    } catch (const core::CliError&) { capture_error = std::current_exception(); }
+    auto result = m.measure("qualification_ready_ms", [&] { return options.profile.bootstrap_only ?
+        bootstrap_readiness(validation, progress, share_inventory && !capture_error ? &closed : nullptr) :
         core_result([&] { return core::run_ready(options, config.profile_dir, args); }); });
+    validation.validation_generation.reset();
     if (options.profile.bootstrap_only) result["ready"] = result.at("ok");
     result["quality_warning"] = local_quality_warning(result);
     if (local_retrieval_ready(result)) {
         if (capture_error) std::rethrow_exception(capture_error);
-        options.generation_admission = m.measure("qualification_generation_ms", [&] { return core::GenerationAdmission::reuse(options, before, nullptr, membership); });
+        options.generation_admission = m.measure("qualification_generation_ms", [&] {
+            return admit_validation(options, config, before, membership, std::move(closed));
+        });
         if (!options.generation_admission)
             throw Error("qualification-inputs-changed", "Generation inputs changed during full qualification.");
     }
@@ -828,7 +938,7 @@ Json save_qualification(const fs::path& workspace, const Json& binding, const Co
         throw Error("qualification-engine-changed", "The executable changed while qualifying this snapshot; restart with one matched kit.");
     Json receipt{{"schema_version", "shin.local-qualification.v3"}, {"key", key},
         {"generation_fingerprint", options.generation_admission->fingerprint()},
-        {"snapshot_id", snapshot}, {"manifest_sha256", digest(verified.manifest_content)}, {"qualified_at_ms", now_ms()},
+        {"snapshot_id", snapshot}, {"manifest_sha256", digest(verified.manifest_content())}, {"qualified_at_ms", now_ms()},
         {"policy", "verified-generation-live-safety-v3"}, {"resource", std::move(resource)},
         {"quality_warning", readiness.value("quality_warning", Json())}};
     if (options.incremental_sources && !options.incremental_sources->seal.empty())
@@ -1405,7 +1515,7 @@ Json attached_project(const LocalProjectRequest& request, const fs::path& root, 
             guard_ancestor_bindings(root, home);
         };
         const LocalReaderQualification qualification{std::move(reader_snapshot),
-            options.generation_admission.get(), !request.prepare_session_only, request.maintenance_progress};
+            options.generation_admission, !request.prepare_session_only, request.maintenance_progress};
         *request.query_session = std::make_shared<LocalQuerySession>(config, workspace, workspace / "source-cache",
             result, authority, nullptr, qualification);
     }
@@ -1687,7 +1797,8 @@ static Json local_project_impl(const LocalProjectRequest& input) {
     }
     if (!loaded && (!writer || refresh)) throw Error("binding-unavailable", "Local project binding is missing.");
     if (attach || (attached_binding(loaded) && !private_slot)) {
-        if (request.live_qualification && !request.live_qualification->startup_snapshot.empty())
+        if (request.live_qualification && (!request.live_qualification->startup_snapshot.empty() ||
+                                          request.live_qualification->await_publication))
             throw Error("project-updating", "Attached projects require their own admission checks.");
         auto result = attached_project(request, root, home, workspace, enrollment, loaded, lifecycle);
         if (initialize && result.at("ok") == true && lifecycle.phase == "detached") {
@@ -1864,20 +1975,21 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                                                refresh && request.refresh_session);
     std::shared_ptr<const core::GeneratedSnapshot> reader_snapshot;
     std::optional<PublishedQualification> published_qualification;
-    const auto readiness_for_generation = [&](CurrentObservation* current = nullptr) {
+    const auto readiness_for_generation = [&](CurrentObservation* current = nullptr,
+                                               RefreshMeasurements* metrics = nullptr) {
         refresh_stage(request, "qualification");
         return qualified_readiness(options, {}, config, data, binding, quality_key,
-            published_qualification, nullptr, request.query_session ? &reader_snapshot : nullptr, fresh_kit,
+            published_qualification, metrics, request.query_session ? &reader_snapshot : nullptr, fresh_kit,
             request.maintenance_progress, current, request.live_qualification, lifecycle.revision);
     };
     const auto qualify = [&](const Json& readiness) {
         if (readiness.at("ok") != true || readiness.at("quality_reuse").at("reused") != false) return;
         const auto receipt = save_qualification(data, binding, config, binding.at("prepared_snapshot"),
                                                 readiness, quality_key, options);
-        // The publication ran doctor against the destination. Its provisional
-        // receipt and pre-swap binding must not be sent to the next reader.
-        if (request.live_qualification && published_qualification &&
-            readiness.at("quality_reuse").value("cache_status", "") == "published-candidate")
+        // Both the cold and published paths ran doctor. Only the committed
+        // receipt, final binding and complete source audit can seed a reader.
+        if (request.live_qualification && (!published_qualification ||
+            readiness.at("quality_reuse").value("cache_status", "") == "published-candidate"))
             request.live_qualification->verified = live_check_identity(options, binding, config,
                                                                         lifecycle.revision, receipt);
     };
@@ -1948,7 +2060,14 @@ static Json local_project_impl(const LocalProjectRequest& input) {
             if (readiness.at("ok") != true)
                 throw Error("refresh-not-current", "Current sources no longer qualify their generated output.");
             refresh_stage(request, "final-verification");
-            options.generation_admission->verify_content(options);
+            try {
+                if (capture) options.generation_admission->verify_refresh_content(options);
+                else options.generation_admission->verify_content(options);
+            } catch (const core::CliError&) {
+                // A concurrent detach or policy change outranks a source retry.
+                authority();
+                throw;
+            }
             authority();
             qualify(readiness);
             copy_bootstrap_notices(result, readiness);
@@ -1961,6 +2080,13 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                 options.profile.config_hash, core::ProfilePolicyScope::live_project).at("ok") != true)
             throw Error("invalid-policy", "The live project does not satisfy its required source policy.");
         if (request.maintenance_worktree != observation.at("worktree_id").get<std::string>()) {
+#ifdef __APPLE__
+            if (expected && request.live_qualification && observation.at("status") == "stale" &&
+                !repair && !fresh_kit && !engine_changed && core::worktree_observation_complete(expected->inventory)) {
+                const auto metadata = core::worktree_metadata_payload(expected->inventory);
+                if (!metadata.empty()) request.live_qualification->selection_inventory = digest(metadata);
+            }
+#endif
             result["phase"] = "coalescing";
             return result;
         }
@@ -1983,7 +2109,7 @@ static Json local_project_impl(const LocalProjectRequest& input) {
             }
             published_qualification = publish_refreshed(options, config, data, home, request.maintenance_worktree,
                 authority, nullptr, repair, {}, request.maintenance_progress, {}, previous,
-                previous.is_object() ? std::move(expected) : nullptr);
+                previous.is_object() ? std::move(expected) : nullptr, idle_session.get());
             result["rebuilt"] = true;
             result["refresh_work"] = published_qualification->work;
         }
@@ -1996,7 +2122,10 @@ static Json local_project_impl(const LocalProjectRequest& input) {
             run_observer(config, 1, [] { return false; });
         if (capture_publication) result["refresh_work"]["transfer_observation_reused"] = current.transferred;
         const auto read = current.lock ? nullptr : core::lock_index_for_read(options.out_root);
-        const auto readiness = readiness_for_generation(current.lock ? &current : nullptr);
+        RefreshMeasurements publication_metrics;
+        const auto readiness = readiness_for_generation(current.lock ? &current : nullptr, &publication_metrics);
+        for (const auto* key : {"qualification_doctor_ms", "qualification_projection_ms", "qualification_freshness_ms"})
+            if (publication_metrics.values.contains(key)) result["refresh_work"][key] = publication_metrics.values.at(key);
         if (readiness.at("ok") != true)
             throw Error("refresh-not-current", "Source changed during refresh; no current context is declared.");
         refresh_stage(request, "source-cache");
@@ -2027,7 +2156,59 @@ static Json local_project_impl(const LocalProjectRequest& input) {
     // Init can replace an owned outdated index; normal reads still refuse it.
     const bool usable_index = prepare && (engine_changed || fresh_kit) ? false : core::generated_index_available(options);
     auto publication = usable_index ? core::lock_index_for_read(options.out_root) : nullptr;
-    auto readiness = prepare && (engine_changed || fresh_kit) ? Json() : readiness_for_generation();
+    // Read the new generation under the same uninterrupted publication lock
+    // as normal admission. A progress notification grants no access. Only
+    // the publisher's final, committed binding can admit this observation.
+    std::optional<CurrentObservation> preloaded;
+    std::shared_ptr<core::PreloadedSourceCache> early_cache;
+    if (auto* live = request.live_qualification; live && live->await_publication) {
+        if (writer || !request.query_session || request.prepare_session_only || !publication || !automatic ||
+            fresh_kit || engine_changed || !current_automatic_primary(binding, bundled))
+            throw Error("project-updating", "Reader preload requires an active automatic project.");
+        auto& reader_input = preloaded.emplace();
+        reader_input.lock = std::move(publication);
+        {
+            // Only the overlapping work competes with the publisher.
+            core::ScopedWorkerLimit limited(2);
+            refresh_stage(request, "preload-snapshot");
+            reader_input.membership = source_membership_observation(options);
+            reader_input.reader = core::GeneratedSnapshot::load_for_qualification(options,
+                {config.max_snapshot_bytes, config.max_file_bytes}, reader_input.snapshot.emplace());
+            refresh_stage(request, "preload-sources");
+            reader_input.sources = std::make_unique<core::AuditedWorktree>();
+            reader_input.sources->inventory = core::observe_worktree(options,
+                &reader_input.sources->audit, reader_input.membership);
+        }
+        if (!core::worktree_observation_complete(reader_input.sources->inventory))
+            throw Error("project-updating", "Incomplete reader preload.");
+        refresh_stage(request, "publication-wait");
+        auto [committed, proof] = live->await_publication([&](auto deadline) {
+            // The publisher released its cache lock. No result or binding is
+            // accepted here. A miss still goes through normal cache opening.
+            refresh_stage(request, "preload-cache");
+            try {
+                early_cache = core::preload_source_cache(options, config.state_dir / "source-cache", digest, deadline);
+            } catch (const core::CliError&) {
+                early_cache.reset();
+            } catch (const fs::filesystem_error&) {
+                early_cache.reset();
+            }
+            refresh_stage(request, "publication-wait");
+        });
+        binding["prepared_snapshot"] = committed;
+        guard_enrollment();
+        if (proof.empty() || committed != reader_input.snapshot->snapshot_id || committed != reader_input.reader->id() ||
+            store.load() != std::optional<Json>(binding) || config_reader.load() != config_document ||
+            require_local_project_active(workspace) != lifecycle || !current_index_generation(data, committed) ||
+            directory_identity(root) != root_identity ||
+            directory_identity(workspace, true) != binding.at("workspace_identity").get<std::string>())
+            throw Error("project-updating", "Preloaded reader does not match the committed publication.");
+        live->prior = std::move(proof);
+    }
+    auto readiness = prepare && (engine_changed || fresh_kit) ? Json() :
+        readiness_for_generation(preloaded ? &*preloaded : nullptr);
+    if (preloaded && (!request.live_qualification->reused || !reader_snapshot))
+        throw Error("project-updating", "Reader preload did not match the publisher's independent checks.");
     bool rebuilt = false;
     if (prepare) {
         if (engine_changed || fresh_kit || readiness.at("ok") != true) {
@@ -2047,8 +2228,15 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         if (directory_identity(root) != root_identity)
             throw Error("binding-identity-changed", "Project identity or adoption changed during init.");
         refresh_progress(request.maintenance_progress, "candidate-validation");
-        (void)run_observer(config, 1, [] { return false; });
-        readiness = readiness_for_generation();
+        if (rebuilt && options.profile.automatic_project_files) {
+            CurrentObservation current;
+            current.membership = source_membership_observation(options);
+            (void)record_for_qualification(config, current);
+            readiness = readiness_for_generation(current.lock ? &current : nullptr);
+        } else {
+            (void)run_observer(config, 1, [] { return false; });
+            readiness = readiness_for_generation();
+        }
         if (readiness.at("ok") == true) {
             refresh_progress(request.maintenance_progress, "source-cache");
             const auto snapshot = complete_generation_preparation(options,
@@ -2110,7 +2298,8 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                 throw Error("binding-changed", "Private authority or route changed.");
         };
         const LocalReaderQualification qualification{std::move(reader_snapshot),
-            options.generation_admission.get(), !request.prepare_session_only, request.maintenance_progress};
+            options.generation_admission, !request.prepare_session_only, request.maintenance_progress,
+            early_cache.get(), preloaded ? request.live_qualification->committed_cache_seal : std::string_view{}};
         *request.query_session = std::make_shared<LocalQuerySession>(config, workspace, config.state_dir / "source-cache",
             result, authority, nullptr, qualification);
     }
@@ -2846,18 +3035,37 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
             if (watch->refreshing()) sample(*watch);
         bool pending = static_cast<bool>(enrollment.read);
         std::vector<LocalWatch*> due;
+        const bool primary_idle = !dispatch || dispatch->primary_idle();
+        auto reader_deadline = RefreshIntent::Clock::time_point::max();
         for (std::size_t offset = 0; offset < watches.size(); ++offset) {
             auto& watch = watches[(next_watch + offset) % watches.size()];
             if (watch->pending(samples)) {
                 pending = true;
-                if (!watch->refreshing() && !starting(*watch) && watch->ready()) due.push_back(watch.get());
+                if (watch->refreshing() || starting(*watch) || !watch->ready()) continue;
+                const auto turn = watch->intent(false);
+                // A timer cannot consume the spare. Keep its queue age for
+                // the primary and consider real reader demand below.
+                if (!primary_idle && turn.periodic()) continue;
+                // A new reader is already checking this generation. File
+                // events, demand and retries still take their normal turns.
+                if (dispatch && turn.can_yield_to_reader(RefreshIntent::Clock::now()) &&
+                    dispatch->reader_warming(watch->project().root)) {
+                    reader_deadline = std::min(reader_deadline, turn.catch_up());
+                    continue;
+                }
+                due.push_back(watch.get());
             }
         }
         LocalWatch* selected = nullptr;
         const auto requested = reader_demand ? reader_demand() : std::vector<fs::path>{};
+        const auto next_admission = std::find_if(admissions.begin(), admissions.end(),
+            [](const auto& watch) { return !watch->refreshing(); });
+        // Alternate when there is competing work. A second waiting reader
+        // must not wait for an unrelated primary-only turn to finish.
+        const bool prefer_reader = !demand_served || (dispatch && due.empty() && next_admission == admissions.end());
         auto admission = admissions.end();
         for (const auto& root : requested) {
-            if (!demand_served && !selected && admission == admissions.end())
+            if (prefer_reader && !selected && admission == admissions.end())
                 admission = std::find_if(admissions.begin(), admissions.end(), [&](const auto& entry) {
                     return !entry->refreshing() && entry->project().root == root;
                 });
@@ -2866,33 +3074,17 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
             });
             if (watch == watches.end() || !(*watch)->pending(samples) || (*watch)->refreshing() || starting(**watch)) continue;
             (*watch)->wake_for_reader();
-            if (!selected && admission == admissions.end() && !demand_served && (*watch)->ready()) selected = watch->get();
+            if (prefer_reader && !selected && admission == admissions.end() && (*watch)->ready()) selected = watch->get();
         }
         const bool prioritized = selected || admission != admissions.end();
-        if (!prioritized && (!admission_served || due.empty()))
-            admission = std::find_if(admissions.begin(), admissions.end(), [](const auto& watch) {
-                return !watch->refreshing();
-            });
+        if (!prioritized && (!admission_served || due.empty())) admission = next_admission;
         if (!selected && admission == admissions.end() && !due.empty()) {
             const auto now = RefreshIntent::Clock::now();
             selected = !dispatch ? due.front() : *std::min_element(due.begin(), due.end(),
                 [now](const auto* a, const auto* b) { return a->intent(false).precedes(b->intent(false), now); });
         }
         auto turn = selected ? selected->intent(prioritized) : RefreshIntent{RefreshCause::enrollment, prioritized};
-        bool capacity = (selected || admission != admissions.end()) && (!dispatch || dispatch->available(turn));
-        // An overdue timer has first claim on the primary. It must not
-        // reserve a spare slot it cannot use while that worker is busy.
-        bool spare_turn = false;
-        if (dispatch && !capacity && turn.periodic()) {
-            const auto other = std::find_if(due.begin(), due.end(),
-                [](const auto* watch) { return !watch->intent(false).periodic(); });
-            if (other != due.end()) {
-                selected = *other;
-                turn = selected->intent(false);
-                capacity = dispatch->available(turn);
-                spare_turn = true;
-            }
-        }
+        const bool capacity = (selected || admission != admissions.end()) && (!dispatch || dispatch->available(turn));
         if (capacity && !stopped()) {
             // Alternate interactive demand with background work. Within the
             // latter alternate registrations with existing watch turns.
@@ -2917,7 +3109,7 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
                 if (dispatched)
                     next_watch = (static_cast<std::size_t>(position - watches.begin()) + 1) % watches.size();
             }
-            if (dispatched && !spare_turn) {
+            if (dispatched) {
                 demand_served = prioritized;
                 admission_served = registering;
             }
@@ -2927,6 +3119,7 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
         // Timers keep the same admission, coalescing, backoff and reconciliation
         // deadlines. Notifications only request another ordinary checked turn.
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        deadline = std::min(deadline, reader_deadline);
         if (enrollment.read) deadline = std::min(deadline, next_enrollment);
         const auto now = std::chrono::steady_clock::now();
         for (const auto& watch : watches)

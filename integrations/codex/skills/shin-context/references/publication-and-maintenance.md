@@ -11,7 +11,7 @@ Read when the worktree is stale, an explicit source scan is needed, or the user 
 When active development may have changed profile-owned files after the published
 snapshot, inspect exact unpublished drift before trusting the index as complete:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <consumer-root> --out-dir <output> worktree-diff
 ```
 
@@ -25,7 +25,7 @@ Use `impact` before rebuilding when the question is what changed or what to rere
 For a permanently adopted project, prefer one compact readiness envelope before
 retrieval after the canonical index has been built:
 
-```bash
+```text
 <shin-bin> --profile <profile> --profile-dir <profile-dir> --root <consumer-root> --out-dir <output> ready --marker <marker-path> --strict
 ```
 
@@ -57,7 +57,7 @@ does not update, overlay, or replace the canonical generated index.
 Index lifecycle commands are operator maintenance, not part of ordinary
 retrieval. Always supply the known external cache root explicitly:
 
-```bash
+```text
 <shin-bin> index-list --cache-dir <external-output-base> --strict
 <shin-bin> index-prune --cache-dir <external-output-base> --keep-key <active-index-key>
 <shin-bin> index-prune --cache-dir <external-output-base> --keep-key <active-index-key> --apply --strict

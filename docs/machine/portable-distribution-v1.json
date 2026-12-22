@@ -12,6 +12,8 @@
     "codexSkillDirectory": "share/shin-context/codex/skills/shin-context",
     "hermesPluginDirectory": "share/shin-context/hermes/plugins/shin-context",
     "thirdPartyLicenses": [
+      "licenses/abseil/LICENSE",
+      "licenses/re2/LICENSE",
       "licenses/nlohmann/LICENSE.MIT",
       "licenses/simdjson/LICENSE-APACHE-2.0",
       "licenses/simdjson/LICENSE-MIT",
@@ -24,6 +26,34 @@
       "licenses/tree-sitter-typescript/UPSTREAM.json",
       "licenses/tree-sitter-cpp/LICENSE",
       "licenses/tree-sitter-cpp/UPSTREAM.json",
+      "licenses/tree-sitter-objcpp/LICENSE",
+      "licenses/tree-sitter-objcpp/UPSTREAM.json",
+      "licenses/tree-sitter-python/LICENSE",
+      "licenses/tree-sitter-python/UPSTREAM.json",
+      "licenses/tree-sitter-groovy/LICENSE",
+      "licenses/tree-sitter-groovy/UPSTREAM.json",
+      "licenses/tree-sitter-c-sharp/LICENSE",
+      "licenses/tree-sitter-c-sharp/UPSTREAM.json",
+      "licenses/tree-sitter-css/LICENSE",
+      "licenses/tree-sitter-css/UPSTREAM.json",
+      "licenses/tree-sitter-yaml/LICENSE",
+      "licenses/tree-sitter-yaml/UPSTREAM.json",
+      "licenses/tree-sitter-hcl/LICENSE",
+      "licenses/tree-sitter-hcl/UPSTREAM.json",
+      "licenses/tree-sitter-gotmpl/LICENSE",
+      "licenses/tree-sitter-gotmpl/UPSTREAM.json",
+      "licenses/tree-sitter-c/LICENSE",
+      "licenses/tree-sitter-c/UPSTREAM.json",
+      "licenses/tree-sitter-kotlin/LICENSE",
+      "licenses/tree-sitter-kotlin/UPSTREAM.json",
+      "licenses/tree-sitter-sql/LICENSE",
+      "licenses/tree-sitter-sql/UPSTREAM.json",
+      "licenses/tree-sitter-dockerfile/LICENSE",
+      "licenses/tree-sitter-dockerfile/UPSTREAM.json",
+      "licenses/tree-sitter-bash/LICENSE",
+      "licenses/tree-sitter-bash/UPSTREAM.json",
+      "licenses/tree-sitter-toml/LICENSE",
+      "licenses/tree-sitter-toml/UPSTREAM.json",
       "licenses/pugixml/LICENSE.MIT",
       "licenses/pugixml/UPSTREAM.json",
       "licenses/utf8proc/LICENSE.md",
@@ -79,7 +109,7 @@
     "build": "cmake --build build-cmake --parallel",
     "stage": "cmake --install build-cmake --prefix /chosen/prefix",
     "runtimeProfileDir": "/chosen/prefix/share/shin-context/profiles",
-    "defaultContents": "Core runtime, bootstrap assets, machine contracts, Codex skill, Hermes adapter plugin, and required third-party license notices only."
+    "defaultContents": "Core runtime, generic profiles, machine contracts, Codex skill, Hermes adapter plugin, VERSION, LICENSE, NOTICE and third-party notices."
   },
   "relocation": {
     "supported": true,
@@ -92,7 +122,7 @@
       "contracts/mcp-activity-v1.json"
     ],
     "layout": "Observer CMake install provides the local CLI and optional MCP/Monitor kit. It does not enroll projects or install credentials.",
-    "verification": "observer/installer/package_smoke.py qualifies the extracted macOS archive, relocation, disposable installation, local retrieval and EN/RU terminal monitoring.",
+    "verification": "observer/installer/package_smoke.py qualifies the extracted macOS archive, relocation, disposable installation, local retrieval and multilingual terminal monitoring.",
     "releaseOwner": "docs/machine/shin-release-closure-v1.json",
     "optionalCoreAllocator": {
       "selection": "CMake SHIN_CORE_ALLOCATOR=mimalloc",
@@ -104,10 +134,10 @@
       "runtimePreloadRequired": false,
       "installedPolicy": "share/shin-context/shin-core-allocator.json",
       "license": "share/shin-context/licenses/mimalloc/LICENSE",
-      "approval": "Owner approved an isolated Linux candidate on2026-10-02, not Stable installation or release approval."
+      "approval": "Approval on 2026-10-02 covers an isolated Linux candidate only."
     },
     "status": "development-preview",
-    "externalDependencies": "Observer requires OpenSSL Crypto. The macOS local kit bundles its runtime Crypto dependency and license; source builds require provisioned platform libraries.",
+    "externalDependencies": "Observer uses OpenSSL Crypto on macOS and Linux and native cryptography on Windows. The macOS local kit bundles Crypto and its license. Linux terminal tools require the system OpenSSL 3 runtime.",
     "updaterBootstrapContract": "updater-bootstrap-v1.json"
   },
   "executionEvidence": {

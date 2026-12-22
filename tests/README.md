@@ -14,9 +14,9 @@ locations.
 | [integration](integration/) | CLI, adoption, agent integration, lifecycle and release-contract checks; the adoption jq helper stays with its runners. |
 | [tooling](tooling/) | Tests for developer tools, reports, client hooks and installed-service diagnostics; static-analysis and leak runners. |
 | [benchmarks](benchmarks/) | Performance drivers and isolated C++ experiments. Experimental headers stay beside their implementations. |
-| [research](research/) | Retrieval comparisons, semantic and agent-workflow experiments, their shared Python modules and hermetic regression tests. |
+| [research](research/README.md) | Retrieval comparisons, semantic and agent-workflow experiments, their shared Python modules and hermetic regression tests. |
 | [fixtures](fixtures/) | Synthetic input projects, policies and expected results. Fixture-local runners stay beside their inputs. |
-| [evidence](evidence/) | Reviewed, portable qualification records. Raw local logs and generated indexes belong outside the checkout. |
+| [evidence](evidence/) | Reviewed qualification records, including [native update recovery](evidence/native-update-recovery-20261024.md). Raw local logs and generated indexes belong outside the checkout. |
 
 The research modules form one import cohort: paired agent runs and semantic
 comparisons share preparation, policy and source-validation code. Their CTest
@@ -140,6 +140,11 @@ to run both the functional checks and the 10,001-file capacity check. The
 latter has its own CTest result so storage latency cannot consume the time
 reserved for search, graph and cache assertions. Both Windows smoke presets
 include both checks.
+
+The functional check compares streamed private cache images with SQLite's
+own serialization, including a partial last block and an interrupted write.
+`shin-context-compact-terms` compares a multi-run merge with an independent
+dictionary in both clean and incremental builds.
 
 ### Measuring document retrieval
 
@@ -287,7 +292,9 @@ result binds archive hashes, source commit and run attempt for the guarded
 publisher. `tools/test_publish_preview.py` rejects incomplete platform matrices,
 wrong provenance, changed receipts and payloads before release visibility.
 
-The EN/RU `shin-tray-update-window-*` native AppKit regressions also verify the
+`shin-tray-status-item` renders the packaged menu bar mark at 1× and 2×.
+It checks the update arrow's tip, shaft and separation from the logo without
+opening a window. The EN/RU `shin-tray-update-window-*` AppKit regressions verify the
 fixed status-item width across update states, hidden-anchor window fallback,
 rendering ownership, focus changes, close/reopen and icon visibility restoration.
 They do not prove that macOS will never clip a menu-bar extra.

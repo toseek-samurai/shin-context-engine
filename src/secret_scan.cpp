@@ -64,14 +64,17 @@ static int alnum_count(const std::string& value) {
     return count;
 }
 
+static constexpr std::array<std::string_view, 7> assignment_keys{
+    "api_key", "apikey", "secret", "password", "token", "access_key", "private_key"};
+
 static bool credential_key_side_is_sensitive(const std::string& key_side) {
     const std::vector<std::string> tokens = secret_candidate_tokens(key_side);
     if (tokens.empty() || tokens.size() > 4) {
         return false;
     }
     const std::string key = to_lower(tokens.back());
-    for (const char* suffix : {"api_key", "apikey", "secret", "password", "token", "access_key", "private_key"}) {
-        if (key == suffix || key.ends_with(suffix) || key.ends_with(std::string(suffix) + "value")) {
+    for (const auto suffix : assignment_keys) {
+        if (key.ends_with(suffix) || key.ends_with(std::string(suffix) + "value")) {
             return true;
         }
     }
@@ -478,19 +481,46 @@ struct SecretMatch {
     bool copied;
 };
 
+// Necessary condition for SecretPatterns::assignment. Before ':' or '='
+// the final ASCII word ends in secret, password, token, key or value,
+// optionally followed by one quote and horizontal whitespace. This only
+// rejects impossible inputs. RE2 still sees the entire original input.
+bool possible_assignment(std::string_view text) {
+    for (char separator : {':', '='}) {
+        for (auto pos = text.find(separator); pos != text.npos; pos = text.find(separator, pos + 1)) {
+            auto end = pos;
+            while (end && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+            if (end && (text[end - 1] == '\'' || text[end - 1] == '"')) --end;
+            if (end < 3) continue;
+            const char tail[] = {static_cast<char>(ascii_lower(text[end - 3])),
+                                 static_cast<char>(ascii_lower(text[end - 2])),
+                                 static_cast<char>(ascii_lower(text[end - 1]))};
+            const std::string_view suffix(tail, 3);
+            if (std::string_view("value").ends_with(suffix)) return true;
+            for (const auto key : assignment_keys)
+                if (key.ends_with(suffix)) return true;
+        }
+    }
+    return false;
+}
+
 template <typename Record>
 bool scan_secret_ranges(std::string_view text, std::string_view source_path,
-                        std::string_view source_from_line, CopyTokens* copies, Record record) {
+                        std::string_view source_from_line, CopyTokens* copies,
+                        bool& line_candidates, Record record) {
     static const SecretPatterns rules;
     const Piece input(text.data(), text.size());
     const auto any = [](Piece) { return true; };
     const auto token_rule = [&](const RE2& rule, auto accept, SecretRule reason) {
+        line_candidates = true;
         return matched_token(input, rule, accept, [&](Piece token) {
             if (copies && token.size() >= 16) (*copies)[rule_index(reason)].emplace(token.data(), token.size());
             return record(reason, token);
         });
     };
-    if (text.find("-----BEGIN ") != std::string::npos && private_key_material(input, rules,
+    const bool has_begin = text.find("-----BEGIN ") != std::string::npos;
+    line_candidates |= has_begin;
+    if (has_begin && private_key_material(input, rules,
         [&](Piece block) {
             if (copies)
                 for (auto& token : secret_candidate_tokens(std::string(block)))
@@ -505,10 +535,14 @@ bool scan_secret_ranges(std::string_view text, std::string_view source_path,
     if (contains_ascii_case_insensitive(text, "bearer") &&
         token_rule(rules.bearer, [](Piece value) { return alnum_count(std::string(value)) >= 16; }, SecretRule::bearer)) return true;
 
+    if (!possible_assignment(text)) return false;
     Piece remaining = input, key;
     const bool dotenv = dotenv_source(source_path);
     auto* assignment_copies = copies ? &(*copies)[rule_index(SecretRule::assignment)] : nullptr;
     while (RE2::FindAndConsume(&remaining, rules.assignment, &key)) {
+        // Record the raw match, even when the enclosing expression later
+        // makes the full-file value safe. A single line can differ.
+        line_candidates = true;
         if (key.size() > 128 || !credential_key_side_is_sensitive(std::string(key)) || remaining.empty() ||
             remaining.front() == '=' || remaining.front() == '>') continue;
         if (ternary_branch(input, key, remaining)) continue;
@@ -580,6 +614,7 @@ void find_copied_values(std::string_view text, const std::set<std::string>& valu
 SecretScanHit scan_secret_text(std::string_view text, std::string_view path,
                               std::vector<SecretMatch>* matches, bool include_physical_lines) {
     SecretScanHit hit;
+    bool line_candidates = false;
     CopyTokens copies;
     const auto record = [&](SecretRule reason, Piece sensitive) {
         if (!hit.found) hit = {true, std::string(kSecretRuleNames[rule_index(reason)])};
@@ -589,12 +624,14 @@ SecretScanHit scan_secret_text(std::string_view text, std::string_view path,
         return false;
     };
     const auto scan = [&](std::string_view part, std::string_view source_from_line = {}) {
-        return scan_secret_ranges(part, path, source_from_line, matches ? &copies : nullptr, record);
+        return scan_secret_ranges(part, path, source_from_line, matches ? &copies : nullptr, line_candidates, record);
     };
     if (scan(text)) return hit;
-    // Audit and publication must agree even when an isolated line looks
-    // sensitive only without its enclosing expression.
-    if (include_physical_lines) {
+    // A physical line cannot introduce a signature marker. The assignment
+    // pattern accepts a preceding newline just like start of input and ends
+    // at the separator plus optional spaces, independent of the value or CR.
+    // Revisit every line if either kind of candidate occurred anywhere.
+    if (include_physical_lines && line_candidates) {
         auto lines = text;
         auto boundary = lines.find('\n');
         if (boundary != std::string_view::npos) {

@@ -1,10 +1,10 @@
 # Local macOS kit
 
 For a full source-built installation managed by Homebrew, use the
-[Homebrew guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/homebrew.md). Its update and service ownership differs from this native kit.
+[Homebrew guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/homebrew.md). Homebrew manages its own upgrades and service registration.
 
 The kit includes Core, Observer, the `shin-ce` CLI, `shin-mcp`, the usage collector,
-Shin Monitor, profiles, contracts, and dependency notices. Local retrieval needs
+Shin Monitor, bundled Core profiles, contracts and dependency notices. Local retrieval needs
 no account or AI model service.
 The current development preview targets macOS 15+ on Apple Silicon. It uses an
 ad-hoc signature, without Developer ID or notarization; first launch on another
@@ -12,6 +12,13 @@ Mac may require manual approval. This is not a stable release.
 
 This guide covers the macOS kit. Native Windows source builds and the separate,
 Windows ZIP/MSI packaging route are described in the [Windows guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/windows-desktop.md).
+
+[Install and connect](#install-and-connect-your-first-project) ·
+[Project exclusions](#project-text-and-exclusions) ·
+[Agent setup](native-client-setup.md#automatic-setup) ·
+[Update](#update-an-existing-kit) ·
+[Recover an update](#release-offers-in-monitor) ·
+[Remove Shin](#remove-shin-from-monitor)
 
 ## Download a preview release
 
@@ -281,7 +288,7 @@ without a supported parser may still provide text evidence. Binary,
 unsafe or unreadable input cannot supply source excerpts. A reported refusal
 or redaction includes the available diagnostic and preserves the limits.
 
-### Automatic model statistics (dev.12)
+### Automatic model statistics
 
 `init` and `project-add` enroll the project in both local retrieval and background
 model statistics. Existing enrolled projects are picked up when the new service
@@ -320,17 +327,18 @@ history; retain the old snapshot for any history no longer present in the client
 
 ## Connect a coding agent
 
-Monitor opens **Set up Shin** on a fresh installation. Choose the first folder, select agents
-and apply their MCP settings directly. Existing settings are preserved. You can opt into background service
-startup at login from the same window. It does not register Monitor itself.
-See [guided client setup](native-client-setup.md#automatic-setup).
+On first launch, choose a folder in **Set up Shin…**. To connect another
+folder, use **Projects → Add project…**. To change access for an existing
+folder, select it and open **Project settings → Agent access**. Review the
+selected agents and apply the changes. The service startup option in setup
+is separate from Monitor's own login setting.
 
-
-Use the installed `shin-mcp` executable with an explicit project root. For a
-default installation its path is `~/.local/opt/shin-local/bin/shin-mcp`; expand
-`~` to an absolute path in client JSON. It uses the installation's recorded data
-home. See [native client setup](native-client-setup.md) for command and argument
-examples, including portable extraction and multiple project roots.
+Use [guided setup](native-client-setup.md#automatic-setup) for a live
+project list or [connect from the CLI](native-client-setup.md#connect-from-the-cli).
+For a manual connection, configure the installed `shin-mcp` with explicit
+project roots. The default is `~/.local/opt/shin-local/bin/shin-mcp`.
+Expand `~` to an absolute path in client JSON. The adapter uses the
+installation's recorded data home.
 See [managed instruction updates](native-client-setup.md#managed-instruction-updates)
 for the post-install check of approved Codex and Claude Code skills.
 
@@ -353,8 +361,8 @@ shin-ce service-start
 ```
 
 For a manually launched service, `service-stop` waits for the service to release
-its ownership lock before returning success. You can then start it again or
-move the profile registry. If shutdown times out, check `service-status` and
+its ownership lock before returning success. You can then start it again.
+If shutdown times out, check `service-status` and
 leave the lock in place. For a supervised service, use its OS service manager.
 
 `service-install` registers the background service, not the Monitor UI.
@@ -363,9 +371,9 @@ owned kit and its command links while preserving project data and history.
 Use `shin-ce --help` for current options. Use the update procedure below to replace an installed kit while retaining its
 recorded data home and service preference.
 
-### Remove Shin from Monitor
+## Remove Shin from Monitor
 
-Starting with dev.151, the native macOS Monitor offers **Settings → Remove Shin…**.
+In the native macOS Monitor, open **Settings → Remove Shin…**.
 Choose a scope and review the installation folder, command links and data paths
 before confirming.
 
@@ -386,17 +394,18 @@ commands for full removal. The installer keeps its removal record for recovery.
 
 ## Update an existing kit
 
-To update through Monitor, choose **Check for updates…** from the menu bar
-icon and review the [release offer](#release-offers-in-monitor). After
-upgrading, [reconnect Shin once](native-client-setup.md#after-an-upgrade)
-in agents that were running during the update. Shin rebuilds each registered
-project's index in the background. The installer's pending count records the
-moment the update finished. Use `shin-ce service-status --text` for live progress.
+Open **About Shin → Check for updates** in Monitor or choose
+**Check for updates…** from the menu bar icon. A dot beside **About Shin**
+marks an available release. The menu bar icon shows a dot in dev.167 and
+an up arrow in the development build that follows it. Choose **Review update**
+to inspect the [release offer](#release-offers-in-monitor) before installing.
+**Last update** opens the saved result, even offline.
 
-Open **About Shin** in the footer to see the installed version, including while
-offline. Select **Check for updates** here. A dot on **About Shin**
-indicates an available release. Select **Review update** to see the offer before
-installing. **Last update** opens the saved result of a previous attempt.
+Shin rebuilds each registered project's index in the background. The
+installer records how many projects were pending when it finished.
+Run `shin-ce service-status --text` for current progress. Check
+[when to reconnect agents](native-client-setup.md#after-an-upgrade) if
+the adapter or tool schema changed.
 
 For a manual update, download and verify the new complete kit, then extract it
 outside the installed folder. Close Monitor and run the **new kit's** executable.
@@ -412,23 +421,18 @@ files, stops the owned service and atomically exchanges the payload directories.
 It restores the previous service/autostart preference and confirms the installed
 kit and service. Projects still preparing or retaining a permitted diagnostic
 are reported separately as `projects_pending`; their own retrieval gates remain enforced.
-Project bindings, indexes, identity and history remain in their existing data home.
+Shin preserves project bindings, identity and history in the recorded data home.
+[Managed indexes are rebuilt](#core-transitions-and-index-rebuilds).
 Terminal updates show each stage and elapsed time on stderr, with real byte counts
 for copying and completed/total project counts for qualification. stdout retains
 the JSON receipt. Redirected commands stay quiet by default; add `--progress` to
 include readable stages in a log. No desktop window opens for a terminal command.
-Restart Monitor after completion. The current native kit includes an update-aware
-MCP bridge on macOS: once a client has loaded this bridge, compatible kit updates
-do not require restarting its MCP connection or coding application. Older adapters
-need one reconnection to load it. Published kits without the new runtime manifest
-retain their existing reconnect requirement. Client configuration paths stay the same.
-The bridge verifies the current code inventory, exact Observer/Core versions and
-runtime digest; the service must belong to that exact cohort. It never accepts a
-foreign-version success. An automatically checked adapter-code fingerprint also
-prevents retaining stale tools, session framing or journal logic. A changed MCP tools/transport contract explicitly requires
-reconnecting the Shin integration. A service outage during installation remains a
-temporary refusal, not permission to run a second service or re-enroll projects.
-Windows MSI process replacement retains its separate reconnect instructions.
+Restart Monitor after a manual update. On macOS a compatible adapter can keep
+its MCP connection. The bridge checks the current code inventory, component
+versions, runtime digest and adapter fingerprint. A change to the tools,
+transport, session framing or journal logic can require a reconnect. If the
+service is briefly unavailable during installation, let the update finish
+before retrying a read. Keep the existing service and project registration.
 
 An interrupted operation is resumed by repeating the same command from the same
 extracted kit. Failed activation restores the previous payload and service; the
@@ -646,7 +650,6 @@ verify enrollment, identity, grants and SQLite history. GitHub offer discovery a
 remain separate checks. The older `previous_update_test.py` is a historical
 Core dev.3 → dev.4 regression fixture, not a current-kit qualification command.
 
-
 ## Core transitions and index rebuilds
 
 Every new kit rebuilds managed indexes, reader caches and qualification state
@@ -777,7 +780,7 @@ The saved result distinguishes a retryable refusal before replacement, an
 interrupted native transaction requiring recovery, and a confirmed installation.
 Monitor and terminal stats show the original failure and offer **Retry update** or
 **Continue update** when independent installation readback permits that action.
-These actions use the saved result's revision. Starting with dev.111, the Updater
+These actions use the saved result's revision. The Updater
 derives that revision from the same receipt bytes it checks against the verified
 installation. A different receipt or another saved attempt requires a fresh review.
 The CLI entry is:
@@ -789,14 +792,14 @@ shin-ce update-resume --revision HASH_FROM_STATUS
 
 A still-valid saved candidate is verified again before reuse. Recovery belongs to
 the recorded target, never an unrelated newer release. Missing or replaced state,
-changed ownership and unverified payloads remain refusals. **Last update result…**
+changed ownership and unverified payloads remain refusals. **About Shin → Last update**
 and **Copy diagnostic report** preserve the original failure for diagnosis;
 acknowledgement is separate from repair and never confirms an unfinished native
 transaction.
 
-### Independent Updater (dev.49 and later)
+### Independent Updater
 
-Starting with dev.49, Shin separates the installed bootstrap from the updater
+Shin separates the installed bootstrap from the updater
 shipped with each release. The release adds `shin-updater-v1-macos-arm64.zip` and
 its SHA-256 file.
 The bootstrap understands only the stable [updater envelope and protocol](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/machine/updater-bootstrap-v1.json),

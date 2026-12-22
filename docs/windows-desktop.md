@@ -1,13 +1,14 @@
 # Windows desktop preview
 
-Windows support is an additional platform implementation of Shin. It uses the
-same Core, profiles, generated-index contracts, Observer and MCP protocol as
-macOS and Linux. It does not replace their implementations or qualification.
+The Windows preview targets **x64 on local NTFS**. Choose the MSI for an
+installed desktop with service startup and updates through Monitor. Use the
+portable ZIP for a manually managed copy. Both use the same Core, Observer
+and MCP protocol as the macOS and Linux builds.
 
-The development preview targets **Windows x64 on local NTFS**. Published
-previews provide a portable ZIP and an MSI alongside the macOS kit. Hosted CI
-qualifies the exact packages with its Windows smoke suite and headless rendering;
-interactive desktop and installation lifecycle checks remain separate proof.
+[Connect a project](#monitor-setup-and-updates) ·
+[Check for updates](#windows-monitor-update-screen) ·
+[Review a failed installation](#review-a-failed-windows-installer-launch) ·
+[Build and verification](#build-and-verification)
 
 ## Download a preview
 
@@ -46,9 +47,6 @@ moves and interactive accessibility remain separate visual checks. See the
 
 ### Windows quick status and desktop Monitor
 
-Since dev.110, the Windows host has a notification-area quick status panel and
-a full desktop Monitor.
-
 - Click the notification icon for a short status panel with **Open Monitor** and
   **Check for updates…**. It anchors to the icon, stays inside the selected
   display's work area, and dismisses on an outside click or Escape. Its native
@@ -62,7 +60,7 @@ a full desktop Monitor.
   Escape returns from a detail page without closing the desktop window.
 - Monitor remembers its normal position, size and maximized state. Reopening or
   switching pages preserves the user's layout; a changed display/DPI configuration
-  restores it into the available work area. Starting with dev.111, Monitor saves
+  restores it into the available work area. Monitor saves
   the placement before handing off to the updater.
 - Windows sign-in starts Monitor in the background. Opening it again restores
   the existing window rather than starting a second Monitor.
@@ -120,47 +118,25 @@ check does not stop Shin. Clear **Automatically check for updates** on the
 update screen to disable scheduled checks. Installation requires confirmation
 and Windows UAC.
 
-### Recover an update from dev.77 or earlier
-
-These versions can report **Private path is unavailable or unsafe** after
-**Download and install** and exit Monitor before starting the helper. The MSI's
-registered directory has a trailing separator which that launch path rejects.
-Use the published MSI and its matching checksum to update through Windows
-Installer, then complete project setup and open Monitor. Uninstalling the
-existing kit is unnecessary. Restart persistent MCP clients after the update.
-The path error itself does not require an operating-system restart.
-
-The published dev.82 kit accepts the MSI directory spelling while retaining
-native identity, alias and reparse checks. Launch failures remain in Monitor
-with a diagnostic action. After installer handoff, the helper reopens Monitor
-only after verifying a complete known old or new kit; it retains Installer logs and
-never retries an unknown installation automatically. New package qualification
-also exercises the real registered MSI path and protected helper staging under a
-standard-user token, before the guarded publisher accepts the package receipt.
-
 ### Review a failed Windows Installer launch
 
 An interrupted or failed update keeps **Download and install** disabled until
-**Review previous update** confirms its result. Keep its diagnostic report and
-Installer log. An unknown installation outcome must not trigger another install.
+**Review previous update** confirms the result. Keep the diagnostic report and
+Installer log. If the outcome is unknown, resolve it before another installation.
+The helper reopens Monitor only after verifying a complete old or new kit.
 
-Since dev.108, the updater handles error `1619` (the MSI could not be opened).
-The verified, pinned MSI temporarily grants SYSTEM read
-access while Windows Installer runs; the journal, helper, project data and
-approvals keep their private permissions. The MSI's original permissions are
-restored when the handoff ends. Review can acknowledge this opening failure only
-when the original installed version and its complete inventory still verify.
-Other failed Installer outcomes continue to require review.
-
-On affected previews such as dev.106, install the complete published MSI with
-its matching checksum through Windows Installer, then finish project preparation.
+- **Error 1619** means Windows Installer could not open the MSI. The updater
+  grants SYSTEM temporary read access to the verified MSI and restores its
+  permissions after handoff. Review can acknowledge this failure only if the
+  original installation and its full inventory still verify.
+- **Private path is unavailable or unsafe** could appear before the helper
+  started on dev.77 or earlier because of a trailing directory separator.
+  If you have confirmed that installation never started, use the
+  [published MSI and its checksum](#download-a-preview), then finish project
+  preparation and reconnect MCP. Keep the current installation and data.
+  A path refusal on a current kit needs its own review.
 
 ## Monitor setup and updates
-
-Windows packages preserve CRLF in bundled profile JSON independently of checkout
-line endings. Project bindings pin exact profile bytes: packaging the same policy
-from LF and CRLF checkouts must not create different approved revisions. Source
-files and project-owned profiles are not rewritten; revision checks remain strict.
 
 After Windows Installer confirms success and the installed inventory is verified,
 the helper runs the newly installed `shin-ce prepare-projects` as the ordinary
@@ -178,11 +154,10 @@ after installation, with `--home DIR` for a custom data home. `--check` only che
 the saved completion against the current kit, enrollment and live readiness.
 No project data is changed by SYSTEM during the MSI transaction.
 
-- Project setup lets the user add a folder and choose which supported agent
-  configurations to change. **Review connections**
-  precedes **Connect selected agents**. Codex, OpenCode, Command Code and Hermes
-  reuse the shared lossless parsers, exact revision checks, private backups and
-  atomic replacement. Reconnect MCP once to activate a new connection or migrate
+- Use **Projects → Add project…** to add a folder. Select agents, choose
+  **Review connections** and confirm **Connect selected agents**.
+  Codex, Claude Code, OpenCode, Command Code and Hermes use the shared
+  settings writers with revision checks, private backups and atomic replacement. Reconnect MCP once to activate a new connection or migrate
   an older static connection. Subsequent allowed projects appear on the next
   `shin_projects` call. See the [MCP client setup guide](native-client-setup.md).
 - **Projects → project → Project settings** provides agent connection,
@@ -207,12 +182,12 @@ No project data is changed by SYSTEM during the MSI transaction.
   private staging, rechecks the exact offer, downloads and verifies the MSI and
   checksum, then closes only the initiating Monitor and invokes Windows Installer
   with normal UAC. Stages and download bytes are shown; MSI owns installation
-  progress and rollback. Portable ZIPs use manual MSI installation.
+  progress and rollback. Replace portable ZIPs manually or install the MSI separately.
 - **Last update result…** works offline. **Review previous update** refuses a live
   helper, can confirm an installed target only after checking its complete file
   inventory, and can acknowledge a known failure before installation. An unknown
   Installer outcome requires review and never silently starts another MSI.
-  Starting with dev.111, Shin saves the verified installation result before
+  Shin saves the verified installation result before
   preparing projects. The result page reads the separate `windows-setup` journal,
   shows per-project errors and offers **Retry project preparation**. That action
   runs preparation using the current kit and approvals. Preparation continues for
@@ -226,6 +201,10 @@ post-MSI project preparation and preserved project settings and history. New
 installer changes require their own exact-package and installed checks.
 
 ## Build and verification
+
+Windows packaging normalizes bundled profile JSON to CRLF so the approved
+bytes are independent of source checkout line endings. The packager leaves
+project files untouched. Managed discovery needs no project profile.
 
 Use the matching checkout's `docs/building.md` for PowerShell commands and full
 prerequisites. The [repository build guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/building.md)
@@ -250,9 +229,9 @@ making a preview release public.
 
 The shared refresh regressions cover initial bootstrap, refresh and cached
 queries when documentation has a broken local link, warning retention and
-clearing after repair. Only the known link-only bootstrap warning is tolerated;
-permanent profiles and other safety, freshness and integrity failures remain
-strict. Tests use independent disposable state rather than installed projects.
+clearing after repair. Managed discovery tolerates the specific link-only warning.
+Standalone profile audits stay strict. Safety, freshness and integrity checks
+apply to every route. Tests use disposable state.
 
 ## Runtime and installation boundaries
 
@@ -402,9 +381,9 @@ from replacing one version with another.
 
 ### Installation and project readiness
 
-Since dev.111, Monitor shows the verified MSI result and project preparation
+Monitor shows the verified MSI result and project preparation
 separately. If projects are pending, use **Retry project preparation** to prepare
 the enrolled folders under the installed kit with their saved agent connections.
-Starting with dev.159, successful preparation also checks
+Successful preparation also checks
 [managed agent instructions](native-client-setup.md#managed-instruction-updates)
 as the signed-in user. The read-only setup check never applies changes.

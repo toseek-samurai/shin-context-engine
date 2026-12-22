@@ -7,8 +7,9 @@
 Shin indexes your project, watches for changes and gives your agent focused
 source evidence through **MCP or a native CLI**. Use it to find unfamiliar code,
 understand a contract or gather context across projects. Follow the result's
-snapshot to inspect the matching source. One MCP connection can
-[search up to four projects at once](docs/cli.md#parallel-mcp-searches).
+snapshot to inspect the matching source. One MCP connection accepts
+[up to four searches](docs/cli.md#parallel-mcp-searches) across projects.
+Two can run at once while two wait.
 
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
@@ -49,8 +50,8 @@ on first launch.
 | Platform / package | Start here | Updates |
 | --- | --- | --- |
 | macOS 15+ Apple Silicon | Native kit above: Monitor, CLI/TUI, MCP and local service | Review in Monitor or CLI/TUI; independent Updater shows progress |
-| macOS Homebrew | [Complete application from the project tap](#install-with-homebrew) | `brew upgrade` |
-| Windows x64, local NTFS | [MSI or portable ZIP](docs/windows-desktop.md#download-a-preview), including Monitor, CLI, MCP and local service | Monitor downloads and verifies MSI; Windows Installer requests UAC |
+| macOS 15+ Apple Silicon or Intel | [Homebrew source install](#install-with-homebrew) with Monitor, CLI/TUI and MCP | `brew upgrade` |
+| Windows x64, local NTFS | [MSI or portable ZIP](docs/windows-desktop.md#download-a-preview), including Monitor, CLI, MCP and local service | MSI updates use Monitor and Windows Installer with UAC. Replace portable ZIPs manually. |
 | Ubuntu 24.04 x86_64 / WSL2 | [Terminal archive or source build](docs/building.md#linux-and-wsl2-terminal-tools), including CLI/TUI, MCP and local service | Replace the archive or rebuild |
 
 Windows TUI is not implemented. Linux has no native desktop host, OS service
@@ -76,13 +77,17 @@ Use [`brew upgrade`](docs/homebrew.md#upgrade) to update an installed copy.
 
 ## Connect your project and agent
 
-1. **Add a folder** in Monitor. Setup stays visible while Shin prepares it,
-   with the current stage and elapsed time.
+1. **Choose a folder** in **Set up Shin…** on first launch or **Projects → Add project…**
+   later. Monitor shows preparation stages and elapsed time.
 2. **Choose discovered agents.** Review the configuration changes, then apply
    them. Shin preserves their other settings and shows access for each agent.
-3. **Ask and inspect.** A connected agent can discover code and follow
-   snapshot-bound evidence. For a known file or symbol, it can read it directly.
+3. **Verify access.** Reload the Shin MCP connection after first setup.
+   Ask your agent to list its Shin projects and locate a definition in the new
+   folder. An existing live connection picks up later grants on its next
+   `shin_projects` call.
 
+To connect another agent, select a folder in **Projects** and open
+**Project settings → Agent access**.
 [Connect Claude Code](docs/native-client-setup.md#claude-code) in Monitor. The
 same screen can install the optional `shin-context` skill.
 
@@ -97,11 +102,10 @@ shin-ce query "Where are requests validated?"
 ```
 
 `init` registers the folder and normally starts the local service. Connect your
-agents with the [reviewed CLI setup](docs/native-client-setup.md#automatic-setup);
-registration and agent access are separate steps. The `PATH` change above lasts
+agents with the [reviewed CLI setup](docs/native-client-setup.md#connect-from-the-cli).
+Registration and agent access are separate steps. The `PATH` change above lasts
 for this terminal session; installation leaves shell startup files unchanged.
 
-Choose a project folder and the agents that may use it.
 Shin discovers eligible text throughout the folder, including files
 with unfamiliar names or extensions. It follows the folder’s `.gitignore` rules
 and watches additions, edits, moves and removals. An optional root `.shinignore`
@@ -109,8 +113,8 @@ can hide more paths or include a specific Git-ignored file. Setup requires no
 project profile, adoption marker or evaluation cases. A new kit rebuilds
 previously registered folders under these rules and keeps their
 agent access and history. Indexes live in the private data home.
-After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
-in agents that were open during the update.
+When upgrading to dev.167 from an earlier adapter, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
+to load the numbered `shin_read` option.
 
 During indexing, agents can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
 when the previous reader is available. Shin marks these results as partial.
@@ -144,7 +148,7 @@ area and a full desktop window.
   or a problem. Select a folder to see readiness, search history and agent access. Open
   **Project settings** to manage exclusions, inspect storage or disconnect the folder.
 - **Journal** lists up to 48 recent calls and client events. Select a row to
-  inspect its session and outcome. [What is recorded](docs/cli.md#sessions-and-optional-recovery-notes-dev45).
+  inspect its session and outcome. [What is recorded](docs/cli.md#sessions-and-optional-recovery-notes).
 - **Settings** groups language, compact view, startup, storage and history recording. On
   native macOS it also lets you [review and remove the kit or its data](docs/local-kit.md#remove-shin-from-monitor).
 - **About Shin** shows the installed version, service and Core versions, release notes and licenses.
@@ -178,7 +182,7 @@ shin-ce stats
 The macOS/Linux terminal monitor uses the same project-state and timing
 calculations. Navigate **Overview**, **Projects**, **Activity** and **Settings**
 with Tab or 1–4. Press `?` for help and `l` to change the interface language.
-Native macOS update review and progress are under Settings / Updates.
+For native macOS updates in the terminal, press `u` to open **Settings → Updates**.
 
 [Terminal screen gallery](docs/tui.md) · [CLI guide](docs/cli.md).
 These native FTXUI captures also use synthetic data; terminal fonts and colors vary.

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -250,6 +251,8 @@ void scenario() {
         RefreshIntent turn{RefreshCause::change, true, Clock::now()};
         auto* active = pool.try_start(a, executable, turn, false);
         check(active != nullptr, "first worker was not admitted");
+        check(!active->run->constrained && !active->run->work.contains("parallelism_limit"),
+              "unknown initial CPU sample constrained the refresh");
         // The first decision may also be serial on a smaller host. Either
         // way a slow write must prevent overlap even for interactive demand.
         (void)pool.available(turn, false);
@@ -264,6 +267,8 @@ void scenario() {
         pool.release(*active, false);
         auto* next = pool.try_start(b, executable, turn, false);
         check(next != nullptr, "disk pressure blocked serial progress");
+        check(next->run->constrained && next->run->work.at("parallelism_limit") == RefreshPressure::constrained_workers,
+              "disk pressure did not reduce refresh parallelism");
         pool.release(*next, true);
     }
     {
@@ -368,6 +373,35 @@ void scenario() {
             ++progress_frames;
         });
         check(result.at("ok") == true && progress_frames > 0, "opt-in refresh progress missing");
+        auto start = preparation(first);
+        start["retain_on_change"] = true;
+        start["preload"] = true;
+        const Json commit{{"kind", "published"}, {"snapshot", result.at("observation").at("snapshot_id")},
+                          {"live_qualification", result.at("live_qualification")}};
+        for (const bool warm : {false, true}) for (const bool valid : {false, true}) {
+            LocalWorkerProcess handoff(executable, LocalWorkerRole::resident);
+            handoff.send(start, deadline());
+            check(handoff.receive(deadline()) == Json{{"kind", "preloaded"}},
+                  "preload became ready before the publisher confirmed the generation");
+            if (warm) {
+                handoff.send({{"kind", "warm-cache"}}, deadline());
+                check(handoff.receive(deadline()) == Json{{"kind", "preloaded"}},
+                      "cache preload became ready before the publisher confirmed the generation");
+            }
+            handoff.send(valid ? commit : query(first), deadline());
+            const auto reply = handoff.receive(deadline());
+            if (!valid) {
+                check(reply.at("kind") == "preparation-failed", "a query activated an unconfirmed reader");
+                continue;
+            }
+            check(reply.at("kind") == "ready" && reply.at("preparation").at("publication_preloaded") == true &&
+                  reply.at("preparation").at("snapshot_id") == commit.at("snapshot") &&
+                  !reply.contains("live_qualification"), "confirmed handoff did not bind the new generation");
+            handoff.send(query(first), deadline());
+            const auto answer = handoff.receive(deadline()).at("response");
+            check(answer.at("ok") == true && answer.at("result").at("snapshot_id") == commit.at("snapshot"),
+                  "preloaded query did not use the confirmed publication");
+        }
         bool saw_progress = false;
         try {
             LocalWorkerProcess child(executable, LocalWorkerRole::refresh);
@@ -375,6 +409,13 @@ void scenario() {
                 {"core_version", SHIN_VERSION}, {"root", request.root.string()}, {"home", request.home.string()},
                 {"root_identity", request.maintenance_root_identity}, {"workspace_identity", request.maintenance_workspace_identity},
                 {"worktree", request.maintenance_worktree}, {"diagnostics", true}};
+            for (const auto& invalid : {Json(false), Json(1), Json("true")}) {
+                payload["constrained"] = invalid;
+                check(execute_local_worker_refresh(payload, {}).at("error").at("code") == "refresh-worker-failed",
+                      "worker accepted an invalid scheduling hint");
+            }
+            payload["constrained"] = true;
+            check(execute_local_worker_refresh(payload, {}).at("ok") == true, "constrained refresh failed");
             child.send(payload, deadline());
             (void)child.receive(deadline(), [&] { return saw_progress; }, [&](const Json&) { saw_progress = true; });
             check(false, "progress cancellation was ignored");
@@ -428,6 +469,14 @@ int invalid_wire_worker() {
 }
 int main(int argc, char** argv) {
     try {
+#ifdef __APPLE__
+        if (argc == 2) {
+            const auto* policy = std::getenv("MallocSpaceEfficient");
+            const bool refresh = std::string_view(argv[1]) == "_refresh-worker";
+            check(refresh ? policy && std::string_view(policy) == "1" : !policy,
+                  "worker allocator policy crossed a role boundary");
+        }
+#endif
         if (argc == 2 && fs::path(argv[0]).filename() == "progress-fixture.exe") return progress_timeout_worker();
         if (argc == 2 && fs::path(argv[0]).filename() == "wire-fixture.exe") return invalid_wire_worker();
         if (argc == 2 && std::string_view(argv[1]) == "_resident-worker") return local_resident_worker();

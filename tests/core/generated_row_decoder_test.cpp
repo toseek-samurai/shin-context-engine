@@ -68,6 +68,20 @@ void source_fact_bounds() {
     const Json valid{{"id", "fact:fixture"}, {"path", "src/context.cpp"},
         {"evidence_kind", "reference-document"}, {"verification_level", "declared"},
         {"identifier_terms", Json::array({"context"})}, {"line", 1}, {"start_line", 1}, {"end_line", 1}};
+    for (const int count : {8, 9, 256}) {
+        auto row = valid;
+        auto& terms = row.at("identifier_terms");
+        for (int i = 1; i < count; ++i) terms.push_back("term-" + std::to_string(i));
+        expect(decode_generated_fact_row(row.dump()).identifier_terms.size() == terms.size(),
+               "valid identifier list was truncated");
+        terms.back() = "context";
+        try {
+            (void)decode_generated_fact_row(row.dump());
+            throw std::runtime_error("non-adjacent duplicate identifier accepted");
+        } catch (const CliError& error) {
+            expect(error.code() == "index-corrupt", "wrong duplicate identifier refusal");
+        }
+    }
     for (const auto& change : {Json{{"identifier_terms", Json::array({"context", "context"})}},
                               Json{{"identifier_terms", Json::array({12})}}, Json{{"line", 0}},
                               Json{{"start_line", 2}}, Json{{"end_line", 0}}}) {

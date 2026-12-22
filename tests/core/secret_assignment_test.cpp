@@ -42,8 +42,8 @@ int main(int argc, char** argv) {
         "append('?next_token=');\nconst mode = AuthorizationHeadersVersion2;\n",
         "append(`&next_to" "ken=`)\nconst mode = AuthorizationHeadersVersion2;\n",
         "private const string Secret = \"\"\"" + manifest + "\"\"\";",
-        "String key = \"-----BEGIN PRIVATE KEY-----\\n\" + encoder.encode(generateNewKey());",
-        "String key = \"-----BEGIN RSA PRIVATE KEY-----\";",
+        "String key = \"-----" "BEGIN PRIVATE KEY-----\\n\" + encoder.encode(generateNewKey());",
+        "String key = \"-----" "BEGIN RSA PRIVATE KEY-----\";",
         "const nodes = values.map((token, i) => i % 2 === 0 ? token : (\n"
         "  <span className={token.startsWith(\"\\\"\")\n"
         "    ? token.trimEnd().endsWith(\":\") ? \"syntax-highlight-property\" : \"syntax-highlight-string\"\n"
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
         std::string("const pem = \"-----") + "BEGIN PRIVATE KEY-----\\n\" +\n \"" + std::string(64, 'A') + "\\n\" + \"-----END PRIVATE KEY-----\";",
         std::string("const pem = \"-----") + "BEGIN PRIVATE KEY-----\\n\"\n \"" + std::string(64, 'A') + "\\n-----END PRIVATE KEY-----\";",
         "? token : \"" + opaque + "\"\n",
-        "String header = \"-----BEGIN PRIVATE KEY-----\";\nconst api_key = \"" + opaque + "\";",
+        "String header = \"-----" "BEGIN PRIVATE KEY-----\";\nconst api_key = \"" + opaque + "\";",
         std::string("-----") + "BEGIN PRIVATE KEY-----\\\\n" + std::string(64, 'A') + "\\\\n-----END PRIVATE KEY-----",
     };
     for (const auto& line : safe) {
@@ -136,10 +136,46 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // The cheap separator check must admit every assignment suffix,
+    // including a quoted key, mixed case and the optional Value ending.
+    for (const auto* key : {"aPi_KeY", "aPiKeY", "seCRet", "passWorD", "toKeN", "access_KEY", "private_key"}) {
+        for (const auto* suffix : {"", "vAlUe"}) {
+            for (const auto* separator : {":", "="}) {
+                const auto line = std::string("status = 7;\r\n\"app_") + key + suffix +
+                    "\" \t " + separator + " \"" + opaque + "\";";
+                auto masked = line;
+                const auto hit = shin::context::source_range_secret(line, "fixture.js");
+                const auto redaction = shin::context::redact_source(masked, "fixture.js");
+                if (!hit.found || hit.kind != redaction.reason || redaction.ranges.size() != 1 ||
+                    redaction.ranges.front().begin != line.find('\n') + 1 || masked.find(opaque) != line.npos) {
+                    std::cerr << "Assignment prefilter lost a sensitive key or changed the range\n";
+                    return 1;
+                }
+            }
+        }
+    }
     const auto suppressed = "token = \"" + opaque + "\"; // GiTlEaKs:AlLoW";
     if (shin::context::detect_secret_like_text(suppressed, true).found ||
         !shin::context::detect_secret_like_text(suppressed, false).found) return 1;
     for (const std::string newline : {"\n", "\r\n"}) {
+        // A complete call can be safe while its first physical line exposes
+        // a literal. Absence of a whole-file finding cannot skip that line.
+        const auto line = "service.To" "ken = issue(\"" + opaque + "\"";
+        auto split = "before" + newline + line + newline + ");" + newline + "after";
+        const auto prefix = "before" + newline;
+        const auto suffix = newline + ");" + newline + "after";
+        if (shin::context::detect_secret_like_text(split, false).found ||
+            !shin::context::source_range_secret(split, "service.js").found ||
+            shin::context::redact_source(split, "service.js").ranges.empty() ||
+            split != prefix + std::string(line.size(), ' ') + suffix) {
+            std::cerr << "A raw assignment candidate did not receive physical-line review\n";
+            return 1;
+        }
+        // Token signatures still apply to lines without assignment punctuation.
+        auto header = prefix + "bEaReR " + opaque + newline;
+        if (!shin::context::source_range_secret(header, "headers").found ||
+            shin::context::redact_source(header, "headers").ranges.empty() ||
+            header.find(opaque) != std::string::npos) return 1;
         const auto empty_secret = "APP_CLIENT" "SECRET=" + newline;
         const auto template_content = empty_secret + "APP_INSTALLATIONID=enterprise-scope-18" + newline;
         constexpr std::string_view template_path = "deploy/service.env.example";
@@ -164,7 +200,7 @@ int main(int argc, char** argv) {
             "consume(\"" + opaque + "\");\r\n" +
             "Authorization: Bearer " + bearer + "\r\n" +
             "consume(\"" + bearer + "\");\r\n" +
-            "-----BEGIN PRIVATE KEY-----\r\n" + pem_payload + "\r\n-----END PRIVATE KEY-----\r\n";
+            "-----" "BEGIN PRIVATE KEY-----\r\n" + pem_payload + "\r\n-----END PRIVATE KEY-----\r\n";
         const auto original = left + middle + right;
         auto projected = original;
         const auto redaction = redact_source(projected, "credentials.ts");

@@ -44,8 +44,10 @@ curses/ncurses or terminfo runtime library. Native installations include FTXUI's
 MIT notice at `share/shin-observer/licenses/ftxui/LICENSE`.
 
 CMake installs applicable license texts below each component's `share` directory.
-Core links RE2 and Abseil statically and installs their notices under both
-component license directories.
+The [portable distribution contract](docs/machine/portable-distribution-v1.json)
+lists the notices in the default Core installation. The optional Linux allocator
+has its own entry. Core links RE2 and Abseil statically and installs their
+notices under both component license directories.
 Package qualification checks the extracted payload, including notices and dynamic
 library dependencies. This source inventory does not claim a vulnerability audit
 or qualification of an unbuilt platform.

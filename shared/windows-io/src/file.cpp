@@ -332,17 +332,18 @@ struct PrivateCache::Impl {
     std::vector<Handle> parents;
     Handle directory, lock;
 
-    Impl(const fs::path& input, const std::string& name, bool recover_pending) : path(input), key(name), parents(pin_parents(input)) {
+    Impl(const fs::path& input, const std::string& name, bool recover_pending, bool create)
+        : path(input), key(name), parents(pin_parents(input)) {
         require(key.size() == 16 && key.find_first_not_of("0123456789abcdef") == std::string::npos,
                 "Invalid private cache key");
         auto attributes = security.attributes();
-        if (!CreateDirectoryW(extended(path).c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS)
+        if (create && !CreateDirectoryW(extended(path).c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS)
             failed("Cannot create private cache directory");
         directory = Handle(CreateFileW(extended(path).c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (directory.get() == INVALID_HANDLE_VALUE) failed("Cannot pin private cache directory");
         verify(directory.get(), true);
-        lock = open(key + ".lock", GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS);
+        lock = open(key + ".lock", create ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ, create ? OPEN_ALWAYS : OPEN_EXISTING);
         if (recover_pending) discard_pending();
     }
     void verify(HANDLE handle, bool is_directory = false) const {
@@ -376,8 +377,8 @@ struct PrivateCache::Impl {
     }
 };
 
-PrivateCache::PrivateCache(const fs::path& directory, const std::string& key, bool recover_pending)
-    : impl_(std::make_unique<Impl>(directory, key, recover_pending)) {}
+PrivateCache::PrivateCache(const fs::path& directory, const std::string& key, bool recover_pending, bool create)
+    : impl_(std::make_unique<Impl>(directory, key, recover_pending, create)) {}
 PrivateCache::~PrivateCache() = default;
 std::optional<std::string> PrivateCache::load(std::size_t maximum_bytes) const {
     std::optional<std::string> result;
@@ -413,20 +414,26 @@ bool PrivateCache::read_image(std::size_t maximum_bytes, const ReadImage& visit)
     state.check();
     return true;
 }
-void PrivateCache::save(std::string_view bytes) const {
+void PrivateCache::save_image(std::size_t expected, const WriteImage& produce) const {
     const auto& state = *impl_;
     state.check();
     // Inspect both fixed slots before any recovery or replacement; never follow links.
     { const auto target = state.open(state.key + ".sqlite", FILE_READ_ATTRIBUTES, OPEN_EXISTING, true); }
     state.discard_pending();
     auto file = state.open(state.key + ".pending", GENERIC_READ | GENERIC_WRITE | DELETE, CREATE_NEW);
-    while (!bytes.empty()) {
-        DWORD count = 0;
-        if (!WriteFile(file.get(), bytes.data(), static_cast<DWORD>(std::min<std::size_t>(bytes.size(), 65536)), &count, nullptr))
-            failed("Cannot write private cache");
-        require(count != 0, "Private cache write made no progress");
-        bytes.remove_prefix(count);
-    }
+    std::size_t remaining = expected;
+    produce([&](std::string_view bytes) {
+        require(bytes.size() <= remaining, "Private cache exceeded expected size");
+        while (!bytes.empty()) {
+            DWORD count = 0;
+            if (!WriteFile(file.get(), bytes.data(), static_cast<DWORD>(std::min<std::size_t>(bytes.size(), 65536)), &count, nullptr))
+                failed("Cannot write private cache");
+            require(count != 0, "Private cache write made no progress");
+            remaining -= count;
+            bytes.remove_prefix(count);
+        }
+    });
+    require(remaining == 0 && file_stamp(file.get()).bytes == expected, "Private cache size mismatch");
     if (!FlushFileBuffers(file.get())) failed("Cannot flush private cache");
     state.check();
     state.verify(file.get());

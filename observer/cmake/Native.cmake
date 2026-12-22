@@ -41,7 +41,8 @@ add_library(shin-observer-native STATIC ${SHIN_NATIVE_SOURCES})
 # this hash; changes to code that remains in a live MCP process require reload.
 set(mcp_contract_inputs src/mcp_main.cpp src/local_stdio.cpp src/local_service_client.cpp
     src/local_rpc.cpp src/local_mcp_bridge.cpp src/local_mcp_scope.cpp src/local_mcp_activity.cpp
-    src/local_refresh_recovery.h
+    src/local_refresh_recovery.h include/shin/observer/local_refresh_stages.h
+    include/shin/observer/validation_diagnostic.h
     src/mcp_session_tools.h src/mcp_activity_tracker.h src/mcp_followups.h include/shin/observer/local_mcp_scope.h
     include/shin/observer/local_mcp_activity.h include/shin/observer/local_project.h
     include/shin/observer/local_mcp_bridge.h include/shin/observer/local_rpc.h
@@ -200,9 +201,9 @@ if(SHIN_OBSERVER_SOURCE_DISCOVERY)
             add_test(NAME shin-local-worker-descriptors COMMAND /usr/bin/env -i LC_ALL=C
                 $<TARGET_FILE:shin-local-idle-refresh-tests> "${SHIN_OBSERVER_ROOT}/../profiles" --descriptor-pressure)
             set_tests_properties(shin-local-worker-descriptors PROPERTIES TIMEOUT 60)
-            # This fixture times real FSEvents delivery while hashing an image
-            # under directory churn. Keep its three-second assertion under CI load.
-            set_tests_properties(shin-local-idle-refresh PROPERTIES PROCESSORS 4)
+            # These fixtures time real FSEvents delivery during image hashing
+            # and independent peer drains. Keep the production deadlines intact.
+            set_tests_properties(shin-local-idle-refresh shin-local-incremental PROPERTIES PROCESSORS 4)
         endif()
         add_executable(shin-local-startup-tests "${SHIN_OBSERVER_ROOT}/tests/local_startup_test.cpp")
         target_link_libraries(shin-local-startup-tests PRIVATE shin-observer-native)

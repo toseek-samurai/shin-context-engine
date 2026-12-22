@@ -8,6 +8,10 @@ namespace shin::observer {
 class LocalRefreshDispatch {
 public:
     virtual ~LocalRefreshDispatch() = default;
+    virtual bool reader_warming(const fs::path& root) const = 0;
+    // Only the primary retains checkpoints for periodic reconciliation.
+    // Queue selection still needs available() and dispatch-time admission.
+    virtual bool primary_idle() const = 0;
     virtual bool available(const RefreshIntent& intent) = 0;
     // A slow state write or newly admitted query can consume spare capacity
     // after the preflight. False leaves the same turn queued without a worker.

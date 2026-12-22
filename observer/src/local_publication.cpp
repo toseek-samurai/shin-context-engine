@@ -783,7 +783,7 @@ Json local_storage(const fs::path& input, const std::optional<fs::path>& root,
             require(directory_identity(path.parent_path(),true)==file.at("directory_identity").get<std::string>(),
                 "storage-plan-changed","Cache directory changed.");
             // The Core slot lock excludes both current and one-shot cache writers.
-            core::SourceCache slot(path.parent_path(),file.at("key"),false);
+            core::SourceCache slot(path.parent_path(),file.at("key"),core::SourceCache::Open::preserve_pending);
             const auto bytes = slot.load();
             if (!bytes || digest(*bytes)!=file.at("hash").get<std::string>())
                 throw Error("storage-plan-changed","Cache changed since preview.");

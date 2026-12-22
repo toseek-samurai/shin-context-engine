@@ -327,6 +327,33 @@ void sibling_streams_keep_logical_roots() {
     check(!unrelated.healthy(), "native stream admitted an unrelated folder");
 }
 
+void shared_loss_precedes_subscriber_notification() {
+    Fixture fixture;
+    std::atomic<bool> armed{false};
+    std::promise<bool> observed;
+    std::unique_ptr<LocalChanges> peer;
+    std::uint64_t before = 0;
+    const auto ignore = [](const fs::path&, bool) { return false; };
+    LocalChanges first({fixture.root}, ignore, [&] {
+        // Inspect the peer inside the first notification, before its turn.
+        if (armed.exchange(false))
+            observed.set_value(!peer->healthy() && peer->sequence() > before && !peer->failure_reason().empty());
+    });
+    peer = std::make_unique<LocalChanges>(std::vector<fs::path>{fixture.root}, ignore);
+    first.flush();
+    before = peer->sequence();
+    check(first.healthy() && peer->healthy(), "shared root could not be observed");
+    const auto moved = fixture.root.string() + "-renamed";
+    auto result = observed.get_future();
+    armed.store(true);
+    fs::rename(fixture.root, moved);
+    fixture.root = moved;
+    first.flush();
+    check(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+          "shared root loss did not notify subscribers");
+    check(result.get(), "a delayed subscriber concealed shared root loss from its peer");
+}
+
 void shared_roots_preserve_scope_lifetime_and_root_loss() {
     Fixture fixture;
     const auto root = fixture.root;
@@ -386,6 +413,39 @@ void concurrent_shared_root_subscriptions() {
     }
 }
 
+void only_the_callers_drain_can_stop_a_scan() {
+    Fixture fixture;
+    std::atomic<bool> armed{false};
+    std::promise<void> entered, resume;
+    auto released = resume.get_future().share();
+    LocalChanges changes({fixture.root}, [&](const auto&, bool) {
+        if (armed.exchange(false)) { entered.set_value(); released.wait(); }
+        return true;
+    });
+    struct Release {
+        std::promise<void>& signal;
+        bool done = false;
+        void send() { if (!done) { done = true; signal.set_value(); } }
+        ~Release() { send(); }
+    } release{resume};
+    changes.flush();
+    const auto before = changes.sequence();
+    armed.store(true);
+    write(fixture.root / "wake", "deliver after the scan begins");
+    check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+          "no event to delay for the read fence");
+    std::function<bool()> own, peer = [] { return true; };
+    auto waiting = std::async(std::launch::async, [&] {
+        return !changes.flush_for_query(own) && own && !own() &&
+               !changes.flush_for_query(peer) && !peer;
+    });
+    const auto status = waiting.wait_for(std::chrono::seconds(1));
+    release.send();
+    check(waiting.get() && status == std::future_status::ready, "a pending drain became a fresh confirmation");
+    await([&] { return own(); }, "the initiating call could not observe its completed drain");
+    check(!peer && changes.sequence() != before, "late completion erased an edit or certified a peer");
+}
+
 void shared_callback_does_not_pin_peer_teardown() {
     Fixture fixture;
     std::atomic<bool> armed{false};
@@ -401,16 +461,39 @@ void shared_callback_does_not_pin_peer_teardown() {
         std::promise<void>& trigger; bool done = false;
         ~Release() { if (!done) trigger.set_value(); }
     } guard{release};
-    first.flush(); peer->flush(); armed.store(true);
+    first.flush(); peer->flush();
+    const auto before = first.sequence();
+    armed.store(true);
     write(fixture.root / "created", "hold one subscriber");
     check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
           "shared predicate was not entered");
+    // The first drain must time out, the second must not borrow a pending
+    // result. Keep an independent escape hatch if the implementation blocks.
+    auto probe = std::async(std::launch::async, [&] {
+        const auto epoch = peer->sequence();
+        const auto slow = peer->membership_since(epoch);
+        const auto next = peer->membership_since(epoch);
+        return slow == LocalChanges::Membership::timed_out && next == LocalChanges::Membership::pending;
+    });
+    if (probe.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+        release.set_value();
+        guard.done = true;
+        probe.wait();
+        throw std::runtime_error("optional membership waited on blocked native delivery");
+    }
+    check(probe.get() && peer->healthy(), "incomplete delivery certified membership or poisoned the stream");
     auto closing = std::async(std::launch::async, [&] { peer.reset(); });
     const auto status = closing.wait_for(std::chrono::seconds(1));
     release.set_value(); guard.done = true;
     closing.get();
     check(status == std::future_status::ready, "unrelated predicate blocked peer teardown");
-    first.flush(); check(first.healthy(), "peer teardown damaged its live subscription");
+    first.flush();
+    check(first.healthy() && first.sequence() > before, "mandatory fence missed the delayed event");
+    check(first.membership_since(before) == LocalChanges::Membership::changed,
+          "a late drain accepted an old observation token");
+    const auto current = first.sequence();
+    await([&] { return first.membership_since(current) == LocalChanges::Membership::quiet; },
+          "membership did not recover after a delayed drain");
 }
 #endif
 
@@ -508,8 +591,10 @@ int main() {
         predicate_failure_and_teardown();
 #ifdef __APPLE__
         sibling_streams_keep_logical_roots();
+        shared_loss_precedes_subscriber_notification();
         shared_roots_preserve_scope_lifetime_and_root_loss();
         concurrent_shared_root_subscriptions();
+        only_the_callers_drain_can_stop_a_scan();
         shared_callback_does_not_pin_peer_teardown();
 #endif
 #if defined(__linux__) || defined(_WIN32)

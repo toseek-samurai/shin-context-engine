@@ -6,7 +6,8 @@ namespace shin::observer {
 // Processes share a short writer lease; the protocol/render threads never use SQLite.
 class LocalMcpActivity {
 public:
-    explicit LocalMcpActivity(fs::path directory, bool collect = false);
+    enum class Mode { writer, summary, sessions };
+    explicit LocalMcpActivity(fs::path directory, Mode mode = Mode::summary);
     ~LocalMcpActivity();
     LocalMcpActivity(const LocalMcpActivity&) = delete;
     LocalMcpActivity& operator=(const LocalMcpActivity&) = delete;

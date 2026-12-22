@@ -165,8 +165,8 @@ Json evaluate_resume(const RuntimeOptions& input_options, const SessionEvaluatio
     const bool observation_complete = worktree_observation_complete(inventory);
     const bool snapshot_inputs_current = comparison.at("current").get<bool>() && observation_complete;
     IndexFreshness freshness = session.freshness();
-    if (snapshot_inputs_current) {
-        freshness = assess_index_freshness(options, true);
+    if (snapshot_inputs_current || command.admission) {
+        freshness = command.assess_freshness(options, inventory);
     }
     const bool index_current = snapshot_inputs_current && freshness.current && freshness.fully_verified &&
                                freshness.snapshot_id == session.freshness().snapshot_id;
@@ -185,7 +185,7 @@ Json evaluate_resume(const RuntimeOptions& input_options, const SessionEvaluatio
         PackRenderOptions render{PackProjection::compact, true, true};
         Json rendered = render_agent_context_pack(options, render, draft.request, session, pack);
         rendered["index_freshness"] = index_freshness_json(freshness);
-        rendered["freshness_scope"] = "session-exact-generated-output";
+        rendered["freshness_scope"] = command.admission ? "session-qualified-generation" : "session-exact-generated-output";
         pack_complete = pack.completion.complete;
         output["continuation_pack"] = std::move(rendered);
         const Json& baseline_pack = checkpoint.at("pack_baseline");

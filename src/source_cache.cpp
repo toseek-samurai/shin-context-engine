@@ -60,23 +60,25 @@ Fd directory_at(const fs::path& path) {
 }
 
 struct SourceCache::Impl {
-    Impl(const fs::path& path, const std::string& key, bool recover_pending) : path(path) {
+    Impl(const fs::path& path, const std::string& key, Open mode) : path(path) {
         checked(!path.filename().empty() && key.size() == 16 &&
                 key.find_first_not_of("0123456789abcdef") == std::string::npos, "source-cache-invalid-directory");
         const auto parent = directory_at(path.parent_path());
-        checked(::mkdirat(parent.value, path.filename().c_str(), 0700) == 0 || errno == EEXIST);
+        if (mode != Open::existing)
+            checked(::mkdirat(parent.value, path.filename().c_str(), 0700) == 0 || errno == EEXIST);
         directory = directory_at(path);
         const auto s = status(directory.value);
         checked(s.st_uid == ::geteuid() && (s.st_mode & 07777) == 0700, "source-cache-invalid-directory");
         name = key + ".sqlite";
         pending = key + ".pending";
+        const int access = mode == Open::existing ? O_RDONLY : O_RDWR | O_CREAT;
         lock = Fd(::openat(directory.value, (key + ".lock").c_str(),
-                          O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
+                          access | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
         checked(lock.value >= 0);
         private_file(status(lock.value));
         checked(::flock(lock.value, LOCK_EX | LOCK_NB) == 0, "source-cache-busy");
         verify_directory();
-        if (recover_pending) {
+        if (mode == Open::recover) {
             check_name(pending);
             checked(::unlinkat(directory.value, pending.c_str(), 0) == 0 || errno == ENOENT);
         }
@@ -100,8 +102,8 @@ struct SourceCache::Impl {
     std::string name, pending;
     Fd directory, lock;
 };
-SourceCache::SourceCache(const fs::path& directory, const std::string& key, bool recover_pending)
-    : impl_(std::make_unique<Impl>(directory, key, recover_pending)) {}
+SourceCache::SourceCache(const fs::path& directory, const std::string& key, Open mode)
+    : read_only_(mode == Open::existing), impl_(std::make_unique<Impl>(directory, key, mode)) {}
 SourceCache::~SourceCache() = default;
 
 bool SourceCache::read_image(const ReadImage& visit) const {
@@ -130,8 +132,9 @@ bool SourceCache::read_image(const ReadImage& visit) const {
     return true;
 }
 
-void SourceCache::save(std::string_view bytes) const {
-    checked(bytes.size() <= maximum_bytes);
+void SourceCache::save_image(std::size_t size, const WriteImage& produce) const {
+    checked(!read_only_);
+    checked(size <= maximum_bytes);
     impl_->verify_directory();
     impl_->check_name(impl_->name);
     impl_->check_name(impl_->pending);
@@ -141,13 +144,18 @@ void SourceCache::save(std::string_view bytes) const {
                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     checked(file.value >= 0);
     private_file(status(file.value));
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const auto count = ::write(file.value, bytes.data() + offset, bytes.size() - offset);
-        if (count < 0 && errno == EINTR) continue;
-        checked(count > 0);
-        offset += static_cast<std::size_t>(count);
-    }
+    std::size_t remaining = size;
+    produce([&](std::string_view bytes) {
+        checked(bytes.size() <= remaining);
+        while (!bytes.empty()) {
+            const auto count = ::write(file.value, bytes.data(), bytes.size());
+            if (count < 0 && errno == EINTR) continue;
+            checked(count > 0);
+            remaining -= static_cast<std::size_t>(count);
+            bytes.remove_prefix(static_cast<std::size_t>(count));
+        }
+    });
+    checked(remaining == 0 && status(file.value).st_size == static_cast<off_t>(size));
     checked(::fsync(file.value) == 0);
     impl_->verify_directory();
     impl_->check_name(impl_->name);

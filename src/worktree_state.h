@@ -15,11 +15,29 @@ struct WorktreeSourceState {
 };
 
 struct WorktreeInventory {
-    std::map<std::string, WorktreeSourceState> documents;
-    std::map<std::string, WorktreeSourceState> source_facts;
+    using Selection = std::map<std::string, WorktreeSourceState>;
+    Selection documents;
+    Selection source_facts;
     ProjectIgnoreBinding exclusions;
     int source_fact_candidate_files = 0;
     int source_fact_capped_files = 0;
+
+    // Visit the union once in path order. Pass both expectations for a
+    // shared path so each fence can check the fields it depends on.
+    template<class Visit>
+    void for_each_file(Visit visit) const {
+        auto doc = documents.begin();
+        for (const auto& source : source_facts) {
+            while (doc != documents.end() && doc->first < source.first) {
+                visit(*doc, nullptr);
+                ++doc;
+            }
+            const bool shared = doc != documents.end() && doc->first == source.first;
+            visit(source, shared ? &doc->second : nullptr);
+            if (shared) ++doc;
+        }
+        for (; doc != documents.end(); ++doc) visit(*doc, nullptr);
+    }
 };
 
 // Canonically framed, process-local metadata. No source bodies or content hashes.
@@ -43,7 +61,8 @@ WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAu
 void require_worktree_stable(const RuntimeOptions& options, const WorktreeInventory& inventory);
 void require_worktree_metadata_stable(const RuntimeOptions& options, const WorktreeInventory& inventory);
 std::string worktree_metadata_payload(const WorktreeInventory& inventory);
-WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options);
+WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options,
+                                                       const std::function<void()>& checkpoint = {});
 Json worktree_identity(const RuntimeOptions& options, const WorktreeInventory& inventory);
 bool worktree_observation_complete(const WorktreeInventory& inventory);
 Json compare_worktree(const RuntimeOptions& options, const Json& manifest,

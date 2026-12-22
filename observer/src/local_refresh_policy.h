@@ -7,6 +7,22 @@
 #include <string_view>
 
 namespace shin::observer {
+inline constexpr auto kReaderDemandLifetime = std::chrono::seconds(30);
+
+// A successful read of unchanged sources can finish before publication.
+// Keep the hint with that reader only. It cannot request a refresh or
+// qualify a replacement, and a status poll cannot extend its lifetime.
+class SelectionDemand {
+    using Clock = std::chrono::steady_clock;
+public:
+    void served(Clock::time_point now) { until_ = now + kReaderDemandLifetime; }
+    bool permits_preload(Clock::time_point now, bool constrained, bool busy) const {
+        return now < until_ && !constrained && !busy;
+    }
+private:
+    Clock::time_point until_{};
+};
+
 // Scheduling hints only. A periodic turn still verifies the live worktree.
 enum class RefreshCause { enrollment, initial, change, publication, retry, periodic };
 
@@ -19,8 +35,12 @@ struct RefreshIntent {
     Clock::time_point write_completed{};
 
     bool periodic() const { return cause == RefreshCause::periodic && !interactive; }
+    Clock::time_point catch_up() const { return queued + std::chrono::seconds(5); }
     bool overdue(Clock::time_point now) const {
-        return queued != Clock::time_point{} && now - queued >= std::chrono::seconds(5);
+        return queued != Clock::time_point{} && now >= catch_up();
+    }
+    bool can_yield_to_reader(Clock::time_point now) const {
+        return periodic() && queued != Clock::time_point{} && !overdue(now);
     }
     // Compare the entire due queue. A temporary worker can advance the
     // round-robin cursor past a timer while the primary is occupied.
@@ -42,10 +62,11 @@ struct RefreshIntent {
     }
 };
 
-// One rolling sample per service. Only spare capacity is throttled. A
-// missing or reset counter is unknown, never evidence of a stuck worker.
+// One rolling sample per service. Pressure limits concurrency, never the
+// work to verify. A missing or reset counter is unknown.
 class RefreshPressure {
 public:
+    static constexpr unsigned constrained_workers = 4;
     using Clock = RefreshIntent::Clock;
     struct Cpu { std::uint64_t busy, idle; };
     void observe(Cpu sample, Clock::time_point now) {

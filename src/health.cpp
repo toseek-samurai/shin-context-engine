@@ -9,6 +9,7 @@
 #include "task_request.h"
 #include "snapshot_verification.h"
 #include "source_read.h"
+#include <future>
 
 namespace shin::context {
 
@@ -1075,37 +1076,42 @@ static void scan_doctor_row_offsets(DoctorResult& result,
 
 static void record_doctor_fact_id(DoctorResult& result,
                            std::set<std::string>& fact_ids,
-                           const std::string& prefix,
                            const std::string& issue_id,
                            const std::string& noun,
                            const FactRow& fact) {
-    if (!fact.id.empty() && !fact_ids.insert(prefix + ":" + fact.id).second) {
+    if (!fact.id.empty() && !fact_ids.insert(fact.id).second) {
         ++result.counts.duplicate_fact_ids;
         add_doctor_issue(result.issues, result.counts, "error", issue_id, fact.path, fact.line,
                          noun + " id appears more than once: " + fact.id);
     }
 }
 
-static void scan_doctor_fact_rows(DoctorResult& result, const fs::path& generated_root, std::set<std::string>& fact_ids) {
+static void scan_doctor_fact_rows(DoctorResult& result, const fs::path& generated_root) {
+    // Duplicate IDs are local to one store. Discard each set before reading
+    // the next store, and release all IDs before the source projection audit.
+    std::set<std::string> fact_ids;
     for_each_jsonl_line_if_exists(generated_root / "decisions.jsonl", [&](const std::string& line) {
         ++result.counts.decisions;
         FactRow fact = parse_decision_as_fact_row(line);
-        record_doctor_fact_id(result, fact_ids, "decision", "duplicate-decision-id", "Decision", fact);
+        record_doctor_fact_id(result, fact_ids, "duplicate-decision-id", "Decision", fact);
     });
+    fact_ids.clear();
     for_each_jsonl_line_if_exists(generated_root / "contracts.jsonl", [&](const std::string& line) {
         ++result.counts.contracts;
         FactRow fact = parse_typed_reference_as_fact_row(line);
-        record_doctor_fact_id(result, fact_ids, "contract", "duplicate-contract-id", "Contract", fact);
+        record_doctor_fact_id(result, fact_ids, "duplicate-contract-id", "Contract", fact);
     });
+    fact_ids.clear();
     for_each_jsonl_line_if_exists(generated_root / "runbooks.jsonl", [&](const std::string& line) {
         ++result.counts.runbooks;
         FactRow fact = parse_typed_reference_as_fact_row(line);
-        record_doctor_fact_id(result, fact_ids, "runbook", "duplicate-runbook-id", "Runbook", fact);
+        record_doctor_fact_id(result, fact_ids, "duplicate-runbook-id", "Runbook", fact);
     });
+    fact_ids.clear();
     for_each_jsonl_line_if_exists(generated_root / "facts.jsonl", [&](const std::string& line) {
         FactRow fact = parse_generated_fact_row(line);
         ++result.counts.facts;
-        record_doctor_fact_id(result, fact_ids, "fact", "duplicate-fact-id", "Fact", fact);
+        record_doctor_fact_id(result, fact_ids, "duplicate-fact-id", "Fact", fact);
     });
 }
 
@@ -1154,7 +1160,11 @@ static void scan_doctor_source_secrets(const RuntimeOptions& options, DoctorResu
         if (binding != redacted.end() && binding->second.first == content_hash && binding->second.second == kind) {
             // A manifest label alone cannot establish that the searchable
             // artifacts contain only the safe projection.
-            if (!projection_matches) projection_matches = published_projection_matches(options);
+            if (!projection_matches) {
+                const auto started = SteadyClock::now();
+                projection_matches = published_projection_matches(options);
+                result.projection_ms = elapsed_ms_since(started);
+            }
             if (*projection_matches) {
                 ++result.counts.redacted_files;
                 add_doctor_issue(result.issues, result.counts, "info", "source-redacted", path, 0,
@@ -1348,27 +1358,39 @@ DoctorResult inspect_generated_kb_health(const RuntimeOptions& options, bool str
     const auto exclusions = read_doctor_manifest_counts(result, manifest_path, options);
 
     std::set<std::string> document_ids;
-    std::set<std::string> fact_ids;
     scan_doctor_documents(options, result, generated_root, document_ids);
     scan_doctor_sections(result, generated_root, document_ids);
     scan_doctor_links(options.profile, result, generated_root);
     scan_doctor_topics(result, generated_root);
     (void)compact_lexical_index(options);
-    {
-        try {
-            const auto manifest = parse_json_text(read_file(manifest_path), manifest_path.string());
-            GeneratedInput input(options, generated_root / "terms.lex");
-            CompactTerms terms(input, term_row_counts(manifest));
-            terms.validate_all();
-            if (terms.size() != compact_term_count(manifest))
-                throw_index_error("index-corrupt", "Compact lexical term count disagrees with the manifest.");
-            result.counts.terms = result.counts.term_offsets = static_cast<int>(terms.size());
-        } catch (const std::exception& error) {
-            add_doctor_issue(result.issues, result.counts, "error", "invalid-compact-terms",
-                (generated_root / "terms.lex").generic_string(), 0, error.what());
-        }
+    // Only a locked automatic check can overlap independent streams. Keep
+    // the complete term walk and report its errors before any duplicate IDs.
+    const auto verify_terms = [&] {
+        const auto manifest = parse_json_text(read_file(manifest_path), manifest_path.string());
+        GeneratedInput input(options, generated_root / "terms.lex");
+        CompactTerms terms(input, term_row_counts(manifest));
+        terms.validate_all();
+        if (terms.size() != compact_term_count(manifest))
+            throw_index_error("index-corrupt", "Compact lexical term count disagrees with the manifest.");
+        return static_cast<int>(terms.size());
+    };
+    const auto first_fact_issue = result.issues.size();
+    std::future<int> terms;
+    if (options.profile.automatic_project_files && !options.generated_snapshot &&
+        (options.generation_admission || options.validation_generation) && worker_count_for_items(2) == 2 &&
+        file_size_or_zero(generated_root / "facts.jsonl") >= static_cast<long long>(kConcurrentSnapshotBytes)) {
+        terms = std::async(verify_terms);
+        scan_doctor_fact_rows(result, generated_root);
     }
-    scan_doctor_fact_rows(result, generated_root, fact_ids);
+    const bool scanned = terms.valid();
+    try {
+        result.counts.terms = result.counts.term_offsets = scanned ? terms.get() : verify_terms();
+    } catch (const std::exception& error) {
+        result.issues.insert(result.issues.begin() + first_fact_issue, DoctorIssue{"error", "invalid-compact-terms",
+            (generated_root / "terms.lex").generic_string(), error.what(), 0});
+        ++result.counts.errors;
+    }
+    if (!scanned) scan_doctor_fact_rows(result, generated_root);
     scan_doctor_row_offsets(result, generated_root, "sections.jsonl", result.counts.sections);
     scan_doctor_row_offsets(result, generated_root, "decisions.jsonl", result.counts.decisions);
     scan_doctor_row_offsets(result, generated_root, "contracts.jsonl", result.counts.contracts);
@@ -1404,9 +1426,10 @@ static void emit_doctor_result_json(const RuntimeOptions& options, const DoctorR
               << "}\n";
 }
 
-int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args) {
+int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args, double* projection_ms) {
     const bool strict = parse_strict_only_args(args, "doctor");
     DoctorResult result = inspect_generated_kb_health(options, strict);
+    if (projection_ms) *projection_ms = result.projection_ms;
     emit_doctor_result_json(options, result);
     const bool ok = doctor_result_ok(result);
     return ok ? 0 : 1;

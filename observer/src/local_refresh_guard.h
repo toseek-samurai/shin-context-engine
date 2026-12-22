@@ -2,7 +2,7 @@
 #include "context_internal.h"
 #include "shin/observer/io.h"
 #include "shin/observer/local_changes.h"
-#include "local_refresh_stages.h"
+#include "shin/observer/local_refresh_stages.h"
 #include <functional>
 #include <mutex>
 
@@ -93,11 +93,12 @@ inline std::string qualification_image_read(const fs::path& executable,
 }
 
 inline std::string qualification_image_digest(const fs::path& executable, bool retain = false) {
-    if (!retain) {
+    const auto full_read = [&] {
         const auto before = shin::context::file_metadata(executable);
         const auto image = executing_image_identity();
         return qualification_image_read(executable, before, image);
-    }
+    };
+    if (!retain) return full_read();
     struct CachedImage {
         fs::path path;
         shin::context::FileMetadata metadata;
@@ -117,20 +118,27 @@ inline std::string qualification_image_digest(const fs::path& executable, bool r
                     std::mismatch(executable.begin(), executable.end(), path.begin(), path.end()).second == path.end());
             });
     }
-    changes->flush();
     const auto epoch = changes->sequence();
+    // Native delivery is optional for this cache only. On macOS the
+    // existing bounded drain can time out behind unrelated filesystem work.
+    // Never let a late completion authorize this or a subsequent reuse.
+    if (changes->membership_since(epoch) != LocalChanges::Membership::quiet) {
+        cached.reset();
+        return full_read();
+    }
     const auto image = executing_image_identity();
     const auto before = shin::context::file_metadata(executable);
     if (cached && changes->healthy() && cached->epoch == epoch &&
         cached->path == executable && cached->metadata == before && cached->image == image) {
-        changes->flush();
-        if (changes->healthy() && changes->sequence() == epoch) return cached->digest;
+        if (changes->membership_since(epoch) == LocalChanges::Membership::quiet) return cached->digest;
+        cached.reset();
+        return qualification_image_read(executable, before, image);
     }
     const auto hash = qualification_image_read(executable, before, image);
-    changes->flush();
+    const auto closing = changes->membership_since(epoch);
     if (shin::context::file_metadata(executable) != before || executing_image_identity() != image)
         throw Error("qualification-engine-changed", "The executing image changed during qualification admission.");
-    if (changes->healthy() && changes->sequence() != epoch) {
+    if (closing != LocalChanges::Membership::quiet || !changes->healthy() || changes->sequence() != epoch) {
         // Directory invalidations can arrive after stream startup or coalesce
         // unrelated metadata edits. Discard cached proof and perform one full
         // stable read against the ORIGINAL identity/stamps, not a new baseline.
@@ -138,8 +146,7 @@ inline std::string qualification_image_digest(const fs::path& executable, bool r
         cached.reset();
         return qualification_image_read(executable, before, image, hash);
     }
-    if (changes->healthy()) cached = CachedImage{executable, before, image, hash, epoch};
-    else cached.reset();
+    cached = CachedImage{executable, before, image, hash, epoch};
     return hash;
 }
 

@@ -24,16 +24,19 @@ template<class Action> auto checked(Action&& action, const char* code) {
 struct SourceCache::Impl {
     std::unique_ptr<windows::PrivateCache> cache;
 };
-SourceCache::SourceCache(const fs::path& directory, const std::string& key, bool recover_pending) : impl_(std::make_unique<Impl>()) {
-    impl_->cache = checked([&] { return std::make_unique<windows::PrivateCache>(directory, key, recover_pending); },
+SourceCache::SourceCache(const fs::path& directory, const std::string& key, Open mode)
+    : read_only_(mode == Open::existing), impl_(std::make_unique<Impl>()) {
+    impl_->cache = checked([&] { return std::make_unique<windows::PrivateCache>(directory, key,
+                                   mode == Open::recover, mode != Open::existing); },
                            "source-cache-invalid-directory");
 }
 SourceCache::~SourceCache() = default;
 bool SourceCache::read_image(const ReadImage& visit) const {
     return checked([&] { return impl_->cache->read_image(maximum_bytes, visit); }, "source-cache-unsafe-file");
 }
-void SourceCache::save(std::string_view bytes) const {
-    if (bytes.size() > maximum_bytes) cache_error("source-cache-io");
-    checked([&] { impl_->cache->save(bytes); }, "source-cache-unsafe-file");
+void SourceCache::save_image(std::size_t size, const WriteImage& produce) const {
+    if (read_only_) cache_error("source-cache-io");
+    if (size > maximum_bytes) cache_error("source-cache-io");
+    checked([&] { impl_->cache->save_image(size, produce); }, "source-cache-unsafe-file");
 }
 }

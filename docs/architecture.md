@@ -1,9 +1,20 @@
 # Architecture and scope
 
-Shin is split into components with distinct responsibilities. The current source identity and release boundaries are recorded in [VERSION](../VERSION) and the [machine-readable product manifest](machine/shin-context-engine.manifest.json).
+This guide describes the working source, including changes after dev.167.
+For installed behavior, check the [published preview](README.md#current-preview)
+and the component versions in your kit. The [glossary](../GLOSSARY.md)
+distinguishes qualification, availability and coverage.
 
-Domain terms are defined in the [glossary](../GLOSSARY.md); platform downloads and
-current source have [separate identities](README.md#current-preview).
+| Follow a request | Implementation and checks |
+| --- | --- |
+| Select a project | [Authority](#authority-and-state-boundaries) and [source scope](#source-scope-and-output-limits) |
+| Find an answer | [Lexical candidates](#lexical-candidates-and-scoring), [English questions](#english-questions-and-static-relationships) and [source excerpts](#selecting-source-excerpts) |
+| Follow a dependency | [Static relationships](#declarations-and-dependencies) and [numbered reads](#fragment-delivery-and-follow-up-reads) |
+| Observe an edit | [Worker scheduling](#refresh-scheduling), [resource limits](#cpu-memory-and-disk-admission) and [incremental indexing](#incremental-indexing) |
+| Read during an update | [Verified sources](#source-access-during-an-automatic-refresh), [reader preparation](#reader-preparation) and [publication handoff](#publication-handoff) |
+| Diagnose a wait | [Refresh deadlines](#refresh-deadlines-and-diagnostics), [freshness timings](#freshness-timings) and [service scheduling](#service-event-loop) |
+| Recover a task | [Checkpoint and resume](#checkpoint-and-resume) and [activity history](#activity-history) |
+| Locate the UI | [Desktop and terminal ownership](#source-layout-and-ui-ownership) |
 
 ## Components
 
@@ -41,7 +52,9 @@ separate from interactive desktop and installed SCM lifecycle checks. See the
 [platform capability matrix](README.md#capabilities-by-platform),
 [Windows scope](windows-desktop.md) and [build guide](building.md).
 
-Component identities and qualification state come from the checked-in version files and product manifest. Source builds do not qualify a Stable release.
+[Core](../VERSION) and [Observer](../observer/VERSION) have independent
+source versions. The [product manifest](machine/shin-context-engine.manifest.json)
+describes the source. Each published platform requires a separate package receipt.
 
 ## Current capabilities and agent integration
 
@@ -59,6 +72,8 @@ The kit follows changes to files in a registered folder automatically. Shin
 owns algorithm and resource regressions. Standalone Core fixtures can use
 `mustEvidence`/`mustNotEvidence` checks to inspect selected display fragments in
 both Eval and Pack-eval. Paths and lexical coverage alone do not prove an answer.
+
+### Lexical candidates and scoring
 
 A request-owned retrieval plan accounts for repeated and rejected attempts and
 bounds optional work. Declared document replacements/amendments qualify individual
@@ -147,6 +162,8 @@ Collisions leave the exact matcher in charge. Longer fields, non-ASCII
 fields, groups with a non-ASCII spelling and later groups bypass this filter.
 All rows still count toward the same admission and resource limits.
 
+#### Matching terms and covering documents
+
 Indexing and retrieval share word normalization. In mixed text the
 normalizer can process runs of at least 128 ASCII bytes separately at
 ASCII whitespace boundaries. Identifiers, combining marks and mixed words
@@ -165,6 +182,8 @@ returning the typed index. The input remains bounded at 16 MiB and 65,536
 owners. A session can reuse a parsed index only for identical input bytes
 up to 1 MiB. Larger inputs are parsed on demand. No parsed owner index
 survives its retrieval session.
+
+### Source scope and output limits
 
 Discovery, publication and retrieval share a 4,096-byte limit on project-relative
 UTF-8 paths. Automatic discovery applies exclusions first, then skips overlong
@@ -194,13 +213,10 @@ unknown identities and a new connection require a snapshot or fresh query.
 latency and process-scoped memory. These features are included in the
 [current preview](README.md#current-preview). Answer correctness is assessed separately.
 
-Dev.120 includes styles and web templates in the applicable bundled
-bootstrap profiles. The existing native source index searches CSS/SCSS,
-HTML/HTM and Razor/CSHTML as bounded text with exact source locators. Source
-scope is returned independently of readiness; excluded formats are not implied
-to have been searched. No CSS cascade, template rendering or framework symbol
-resolution is claimed. In the current preview, unfamiliar formats also
-supply bounded lexical evidence and managed selection is independent of extension.
+Managed projects admit eligible text regardless of extension. A CSS, SCSS,
+HTML or Razor result identifies a bounded source range. Use the browser,
+template engine or compiler to verify its runtime effect. Check `source_scope`
+for omissions before inferring that an implementation is missing.
 
 ### English questions and static relationships
 
@@ -248,7 +264,7 @@ edges or usage counts.
 When that check finds no strong match, a bounded second search can recover
 an implementation that uses different terms. For example, a question about
 deleting duplicate parcels may refer to `depot.erase(cloneParcel())`.
-This form of [query expansion](https://nlp.stanford.edu/IR-book/pdf/irbookonlinereading.pdf#page=226)
+This form of [query expansion](https://www.cambridge.org/highereducation/books/introduction-to-information-retrieval/669D108D20F556C5C30957D63B5AB65C/relevance-feedback-and-query-expansion/5E091B8DB4CFEC80BEFE240208EDFB70)
 groups English engineering terms by meaning. A family contributes once per
 field. Original stems have more weight than alternatives, and terms common
 in the matching rows have less influence.
@@ -269,6 +285,8 @@ the lexical fragments it has already inspected. Conflicting definitions
 disable the affected hint. Overflow disables hints for that file. Another
 original query stem must appear in the candidate code. This is a local ranking
 hint with no effect on symbol resolution, caller counts or access.
+
+#### Project terminology
 
 During indexing, Shin extracts project terminology from the same masked
 sources that produced the syntax records. A guide that spells out
@@ -336,6 +354,8 @@ must fit alongside the original excerpt in 1,024 bytes. The reader reserves
 at most one of the 96 fragment inspections for this step. It keeps the
 original rank and skips a declaration already covered by a later excerpt.
 
+#### Python definitions and tests
+
 For Python, an exact definition question can reach a function with no
 resolved incoming calls. If the graph has no matching target, the reader
 checks a complete posting for the exact, case-sensitive name in the
@@ -369,6 +389,8 @@ existing resolved call. The question must contain the full test title
 and the callback must identify a single asserted producer. Competing
 examples, ambiguous targets and explicit requests for tests skip this
 step. The graph and delivery limits still apply.
+
+#### Matching behavior to declarations
 
 Behavioral matching runs when there is no terminology winner or dedicated
 API lookup. The reader separates the subject of a question from the
@@ -465,6 +487,8 @@ in the outgoing relation. The reader reuses a file already verified for
 the query when possible. A new read must pass the same snapshot, byte and
 redaction checks. A large declaration can still be omitted.
 
+#### Caller and callee direction
+
 Direction matters for direct calls. “What does `issueTravelPass` depend
 on?” asks for calls made inside that function. “What depends on
 `issueTravelPass`?” asks for call sites that resolve to its declaration.
@@ -517,6 +541,8 @@ the positional index for declaration prefixes such as `function` or
 full. Code must still contain a matching case-sensitive declaration after
 masking. Equally strong candidates in different files cancel promotion.
 These additional clues expire with the question.
+
+### Selecting source excerpts
 
 A question can describe an operation without naming its API. For example,
 “How do multiple threads share a lazy resource?” can find a call to
@@ -613,6 +639,8 @@ before an existing excerpt. The two excerpts share the ordinary eight
 slots. A detail can belong to a different function in the file. It supplies
 no evidence of a call between the two regions.
 
+#### Member and implementation windows
+
 For a question about a specific member, the reader can refine the leading
 file using the published syntax ranges. A qualified name such as
 `WeatherStation.measure` can identify a method even when the file has a
@@ -644,6 +672,8 @@ cannot establish the function's extent. If the published syntax records give
 a unique matching range and its hash agrees, one spare related excerpt can
 show the next whole lines inside it. Graph evidence keeps its slots. The
 selected-only refresh route never appends this continuation.
+
+### Declarations and dependencies
 
 Core extracts file-local declarations and uses from the accepted syntax tree.
 Each generation binds local and imported calls, JSX tags, constructor sites
@@ -732,6 +762,8 @@ priority without copying the bytes twice. The marker counts against the
 serialized body budget. Locator numbering, omission receipts and byte
 limits remain independent of text order.
 
+### Fragment delivery and follow-up reads
+
 In a compact query, `locator_columns` lists the fields actually used in
 the response. An optional relationship field is omitted only if no body
 contains it. The renderer reserves space for the whole fragments that fit
@@ -755,6 +787,15 @@ Core admits all paths against the same snapshot, reads each distinct file
 once during materialization and masks it before extracting the requested
 ranges. Observer verifies the paths, offsets and both hashes against the
 query and checks all participating files before returning the result.
+
+One-shot and resident queries share the context delivery module. It owns source
+view projection, response fields and delivery summaries. The bounded renderer
+returns its structured receipt alongside the text; internal summaries consume
+that receipt directly. Callers retain admission, publication locks and final
+source/authority verification. Retained partial context keeps its distinct
+verification and unknown-delivery semantics.
+
+### JSX usage and file inspection
 
 For a shared-control question, the source reader can reserve up to four of
 eight candidates for matching declarations. It ranks reuse by distinct
@@ -792,12 +833,26 @@ do not merge the projects or establish runtime reachability.
 
 ## Quality gates and performance limitations
 
+The background service schedules verification independently of foreground
+requests. [Refresh deadlines](#refresh-deadlines-and-diagnostics) govern
+background progress. [Request limits](cli.md#requests-during-contention)
+govern how long callers can wait. Expiring one timer does not extend another.
+
+### Refresh scheduling
+
 Windows, macOS and Linux share the idle refresh path. The service keeps
 one primary refresh process for repeated work. When another project needs
 attention, the coordinator can start a second process for one refresh.
 Only the primary retains idle checkpoints. Each worker generation has a
 distinct identity. A worker change still requires independent verification
 before the reader can reuse a previously qualified result.
+
+On macOS the service launches refresh workers with the allocator hint
+`MallocSpaceEfficient=1` to reduce retained memory between checks. Only
+the refresh process receives this setting. Correctness and resource
+admission are independent of allocator support. POSIX refresh workers
+sleep on the control socket between requests. Incoming frames and a
+parent disconnect wake them directly. Active requests keep their deadlines.
 
 Both processes report progress to the same event loop. Each has its own
 framing limits, sleep detection, stage deadline and operation deadline.
@@ -806,20 +861,62 @@ An incomplete exchange retires that process without cancelling the other
 project. Registered projects enter the same queue for initial preparation
 and later checks. Standalone `watch` keeps its serial execution policy.
 
+#### Refresh deadlines and diagnostics
+
+Refresh progress records qualification cache, snapshot, generation, profile,
+doctor, adoption, fingerprint and full-readiness stages. These fixed identifiers
+and their durations survive a worker timeout in bounded service/history
+diagnostics. The [watchdog](../observer/src/local_refresh_deadline.h) allows 60 seconds
+per stage and 180 seconds for the whole operation. Only a change between
+[recognized stages](../observer/include/shin/observer/local_refresh_stages.h)
+can renew the stage timer. All observation substeps share one stage.
+A heartbeat, an unknown label or a regressing elapsed time cannot extend
+either deadline. Sleep and cancellation checks remain active. System sleep
+between completed operations starts a new operation clock.
+
+Refresh diagnostics include the trigger,
+queue delay, interactive demand, temporary worker use, watch write latency
+and CPU usage when available. These measurements confer no authority.
+The 2 KiB work record marks compacted detail with `truncated`. If needed,
+the service rounds timings and keeps the highest recorded worker RSS
+and the final stage's RSS when sampled. The project diagnostic also keeps
+the last timeout stage during the current service run. History keeps a
+separate 512-byte timing summary with rounded durations, the last gate
+and the most expensive stages.
+
+#### Reader demand and fairness
+
 Short checks get 250 ms to finish before ordinary background work can use
 the second process. A waiting reader can bypass that delay. Periodic checks
 without reader demand wait for the primary so they can use its checkpoints.
-The service alternates demand and background turns. Within the due queue,
+The service alternates reader demand and background work when both are
+eligible for dispatch. While the primary is occupied, a timer that requires
+its checkpoint keeps its original queue age. A second waiting reader can
+use the spare process after the first reader finishes qualification. Both
+capacity checks and the one-writer rule still apply. Within the due queue,
 changes, retries and initial work can pass a periodic turn for up to five
 seconds. After that, the oldest eligible turn has priority across the whole
 queue. A spare worker can take a change while the primary is busy without
 resetting the timer's place. Five seconds is a priority threshold. An active
 writer can take longer and the service still respects retry backoff.
 
+While a reader warms the newly qualified snapshot, the first periodic
+reconciliation for that same project can yield until the reader is ready
+or the timer reaches its original five-second priority threshold. The check
+keeps its queue position and still runs in full. A source event, retry or
+reader request can proceed immediately under the existing admission rules.
+Other projects remain eligible.
+
+#### CPU, memory and disk admission
+
 The coordinator samples CPU counters through libuv when work is pending.
 It uses deltas between recent samples, discarding resets and stale readings.
 At 85% aggregate CPU use or after a watch-state write taking at least 50 ms,
 the service defers overlap and spaces ordinary periodic work by up to 500 ms.
+While either signal is active, a newly dispatched refresh uses at most four
+workers per parallel Core pass. Large snapshot streams share this allowance
+with source verification. The coordinator records `parallelism_limit` in
+refresh diagnostics. Later jobs and independent readers keep their own limits.
 The write signal expires after five seconds. It measures elapsed time for
 required IO, including scheduling delays. No extra disk probes run. Fully
 occupied query workers also defer secondary background work. The service
@@ -851,11 +948,22 @@ already staged. The locks expire on process exit. Initialization, external
 publication, larger reservations and cleanup still require exclusive access.
 Project-specific writer, lifecycle and publication checks apply throughout.
 
+#### Idle reconciliation
+
 A continuously watched private index can step from
 15 to 30 and 60 seconds between reconciliations after consecutive unchanged
 checks with a healthy native watcher. File events and pending reader demand
 can advance the next check. Loss of observation restores the short cadence,
 and periodic reconciliation covers missed events and external dependencies.
+
+On local APFS, periodic reconciliation can verify a previously classified
+leaf directory directly. The entry count must match the complete set of
+known names. Core checks the exact on-disk spelling, regular-file type,
+current exclusions and metadata of every file, with a stable directory
+identity, generation, timestamps and count around those checks. Missing
+attributes, unexpected entries or any mismatch restore normal enumeration.
+The closing metadata and exclusion checks still run. Initial scans and
+content reads always enumerate the tree.
 
 After full qualification, a process-local checkpoint can avoid full corpus reads
 and content rehashing while native source/output observation is healthy. Each
@@ -876,6 +984,8 @@ with the checkpoint miss. A lost or oversized macOS event batch invalidates
 the native stream for all its subscribers. A new subscription cannot reuse
 that stream. A fresh full qualification is required for each affected scope.
 
+#### Candidate validation and secret checks
+
 Before candidate validation, the generation fingerprint checks its fresh source
 inventory against the one admitted for the build. Automatic validation can
 recheck that inventory between gates when it observes a source change.
@@ -888,11 +998,42 @@ worker elapsed time on idle checkpoint hits.
 
 For automatic projects, the refresh worker hands the observed inventory,
 source audit and verified snapshot directly to qualification under the same
-publication lock. The visitor consumes eligible text in traversal order.
-Independent reads use at most two workers and 512 KiB of queued file data,
-with larger files handled individually under the existing file limit.
-On macOS a single relative open rejects symlinks at any component. Other
-platforms retain their native path checks.
+publication lock. Independent reads use at most two workers and 512 KiB
+of queued file data, with larger files handled individually under the
+existing file limit. Once the reads finish, up to two workers hash and
+scan eligible text in those same buffers. The caller records each result
+in traversal order and sorts findings by path. If the file cap changes
+the selection, the audit runs again on the final sorted set.
+During an automatic scan on macOS or Linux, concurrent reads in one batch
+share a directory descriptor. Each read checks the named root identity
+before and after reading, rechecks access and opens the file afresh. macOS
+rejects symlinks in a single relative open. Linux opens each component with
+no-follow semantics. Windows keeps its native handle checks. No open source
+file or directory is cached between scans.
+
+The assignment scanner checks whether a key can end before a separator.
+When there is a possible match, RE2 receives the complete original input.
+Signature rules still run independently. Physical-line review, copied-value
+detection and redaction attribution are unchanged.
+
+For large automatic indexes, doctor can validate the lexical dictionary
+and the fact rows concurrently within the worker limit. Both checks must
+finish. Diagnostics retain their serial order, including a corrupt dictionary
+and duplicate IDs within the same store. The source audit follows these
+checks. The cache transfer still performs all four complete inventory walks
+and independently verifies the candidate and published bytes.
+Large metadata passes split the ordered paths between at most two readers.
+Both document and source expectations must agree for a shared path. Each
+pass reads fresh file stamps and joins its workers before continuing.
+The closing byte pass uses the same ordered union of both selections.
+It borrows paths and expected hashes from the locked inventory until all
+readers finish, checks both expectations for shared files and fingerprints
+each distinct path again.
+
+Automatic generation puts document facts first and moves each file's rows
+directly into that same array. The source graph only sees the source portion.
+The document offsets remain valid until the decisions pass. A standalone
+source scan still retains its separate source rows.
 
 ### Incremental indexing
 
@@ -905,6 +1046,14 @@ file before copying it into a temporary SQLite database. Missing or damaged
 derived data takes the ordinary full path. Unsafe paths and changes during
 verification still fail closed.
 
+When saving the search image, the writer reads the main database through
+SQLite's pager in defensive mode. It checks every 4 KiB page number and
+length, then writes at most 1 MiB at a time into the private pending slot.
+Incremental publication hashes those same blocks in order. The writer
+must reach the exact end of the image and flush the complete file before
+replacing the active cache. Temporary query tables stay outside the image.
+Interrupted writes leave the previous cache intact until a complete replacement.
+
 Core enumerates the effective project and reads the selected bytes again.
 It runs the live redaction scan, compares per-file SHA-256 digests and checks
 the presence **and absence** of paths used to resolve owners or imports.
@@ -912,6 +1061,13 @@ Unchanged files can reuse their syntax facts, unresolved references and
 search rows. Documents can reuse their sections and local facts. Core
 resolves cross-file references, links, decisions, global limits and ordering
 against the current inventory. A rename is a removal and an addition.
+
+When one scan needs both syntax facts and file search windows, Core parses
+the masked file once. The two traversals have independent node budgets and
+completion flags. A complete set of text windows can still cover a file
+with incomplete syntax. Adjacent declarations with the same header line
+range can share the last redacted preview within that file. Each declaration
+retains its own symbol, byte offset and source range.
 
 Each file owns a stable range in the private SQLite image. The writer
 retains unchanged extraction blocks in `source_segments` and replaces
@@ -924,6 +1080,8 @@ within the existing 256 MiB search-image limit. The macOS build also
 compresses records with the system Compression library. A record outside
 the budget is parsed again. No extra cache directory is required.
 
+#### Reuse and memory during generation
+
 After resolving cross-file relationships, Core groups the sorted facts by
 owning path. The private directory stores each group's row count, byte
 length and SHA-256 identity over its final fields. Whole-file digests bind
@@ -933,13 +1091,58 @@ falls back to ordinary rendering when the pair exceeds 256 MiB, an identity
 is unavailable or a checksum differs. File safety and I/O failures still
 stop publication.
 
-Unchanged groups contribute their original JSON lines. The lexical merge
-translates the retained fact row numbers, discards deleted references and
-merges freshly indexed rows by key. It copies a posting payload only when
-its entire list stays current. It recomputes prefixes and group offsets because
-an insertion can move every later group boundary. Sections, decisions, contracts
-and runbooks always supply fresh postings. The completed output has the
-same order, offsets and size limits as a clean generation.
+After verification, macOS can hold large segments in private copy-on-write
+clones on volumes that support them. The worker opens each clone in its
+private staging directory, checks the file identity, unlinks the name and
+compares the entire read-only view with the verified bytes before releasing
+the heap buffer. Neither pass maps a live project or publication file.
+Without cloning or on a byte mismatch, both passes keep the verified heap
+bytes. The mapping ends after validation, before cache transfer.
+
+Each generation pass can release large text fields early for a source-only
+file after reading and masking the current bytes, checking extraction
+dependencies and collecting descriptions. The full ordered group must match
+the sealed SHA-256 identity. Documents, workflow decorations, ambiguous sort
+keys and groups subject to window removal keep their full rows. The remaining
+fields stay available for provenance, graph and glossary work. A second
+invocation-local digest catches changes to those fields or their order at
+the final merge. Missing or changed groups cannot publish partial rows.
+
+Both passes serialize and release the sorted links before constructing
+the document row index and matching the fact groups. Unchanged groups
+contribute their original JSON lines. Only fresh rows keep their C++
+objects during term collection. A dense list maps each fresh row back to its final row
+number. The renderer sizes the joined JSON lines from the verified spans
+and newly rendered ranges, then checks that it consumed every fresh byte.
+
+The lexical merge translates retained fact row numbers, discards deleted
+references and merges fresh rows by key. It decodes and checks every old
+posting. Sections, decisions, contracts and runbooks always supply fresh
+postings. A payload can be copied when every fact keeps its row number,
+there are no new fact rows for that key and the other lists exactly match
+the newly computed kinds and row numbers within the new bounds. Prefixes
+and group offsets are rebuilt because an insertion can move every later
+group boundary. The output has the same order, offsets and size limits as
+a clean generation.
+
+Each worker owns a contiguous range of rows. For each term it compares
+the last row kind and number to suppress repetitions across fields. The
+first two entries fit inside the posting list itself. Once a worker has
+at least 16,384 distinct keys in its active map, it finishes the current
+row, sorts the keys and packs them with their postings into a contiguous
+run. This threshold never limits coverage. A run from one store can use
+16-bit offsets from the smallest row number when every offset fits and
+the key and posting ends fit in 32 bits. Other runs retain full numbers
+and kinds. During the merge the cursor expands one list at a time before
+the usual ordering and bounds checks. The on-disk format stays unchanged.
+On macOS, large run buffers use
+anonymous pages released after the merge. The encoder keeps one key per run
+in a heap and merges equal keys in source range order. Clean builds and
+incremental merges validate every row number before writing. The benchmark
+records collection and run construction under `term_postings`, then merging
+and serialization under `term_render`.
+
+#### Independent verification
 
 The independent validation pass can consult the previous sealed records
 only. It cannot reuse the candidate's newly computed records. A fresh read
@@ -951,6 +1154,39 @@ rules and link dependencies. Lost or dirty observations restore complete
 checks. A closing pass always rechecks the full selection and source bytes
 before admission, even if the event stream missed a change.
 
+The sensitive-content audit and source redaction use the same scanner.
+The whole-file pass records signature markers and raw assignment matches
+before evaluating the surrounding expression. Either triggers the full
+physical-line pass, even if the expression as a whole looks safe. When
+neither occurs, isolating a line cannot introduce a candidate.
+
+On macOS an optional membership check waits up to 20 ms for a synchronous
+event drain on a separate queue. Each shared stream allows one pending
+drain. A timeout forces full verification for that check. If a later
+intermediate check finds the drain still pending, incremental validation
+can spend that check's wait on the refresh worker's existing stream for
+the same project. This stream must cover the sources from before the
+opening inventory, report no source changes throughout the attempt and
+complete a fresh drain. Staging writes still invalidate idle checkpoints.
+The original stream must remain healthy at its original sequence. Any
+uncertainty restores full verification. A late completion never certifies
+a later request. Publication still requires synchronous fences and the
+final source byte check.
+
+An incremental refresh always reads the opening inventory independently,
+even if the initial drain timed out. The read compares the full selection,
+metadata and content with the input used to build the candidate. A slow
+stream can recover during that read. Each later gate must obtain fresh
+evidence before sharing the audit. An unavailable stream or a changed
+sequence cannot supply that evidence.
+
+After the closing byte check, the private cache builder may borrow the
+same two streams for its own before and after checks. Each check requests
+fresh delivery. It still verifies every selected file's metadata, ignore
+rules, links, profile and output binding. A failed probe restores a full
+directory walk. This temporary callback ends with cache construction.
+The reader, cache transfer and publication retain their original checks.
+
 Core still assembles and checks the complete artifact set. Where the filesystem
 supports private copy-on-write clones, the worker compares each candidate
 artifact with the independently generated bytes in 64 KiB blocks. It writes
@@ -959,16 +1195,80 @@ verifies the cloned staging files before the atomic swap. Other filesystems
 use regular writes and a verified streaming copy. The active head never
 shares writable file identities with staging.
 
+The worker checks the manifest, both size limits and the exact set of
+declared artifacts before scheduling any artifact reads. For refreshes
+with at least 8 MiB of artifact data, up to four readers verify independent
+files, starting with the largest. Each streams one file at a time. The
+worker checks the layout and file identities again after all readers join.
+Consumers that need an ordered byte stream still receive the manifest
+first and the artifacts in path order.
+
+Manifest generation and independent admission also hash large artifacts
+in size order when at least one reaches 8 MiB. Up to four workers write
+separate digest slots. Each pass computes its own hashes and assembles
+the result in the original path order. Joint verification schedules large
+files first within its existing reader budget and still checks both output
+trees and the full source inventory.
+
+A refresh or an automatic reader preparing a generation can share the
+verified manifest bytes with its admission. Each such output check walks
+the actual layout, compares the live
+manifest byte for byte with the admitted copy and rechecks all file
+identities. This avoids parsing the same large manifest at every gate.
+The idle checkpoint retains neither the manifest bytes nor a parsed copy.
+
+Admission streams `links.jsonl` through the snapshot verifier. It decodes
+every row, buffering only a row split across reads, with the same generated
+row limit as the index reader. Only distinct local link targets survive
+the scan. Their existence is checked after the graph size, identity and
+content hash match the observation, then again at the closing fence.
+Both resolved and broken references remain dependencies. The graph never
+needs a second full in-memory copy for admission.
+
 The worker loads the published snapshot within the configured size limits.
 It verifies both output trees and their common inputs before and after
-saving the search image under its new binding. On a quiet automatic project,
-the closing read also scans the sources for sensitive content. The observer
+saving the search image under its new binding. For a destination bound
+directly to the candidate under both locks, the first joint verification
+also performs the input and output checks for admission. Independent
+destinations still need separate admission. Each joint byte pass opens
+and closes with a complete input inventory. A document indexed as source
+code too must match both expected identities on every pass.
+On a quiet automatic project,
+the closing read also scans the sources for sensitive content. When a large
+artifact reaches 8 MiB and the budget allows four readers, two can hash
+outputs while up to two read and audit source batches. Both operations must
+finish before the final inventory and identity checks. The observer
 can consume that inventory, audit and verified manifest once under the same
 uninterrupted read lock. It rechecks file identities, membership, exclusions
 and dependencies. A lost observation or a different output route requires
 a fresh read. Saving the qualification checks the live sources again and
 verifies output bytes as it loads the final manifest. A one-file update
 still pays for these project-wide checks, global ordering and serialization.
+
+#### Cache transfer and first indexing
+
+Generation completion shares source-cache preparation and the final current
+snapshot check. A returned publication qualification includes the completed
+cache transfer, so completion does not rebuild that cache. Canonical and
+bootstrap routes retain their own authority fences, binding saves and
+qualification-recording order; granted route version pins remain immutable.
+
+Initial indexing and a fresh kit build a new search image against one
+admitted publication under its read lock. Before writing, Core checks every
+source and loads the generated snapshot within the configured byte limits.
+The snapshot must match the admission, generator, exclusions and complete
+source map. After writing, Core rechecks source and output bytes. Both passes
+end with a full inventory and dependency check. A healthy, quiet native watch
+can save intermediate directory walks. Missing or dirty observations restore
+those walks. Verification uses at most eight readers, including the snapshot
+streams. When at least eight hardware threads are available and a single
+output reaches 8 MiB, the combined check reserves four of those slots for
+the snapshot. Other combined checks reserve one slot. Index preparation
+and cache persistence each retain a 30-second
+deadline. Transferring a candidate between distinct output trees still
+requires independent checks of both trees.
+
+#### Reading reuse counters
 
 In refresh diagnostics, `source_reused_files` and `source_reused_chunks`
 count retained search entries. `source_reused_extractions` and
@@ -980,15 +1280,26 @@ counts describe complete output sets, including incremental ones.
 reuse in the final JSON lines. `copied_term_records` counts unchanged
 dictionary entries. `remapped_fact_postings` counts individual references
 whose row numbers changed.
-`validation_verified_source_files` counts explicit source rehashes and
-`validation_metadata_only_files` counts intermediate file checks that
-shared the live observation. `candidate_reused_files` counts unchanged
+`validation_full_passes` counts complete byte passes during validation.
+`validation_verified_source_files` counts individual file rehashes across
+these passes. `validation_metadata_only_files` counts intermediate file
+checks that shared the live observation. `validation_drain_timeouts` counts
+expired waits on the project stream. `validation_drain_pending` counts
+checks that found a prior drain in progress. Of those,
+`validation_peer_checks` counts fresh confirmations by the worker stream.
+`validation_source_events` and `validation_watch_unavailable` count checks
+that saw a changed sequence or an unavailable project stream.
+`candidate_reused_files` counts unchanged
 clones. `candidate_reused_bytes` includes matching blocks in changed files.
 `publication_cloned_files` counts verified staging clones. These are
 logical counts. Physical disk allocation depends on the filesystem.
 `transfer_observation_reused` reports whether the observer consumed the
 closing read. In that case `source_transfer_verify_ms` includes the source
 audit that would otherwise run separately after the image transfer.
+Within this interval, `source_transfer_inputs_ms` covers the shared
+inventory, metadata and dependency checks. `source_transfer_walks` counts
+the complete opening and closing inventory walks for the two joint passes.
+It excludes the byte reads and the separate sensitive-content audit.
 
 For a detached project, storage cleanup requires an owned directory, the
 matching project, index, cache key and schema, and a successful SQLite
@@ -1023,9 +1334,22 @@ before delivery.
 A request gets at most one selection attempt. It reserves a waiting slot and
 uses an execution slot while checking evidence. If there is no verified match,
 the request retains its original deadline and FIFO position for the replacement
-reader. A cancellation, failed check or empty selection cannot become a
-successful empty answer. The optional selection yields immediately if publication owns the
-index lock. The old reader retires when the head changes. A new reader
+reader. Meanwhile, the old reader can take the next eligible selection in
+arrival order. An earlier request that needs the replacement still counts
+towards the waiting limit. No request can pass a running operation on the
+same reader. A cancellation, failed check or empty selection cannot become a
+successful empty answer. If publication owns the index lock, the optional
+selection yields before retrieval. The request keeps its place and deadline.
+The retry time belongs to the reader. All eligible requests behind the head
+wait for the same lock without issuing competing retries. The 500 ms
+contention budget counts only time queued for an occupied reader or execution
+slot. Returning to preparation preserves the unused portion of that budget.
+The preparation deadline always runs from the original request receipt.
+During the first 500 ms, admission can retry the lock every 20 ms. Longer
+waits use the ordinary 100 ms interval. Each admission rechecks scope
+and freshness. Neither timer extends the request or execution deadline.
+An attempted selection without verified evidence still waits for the new head.
+The old reader retires when the head changes. A new reader
 still needs full qualification. During an active check, the project row
 in service telemetry exposes its most recent `active_refresh_stage` without
 paths or query text.
@@ -1081,11 +1405,33 @@ The final check uses the original snapshot binding without opening
 another session. A snapshot query reports `not-assessed` for whole-project
 freshness. The caller remains responsible for current project authority.
 
+#### Freshness timings
+
 During refresh, `source_freshness_ms` totals the reader's preparation
-checks. `source_terminology_ms` measures loading the publication glossary
+checks. When a generation admission is available, its components include
+`source_membership_ms` for the optional native hint, `source_inputs_ms`
+for the live source inventory or metadata and dependency checks, and
+`source_outputs_ms` for the published layout, manifest and artifact stamps.
+The total also includes profile and binding checks. For a prepared
+candidate, `source_membership_walks` counts complete selection walks
+in these cache checks. `source_peer_checks`, when present, counts fresh
+confirmations from the worker stream during construction. These counters
+exclude the opening audit and mandatory publication fences.
+
+The refresh phase `qualification-doctor` extends to the next progress
+event. For a published candidate, `qualification_doctor_ms` measures the
+doctor call itself. It includes `qualification_projection_ms` when a
+finding requires independent verification of the redacted publication.
+`qualification_freshness_ms` measures the separate readiness check after
+doctor. A reused verdict has no doctor call to time. The counters use the
+same bounded diagnostic record and do not extend the refresh deadline.
+
+`source_terminology_ms` measures loading the publication glossary
 and `source_routing_ms` measures building file routes. These counters
 describe work inside preparation. The resident's request wait and the
 worker's full lifetime are measured separately.
+
+#### Service startup and recovery
 
 On service startup, an existing automatic project with a matching kit,
 published snapshot and qualification receipt can run its first full check
@@ -1100,6 +1446,16 @@ result against fresh source bytes before retaining an idle checkpoint.
 If the first check falls back and the worker reports a blocker, registered
 startup exposes its code in `enrollment_errors` until the project qualifies.
 
+For a new automatic kit or a missing receipt, full qualification still
+computes an independent expected generation. With an uninterrupted publication
+lock and healthy native observation it can take the opening source audit and
+verified snapshot from the same worker's post-generation observation. Each
+gate checks live metadata. The closing pass verifies the complete inventory
+and source bytes, including when no change event arrived. The worker verifies
+the published files again before saving a new receipt. The reader can then
+compare its own live audit with this exact decision. An unavailable observation
+falls back to independent checks.
+
 Registry polling can retry at most one failed enrollment per scan, in
 deadline order. Each retry belongs to the same root and workspace identity.
 Due watches keep their turn before the retry. A pending worktree observation
@@ -1107,6 +1463,8 @@ can also finish its second check, with the ordinary coalescing delay. A
 fixed cutoff limits each watch to two turns ahead of that retry, even if
 files keep changing. This orders work before dispatch. It neither interrupts
 a running publication nor grants access to an unqualified index.
+
+#### Cold readers
 
 A cold on-demand reader starts a separate process. Before serving its first
 request, it rechecks the qualified generation, including a fresh worktree
@@ -1141,6 +1499,8 @@ that slot against the original binding, both directory identities, the
 current kit and the exact generation receipt. The original record remains
 available for rollback. A preparation receipt alone cannot authorize a read.
 
+#### Publication handoff
+
 After a publication the worker runs doctor on the destination and derives
 the comparison digest from the saved receipt, including its timestamp and
 image seal, and the updated binding. The next reader and the first
@@ -1149,6 +1509,48 @@ observations immediately. The swap invalidates the idle checkpoint. The
 worker must recheck the content before creating another one. A reader
 opening a different snapshot is discarded. Pending requests keep their
 original deadlines.
+
+After an automatic head swap, the service can start the replacement reader
+in the retired reader's slot during cache transfer. A waiting source request
+can trigger this work. So can a successful read or query of verified,
+unchanged sources on that reader in the last 30 seconds. This second option
+requires an unconstrained refresh and no active or queued requests. It
+preserves the reader's eviction order. Status polls, failed selections and
+session operations do not renew the hint. It expires with the reader and
+cannot schedule another refresh.
+
+Both paths require memory and CPU headroom, one active refresh and no
+other reader starting. The replacement uses at most two threads for its
+early snapshot and source checks. It independently reads the new artifacts,
+the full source inventory and the sensitive-content audit under one shared
+publication lock. The reader cannot serve requests at this point.
+
+The reader acknowledges its observation on its private channel. Once the
+publisher finishes cache transfer and starts qualification, the service may
+ask the waiting reader to copy the existing SQLite image and check its schema,
+pages and full-text index. This optional step cannot create the cache directory
+or lock file, recover pending writes or serve queries. It releases the image
+lock before waiting again. The copy uses SQLite's bounded page cache and
+temporary storage. Both acknowledgements share one 20-second deadline.
+
+The service sends the new snapshot and live check identity only after the
+reader acknowledges all requested work and publication succeeds. The reader
+compares the committed binding, lifecycle, settings, receipt and verified
+inputs. The prepared copy requires matching seals from its initial read, the
+committed receipt and a fresh pinned read. The reader checks the header and
+source rows against the committed snapshot. A missing prefetch uses ordinary
+cache opening. Profile, authority and final byte checks still
+apply. A mismatch discards the speculative reader. Waiting requests can
+use ordinary admission within their original deadlines. A cancelled or
+failed publication never activates the reader.
+
+Successful preparation reports `publication_preloaded` with separate
+`preload-snapshot`, `preload-sources` and `publication-wait` durations.
+An optional `preload-cache` phase measures the attempt.
+`source_cache_preloaded` is true only when the reader consumed that copy.
+These phases overlap publication and are included in reader wall time.
+Use the request's `wait_ms` to measure admission latency.
+
 The reader's `live_checks_reused` flag reports reuse of the structural
 doctor decision. The worker's `idle_checkpoint_hit` reports a separate
 shortcut based on uninterrupted observation.
@@ -1173,18 +1575,48 @@ membership checks around source/output byte verification. This observation is
 not a persisted qualification certificate. Source bindings point into the held
 immutable manifest rather than copying its metadata rows.
 
-The refresh watchdog measures individual validation gates, including profile,
-integrity, doctor, vacuum and freshness. A new gate starts a new 60-second stall
-window. A repeated progress frame cannot extend that window or the 180-second
-operation deadline. Long timing lists are rounded for history, retaining the
-last gate and prioritizing the most expensive stages within 512 bytes.
+### Checkpoint and resume
 
-Explicit checkpoint/resume operations use bounded
-session workers. They recheck ordinary project authority, freshness, safety and
-current snapshot bytes without constructing the source-discovery reader. They
-share existing per-project FIFO ordering and the service's two execution slots;
-they neither evict nor wait for an otherwise qualified source reader. A project
-still undergoing qualification retains its bounded readiness wait.
+Explicit checkpoint and resume operations use a single-use worker after
+project qualification. The worker binds the loaded snapshot to its own
+generation admission. It compares the complete worktree inventory, verifies
+source and output bytes, and checks membership again. A matching private
+qualification identity can save a repeated structural audit. Neither the
+saved note nor a reader snapshot can supply that identity. Missing qualification
+evidence still requires normal validation. Standalone Core sessions retain
+their independent generated-output comparison.
+
+In the development build after dev.167, reads and session operations have
+separate per-project FIFO ordering among eligible requests. A search can run during a checkpoint,
+and a resume stays behind an earlier checkpoint for that project. The service
+still admits two executions in total. At most one can be a session operation.
+Cancelling a search retires its reader independently of the session worker.
+If a session reports `project-updating`, the service withdraws new full
+reads of that generation and requests background qualification. An in-flight
+search still performs its own checks. A session refusal cannot authorize
+a partial answer or invalidate a newer published snapshot.
+Both remain subject to project authority, freshness and lifecycle checks.
+
+### Activity history
+
+Idle service history checks compare SQLite data versions on the same
+connection. The shared MCP journal closes its connection after each short
+writer lease, so it compares the SQLite change counter through the checked
+file handle in rollback journal mode. These hints apply only to numerical
+summaries. File identity, ownership and sidecar checks continue on each poll.
+New writes, changed host activity, clock rollback, retention boundaries and
+moving chart windows invalidate reuse. A missing change counter forces a full
+summary. Adapter writers never compute installation-wide reports.
+
+### File events and final verification
+
+The final byte check of a current automatic project covers sources and
+generated files together. On an ambiguous mismatch, Core rechecks the
+profile binding, link targets, output inventory, metadata and bytes under
+the same publication lock. A fresh source inventory must independently
+confirm the edit before Observer can retry it as a superseded refresh.
+An unexplained mismatch, changed publication or lost authority still blocks
+the project. The failed attempt cannot qualify a generation.
 
 When a source edit supersedes a refresh, Observer withdraws readiness
 and access to selected fragments. It can keep an idle automatic reader
@@ -1196,11 +1628,66 @@ Publishing a new head invalidates requests bound to the previous one.
 Observer shares a macOS FSEvents stream only between monitors with
 identical normalized root sets. Each subscription retains its own predicate,
 invalidation token, sticky health and teardown fence. A weak process-local registry
-does not retain unused streams; native root/loss events prevent stream reuse.
+does not retain unused streams. Loss of a native root or event stream publishes
+a terminal invalidation token to all subscribers before the first notification.
+Changes confined to a logical subdirectory retain their own scope.
+Idle full readers on macOS check the notification token delivered by the
+stream callback. Lookups require fresh evidence on admission and before
+returning a result. A qualified automatic reader keeps a digest of the
+admitted worktree metadata. At each check it waits up to 20 ms for a
+synchronous FSEvents drain on a separate queue. If the stream already
+has a pending drain or the wait expires, the reader independently enumerates
+the live project under the publication lock. It checks paths, document and
+source membership, limits, exclusions and file identities including change
+times against the digest. If the synchronous drain from this exact check
+finishes first, the reader discards the partial inventory and uses the
+completed drain. A different check cannot use that completion. Both
+paths require a healthy unchanged watch token. Authority, dependencies, output and cache identities,
+and the selected source bytes still have to pass their own checks.
+
+#### Background checkpoint timing
+
+For an idle checkpoint hit, `metadata_reconciliation_ms` includes both
+event delivery waits, index locking, verification and result preparation.
+When space permits, `metadata_open_ms` and `metadata_close_ms` measure
+the two mandatory delivery waits. `metadata_verify_ms` measures the
+checkpoint verification under the read lock. The opening wait occurs
+before taking that lock. A delayed event can still invalidate the checkpoint.
+
+On macOS, background checkpoints share FSEvents streams for sibling project
+folders and private workspace containers. A project and its adjacent private
+service home may share their immediate parent. The worker resolves its account's
+home through the effective user ID even with an empty environment. It keeps
+exact roots if that lookup fails and avoids expanding to a whole home or volume.
+Each subscriber filters native
+events to its own logical roots before evaluating project rules. Grouped
+subscriptions check the identity of each logical root at setup and on every
+delivery fence. This saves WatchRoot descriptors while retaining separate
+project invalidation tokens, source inventories and authority checks. Resource
+pressure discards only the optional checkpoint and restores full verification.
+
+#### Verified evidence during replacement
+
+During refresh, only an independently verified stale observation of the
+same published head can supply the metadata digest for a partial read.
+The service passes it over the private worker channel for that request
+only. It never qualifies the old reader or authorizes a source. The
+opening check establishes a request-local epoch. The closing check must
+match it. Neither changes the reader's original qualified epoch.
+If no bounded digest is available, the reader uses the original synchronous
+drain. Watch failures and mismatches cannot certify a read. Status, session
+operations and reader setup retain their synchronous checks.
+If a selected file changes before its event arrives, the automatic reader can
+report a byte mismatch. An undelivered current query or read may then use the
+same single retry as a reader lost during refresh. The caller keeps its original
+deadline, queue position and snapshot constraint. Explicit stale snapshots
+remain invalid. No note operation or delivered response is replayed.
 The existing idle reconciliation, descriptor reserve, cache limits and selected
 source verification remain mandatory. Linux and Windows retain their native
 backends. Shared-root lifetime, concurrent subscription, root replacement and
 controlled descriptor-pressure fixtures cover this optimization.
+
+### Service event loop
 
 The service supplies child RSS through a deferred telemetry reader. Its existing
 one-second sampling gate runs before querying child processes. Independent
@@ -1225,10 +1712,15 @@ Native callers supplying only an opaque cancellation predicate retain the former
 with stop-token cancellation instead of waking every 100 ms. None of these
 scheduling hints grants publication authority or changes qualification budgets.
 
+#### Executable identity
+
 Persistent refresh admission also retains one process-local executable hash behind
 healthy native events, fresh file identity, size, modification/change time and
 running-image checks. Replacing the named executable invalidates it and the
-qualification key. Unavailable events restore full binary hashing. One-shot CLI
+qualification key. On macOS each event drain for this optional cache has a
+20 ms wait budget. Pending, late or unavailable delivery discards the cached
+proof and restores full binary hashing. A late completion cannot certify the
+next lookup. Mandatory project publication fences are unchanged. One-shot CLI
 admission and final qualification recording read the full executable and check
 its identity and metadata before/after, without starting a native event stream.
 Executable verification streams SHA-256 in bounded chunks so each worker
@@ -1240,15 +1732,13 @@ Actual edits or replacements still refuse admission; directory invalidation alon
 does not establish that the executable changed.
 
 An idle observation reports `content_reverified: false` and
-`verification_level: source-inventory-and-metadata-observed`; it does not create
-a new full-audit receipt. Query/read still verify the selected source bytes.
-Current source bounds each active refresh to three minutes, with a 60-second
-deadline per stage. A recognized stage change renews the stage budget; repeated
-heartbeats, invalid stages and regressing elapsed times do not. Suspend and
-cancellation checks remain active. System sleep between completed operations
-starts a new operation clock. Bootstrap validation shares one independently
-generated expectation across its integrity gates, then transfers the validated
-candidate's admission and reader cache to the published generation.
+`verification_level: source-inventory-and-metadata-observed`. It cannot issue
+a full-audit receipt. Queries and reads still verify the selected source bytes.
+Bootstrap validation shares one independently generated expectation across
+integrity gates and transfers the validated admission and reader cache to
+the published generation.
+
+### Interpreting quality and cost
 
 Quality gates combine source/profile validation, generated-index integrity,
 declared retrieval cases, Pack completion and resource checks. CTest separately
@@ -1295,56 +1785,6 @@ reply with the main status only when the service instance and history capture
 time match. Otherwise it keeps the original status and labels any chart drawn
 from the current run.
 
-One-shot and resident queries share the context delivery module. It owns source
-view projection, response fields and delivery summaries. The bounded renderer
-returns its structured receipt alongside the text; internal summaries consume
-that receipt directly. Callers retain admission, publication locks and final
-source/authority verification. Retained partial context keeps its distinct
-verification and unknown-delivery semantics.
-
-Generation completion shares source-cache preparation and the final current
-snapshot check. A returned publication qualification includes the completed
-cache transfer, so completion does not rebuild that cache. Canonical and
-bootstrap routes retain their own authority fences, binding saves and
-qualification-recording order; granted route version pins remain immutable.
-
-Initial indexing and a fresh kit build a new search image against one
-admitted publication under its read lock. Before writing, Core checks every
-source and loads the generated snapshot within the configured byte limits.
-The snapshot must match the admission, generator, exclusions and complete
-source map. After writing, Core rechecks source and output bytes. Both passes
-end with a full inventory and dependency check. A healthy, quiet native watch
-can save intermediate directory walks. Missing or dirty observations restore
-those walks. Verification uses at most eight readers, including the snapshot
-stream. Index preparation and cache persistence each retain a 30-second
-deadline. Transferring a candidate between distinct output trees still
-requires independent checks of both trees.
-
-On macOS, background checkpoints share FSEvents streams for sibling project
-folders and private workspace containers. A project and its adjacent private
-service home may share their immediate parent. The worker resolves its account's
-home through the effective user ID even with an empty environment. It keeps
-exact roots if that lookup fails and avoids expanding to a whole home or volume.
-Each subscriber filters native
-events to its own logical roots before evaluating project rules. Grouped
-subscriptions check the identity of each logical root at setup and on every
-delivery fence. This saves WatchRoot descriptors while retaining separate
-project invalidation tokens, source inventories and authority checks. Resource
-pressure discards only the optional checkpoint and restores full verification.
-Refresh progress records qualification cache, snapshot, generation, profile,
-doctor, adoption, fingerprint and full-readiness stages. These fixed identifiers
-and their durations survive a worker timeout in bounded service/history
-diagnostics. Each stage retains a 60-second stall limit, with a separate
-180-second operation limit. The snapshot, inventory, comparison and stability
-labels inside observation all share its original 60 seconds. Repeated
-heartbeats never extend a deadline. Refresh diagnostics include the trigger,
-queue delay, interactive demand, temporary worker use, watch write latency
-and CPU usage when available. These measurements confer no authority.
-The 2 KiB work record marks compacted detail with `truncated`. If needed,
-the service rounds timings and keeps the highest recorded worker RSS
-and the final stage's RSS when sampled. The project diagnostic also keeps
-the last timeout stage during the current service run.
-
 The macOS/Linux Sand TUI uses statically linked FTXUI for layout, input and line charts.
 It reads the existing local service, usage snapshot and storage inventory; opening
 it does not enroll projects, start another service or publish an index.
@@ -1352,13 +1792,11 @@ it does not enroll projects, start another service or publish an index.
 The UI source profile also covers the macOS Objective-C++ host and Cocoa method
 implementations in its headers. Core observes their selectors and source ranges
 without loading Cocoa; include files with a `.inc` suffix still require direct reads.
-The former optional web query panel and its HTTP adapter have been removed;
-its numeric history, metrics and portfolio producers remain independent tools.
 
 ## Persisted compatibility
 
-The standalone Server, HTTP delivery client and deployment tooling have been
-removed. Observer sampling, metrics and private outbox export are local-only.
-Strict persisted-state validation retains existing observation metadata, identity
-pins and stored receipts without sending, acknowledging or deleting queued data.
-The local kit uses its own local service for CLI, MCP and Monitor.
+The kit ships a local service for CLI, MCP and Monitor. There is no
+standalone Server, HTTP delivery client or web panel. Local Observer
+sampling, history, metrics and private outbox export remain independent.
+Persisted-state validation retains observation metadata, identity pins
+and stored receipts without sending, acknowledging or deleting queued data.

@@ -9,12 +9,6 @@ on Linux/WSL2.
 Homebrew also includes the complete TUI. Native Windows does not implement
 `shin-ce stats`; WSL2 uses the Linux build.
 
-The four-section layout shown below is included in preview dev.66 and later.
-Use `1`–`4` or Tab / Shift-Tab for Overview, Projects, Activity
-and Settings. Left/Right or `[` / `]` selects a page in Activity or Settings; each
-section remembers its last page. Changing a page cancels pending update
-confirmation, while an installation already in progress continues.
-
 These screenshots show the multilingual FTXUI interface in the dev.164 preview build.
 Projects, paths, activity, timings and update offers are synthetic. Your
 terminal controls the font and available colors.
@@ -23,8 +17,6 @@ terminal controls the font and available colors.
 [Capture sources and reproduction](images/README.md#terminal-views)
 
 ## Navigation
-
-The terminal uses four-section navigation across Overview, Projects, Activity and Settings.
 
 | Section | Pages |
 | --- | --- |
@@ -35,7 +27,9 @@ The terminal uses four-section navigation across Overview, Projects, Activity an
 
 Press `1`–`4`, Tab or Shift-Tab to switch sections. Within Activity and
 Settings, use the left and right arrows or `[` and `]` to switch pages.
-Press `l` to change languages without restarting.
+Each section remembers its last page. Changing pages cancels an unconfirmed
+update. An installation already in progress continues. Press `l` to change
+languages without restarting.
 
 ## Overview
 
@@ -44,15 +38,14 @@ project table. The readiness summary separates usable projects from those needin
 review. Counters are passive; choose a labeled chart control or press `g`; `h` cycles Live, one hour and 24 hours.
 Missing observations remain gaps rather than becoming zero.
 
-The graph improvements shown here are included in dev.49 and later. The chart footer
-shows the last measured value and the number of visible measurements. Live covers
+The chart footer shows the last measured value and the number of visible measurements. Live covers
 the last 60 seconds (or the elapsed uptime just after startup); retained views
 show local start/end times. A lone measurement has a visible point marker.
 Hourly memory observations remain separate points because those buckets cannot
 identify service restarts. They are not joined into a continuous curve.
 
 Large service status replies prioritize live samples and recent requests.
-Since dev.141, the one-hour and 24-hour views fetch saved chart measurements
+The one-hour and 24-hour views fetch saved chart measurements
 separately when the service status response shortens their history.
 
 ![Overview with memory graph and independent search and coverage states](images/tui-overview.svg)
@@ -107,7 +100,7 @@ Shin requests. The example labels below are synthetic.
 The Journal page groups MCP calls by session and shows explicit host context
 markers when supplied. Its bounded recent-event window is separate from agent
 token history. Missing session or model labels remain unknown; see the
-[recording boundaries](cli.md#sessions-and-optional-recovery-notes-dev45).
+[recording boundaries](cli.md#sessions-and-optional-recovery-notes).
 
 ## Settings: general and language
 

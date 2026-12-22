@@ -375,7 +375,7 @@ int run(int argc, char** argv, char** environment) {
     const auto workspace = base.home / "projects" / digest(base.root.string());
     const auto workspace_identity = scopes ? std::string() : directory_identity(workspace, true);
     std::atomic<bool> disconnected{false};
-    LocalMcpActivity journal(base.home / "mcp-history");
+    LocalMcpActivity journal(base.home / "mcp-history", LocalMcpActivity::Mode::writer);
     McpActivityTracker activity(journal);
     auto transport = std::make_shared<Stdio>();
     Admission admission(*transport, activity);

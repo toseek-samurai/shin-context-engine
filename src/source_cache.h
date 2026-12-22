@@ -8,9 +8,13 @@ class SourceCache {
 public:
     using ReadRange = std::function<void(std::size_t, std::span<char>)>;
     using ReadImage = std::function<void(std::size_t, const ReadRange&)>;
+    using Write = std::function<void(std::string_view)>;
+    using WriteImage = std::function<void(const Write&)>;
 
     // Cleanup callers preserve pending artifacts outside their explicit plan.
-    SourceCache(const fs::path& directory, const std::string& key, bool recover_pending = true);
+    // A speculative reader must not even create the directory or lock file.
+    enum class Open { recover, preserve_pending, existing };
+    SourceCache(const fs::path& directory, const std::string& key, Open mode = Open::recover);
     ~SourceCache();
     SourceCache(const SourceCache&) = delete;
     SourceCache& operator=(const SourceCache&) = delete;
@@ -25,7 +29,12 @@ public:
         });
         return result;
     }
-    void save(std::string_view bytes) const;
+    // Publish only after the producer returns successfully and has supplied
+    // the exact announced size. The writer is valid only inside the callback.
+    void save_image(std::size_t size, const WriteImage& produce) const;
+    void save(std::string_view bytes) const {
+        save_image(bytes.size(), [&](const Write& write) { write(bytes); });
+    }
     // The writer and the detached-storage verifier must agree on the
     // private schema. Prior images may be reclaimed, never used as readers.
     static constexpr auto format = "shin.source-cache.v4";
@@ -34,6 +43,7 @@ public:
     static constexpr std::size_t maximum_bytes = 256U * 1024U * 1024U;
 private:
     struct Impl;
+    bool read_only_;
     std::unique_ptr<Impl> impl_;
 };
 }

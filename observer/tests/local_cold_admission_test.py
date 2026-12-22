@@ -75,8 +75,10 @@ class ColdAdmissionTests(unittest.TestCase):
             time.sleep(.03)
         workspace = service.fixtures.LocalProjectTests.workspace(self)
         second = self.home / 'projects' / hashlib.sha256(str(blocked).encode()).hexdigest()
+        target = self.home / 'projects' / hashlib.sha256(str(other).encode()).hexdigest()
         with (workspace / 'index/docs/kb/.shin-context.lock').open('rb') as lock, \
-             (second / 'index/docs/kb/.shin-context.lock').open('rb') as lock2:
+             (second / 'index/docs/kb/.shin-context.lock').open('rb') as lock2, \
+             (target / 'index/docs/kb/.shin-context.lock').open('rb') as target_lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             fcntl.flock(lock2, fcntl.LOCK_EX)
             (blocked / 'limits.js').write_text('export function readLimit() { return 18; }\n')
@@ -91,6 +93,11 @@ class ColdAdmissionTests(unittest.TestCase):
                     break
                 self.assertLess(time.monotonic(), deadline, status)
                 time.sleep(.02)
+            if len(active) == 1:
+                # A pressure refusal is transient. The second slot may open
+                # during the five-second wait and correctly serve the request.
+                # Hold the target publication only in that fallback case.
+                fcntl.flock(target_lock, fcntl.LOCK_EX)
             reader = next(r for r in status['resident_projects'] if r['root'] == str(other))
             os.kill(reader['pid'], signal.SIGTERM)
             deadline = time.monotonic() + 2
@@ -99,7 +106,9 @@ class ColdAdmissionTests(unittest.TestCase):
                 time.sleep(.02)
             started = time.monotonic()
             response = self.raw('query', root=other, query='readLimit')
+            self.assertFalse(response['ok'], response)
             self.assertEqual(response['error']['code'], 'project-updating', response)
+            self.assertFalse(response['error']['diagnostic']['execution_started'])
             self.assertLess(time.monotonic() - started, 7)
             fcntl.flock(lock2, fcntl.LOCK_UN)
             fcntl.flock(lock, fcntl.LOCK_UN)

@@ -58,7 +58,7 @@ void block_validation() {
     auto corrupt_tail = bytes; corrupt_tail.back() = 0; reject(corrupt_tail, counts);
     auto corrupt_offsets = bytes;
     // Force an invalid offset exactly beyond the first table window.
-    for (int i = 0; i < 8; ++i) corrupt_offsets[32 + 8192 * 8 + i] = char(255);
+    for (int i = 0; i < 8; ++i) corrupt_offsets[32 + 8192 * 8 + i] = '\xff';
     reject(corrupt_offsets, counts);
     map.clear();
     auto& large = map["large"].sections;
@@ -74,6 +74,70 @@ void block_validation() {
            skipped.largest_read < 4096, "lookup decoded a large preceding posting");
     expect(same(large_terms.posting(0), map.at("large")), "large posting fallback differs");
 }
+using PostingMaps = std::vector<GeneratedPostingMap>;
+PostingBatches pack(const PostingMaps& maps) {
+    PostingBatches runs;
+    for (const auto& map : maps) runs.emplace_back(map);
+    return runs;
+}
+
+void posting_run_boundaries() {
+    using Kind = PostingKind;
+    // Offset zero may itself be well above 16 bits. Cross the last narrow
+    // offset and first wide offset, then merge a key from all three runs.
+    constexpr int base = 90000;
+    PostingMaps input(3);
+    input[0]["alpha"] = {{base, Kind::section}, {base + 65535, Kind::section}};
+    input[0]["beta"] = {{base + 3, Kind::section}};
+    input[1]["alpha"] = {{base + 65536, Kind::section}, {base + 131072, Kind::section}};
+    input[2]["alpha"] = {{base + 131073, Kind::section}, {1, Kind::fact}};
+    input[2]["beta"] = {{2, Kind::fact}};
+    TermPostingMap expected;
+    expected["alpha"].sections = {base, base + 65535, base + 65536, base + 131072, base + 131073};
+    expected["alpha"].facts = {1};
+    expected["beta"].sections = {base + 3};
+    expected["beta"].facts = {2};
+    const TermRowCounts counts{base + 131074, 3, 0, 0, 0};
+    const auto reference = encode_compact_terms(expected, counts);
+    expect(encode_generated_terms(pack(input), counts).bytes == reference &&
+           merge_generated_terms(encode_compact_terms({}, {}), {}, pack(input), counts).bytes == reference,
+           "narrow, wide and mixed posting runs changed row identifiers");
+    for (int invalid : {-1, base + 131074}) {
+        GeneratedPostingMap malformed;
+        malformed["bad"].push_back({invalid, Kind::section});
+        bool rejected = false;
+        try { (void)encode_generated_terms(pack({malformed}), counts); }
+        catch (const CliError& error) { rejected = error.code() == "index-corrupt"; }
+        expect(rejected, "posting compression hid an invalid row");
+    }
+}
+
+void many_runs() {
+    // Cross both the scratch threshold and the heap's small-buffer cutoff.
+    // The same key in nonadjacent runs must keep its global row order.
+    TermPostingMap expected;
+    PostingBatches runs;
+    for (int row = 0; row < 7; ++row) {
+        GeneratedPostingMap scratch;
+        if (row != 3) {
+            for (int i = 0; i < 18000; ++i) {
+                auto term = "shared-prefix-" + std::to_string(i);
+                if (i % 5 == 0) term += "-" + std::to_string(row);
+                scratch[term].push_back({row, PostingKind::section});
+                expected[term].sections.push_back(row);
+            }
+        }
+        runs.emplace_back(scratch);
+    }
+    const TermRowCounts counts{7, 0, 0, 0, 0};
+    const auto reference = encode_compact_terms(expected, counts);
+    const auto merged = merge_generated_terms(reference, {}, runs, counts);
+    expect(merged.bytes == reference && merged.copied == expected.size(),
+           "reused terms changed across independent runs");
+    expect(encode_generated_terms(std::move(runs), counts).bytes == reference,
+           "full dictionary depends on run boundaries or scratch lifetime");
+}
+
 void prefix_boundaries() {
     // Sorted adjacent keys share a leading byte of a multibyte codepoint.
     // Validate the reconstructed key, never a prefix or suffix in isolation.
@@ -87,6 +151,14 @@ void prefix_boundaries() {
         sorted.push_back(key);
     }
     const auto encoded = encode_compact_terms(terms, counts);
+    PostingMaps delta(3);
+    for (int i = static_cast<int>(sorted.size()) - 1; i >= 0; --i)
+        delta[i / 24][sorted[i]].push_back({i, PostingKind::fact});
+    const auto empty = encode_compact_terms({}, {});
+    expect(merge_generated_terms(empty, {}, pack(delta), counts).bytes == encoded,
+           "colliding sort prefixes changed the incremental dictionary");
+    expect(encode_generated_terms(pack(delta), counts).bytes == encoded,
+           "colliding sort prefixes changed the full dictionary");
     std::istringstream input(encoded);
     CompactTerms reader(input, counts);
     reader.validate_all();
@@ -97,13 +169,13 @@ void prefix_boundaries() {
     }
     auto damaged = encoded;
     constexpr std::size_t first_block = 32 + 6 * 8;
-    damaged.at(first_block + 2 + 128 + 1 + 3) = char(128);
+    damaged.at(first_block + 2 + 128 + 1 + 3) = '\x80';
     reject(damaged, counts); // prefix plus a nonempty suffix exceeds 128
     damaged = encoded;
     // Change only the last key. Ordering still holds, but the shared UTF-8
     // lead byte is now followed by an invalid continuation. Four trailing
     // bytes encode the payload length, list mask, row count and delta.
-    damaged.at(damaged.size() - 5) = char(0xc0);
+    damaged.at(damaged.size() - 5) = '\xc0';
     reject(damaged, counts);
     damaged = encoded;
     std::size_t second_block = 0;
@@ -123,6 +195,45 @@ void prefix_boundaries() {
     throw std::runtime_error("validation reused an earlier lookup window");
 }
 
+void unchanged_postings() {
+    using Kind = PostingKind;
+    const TermRowCounts counts{5, 2, 3, 2, 2};
+    TermPostingMap before;
+    before["mixed"] = {{0, 4}, {1}, {2}, {1}, {0}};
+    before["section"].sections = {2};
+    const auto encoded = encode_compact_terms(before, counts);
+    PostingMaps delta(2);
+    delta[0]["mixed"] = {{0, Kind::section}, {4, Kind::section}};
+    delta[1]["mixed"] = {{2, Kind::decision}, {1, Kind::contract}, {0, Kind::runbook}};
+    delta[0]["section"] = {{2, Kind::section}};
+    const auto same = merge_generated_terms(encoded, {0, 1}, pack(delta), counts);
+    expect(same.bytes == encoded && same.copied == 2, "equal fresh lists were not reused");
+
+    auto changed = delta;
+    changed[1]["mixed"].front().index = 1;
+    auto expected = before;
+    expected["mixed"].decisions = {1};
+    const auto edited = merge_generated_terms(encoded, {0, 1}, pack(changed), counts);
+    expect(edited.bytes == encode_compact_terms(expected, counts) && edited.copied == 1,
+           "equal list lengths hid a changed decision");
+    changed = delta;
+    changed[0]["section"].front().kind = Kind::decision;
+    expected = before;
+    expected["section"].sections.clear();
+    expected["section"].decisions = {2};
+    expect(merge_generated_terms(encoded, {0, 1}, pack(changed), counts).bytes == encode_compact_terms(expected, counts),
+           "equal row IDs hid a changed kind");
+
+    auto smaller = counts;
+    smaller[0] = 4;
+    try { (void)merge_generated_terms(encoded, {0, 1}, pack(delta), smaller); }
+    catch (const CliError& e) {
+        expect(e.code() == "index-corrupt", "wrong refusal for a stale row bound");
+        return;
+    }
+    throw std::runtime_error("reused a posting outside the new section count");
+}
+
 void segmented_codec() {
     using Kind = PostingKind;
     // Rebuild the reference map from logical rows, independently of the
@@ -131,16 +242,16 @@ void segmented_codec() {
     std::mt19937 rng(77);
     for (unsigned round = 0; round < 80; ++round) {
         TermPostingMap before, expected;
-        GeneratedPostingMap changed;
+        PostingMaps changed(5);
         const int n = round == 0 ? 0 : 350;
         std::vector<int> mapping;
         int dest = 0;
         before["old-section"].sections = {0};
-        changed["alpha"].push_back({0, Kind::section});
+        changed.front()["alpha"].push_back({0, Kind::section});
         expected["alpha"].sections = {0};
         auto add = [&] {
             const auto term = rng() % 2 ? "alpha" : "new";
-            changed[term].push_back({dest, Kind::fact});
+            changed[1 + std::min(2, dest / 100)][term].push_back({dest, Kind::fact});
             expected[term].facts.push_back(dest++);
         };
         for (int row = 0; row < n; ++row) {
@@ -154,15 +265,15 @@ void segmented_codec() {
             }
         }
         add();
-        changed["alpha"].push_back({1, Kind::decision});
-        changed["alpha"].push_back({0, Kind::contract});
-        changed["alpha"].push_back({2, Kind::runbook});
+        changed.back()["alpha"].push_back({1, Kind::decision});
+        changed.back()["alpha"].push_back({0, Kind::contract});
+        changed.back()["alpha"].push_back({2, Kind::runbook});
         expected["alpha"].decisions = {1};
         expected["alpha"].contracts = {0};
         expected["alpha"].runbooks = {2};
         const auto bytes = encode_compact_terms(before, {1, static_cast<unsigned>(n), 0, 0, 0});
         const TermRowCounts sizes{1, static_cast<unsigned>(dest), 2, 1, 3};
-        const auto result = merge_generated_terms(bytes, mapping, changed, sizes);
+        const auto result = merge_generated_terms(bytes, mapping, pack(changed), sizes);
         expect(result.count == expected.size() && result.bytes == encode_compact_terms(expected, sizes),
                "merged postings differ from independently populated map");
     }
@@ -176,8 +287,8 @@ void segmented_codec() {
     expect(compact.copied == 1 && compact.remapped == 1 && compact.count == 2, "segment accounting");
     expect(merge_generated_terms(bytes, {-1, -1, -1}, {}, {}).bytes == encode_compact_terms({}, {}),
            "removed dictionary survived");
-    auto reject_merge = [&](const std::string& input, const std::vector<int>& ids, const GeneratedPostingMap& delta) {
-        try { (void)merge_generated_terms(input, ids, delta, counts); }
+    auto reject_merge = [&](const std::string& input, const std::vector<int>& ids, const PostingMaps& delta) {
+        try { (void)merge_generated_terms(input, ids, pack(delta), counts); }
         catch (const CliError& e) { expect(e.code() == "index-corrupt", "unexpected merge refusal"); return; }
         throw std::runtime_error("malformed segment merge accepted");
     };
@@ -186,10 +297,20 @@ void segmented_codec() {
     reject_merge(bytes, {1, 0, -1}, {});
     reject_merge(bytes, {0, 0, -1}, {});
     reject_merge(bytes, {0, 1, 3}, {});
-    reject_merge(bytes, {0, 1, 2}, {{"keep", {{0, Kind::fact}}}});
+    reject_merge(bytes, {0, 1, 2}, {{{"keep", {{0, Kind::fact}}}}});
+    // Out-of-order or repeated IDs across worker boundaries remain errors.
+    for (int next : {0, 1}) {
+        PostingMaps invalid(2);
+        invalid.front()["new"].push_back({1, Kind::fact});
+        invalid.back()["new"].push_back({next, Kind::fact});
+        reject_merge(bytes, {0, 1, 2}, invalid);
+    }
 }
 
 void codec() {
+    posting_run_boundaries();
+    many_runs();
+    unchanged_postings();
     segmented_codec();
     prefix_boundaries();
     block_validation();
@@ -198,13 +319,17 @@ void codec() {
     TermRowCounts counts{5000, 300, 1, 4, 1};
     const auto bytes = encode_compact_terms(map, counts);
     using Kind = PostingKind;
-    GeneratedPostingMap generated{
-        {"alpha", {{0, Kind::section}, {1, Kind::section}, {128, Kind::section}, {4000, Kind::section},
-                   {0, Kind::fact}, {299, Kind::fact}, {3, Kind::contract}, {0, Kind::runbook}}},
-        {"alphabet", {{2, Kind::section}, {0, Kind::decision}}},
-        {"βeta", {{12, Kind::section}}},
-    };
-    expect(encode_generated_terms(std::move(generated), counts) == bytes && generated.empty(),
+    PostingMaps generated(5);
+    generated[0]["alpha"] = {{0, Kind::section}, {1, Kind::section}};
+    generated[0]["alphabet"] = {{2, Kind::section}};
+    generated[0]["βeta"] = {{12, Kind::section}};
+    generated[1]["alpha"] = {{128, Kind::section}, {4000, Kind::section}, {0, Kind::fact}};
+    generated[3]["alpha"] = {{299, Kind::fact}};
+    generated[3]["alphabet"] = {{0, Kind::decision}};
+    generated[4]["alpha"] = {{3, Kind::contract}, {0, Kind::runbook}};
+    auto runs = pack(generated);
+    const auto combined = encode_generated_terms(std::move(runs), counts);
+    expect(combined.bytes == bytes && combined.count == map.size() && runs.empty(),
            "consuming encoder changed the lexical bytes or retained postings");
     std::istringstream input(bytes); CompactTerms terms(input, counts); terms.validate_all();
     expect(terms.size() == map.size(), "wrong dictionary count");
@@ -217,7 +342,7 @@ void codec() {
     for (std::size_t length = 0; length < bytes.size(); ++length) reject(bytes.substr(0, length), counts);
     reject(bytes + "x", counts);
     auto damaged = bytes; damaged[0] = 'X'; reject(damaged, counts);
-    damaged = bytes; damaged[8] = char(255); reject(damaged, counts);
+    damaged = bytes; damaged[8] = '\xff'; reject(damaged, counts);
     damaged = bytes; damaged[32] = 0; reject(damaged, counts);
     damaged = bytes; damaged[40] = 0; reject(damaged, counts);
     auto wrong_counts = counts; ++wrong_counts[0]; reject(bytes, wrong_counts);
@@ -236,8 +361,8 @@ void codec() {
     bad_byte(57, 0); // noncanonical empty list
     bad_byte(57, 127);
     bad_byte(58, 0); // zero delta
-    damaged = bytes; damaged[55] = char(0x85); damaged[56] = 0; reject(damaged, counts);
-    damaged = bytes; damaged.replace(55, 4, 4, char(0xff)); damaged[59] = char(0x08); reject(damaged, counts);
+    damaged = bytes; damaged[55] = '\x85'; damaged[56] = 0; reject(damaged, counts);
+    damaged = bytes; damaged.replace(55, 4, 4, '\xff'); damaged[59] = char(0x08); reject(damaged, counts);
     const auto second = 56U + static_cast<unsigned char>(bytes.at(55));
     bad_byte(second, 6); // longer than the preceding key
     damaged = bytes; damaged[second] = 0; damaged[second + 2] = 'a'; damaged[second + 3] = 'a';
@@ -286,7 +411,7 @@ void codec() {
     }
     inflated.push_back(static_cast<char>(payload_length));
     inflated.push_back(1);
-    for (unsigned char byte : {0x80, 0xad, 0xe2, 0x04}) inflated.push_back(static_cast<char>(byte));
+    inflated.append("\x80\xad\xe2\x04", 4);
     inflated.append(large_count, char(1));
     for (unsigned byte = 0; byte < 8; ++byte)
         inflated[40 + byte] = static_cast<char>((static_cast<std::uint64_t>(inflated.size()) >> (8U * byte)) & 255U);
@@ -366,7 +491,7 @@ void manifest_reuse(const fs::path& base) {
     write(manifest, invalid.dump()); refuses("index-corrupt");
     auto prefix = valid.dump(); prefix.pop_back();
     write(manifest, prefix + ",\"ignored\":{\"nested\":[1,]}}"); refuses("invalid-json");
-    write(manifest, prefix + ",\"ignored\":\"" + std::string(1, char(255)) + "\"}"); refuses("invalid-json");
+    write(manifest, prefix + ",\"ignored\":\"" + std::string(1, '\xff') + "\"}"); refuses("invalid-json");
     write(manifest, prefix + ",\"generator_version\":\"unsupported\"}"); refuses("index-generator-unsupported");
     auto large = valid; large["unrelated"] = std::string(1024 * 1024 + 1, 'x');
     write(manifest, large.dump()); lookup(); // Oversized cache input keeps the uncached reader.

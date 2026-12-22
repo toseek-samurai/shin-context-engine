@@ -507,7 +507,8 @@ struct GeneratedRows {
     std::vector<TypedReferenceRow> contracts;
     std::vector<TypedReferenceRow> runbooks;
     std::map<std::string, std::set<std::string>> topic_docs;
-    std::map<std::string, std::vector<FactRow>> facts_by_doc;
+    struct FactRange { std::size_t begin, count; };
+    std::map<std::string, FactRange> facts_by_doc;
     SourceFactBuildResult source_facts;
     StructuredDataCounts structured_data;
     int broken_local_link_count = 0;
@@ -609,11 +610,6 @@ struct TermPosting {
 };
 
 using TermPostingMap = std::unordered_map<std::string, TermPosting>;
-
-struct RenderedTermIndex {
-    std::string postings_jsonl;
-    int term_count = 0;
-};
 
 struct BuildPhaseTimings {
     std::map<std::string, std::uint64_t> peak_rss_bytes;
@@ -824,6 +820,7 @@ struct DoctorCounts {
 };
 
 struct DoctorResult {
+    double projection_ms = 0;
     bool strict = false;
     DoctorCounts counts;
     std::vector<DoctorIssue> issues;

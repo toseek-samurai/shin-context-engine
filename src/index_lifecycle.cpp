@@ -156,7 +156,7 @@ CacheOptions parse_cache_options(const std::vector<std::string>& args,
 }
 
 std::uintmax_t verified_snapshot_bytes(const VerifiedSnapshot& snapshot) {
-    std::uintmax_t bytes = snapshot.manifest_content.size();
+    std::uintmax_t bytes = snapshot.manifest_content().size();
     for (const auto& [path, file] : snapshot.files) {
         (void)path;
         if (file.bytes > std::numeric_limits<std::uintmax_t>::max() - bytes) {
@@ -421,7 +421,7 @@ int run_index_prune(const std::vector<std::string>& args) {
         if (options.apply) {
             try {
                 shin::generated_io::prune_snapshot(
-                    entry.path, kGeneratedDir, entry.snapshot->manifest_content);
+                    entry.path, kGeneratedDir, entry.snapshot->manifest_content());
                 action["applied"] = true;
                 ++pruned;
                 if (entry.snapshot_bytes >

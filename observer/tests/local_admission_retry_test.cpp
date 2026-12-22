@@ -9,6 +9,7 @@
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace shin::observer;
@@ -96,6 +97,17 @@ void admission_retries_share_the_serial_worker() {
 void resource_admission() {
     using namespace std::chrono_literals;
     const auto start = Clock::now();
+    SelectionDemand demand;
+    check(!demand.permits_preload(start, false, false), "an idle reader requested early preparation");
+    demand.served(start);
+    check(demand.permits_preload(start + 29s, false, false) &&
+          !demand.permits_preload(start + 30s, false, false), "completed read demand did not expire");
+    check(!demand.permits_preload(start + 1s, true, false) &&
+          !demand.permits_preload(start + 1s, false, true), "optional reader competed with foreground work");
+    demand.served(start + 25s);
+    check(demand.permits_preload(start + 31s, false, false) &&
+          !SelectionDemand{}.permits_preload(start + 31s, false, false),
+          "a fresh read failed to renew demand or shared it with another reader");
     RefreshPressure pressure;
     pressure.observe({400, 100}, start);
     check(!pressure.cpu(start), "a single cumulative reading claimed CPU pressure");
@@ -114,6 +126,14 @@ void resource_admission() {
     check(periodic.periodic() && !periodic.overdue(start + 4999ms) && periodic.overdue(start + 5s),
           "timer catch-up must be bounded");
     check(!RefreshIntent{RefreshCause::periodic, true}.periodic(), "reader demand treated as idle work");
+    check(periodic.can_yield_to_reader(start + 4999ms) && !periodic.can_yield_to_reader(start + 5s) &&
+          !RefreshIntent{RefreshCause::periodic, true, start}.can_yield_to_reader(start) &&
+          !RefreshIntent{RefreshCause::periodic}.can_yield_to_reader(start),
+          "reader warmup reset the original timer or deferred demand");
+    for (auto cause : {RefreshCause::enrollment, RefreshCause::initial, RefreshCause::change,
+                       RefreshCause::publication, RefreshCause::retry})
+        check(!RefreshIntent{cause, false, start}.can_yield_to_reader(start),
+              "reader warmup suppressed a required check");
     // A spare publication repeatedly moves the cursor beyond this timer.
     // Every rotation must still choose the same oldest eligible primary job.
     std::vector<RefreshIntent> due{periodic, {RefreshCause::publication, false, start + 1s},
@@ -153,8 +173,13 @@ void resource_admission() {
 
 class ControlledDispatch final : public LocalRefreshDispatch {
 public:
+    std::function<bool(const fs::path&)> warming;
+    bool reader_warming(const fs::path& root) const override { return warming && warming(root); }
+    bool primary_idle() const override { return !active.contains(held); }
     bool available(const RefreshIntent& intent) override {
         urgent = intent.interactive;
+        if (active.contains(held) && intent.periodic()) return false;
+        if (intent.interactive && refuse_reader) return false;
         return active.size() < 2;
     }
 
@@ -170,6 +195,7 @@ public:
         if (active.size() >= 2 || !active.emplace(request.root, request.maintenance_workspace_identity).second)
             invalid = true;
         if (starts.size() == 1) second_urgent = urgent;
+        if (intent.interactive) readers.push_back(request.root);
         starts.push_back(request.root);
         return true;
     }
@@ -194,11 +220,90 @@ public:
 
     fs::path home, held, failed, detached;
     std::optional<RefreshIntent> deferred;
-    bool resumed_once = false;
+    bool resumed_once = false, refuse_reader = false;
     bool urgent = false, second_urgent = false, invalid = false, cancelled = false;
     std::map<fs::path, std::string> active;
-    std::vector<fs::path> starts;
+    std::vector<fs::path> starts, readers;
 };
+
+void check_reader_turn(const LocalProjectRequest& project) {
+    ControlledDispatch pool;
+    bool waiting = false, ready = false;
+    pool.warming = [&](const auto& root) {
+        check(root == project.root && pool.starts.size() == 1, "unexpected timer during warmup");
+        waiting = true;
+        return !ready;
+    };
+    const auto admit = [&](const auto&) {
+        return Json{{"refresh_authority", "private-bootstrap"},
+                    {"workspace_identity", project.maintenance_workspace_identity}};
+    };
+    const auto stop = Clock::now() + std::chrono::seconds(5);
+    const auto result = run_local_watch_loop(project, {project.root}, 2, [&] { return Clock::now() >= stop; },
+        {}, {}, {}, admit, {}, nullptr, [&](auto deadline) {
+            if (waiting && !ready) {
+                check(pool.starts.size() == 1 && pool.active.empty(), "periodic scan ran during warmup");
+                ready = true; // Simulate the reader's ready frame waking this wait.
+            } else if (pool.active.empty() && !pool.starts.empty()) {
+                std::this_thread::sleep_until(deadline);
+            }
+        }, &pool);
+    check(ready && pool.starts.size() == 2 && result.at("watch").at("ticks") == 2,
+          "deferred timer was skipped or repeated");
+}
+
+void stalled_primary_and_waiting_readers(const std::vector<LocalProjectRequest>& projects) {
+    using namespace std::chrono_literals;
+    ControlledDispatch pool;
+    std::vector<fs::path> roots;
+    for (const auto& project : projects) roots.push_back(project.root);
+    pool.held = roots[0];
+    const auto admit = [&](const auto& request) {
+        const auto workspace = request.home / "projects" / digest(request.root.string());
+        return Json{{"refresh_authority", "private-bootstrap"},
+                    {"workspace_identity", directory_identity(workspace, true)}};
+    };
+    // Hold one primary turn across two cold reader requests. The fourth
+    // project has only a timer and must retain its place on the primary.
+    bool requesting = false, resumed = false, refused = false;
+    auto timers_due = Clock::time_point{};
+    const auto stop = Clock::now() + 6s;
+    const auto demand = [&] {
+        if (!requesting || resumed) return std::vector<fs::path>{};
+        if (pool.readers.empty()) return std::vector{roots[1], roots[2]};
+        if (pool.readers.size() == 1) {
+            pool.refuse_reader = !refused;
+            return std::vector{roots[2]};
+        }
+        check(pool.active.contains(roots[0]) && pool.starts.size() == 6, "lost the held primary");
+        pool.held.clear();
+        resumed = true;
+        return std::vector<fs::path>{};
+    };
+    LocalProjectRequest input;
+    input.home = projects.front().home;
+    run_local_watch_loop(input, roots, 0, [&] {
+        return pool.starts.size() >= 7 || Clock::now() >= stop;
+    }, {}, {}, [&](const auto&, const Json& state) {
+        if (!requesting && state.at("phase") == "current")
+            timers_due = std::max(timers_due, Clock::now() + std::chrono::milliseconds(state.at("retry_after_ms").get<unsigned>()));
+    }, admit, demand, nullptr, [&](auto) {
+        if (pool.starts.size() < 4 || pool.active.size() != 1 || resumed) return;
+        if (!requesting) {
+            // Let all three ordinary reconciliation timers become due.
+            std::this_thread::sleep_until(timers_due);
+            requesting = true;
+        } else if (pool.refuse_reader) {
+            check(pool.starts.size() == 5, "reader bypassed a capacity refusal");
+            refused = true;
+        } else {
+            throw std::runtime_error("an ineligible timer blocked a waiting reader on the spare");
+        }
+    }, &pool);
+    check(!pool.invalid && refused && resumed && pool.readers == std::vector{roots[1], roots[2]},
+          "reader priority or resource admission changed while the primary was blocked");
+    check(pool.starts.size() == 7 && pool.starts.back() == roots[3], "deferred timer lost its primary turn");
+}
 
 void concurrent_admissions() {
     Fixture fixture;
@@ -219,6 +324,8 @@ void concurrent_admissions() {
         owner.save(Json{{"root", entry.root.string()}, {"root_identity", entry.maintenance_root_identity},
             {"workspace_identity", entry.maintenance_workspace_identity}, {"prepared_snapshot", "preserved"}});
     }
+    check_reader_turn(registered.front());
+    stalled_primary_and_waiting_readers(registered);
     ControlledDispatch pool;
     pool.home = input.home;
     pool.held = registered[0].root;

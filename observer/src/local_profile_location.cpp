@@ -221,13 +221,13 @@ Json relocate_local_profile(const LocalProjectRequest& request) {
             {"profile_sha256", digest(destination_text)}, {"config_file", config_file.string()},
             {"config_parent_identity", config_parent_identity}, {"config_before_sha256", digest(old_config_text)},
             {"config_after_sha256", digest(next_config_text)}, {"registry_sha256", digest(registry_text)},
-            {"snapshot_id", verified.snapshot_id}, {"manifest_sha256", digest(verified.manifest_content)}, {"parts", parts}};
+            {"snapshot_id", verified.snapshot_id}, {"manifest_sha256", digest(verified.manifest_content())}, {"parts", parts}};
         journal.save(*intent);
     }
     require(intent->at("root_identity") == root_identity && intent->at("registry_sha256") == digest(registry_text) &&
         intent->at("profile_sha256") == digest(destination_text) && intent->at("config_file") == config_file.string() &&
         intent->at("config_parent_identity") == config_parent_identity && intent->at("snapshot_id") == verified.snapshot_id &&
-        intent->at("manifest_sha256") == digest(verified.manifest_content), "Relocation inputs changed; preserve the journal for review.");
+        intent->at("manifest_sha256") == digest(verified.manifest_content()), "Relocation inputs changed; preserve the journal for review.");
     const auto next_config_text = read_text(payload / "config-after.json", kMaximumStateBytes, true);
     require(intent->at("config_after_sha256") == digest(next_config_text), "Prepared configuration changed.");
     const auto held_config = read_text(config_file, kMaximumStateBytes, true);
@@ -268,7 +268,7 @@ Json relocate_local_profile(const LocalProjectRequest& request) {
         old_config.binding.at("state_identity") == directory_identity(old_config.state_dir, true) &&
         read_text(destination / profile_name, 1024 * 1024, false) == destination_text &&
         read_text(home / "registry/state.json", kMaximumStateBytes, true) == registry_text &&
-        read_text(old_config.out_dir / "docs/kb/generated/manifest.json", old_config.max_file_bytes, false) == verified.manifest_content,
+        read_text(old_config.out_dir / "docs/kb/generated/manifest.json", old_config.max_file_bytes, false) == verified.manifest_content(),
         "Relocation authority or snapshot changed before completion.");
     (*intent)["phase"] = "complete";
     journal.save(*intent);

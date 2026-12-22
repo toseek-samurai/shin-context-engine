@@ -1,6 +1,7 @@
 #pragma once
 
 #include "context_types.h"
+#include <span>
 
 namespace shin::context {
 
@@ -11,6 +12,8 @@ inline bool project_path_too_long(std::string_view path) noexcept {
 }
 
 std::string read_project_text(const fs::path& root, const std::string& path, std::size_t maximum_bytes);
+class SourceReadBatch;
+std::string read_project_text(const SourceReadBatch& batch, const std::string& path, std::size_t maximum_bytes);
 ProjectIgnoreBinding published_project_exclusions(const Profile& profile, const Json& manifest);
 void require_project_exclusions(const fs::path& root, const ProjectIgnoreBinding& expected);
 
@@ -26,16 +29,26 @@ struct ProjectFileCounts {
 class ProjectExclusions;
 
 struct ProjectFiles {
-    using TextVisitor = std::function<void(const std::string&, const FileMetadata&, const std::string&)>;
+    static constexpr unsigned max_text_workers = 2;
+    struct VerifiedText {
+        const std::string& path;
+        const FileMetadata& metadata;
+        const std::string& content;
+    };
+    using TextVisitor = std::function<void(std::span<const VerifiedText>)>;
 
     std::vector<std::string> documents;
     SourceFactPathResult sources;
     ProjectFileCounts omissions;
     ProjectIgnoreBinding exclusions;
 
-    // A visitor sees current verified text for up to the file limit. If the
-    // inventory is capped, its final sorted selection can differ from those visits.
-    static ProjectFiles scan(const Profile& profile, const fs::path& root, const TextVisitor& visit = {});
+    // Batches borrow verified text only for the duration of the call. If the
+    // inventory is capped, its final sorted selection can differ from the visits.
+    // An optional checkpoint can abort the scan by throwing. No caller
+    // receives an incomplete selection.
+    enum class Scan { full, reconciliation };
+    static ProjectFiles scan(const Profile& profile, const fs::path& root, const TextVisitor& visit = {},
+                             const std::function<void()>& checkpoint = {}, Scan mode = Scan::full);
     static bool is_document(const std::string& path);
     bool contains(const std::string& path) const;
     std::string link_status(const std::string& path) const;

@@ -342,14 +342,19 @@ void ProjectExclusions::enter_directory(const std::string& dir) {
 ProjectExclusions::Decision ProjectExclusions::decide(const std::string& path, bool directory, Decision parent) const {
     // Newline is forbidden in eligible paths. A separate directory marker keeps
     // patterns such as dir/* from accidentally excluding dir itself.
-    const auto subject = directory ? path + '\n' : path;
+    std::string marked;
+    if (directory) {
+        marked = path;
+        marked.push_back('\n');
+    }
+    const std::string_view subject = directory ? marked : path;
     if (!parent.git_ignored && !git_rules_.empty()) {
         std::string_view base(path);
         for (;;) {
             const auto slash = base.rfind('/');
             base = slash == std::string_view::npos ? std::string_view{} : base.substr(0, slash);
             if (const auto rules = git_rules_.find(base); rules != git_rules_.end()) {
-                const auto local = std::string_view(subject).substr(base.empty() ? 0 : base.size() + 1);
+                const auto local = subject.substr(base.empty() ? 0 : base.size() + 1);
                 const auto match = rules->second->last_match(local);
                 if (match >= 0) { parent.git_ignored = !rules->second->includes(match); break; }
             }

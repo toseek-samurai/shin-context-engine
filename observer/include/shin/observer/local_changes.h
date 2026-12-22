@@ -33,7 +33,23 @@ public:
     std::string failure_reason() const;
     // Fence native delivery before comparing qualification's before/after tokens.
     // Destruction must be externally serialized with all calls to this object.
-    void flush();
+    struct FlushTiming {
+        double total_ms = 0;
+#ifdef __APPLE__
+        double serialized_ms = 0, native_ms = 0, callbacks_ms = 0;
+        double bounded_wait_ms = 0, inventory_ms = 0, interrupted_ms = 0;
+#endif
+    };
+    void flush(FlushTiming* timing = nullptr);
+#ifdef __APPLE__
+    // A false result requires an independent inventory or a successful
+    // completion from this exact call. A peer's drain has no such signal.
+    bool flush_for_query(std::function<bool()>& completed, FlushTiming* timing = nullptr);
+#endif
+    // Only a fresh completed drain with the original token can report quiet.
+    // Pending means this caller did not start or wait for a drain.
+    enum class Membership { quiet, changed, unavailable, pending, timed_out };
+    Membership membership_since(std::uint64_t epoch) noexcept;
 
 private:
     class Impl;

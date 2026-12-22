@@ -42,12 +42,23 @@ void test(const fs::path& base, const fs::path& registry) {
     expect(generation_execution_count() == before + 1 && cache->metrics().at("reuses") == 1,
            "shared preparation regenerated");
     const auto count = observe_worktree(options).source_facts.size();
-    expect(cache->metrics().at("verified_source_files") == 2 * count,
+    expect(cache->metrics().at("full_passes") == 2 && cache->metrics().at("verified_source_files") == 2 * count,
            "ordinary gates silently used the refresh shortcut");
     // An event stream can only defer repeated byte checks until the
     // closing gate. Even an undelivered addition must prevent publication.
     bool quiet = true;
     auto refresh = [&] { return ValidationGeneration::for_refresh(options, [&] { return quiet; }); };
+    // A delayed first notification cannot establish the baseline, even if
+    // the next event probe would claim the selection is unchanged.
+    const auto prior = observe_worktree(options);
+    write(options.root / "opening.js", "export const arrived = true;\n");
+    unsigned probes = 0;
+    auto delayed = ValidationGeneration::for_refresh(options, [&] { ++probes; return true; });
+    bool mismatch = false;
+    try { (void)delayed->start_refresh(options, prior); }
+    catch (const CliError& error) { mismatch = error.code() == "file-changed-during-verification"; }
+    fs::remove(options.root / "opening.js");
+    expect(mismatch && probes == 0, "opening audit accepted a stale inventory or used an event hint");
     auto shared = refresh();
     const auto opening = shared->start_refresh(options, observe_worktree(options));
     expect(opening == generation_fingerprint(options), "opening observation changed the fingerprint");
@@ -58,16 +69,32 @@ void test(const fs::path& base, const fs::path& registry) {
     const auto evidence = shared->finish_refresh(options);
     expect(evidence && evidence->inventory.source_facts == observe_worktree(options).source_facts &&
            evidence->audit.scanned_files == count, "closing pass lost the audited inventory");
-    expect(shared->metrics().at("verified_source_files") == count && !shared->acquire(options),
+    expect(shared->metrics().at("full_passes") == 1 && shared->metrics().at("verified_source_files") == count &&
+           !shared->acquire(options),
            "refresh did not finish with one independent byte check");
+    const auto observed = [&] {
+        auto input = std::make_unique<AuditedWorktree>();
+        input->inventory = observe_worktree(options, &input->audit);
+        return PublicationObservation{load_verified_snapshot(options.out_root), std::move(input)};
+    };
+    shared = refresh();
+    expect(shared->start_qualification(options, observed()) == opening, "cold opening missed generation inputs");
+    expect(shared->acquire(options) && shared->refresh_audit(options), "cold observation lost the source audit");
+    const auto closed = shared->finish_refresh(options);
+    expect(closed && closed->audit.scanned_files == count && shared->metrics().at("verified_source_files") == count,
+           "cold qualification did not close with a complete byte check");
     shared = refresh();
     expect(bool(shared->acquire(options)), "missing refresh baseline");
     quiet = false;
     expect(shared->acquire(options) && shared->metrics().at("verified_source_files") == count,
            "lost observation did not restore full verification");
     shared->finish_refresh(options);
+    expect(shared->metrics().at("full_passes") == 2 &&
+           shared->metrics().at("verified_source_files") == 2 * count,
+           "an intermediate fallback replaced the mandatory closing check");
     quiet = true;
     shared = refresh();
+    expect(shared->start_qualification(options, observed()) == opening, "cold reopen changed the fingerprint");
     expect(bool(shared->acquire(options)), "missing quiet baseline");
     write(options.root / "undelivered.js", "export const missing = 1;");
     bool rejected = false;

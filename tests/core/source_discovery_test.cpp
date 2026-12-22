@@ -8,6 +8,8 @@
 #include "generated_io.h"
 #include "generated_snapshot.h"
 #include "source_cache.h"
+#include "source_cache_sqlite.h"
+#include "incremental_index.h"
 #include "source_context.h"
 #include "source_routing.h"
 #include "source_relations.h"
@@ -2202,6 +2204,29 @@ void automatic_freshness_checks(const fs::path& parent) {
     expect(!verify().current, "unchanged members do not mask an exclusion rule edit");
 }
 
+void packed_declaration_previews(const Profile& profile) {
+    const std::vector<std::string> paths{"src/packed.js"};
+    const auto secret = "sk-" + std::string(64, 'Q');
+    const std::vector<std::string> lines{"class Alpha { run() {} } class Beta { run() {} }",
+        "function after() {}", std::string(512, ' ') + secret};
+    SyntaxFacts syntax;
+    syntax.supported = syntax.complete = true;
+    syntax.language = "ts";
+    syntax.declarations = {{"run", "method", false, 1, 1, 1, 14}, {"run", "method", false, 1, 1, 1, 38},
+                           {"combined", "function", false, 2, 1, 2, 49}, {"after", "function", false, 2, 2, 2, 57},
+                           {"left", "method", false, 3, 3, 3, 63}, {"right", "method", false, 3, 3, 3, 66}};
+    std::string language = "ts";
+    std::vector<FactRow> rows;
+    SourceRelationInputs relations;
+    apply_syntax_source_facts(profile, paths.front(), syntax, lines, language, rows, relations, SourceMembership(paths));
+    expect(rows.size() == 6 && rows[0].id != rows[1].id && rows[0].summary == lines[0] &&
+           rows[1].summary == lines[0], "one shared header must preserve each declaration");
+    expect(rows[2].summary == lines[0] + " " + lines[1] && rows[3].summary == lines[1],
+           "a header must match both endpoints of the source range");
+    expect(rows[4].summary.starts_with("[REDACTED:") && rows[4].summary == rows[5].summary &&
+           rows[4].summary.find(secret) == std::string::npos, "shared headers exposed unmasked text");
+}
+
 void automatic_source_checks(const fs::path& parent) {
     Fixture f(parent);
     fs::remove(f.options.root / "README.md");
@@ -2211,6 +2236,7 @@ void automatic_source_checks(const fs::path& parent) {
     profile.source_fact_roots = {"."};
     profile.source_fact_extensions.clear();
     profile.source_fact_extractors = {"language", "retool"};
+    packed_declaration_previews(profile);
     const std::string shell = "#!/bin/sh\nprintf 'Quillrotation\\n'\n";
     f.write("bin/rotate", shell);
     f.write("bin/.gitignore", "absent\n");
@@ -4267,6 +4293,43 @@ void context_checks(const fs::path& parent) {
            use.at("text") == "import types.Needed;\n", "incoming ranges exclude unrelated declarations in the same file");
 }
 
+void streamed_cache_checks(const fs::path& parent) {
+    Fixture f(parent);
+    SourceCache slot(fs::absolute(f.base / "streamed"), "acc1234500010001");
+    sqlite3* raw = nullptr;
+    const auto opened = sqlite3_open(":memory:", &raw);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    expect(opened == SQLITE_OK && sqlite3_db_config(raw, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) == SQLITE_OK,
+           "private SQLite fixture");
+    expect(sqlite3_exec(raw, "PRAGMA page_size=4096; CREATE TABLE records(data BLOB);"
+                            "INSERT INTO records VALUES(randomblob(2234567));"
+                            "CREATE TEMP TABLE scratch(data TEXT); INSERT INTO scratch VALUES('never publish');",
+                        nullptr, nullptr, nullptr) == SQLITE_OK, "multi-block cache setup");
+    sqlite3_int64 size = 0;
+    std::unique_ptr<unsigned char, decltype(&sqlite3_free)> bytes(sqlite3_serialize(raw, "main", &size, 0), sqlite3_free);
+    expect(bytes && size > 2 * 1024 * 1024 && size % (1024 * 1024), "cache needs a partial last block");
+    const std::string expected(reinterpret_cast<const char*>(bytes.get()), static_cast<std::size_t>(size));
+    const IncrementalSources::Hash hash = [](const std::string& b) { return fnv1a64(b); };
+    const auto deadline = SteadyClock::now() + std::chrono::seconds(30);
+    const auto want = source_image_seal(hash, expected.size(), [&](std::size_t at, std::span<char> block) {
+        expected.copy(block.data(), block.size(), at);
+    });
+    expect(save_source_cache(raw, slot, deadline, &hash) == want && slot.load() == expected,
+           "streamed page bytes or ordered seal changed");
+    rejected([&] { slot.save_image(4, [](const auto& write) { write("abc"); }); });
+    rejected([&] { slot.save_image(4, [](const auto& write) { write("ab"); write("cde"); }); });
+    rejected([&] { slot.save_image(SourceCache::maximum_bytes + 1, [](const auto&) {}); });
+    rejected([&] { save_source_cache(raw, slot, SteadyClock::now(), &hash); }, "source-discovery-timeout");
+    const IncrementalSources::Hash fail_second = [calls = 0](const std::string& b) mutable {
+        if (++calls == 2) throw CliError("seal-interrupted", "test", "Interrupted digest", 1, false, "Retry.");
+        return fnv1a64(b);
+    };
+    rejected([&] { save_source_cache(raw, slot, deadline, &fail_second); }, "seal-interrupted");
+    expect(slot.load() == expected, "partial cache replaced the last complete image");
+    expect(save_source_cache(raw, slot, deadline, nullptr).empty() && slot.load() == expected,
+           "recovery or unsealed image differs from SQLite serialization");
+}
+
 void disk_checks(const fs::path& parent) {
     Fixture f(parent);
     f.write("src/live.sql", "SELECT persistentNeedle;\n");
@@ -4361,6 +4424,10 @@ void disk_checks(const fs::path& parent) {
     fs::remove(database);
     fs::rename(displaced, database);
     const std::string key = database.stem().string();
+    const auto missing = cache / "unpublished";
+    rejected([&] { SourceCache absent(missing, key, SourceCache::Open::existing); },
+             "source-cache-invalid-directory");
+    expect(!fs::exists(missing), "cache preloading created an absent directory");
     {
         SourceCache held(cache, key);
         rejected([&] { SourceCache collision(cache, key); }, "source-cache-busy");
@@ -4372,6 +4439,11 @@ void disk_checks(const fs::path& parent) {
 #else
     fs::permissions(pending, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
 #endif
+    {
+        SourceCache pinned(cache, key, SourceCache::Open::existing);
+        rejected([&] { pinned.save("uncommitted"); }, "source-cache-io");
+        expect(fs::exists(pending), "speculative reader recovered a writer's pending image");
+    }
     {
         SourceDiscoveryIndex recovered(f.options, cache);
         expect(!fs::exists(pending), "interrupted pending reclaimed");
@@ -4385,7 +4457,7 @@ void disk_checks(const fs::path& parent) {
     rejected([&] { SourceDiscoveryIndex unsafe(f.options, cache); }, "source-cache-invalid-directory");
 }
 void prepared_cache_checks(const fs::path& parent) {
-    for (const std::string change : {"quiet", "unavailable", "dirty", "bytes", "membership", "link", "profile",
+    for (const std::string change : {"candidate", "quiet", "unavailable", "dirty", "bytes", "membership", "link", "profile",
                                      "ignore", "output", "after-write", "total-limit", "file-limit"}) {
         Fixture f(parent);
         auto& options = f.options;
@@ -4422,6 +4494,32 @@ void prepared_cache_checks(const fs::path& parent) {
         };
         options.generation_admission = GenerationAdmission::reuse(options, generation_fingerprint(options), nullptr, watch);
         expect(bool(options.generation_admission), "missing bootstrap admission");
+        if (change == "candidate") {
+            unsigned checks = 0;
+            const auto confirmed = [&] { ++checks; return true; };
+            auto candidate = options;
+            candidate.incremental_sources = std::make_shared<IncrementalSources>(
+                [](const std::string& text) { return fnv1a64(text); });
+            // A regular admission or a persistent cache cannot borrow this probe.
+            rejected([&] { SourceDiscoveryIndex invalid(candidate, {}, nullptr, confirmed); });
+            candidate.generation_admission = GenerationAdmission::reuse(candidate,
+                generation_fingerprint(candidate), nullptr, [] { return false; }, true);
+            rejected([&] { SourceDiscoveryIndex invalid(candidate, cache, nullptr, confirmed); },
+                     "source-discovery-invalid-binding");
+            rejected([&] { SourceDiscoveryIndex invalid(candidate, {}, candidate.generation_admission.get(), confirmed); },
+                     "source-discovery-invalid-binding");
+            expect(checks == 0 && !fs::exists(cache), "invalid preparation consumed a candidate hint");
+            SourceDiscoveryIndex denied(candidate, {}, nullptr, [] { return false; });
+            expect(denied.preparation_metrics().at("membership_walks") == 2, "denied probes skipped full selection");
+            SourceDiscoveryIndex prepared(candidate, {}, nullptr, confirmed);
+            expect(checks == 2 && prepared.preparation_metrics().at("membership_walks") == 0,
+                   "cache build did not check membership independently at both ends");
+            f.write("src/unobserved.js", "export const newMember = 1;\n");
+            rejected([&] { (void)prepared.query(candidate, {"bootstrapWitness"}); });
+            rejected([&] { candidate.generation_admission->verify_content(candidate); });
+            expect(checks == 2, "candidate hint escaped into a query or final verification");
+            continue;
+        }
         SourceDiscoveryIndex prepared(options, {}, options.generation_admission.get());
         SnapshotLoadLimits limits;
         if (change == "quiet" || change == "unavailable" || change == "dirty") {
@@ -4529,6 +4627,9 @@ void published_cache_transfer_checks(const fs::path& parent) {
                "query text and normalization tables cannot enter a transferred cache");
     }
     const auto transferred = prepared.preparation_metrics();
+    expect(transferred.at("transfer_walks") == 4 &&
+           transferred.at("transfer_inputs_ms") <= transferred.at("transfer_verify_ms"),
+           "both byte passes require opening and closing input checks");
     expect(transferred.at("cache_status") == "persisted" && transferred.at("index_builds") == 1 &&
            transferred.at("persist_ms").is_number(), "transfer reports persistence without rebuilding");
     expect(transferred.at("transfer_ms").get<double>() >=
@@ -4540,6 +4641,27 @@ void published_cache_transfer_checks(const fs::path& parent) {
     expect(actual.at("cache").at("status") == "restored" && actual.at("reuse").at("index_builds") == 0 &&
            actual.at("results")[0].at("candidates") == expected.at("results")[0].at("candidates"),
            "published cache restores with query parity");
+
+    const auto snapshot = [](const auto& output) {
+        return fnv1a64(output.files.at((kGeneratedDir / "manifest.json").generic_string()));
+    };
+    {
+        auto candidate_lock = lock_index_for_read(candidate.out_root);
+        auto published_lock = lock_index_for_read(published.out_root);
+        SourceDiscoveryIndex staged(candidate);
+        PublicationObservation closing;
+        const auto directory = fs::absolute(f.base / "bound-cache");
+        rejected([&] { staged.persist_published_copy(f.options, "wrong", {}, directory, closing); },
+                 "source-discovery-snapshot-changed");
+        expect(!fs::exists(directory), "wrong binding created a cache");
+        const auto proof = staged.persist_published_copy(f.options, snapshot(generated), {}, directory, closing);
+        const auto metrics = staged.preparation_metrics();
+        expect(proof && closing.snapshot.snapshot_id == snapshot(generated) &&
+               metrics.at("transfer_walks") == 4 &&
+               metrics.at("transfer_inputs_ms") <= metrics.at("transfer_verify_ms"),
+               "bound transfer lost a full input inventory");
+        proof->verify_content(f.options);
+    }
 
     // Each failure starts from fresh admissions so an earlier metadata change
     // cannot mask a missing source, profile, dependency or output fence.
@@ -4560,6 +4682,7 @@ void published_cache_transfer_checks(const fs::path& parent) {
         stale_published.generation_admission = stale_candidate.generation_admission->published_copy(
             stale_candidate, stale_published);
         SourceDiscoveryIndex stale_prepared(stale_candidate);
+        SourceDiscoveryIndex stale_bound(stale_candidate);
         const std::string change(mutation);
         if (change == "membership") mutated.write("src/added.sql", "SELECT added;\n");
         else if (change == "link") fs::remove(mutated.options.root / "target.bin");
@@ -4576,6 +4699,10 @@ void published_cache_transfer_checks(const fs::path& parent) {
         }
         const auto refused_cache = fs::absolute(mutated.base / "published-cache");
         rejected([&] { stale_prepared.persist_published_cache(stale_published, refused_cache); });
+        PublicationObservation closing;
+        rejected([&] { stale_bound.persist_published_copy(mutated.options, snapshot(stale_generated), {},
+                                                         refused_cache, closing); });
+        expect(!closing.sources && closing.snapshot.snapshot_id.empty(), "refusal returned a publication");
         expect(!fs::exists(refused_cache), "changed closure persisted a source cache");
     }
 }
@@ -4645,6 +4772,7 @@ int main(int argc, char** argv) {
         shin::context::snapshot_checks(argv[1]);
         shin::context::asserted_example_checks(argv[1]);
         shin::context::context_checks(argv[1]);
+        shin::context::streamed_cache_checks(argv[1]);
         shin::context::disk_checks(argv[1]);
         shin::context::prepared_cache_checks(argv[1]);
         shin::context::published_cache_transfer_checks(argv[1]);

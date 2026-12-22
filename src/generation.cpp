@@ -12,6 +12,8 @@
 #include "source_read.h"
 #include <array>
 #include <iterator>
+#include <span>
+#include <utility>
 
 namespace shin::context {
 
@@ -117,10 +119,9 @@ static void append_markdown_authority_rows(const std::vector<SourceDoc>& docs,
     }
 }
 
-static std::vector<DecisionRow> build_decision_rows(const std::vector<SourceDoc>& docs,
-                                             const std::map<std::string, std::vector<FactRow>>& facts_by_doc) {
+static std::vector<DecisionRow> build_decision_rows(const GeneratedRows& generated) {
     std::vector<DecisionRow> rows;
-    for (const SourceDoc& doc : docs) {
+    for (const SourceDoc& doc : generated.docs) {
         if (doc.doc_type == "adr") {
             const std::string status = doc.status;
             DecisionRow row{doc.id,
@@ -140,11 +141,12 @@ static std::vector<DecisionRow> build_decision_rows(const std::vector<SourceDoc>
             row.verification_level = provenance.verification_level;
             rows.push_back(std::move(row));
         }
-        auto it = facts_by_doc.find(doc.path);
-        if (it == facts_by_doc.end()) {
+        auto it = generated.facts_by_doc.find(doc.path);
+        if (it == generated.facts_by_doc.end()) {
             continue;
         }
-        for (const FactRow& fact : it->second) {
+        const auto [begin, count] = it->second;
+        for (const FactRow& fact : std::span(generated.facts).subspan(begin, count)) {
             if (fact.record_type != "decision") {
                 continue;
             }
@@ -268,8 +270,26 @@ static std::string typed_references_jsonl(const std::vector<TypedReferenceRow>& 
     return out.str();
 }
 
+// Avoid repeatedly doubling a multi-megabyte stream while the input rows
+// are still live. Hints include common field names and framing. They only
+// size the initial allocation; escaping and all output checks stay exact.
+template<class Rows, class Estimate>
+static std::ostringstream row_stream(const Rows& rows, Estimate estimate) {
+    constexpr std::size_t max_hint = 64U * 1024 * 1024;
+    std::size_t bytes = 0;
+    for (const auto& row : rows) {
+        bytes += std::min(max_hint - bytes, estimate(row));
+        if (bytes == max_hint) break;
+    }
+    std::string storage;
+    storage.reserve(bytes);
+    return std::ostringstream(std::move(storage));
+}
+
 static std::string facts_jsonl(std::vector<FactRow> rows, const IncrementalSources::SegmentPlan& plan) {
-    std::ostringstream out;
+    auto out = row_stream(rows, [](const FactRow& row) {
+        return 640 + row.path.size() + row.title.size() + row.summary.size() + row.id.size() + row.source.size();
+    });
     const auto render = [&](FactRow row) {
         out << "{"
             << "\"id\":" << json_string(row.id)
@@ -293,14 +313,14 @@ static std::string facts_jsonl(std::vector<FactRow> rows, const IncrementalSourc
         out << ",\"topics\":" << json_string_array(row.topics)
             << "}\n";
     };
+    std::size_t retained_bytes = 0;
     if (plan.ranges.empty()) {
         for (auto& row : rows) render(std::move(row));
     } else {
         for (const auto& range : plan.ranges) {
             if (!range.retained.empty()) {
-                out << range.retained;
                 range.output->bytes = range.retained.size();
-                for (auto i = range.begin; i < range.end; ++i) rows[i] = {};
+                retained_bytes += range.retained.size();
             } else {
                 const auto start = out.tellp();
                 for (auto i = range.begin; i < range.end; ++i) render(std::move(rows[i]));
@@ -309,11 +329,35 @@ static std::string facts_jsonl(std::vector<FactRow> rows, const IncrementalSourc
         }
     }
     if (!out) throw_index_error("fact-generation-failed", "Cannot render generated facts.");
-    return std::move(out).str();
+    auto fresh = std::move(out).str();
+    if (!retained_bytes) return fresh;
+
+    // All range lengths are known now. Copy the sealed spans directly to
+    // their final buffer without growing a stream around a large old image.
+    std::string joined;
+    if (retained_bytes > joined.max_size() - fresh.size())
+        throw_index_error("fact-generation-failed", "Generated facts exceed the string size limit.");
+    joined.reserve(retained_bytes + fresh.size());
+    std::string_view remaining = fresh;
+    for (const auto& range : plan.ranges) {
+        if (!range.retained.empty()) {
+            joined.append(range.retained);
+        } else {
+            const auto size = range.output->bytes;
+            if (size > remaining.size()) throw std::logic_error("Missing fresh fact range");
+            joined.append(remaining.substr(0, size));
+            remaining.remove_prefix(size);
+        }
+    }
+    if (!remaining.empty()) throw std::logic_error("Unexpected fresh fact range");
+    return joined;
 }
 
 static std::string sections_jsonl(const std::vector<SectionRow>& rows) {
-    std::ostringstream out;
+    auto out = row_stream(rows, [](const SectionRow& row) {
+        return 384 + row.indexed_text.size() + row.heading.size() + row.preview.size() +
+               row.path.size() + row.anchor.size() + row.document_id.size();
+    });
     for (const SectionRow& row : rows) {
         out << "{"
             << "\"document_id\":" << json_string(row.document_id)
@@ -336,11 +380,14 @@ static std::string sections_jsonl(const std::vector<SectionRow>& rows) {
             << ",\"topics\":" << json_string_array(row.topics)
             << "}\n";
     }
-    return out.str();
+    return std::move(out).str();
 }
 
 static std::string links_jsonl(const std::vector<LinkRow>& rows) {
-    std::ostringstream out;
+    auto out = row_stream(rows, [](const LinkRow& row) {
+        return 192 + row.text.size() + row.path.size() + row.target.size() +
+               row.resolved_path.size() + row.source_symbol.size();
+    });
     for (const LinkRow& row : rows) {
         out << "{"
             << "\"path\":" << json_string(row.path)
@@ -384,72 +431,45 @@ static std::string topics_jsonl(const Profile& profile, const std::map<std::stri
     return out.str();
 }
 
-using IndexTermSet = std::unordered_set<std::string>;
-
-static void add_index_terms_from_text(IndexTermSet& terms, const std::string& text) {
-    const auto extracted = lexical_match_terms(text, false);
-    terms.insert(extracted.begin(), extracted.end());
-}
-
-struct IndexTermExtractionCache {
+struct TermPostingWorkerState {
+    static constexpr std::size_t keys_per_run = 16384;
+    PostingBatches runs;
+    GeneratedPostingMap postings;
     static constexpr std::size_t maximum_entries = 1024;
     std::unordered_map<std::string, std::vector<std::string>> text_terms;
-};
 
-static void add_index_terms_from_text(IndexTermSet& terms,
-                               const std::string& text,
-                               IndexTermExtractionCache& cache) {
-    if (text.size() > 160) {
-        add_index_terms_from_text(terms, text);
-        return;
+    void flush() {
+        if (postings.empty()) return;
+        runs.emplace_back(postings);
+        postings.clear();
     }
-    auto it = cache.text_terms.find(text);
-    if (it == cache.text_terms.end()) {
-        if (cache.text_terms.size() >= IndexTermExtractionCache::maximum_entries) {
-            add_index_terms_from_text(terms, text);
-            return;
+
+    // Each worker visits a whole row before moving to the next, in wire
+    // order. The last posting therefore deduplicates terms shared by fields.
+    void add(std::string_view text, GeneratedPostingRow row) {
+        const auto append = [&](auto&& term) {
+            auto& rows = postings[std::forward<decltype(term)>(term)];
+            if (rows.empty() || rows.back().index != row.index || rows.back().kind != row.kind)
+                rows.push_back(row);
+        };
+        if (text.size() <= 160) {
+            std::string key(text);
+            auto it = text_terms.find(key);
+            if (it == text_terms.end() && text_terms.size() < maximum_entries)
+                it = text_terms.emplace(std::move(key), lexical_match_terms(text, false)).first;
+            if (it != text_terms.end()) {
+                for (const auto& term : it->second) append(term);
+                return;
+            }
         }
-        it = cache.text_terms.emplace(text, lexical_match_terms(text, false)).first;
+        for (auto& term : lexical_match_terms(text, false)) append(std::move(term));
     }
-    terms.insert(it->second.begin(), it->second.end());
-}
 
-static void add_terms_postings(GeneratedPostingMap& postings,
-                        const IndexTermSet& terms,
-                        PostingKind kind,
-                        int row_index) {
-    for (const std::string& term : terms) {
-        auto [posting, inserted] = postings.try_emplace(term);
-        (void)inserted;
-        posting->second.push_back({row_index, kind});
+    void post(const FactRow& fact, PostingKind kind, int index) {
+        for (const auto& field : fact_match_fields(fact))
+            if (field.primary) add(field.text, {index, kind});
     }
-}
-
-static IndexTermSet section_index_terms(const SectionRow& row, IndexTermExtractionCache& cache) {
-    IndexTermSet terms;
-    terms.reserve(64);
-    for (const auto& field : section_match_fields(row)) {
-        if (field.primary) add_index_terms_from_text(terms, std::string(field.text), cache);
-    }
-    return terms;
-}
-
-static IndexTermSet fact_index_terms(const FactRow& row, IndexTermExtractionCache& cache) {
-    IndexTermSet terms;
-    terms.reserve(48);
-    for (const auto& field : fact_match_fields(row)) {
-        if (field.primary) add_index_terms_from_text(terms, std::string(field.text), cache);
-    }
-    return terms;
-}
-
-static IndexTermSet decision_index_terms(const DecisionRow& row, IndexTermExtractionCache& cache) {
-    return fact_index_terms(query_fact_row(row), cache);
-}
-
-static IndexTermSet typed_reference_index_terms(const TypedReferenceRow& row, IndexTermExtractionCache& cache) {
-    return fact_index_terms(query_fact_row(row), cache);
-}
+};
 
 static std::size_t estimate_term_posting_capacity(const GeneratedRows& rows) {
     return std::max<std::size_t>(
@@ -458,31 +478,8 @@ static std::size_t estimate_term_posting_capacity(const GeneratedRows& rows) {
             rows.contracts.size() * 4 + rows.runbooks.size() * 4);
 }
 
-struct TermPostingWorkerState {
-    GeneratedPostingMap postings;
-    IndexTermExtractionCache cache;
-};
-
-struct TermPostingBuildResult {
-    GeneratedPostingMap postings;
-    int worker_count = 1;
-};
-
-static void merge_term_posting_map(GeneratedPostingMap& target, GeneratedPostingMap& source) {
-    for (auto it = source.begin(); it != source.end();) {
-        const auto existing = target.find(it->first);
-        if (existing == target.end()) {
-            ++it;
-            continue;
-        }
-        existing->second.insert(existing->second.end(), it->second.begin(), it->second.end());
-        it = source.erase(it);
-    }
-    target.merge(source);
-}
-
-static TermPostingBuildResult build_term_postings(const GeneratedRows& rows, BuildPhaseTimings* timings,
-                                                  const std::vector<unsigned char>& retained) {
+static PostingBatches build_term_postings(const GeneratedRows& rows, BuildPhaseTimings* timings,
+                                           const std::vector<int>& fresh_ids, int& posting_workers) {
     constexpr std::size_t kTargetRowsPerWorker = 2048;
     const std::size_t sections_end = rows.sections.size();
     const std::size_t facts_end = sections_end + rows.facts.size();
@@ -490,55 +487,49 @@ static TermPostingBuildResult build_term_postings(const GeneratedRows& rows, Bui
     const std::size_t contracts_end = decisions_end + rows.contracts.size();
     const std::size_t total_rows = contracts_end + rows.runbooks.size();
     const unsigned int workers = worker_count_for_items(total_rows, kTargetRowsPerWorker);
+    posting_workers = static_cast<int>(workers);
     const std::size_t estimated_capacity = estimate_term_posting_capacity(rows);
 
     std::vector<TermPostingWorkerState> worker_states(workers);
     for (TermPostingWorkerState& state : worker_states) {
-        state.postings.reserve(estimated_capacity / workers + 1024);
-        state.cache.text_terms.reserve(IndexTermExtractionCache::maximum_entries);
+        state.postings.reserve(std::min(estimated_capacity / workers + 1024, state.keys_per_run));
+        state.text_terms.reserve(TermPostingWorkerState::maximum_entries);
     }
 
     // Static row ranges keep posting IDs ordered across the deterministic worker merge.
     parallel_for_worker_indices(total_rows, workers, [&](unsigned int worker, std::size_t index) {
         TermPostingWorkerState& state = worker_states[worker];
         if (index < sections_end) {
-            add_terms_postings(state.postings, section_index_terms(rows.sections[index], state.cache),
-                               PostingKind::section, static_cast<int>(index));
+            for (const auto& field : section_match_fields(rows.sections[index])) {
+                if (field.primary) state.add(field.text, {static_cast<int>(index), PostingKind::section});
+            }
         } else if (index < facts_end) {
             const std::size_t row = index - sections_end;
-            if (!retained.empty() && retained[row]) return;
-            add_terms_postings(state.postings, fact_index_terms(rows.facts[row], state.cache),
-                               PostingKind::fact, static_cast<int>(row));
+            const int id = fresh_ids.empty() ? static_cast<int>(row) : fresh_ids[row];
+            state.post(rows.facts[row], PostingKind::fact, id);
         } else if (index < decisions_end) {
             const std::size_t row = index - facts_end;
-            add_terms_postings(state.postings, decision_index_terms(rows.decisions[row], state.cache),
-                               PostingKind::decision, static_cast<int>(row));
+            state.post(query_fact_row(rows.decisions[row]), PostingKind::decision, static_cast<int>(row));
         } else if (index < contracts_end) {
             const std::size_t row = index - decisions_end;
-            add_terms_postings(state.postings, typed_reference_index_terms(rows.contracts[row], state.cache),
-                               PostingKind::contract, static_cast<int>(row));
+            state.post(query_fact_row(rows.contracts[row]), PostingKind::contract, static_cast<int>(row));
         } else {
             const std::size_t row = index - contracts_end;
-            add_terms_postings(state.postings, typed_reference_index_terms(rows.runbooks[row], state.cache),
-                               PostingKind::runbook, static_cast<int>(row));
+            state.post(query_fact_row(rows.runbooks[row]), PostingKind::runbook, static_cast<int>(row));
         }
+        // Never split a row: fields in one row share the same deduplication state.
+        if (state.postings.size() >= state.keys_per_run) state.flush();
     });
 
     if (timings) timings->peak_rss_bytes["term_worker_maps"] = process_peak_rss_bytes();
+    PostingBatches batches;
+    batches.reserve(workers);
     for (auto& state : worker_states) {
-        decltype(state.cache.text_terms){}.swap(state.cache.text_terms);
+        state.flush();
+        for (auto& run : state.runs) batches.push_back(std::move(run));
     }
-    GeneratedPostingMap postings = std::move(worker_states.front().postings);
-    if (workers > 1) {
-        postings.reserve(estimated_capacity);
-        for (std::size_t worker = 1; worker < worker_states.size(); ++worker) {
-            merge_term_posting_map(postings, worker_states[worker].postings);
-        }
-    }
-    if (timings) timings->peak_rss_bytes["term_merged"] = process_peak_rss_bytes();
-    return {std::move(postings), static_cast<int>(workers)};
+    return batches;
 }
-
 
 static std::string row_offsets_tsv(const std::string& jsonl) {
     std::ostringstream offsets_out;
@@ -706,11 +697,21 @@ static std::string manifest_json(const Profile& profile,
         << "    {\"name\":\"manifest\",\"type\":\"json\",\"path\":\"docs/kb/generated/manifest.json\",\"rows\":1}\n"
         << "  ],\n"
         << "  \"generated_file_integrity\": {\"algorithm\":\"fnv1a64\",\"files\":[\n";
+    std::vector<std::string_view> contents;
+    std::vector<std::uintmax_t> sizes;
+    contents.reserve(generated_files.size());
+    sizes.reserve(generated_files.size());
+    for (const auto& file : generated_files) {
+        contents.emplace_back(file.second);
+        sizes.push_back(file.second.size());
+    }
+    std::vector<std::string> hashes(contents.size());
+    hash_snapshot_artifacts(sizes, [&](auto i) { hashes[i] = fnv1a64(contents[i]); });
     std::size_t integrity_index = 0;
     for (const auto& [path, content] : generated_files) {
         out << "    {\"path\":" << json_string(path)
             << ",\"bytes\":" << content.size()
-            << ",\"content_hash\":" << json_string(fnv1a64(content)) << "}";
+            << ",\"content_hash\":" << json_string(hashes[integrity_index]) << "}";
         if (++integrity_index < generated_files.size()) {
             out << ",";
         }
@@ -755,15 +756,20 @@ static void append_generated_doc_rows(const Profile& profile,
         doc_sections = build_sections(profile, doc, &rows.structured_data);
         doc_facts = build_fact_rows(profile, doc);
     }
-    rows.sections.insert(rows.sections.end(), doc_sections.begin(), doc_sections.end());
+    rows.sections.insert(rows.sections.end(), std::make_move_iterator(doc_sections.begin()),
+                         std::make_move_iterator(doc_sections.end()));
     std::vector<LinkRow> doc_links = build_links(profile, root, doc, wiki_pages, project);
-    rows.links.insert(rows.links.end(), doc_links.begin(), doc_links.end());
+    rows.links.insert(rows.links.end(), std::make_move_iterator(doc_links.begin()),
+                      std::make_move_iterator(doc_links.end()));
     rows.structured_data.jsonl_candidate_rows += doc_facts.candidate_rows;
     rows.structured_data.jsonl_indexed_rows += doc_facts.indexed_rows;
     rows.structured_data.jsonl_capped_rows += doc_facts.capped_rows;
     if (!doc_facts.rows.empty()) {
-        rows.facts_by_doc[doc.path] = doc_facts.rows;
-        rows.facts.insert(rows.facts.end(), doc_facts.rows.begin(), doc_facts.rows.end());
+        // Only the decisions pass needs a second view before sorting. Store
+        // offsets so later growth of the combined vector cannot invalidate it.
+        rows.facts_by_doc[doc.path] = {rows.facts.size(), doc_facts.rows.size()};
+        rows.facts.insert(rows.facts.end(), std::make_move_iterator(doc_facts.rows.begin()),
+                          std::make_move_iterator(doc_facts.rows.end()));
     }
     for (const std::string& topic : doc.topics) {
         rows.topic_docs[topic].insert(doc.id);
@@ -772,7 +778,14 @@ static void append_generated_doc_rows(const Profile& profile,
 
 static void append_generated_source_fact_rows(const Profile& profile, const fs::path& root,
                                               GeneratedRows& rows, bool retain_source_rows, const ProjectFiles* project, IncrementalSources* reuse) {
-    rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources, reuse) : build_source_fact_rows(profile, root);
+    if (project && !retain_source_rows) {
+        // The document offsets used by the decisions pass stay unchanged.
+        rows.source_facts = build_source_fact_rows(profile, root, project->sources, reuse, std::move(rows.facts));
+        rows.facts = std::move(rows.source_facts.rows);
+    } else {
+        rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources, reuse)
+                                    : build_source_fact_rows(profile, root);
+    }
     const auto append = [retain_source_rows](auto& combined, auto& source) {
         if (retain_source_rows) {
             combined.insert(combined.end(), source.begin(), source.end());
@@ -783,7 +796,7 @@ static void append_generated_source_fact_rows(const Profile& profile, const fs::
             combined.insert(combined.end(), std::make_move_iterator(owned.begin()), std::make_move_iterator(owned.end()));
         }
     };
-    append(rows.facts, rows.source_facts.rows);
+    if (!project || retain_source_rows) append(rows.facts, rows.source_facts.rows);
     append(rows.links, rows.source_facts.relations);
 }
 
@@ -1081,7 +1094,8 @@ static GeneratedRows build_generated_rows(const Profile& profile, const fs::path
     }
 
     phase_start = SteadyClock::now();
-    rows.decisions = build_decision_rows(rows.docs, rows.facts_by_doc);
+    rows.decisions = build_decision_rows(rows);
+    rows.facts_by_doc.clear();
     rows.contracts =
         build_typed_reference_rows(rows.docs,
                                    {"contract", "openapi-contract", "asyncapi-contract", "schema", "manifest"},
@@ -1130,40 +1144,49 @@ static GeneratedOutput render_generated_output(const Profile& profile,
                                         GeneratedRows& rows,
                                         BuildPhaseTimings* timings, IncrementalSources* reuse) {
     GeneratedOutput generated;
-    const auto plan = reuse ? reuse->plan_facts(rows.facts) : IncrementalSources::SegmentPlan{};
+    generated.fact_count = static_cast<int>(rows.facts.size());
     generated.document_count = static_cast<int>(rows.docs.size());
     generated.section_count = static_cast<int>(rows.sections.size());
     generated.link_count = static_cast<int>(rows.links.size());
     generated.topic_count = static_cast<int>(rows.topic_docs.size());
     auto phase_start = SteadyClock::now();
     auto glossary = source_glossary(rows);
+    // The glossary is the final consumer of raw document text and temporary
+    // descriptions. Keep the manifest metadata through serialization.
+    for (auto& doc : rows.docs) {
+        std::string{}.swap(doc.content);
+        std::vector<std::string>{}.swap(doc.lines);
+    }
+    for (auto& file : rows.source_facts.sources) {
+        decltype(file.descriptions){}.swap(file.descriptions);
+        decltype(file.behaviors){}.swap(file.behaviors);
+    }
     if (!glossary.empty()) generated.files.emplace(kSourceGlossaryFile, std::move(glossary));
     // The publication no longer needs individual edges after sorting.
     // Release their paths and owner strings before the postings and fact
     // buffers reach their peak. Keep the serialized artifact exactly once.
     generated.files[(kGeneratedDir / "links.jsonl").generic_string()] = links_jsonl(rows.links);
     std::vector<LinkRow>().swap(rows.links);
+    generated.files[(kGeneratedDir / "document-rows.json").generic_string()] = render_document_row_index(rows);
+    const auto plan = reuse ? reuse->plan_facts(rows.facts) : IncrementalSources::SegmentPlan{};
     if (timings) timings->json_render_ms += elapsed_ms_since(phase_start);
     phase_start = SteadyClock::now();
-    // Release the posting map before rendering the other full-corpus files.
+    // A batch owns a contiguous row range. Keep the maps stable until the
+    // encoder finishes streaming all terms, then release them before JSON.
     auto term_index = [&] {
-        auto term_posting_build = build_term_postings(rows, timings, plan.retained);
-        generated.term_posting_workers = term_posting_build.worker_count;
+        auto batches = build_term_postings(rows, timings, plan.fresh_ids, generated.term_posting_workers);
         if (timings != nullptr) timings->term_postings_ms += elapsed_ms_since(phase_start);
         phase_start = SteadyClock::now();
-        RenderedTermIndex rendered;
         const TermRowCounts counts{static_cast<std::uint32_t>(rows.sections.size()),
-            static_cast<std::uint32_t>(rows.facts.size()), static_cast<std::uint32_t>(rows.decisions.size()),
+            static_cast<std::uint32_t>(generated.fact_count), static_cast<std::uint32_t>(rows.decisions.size()),
             static_cast<std::uint32_t>(rows.contracts.size()), static_cast<std::uint32_t>(rows.runbooks.size())};
-        if (reuse && !plan.old_to_new.empty()) {
-            auto merged = merge_generated_terms(reuse->previous_terms(), plan.old_to_new, term_posting_build.postings, counts);
-            rendered.term_count = static_cast<int>(merged.count);
-            rendered.postings_jsonl = std::move(merged.bytes);
-            reuse->copied_postings = merged.copied;
-            reuse->remapped_postings = merged.remapped;
-        } else {
-            rendered.term_count = static_cast<int>(term_posting_build.postings.size());
-            rendered.postings_jsonl = encode_generated_terms(std::move(term_posting_build.postings), counts);
+        const bool incremental = reuse && !plan.old_to_new.empty();
+        auto rendered = incremental ?
+            merge_generated_terms(reuse->previous_terms(), plan.old_to_new, batches, counts, timings) :
+            encode_generated_terms(std::move(batches), counts, timings);
+        if (incremental) {
+            reuse->copied_postings = rendered.copied;
+            reuse->remapped_postings = rendered.remapped;
         }
         if (timings != nullptr) {
             timings->term_render_ms += elapsed_ms_since(phase_start);
@@ -1173,11 +1196,10 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     }();
 
     phase_start = SteadyClock::now();
-    generated.term_count = term_index.term_count;
+    generated.term_count = static_cast<int>(term_index.count);
     generated.decision_count = static_cast<int>(rows.decisions.size());
     generated.contract_count = static_cast<int>(rows.contracts.size());
     generated.runbook_count = static_cast<int>(rows.runbooks.size());
-    generated.fact_count = static_cast<int>(rows.facts.size());
     generated.source_fact_candidate_file_count = rows.source_facts.candidate_file_count;
     generated.source_fact_scanned_file_count = rows.source_facts.scanned_file_count;
     generated.source_fact_skipped_large_file_count = rows.source_facts.skipped_large_file_count;
@@ -1185,10 +1207,10 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     generated.structured_data = rows.structured_data;
     generated.broken_local_link_count = rows.broken_local_link_count;
     generated.files[(kGeneratedDir / "documents.jsonl").generic_string()] = documents_jsonl(rows.docs);
-    generated.files[(kGeneratedDir / "document-rows.json").generic_string()] = render_document_row_index(rows);
     generated.files[(kGeneratedDir / "sections.jsonl").generic_string()] = sections_jsonl(rows.sections);
+    std::vector<SectionRow>{}.swap(rows.sections);
     generated.files[(kGeneratedDir / "topics.jsonl").generic_string()] = topics_jsonl(profile, rows.topic_docs);
-    generated.files[(kGeneratedDir / "terms.lex").generic_string()] = std::move(term_index.postings_jsonl);
+    generated.files[(kGeneratedDir / "terms.lex").generic_string()] = std::move(term_index.bytes);
     generated.files[(kGeneratedDir / "decisions.jsonl").generic_string()] = decisions_jsonl(rows.decisions);
     generated.files[(kGeneratedDir / "contracts.jsonl").generic_string()] = typed_references_jsonl(rows.contracts);
     generated.files[(kGeneratedDir / "runbooks.jsonl").generic_string()] = typed_references_jsonl(rows.runbooks);
@@ -1197,6 +1219,13 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     if (reuse) reuse->seal_segments(fact_bytes, generated.files.at((kGeneratedDir / "terms.lex").generic_string()));
     if (rows.source_facts.file_routing) {
         auto& output = generated.files[std::string(kSourceRoutingFile)];
+        // The vocabulary and the serialized table coexist during this
+        // pass. Avoid retaining a growing series of multi-megabyte buffers.
+        std::size_t hint = 0;
+        for (const auto& source : rows.source_facts.sources)
+            hint += std::min(kSourceIndexBytes - hint,
+                source.path.size() + source.content_hash.size() + source.routing_terms.size() + 16);
+        output.reserve(hint);
         for (auto& source : rows.source_facts.sources) {
             const auto line = Json::array({source.path, source.content_hash, std::move(source.routing_terms)}).dump();
             if (line.size() + 1 > kSourceIndexBytes - output.size())
@@ -1244,7 +1273,6 @@ GeneratedOutput generate_outputs(const Profile& profile, const fs::path& root, B
     ++generation_executions;
     const auto total_start = SteadyClock::now();
     auto rows = build_generated_rows(profile, root, /*retain_source_rows=*/false, timings, reuse);
-    rows.facts_by_doc.clear();
     GeneratedOutput output = render_generated_output(profile, rows, timings, reuse);
     if (timings != nullptr) {
         timings->total_generate_ms = elapsed_ms_since(total_start);

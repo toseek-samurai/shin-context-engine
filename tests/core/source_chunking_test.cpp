@@ -10,6 +10,26 @@ namespace {
 void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
+void compare_routing(const std::string& source, const std::string& path) {
+    const auto expected = chunk_source_syntax(source, path);
+    const auto facts = shin::context::inspect_source_syntax(source, path);
+    shin::context::SyntaxChunking routing;
+    const auto combined = shin::context::inspect_source_syntax(source, path, &routing);
+    require(combined.supported == facts.supported && combined.language == facts.language &&
+            combined.complete == facts.complete && combined.error_nodes == facts.error_nodes &&
+            combined.declarations.size() == facts.declarations.size() &&
+            combined.relations.size() == facts.relations.size() && combined.script.size() == facts.script.size(),
+            "routing changed the syntax verdict or declaration traversal");
+    require(routing.supported == expected.supported && routing.syntax_complete == expected.syntax_complete &&
+            routing.coverage_complete == expected.coverage_complete && routing.visited_nodes == expected.visited_nodes &&
+            routing.chunks.size() == expected.chunks.size(), "shared parsing changed routing coverage or budgets");
+    for (std::size_t i = 0; i < routing.chunks.size(); ++i) {
+        const auto& got = routing.chunks[i];
+        const auto& want = expected.chunks[i];
+        require(got.begin == want.begin && got.end == want.end && got.fallback == want.fallback,
+                "shared parsing changed a routing window");
+    }
+}
 void cover(const std::string& source, const std::string& extension, std::size_t budget) {
     const auto plan = chunk_source_syntax(source, extension, budget);
     require(plan.coverage_complete, "source coverage lost");
@@ -48,6 +68,13 @@ int main() {
         std::string long_line = "export const text = \"";
         for (int i = 0; i < 2000; ++i) long_line += "\xd0\xb6\xf0\x9f\x8c\x90";
         long_line += "\";\n";
+        compare_routing(long_line, "src/large.ts");
+        compare_routing("@interface Demo : NSObject\n- (void)run;\n@end\n", "src/View.h");
+        compare_routing("int broken( {", "src/broken.cpp");
+        compare_routing("class Foo { void run() { work(); } }", "src/Foo.java");
+        compare_routing("unstructured text", "note.custom");
+        compare_routing(std::string(1048577, 'a'), "src/oversize.cpp");
+        compare_routing(std::string(2097153, 'a'), "src/beyond-routing.cpp");
         cover(long_line, ".ts", 33);
         const auto long_plan = chunk_source_syntax(long_line, ".ts", 33);
         bool has_fallback = false;
@@ -85,6 +112,7 @@ int main() {
             {"gradle/libs.versions.toml", "[libraries]\nhttp-client = \"example:client:1\"\n"}
         };
         for (const auto& [path, code] : new_formats) {
+            compare_routing(code, path);
             const auto plan = chunk_source_syntax(code, path, 128);
             if (!plan.supported || !plan.syntax_complete || !plan.coverage_complete)
                 throw std::runtime_error(std::string("Grammar failed to parse representative source: ") + path);

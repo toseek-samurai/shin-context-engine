@@ -29,7 +29,8 @@ Json local_worker_metric(const Json& response, double duration_ms);
 // One serial reader; transport and process lifetime remain platform-owned.
 class LocalResidentWorker {
 public:
-    explicit LocalResidentWorker(const Json& preparation);
+    using Continuation = std::function<Json(std::chrono::steady_clock::time_point)>;
+    explicit LocalResidentWorker(const Json& preparation, const Continuation& continuation = {});
     bool observed_unchanged() const;
     // One private invalidation notice. Only the service can request retention.
     std::optional<Json> idle_notification();

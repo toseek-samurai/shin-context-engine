@@ -1,5 +1,6 @@
 #include "source_cache_sqlite.h"
 #include "context_internal.h"
+#include "incremental_index.h"
 
 #include <cstring>
 #include <exception>
@@ -133,5 +134,62 @@ SourceCacheCopy copy_source_cache(const SourceCache& cache, sqlite3* destination
     });
     if (!present) return SourceCacheCopy::missing;
     return copied ? SourceCacheCopy::copied : SourceCacheCopy::invalid;
+}
+
+std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock::time_point deadline,
+                              const IncrementalSources::Hash* digest) {
+    const auto check = [&](bool ok) {
+        if (SteadyClock::now() >= deadline)
+            throw CliError("source-discovery-timeout", "source-discovery",
+                           "Source discovery exceeded its time limit during cache serialization.",
+                           1, false, "Check system load and retry the operation.");
+        if (!ok) throw CliError("source-cache-size", "source-discovery",
+                                "The private source image is incomplete or exceeds its bound.",
+                                1, false, "Check the source cache and retry.");
+    };
+    const auto query = [&](const char* sql) {
+        sqlite3_stmt* raw = nullptr;
+        const auto rc = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
+        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+        check(rc == SQLITE_OK && sqlite3_stmt_readonly(raw));
+        return stmt;
+    };
+    int defensive = 0;
+    check(sqlite3_get_autocommit(db) && sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, -1, &defensive) == SQLITE_OK &&
+          defensive == 1);
+    // All private images use 4 KiB pages. Read through the pager, including
+    // dirty pages still in SQLite memory. Never open its temporary pathname.
+    constexpr std::size_t page = 4096;
+    auto count = query("PRAGMA main.page_count");
+    check(sqlite3_step(count.get()) == SQLITE_ROW);
+    const auto pages = sqlite3_column_int64(count.get(), 0);
+    check(pages > 0 && pages <= static_cast<sqlite3_int64>(SourceCache::maximum_bytes / page));
+    const auto size = static_cast<std::size_t>(pages) * page;
+    auto source = query("SELECT pgno, data FROM main.sqlite_dbpage('main') ORDER BY pgno");
+    std::string seal;
+    cache.save_image(size, [&](const SourceCache::Write& write) {
+        std::size_t position = 0;
+        const auto transfer = [&](std::size_t offset, std::span<char> buffer) {
+            check(position == offset && buffer.size() % page == 0 && buffer.size() <= size - position);
+            for (std::size_t i = 0; i < buffer.size(); i += page) {
+                check(sqlite3_step(source.get()) == SQLITE_ROW &&
+                      sqlite3_column_int64(source.get(), 0) == static_cast<sqlite3_int64>(position / page + 1) &&
+                      sqlite3_column_type(source.get(), 1) == SQLITE_BLOB &&
+                      sqlite3_column_bytes(source.get(), 1) == static_cast<int>(page));
+                const auto* data = sqlite3_column_blob(source.get(), 1);
+                check(data != nullptr);
+                std::memcpy(buffer.data() + i, data, page);
+                position += page;
+            }
+            write({buffer.data(), buffer.size()});
+        };
+        if (digest) seal = source_image_seal(*digest, size, transfer);
+        else {
+            std::string block(std::min<std::size_t>(size, 1024 * 1024), '\0');
+            while (position < size) transfer(position, std::span(block).first(std::min(size - position, block.size())));
+        }
+        check(position == size && sqlite3_step(source.get()) == SQLITE_DONE && sqlite3_step(count.get()) == SQLITE_DONE);
+    });
+    return seal;
 }
 }

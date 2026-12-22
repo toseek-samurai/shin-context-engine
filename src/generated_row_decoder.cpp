@@ -151,6 +151,7 @@ std::vector<std::string> required_string_array(const simdjson::dom::object& obje
                               std::string(key) + ".");
     }
     std::vector<std::string> strings;
+    strings.reserve(std::min<std::size_t>(array.size(), 256));
     for (simdjson::dom::element item : array) {
         std::string_view text;
         if (item.get(text)) {
@@ -201,10 +202,13 @@ FactRow decode_common_fact(const simdjson::dom::object& object, std::string_view
                           "Generated " + std::string(store) +
                               " row exceeds the identifier term limit.");
     }
-    std::set<std::string> unique_identifiers;
-    for (const std::string& identifier : row.identifier_terms) {
-        if (identifier.empty() || identifier.size() > 128 ||
-            !unique_identifiers.insert(identifier).second) {
+    // Most facts have only a handful of terms. Validate those inline without
+    // allocating a tree node per term. Longer lists borrow the stable strings.
+    std::set<std::string_view> unique_identifiers;
+    const auto& terms = row.identifier_terms;
+    for (auto it = terms.begin(); it != terms.end(); ++it) {
+        if (it->empty() || it->size() > 128 ||
+            (terms.size() <= 8 ? std::find(terms.begin(), it, *it) != it : !unique_identifiers.insert(*it).second)) {
             throw_index_error("index-corrupt",
                               "Generated " + std::string(store) +
                                   " row has an invalid or duplicate identifier term.");

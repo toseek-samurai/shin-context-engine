@@ -20,15 +20,13 @@ Retrieval grants no execution, publication or installation authority. Read the r
    Call `shin_status` and verify the returned root.
 2. For a ready or preparing route, call `shin_query` with one focused question in English.
    Preserve exact identifiers, paths, errors and quoted text. Reply in the user’s language.
-   Inspect scope,
-   omissions and source locators; a passing gate is not whole-repository coverage.
+   Check scope, omissions and source locators before inferring coverage.
 3. Use `shin_inspect` and `shin_read` for returned SOURCE locators with the exact
    snapshot and project-relative path. In multi-project MCP pass `mcp_snapshot`
    from that response and the same `project`; single-root MCP uses `snapshot_id`. Read documents without SOURCE locators directly.
    Requery after a snapshot change. Sources/tests establish implementation and execution claims.
 
 For session IDs and optional handoff, see [session guidance](references/session-resume.md).
-
 
 On failure, follow `recovery`; use `shin_help` if advertised.
 
@@ -39,8 +37,8 @@ refusal; it does not grant re-enrollment or permission to alter client settings.
 
 The service observes source changes, including uncommitted files and projects
 without Git, and maintains granted indexes automatically. Normal requests use a
-background-qualified generation plus selected-file verification, not a complete
-project scan. A standby project is still observed and warms its reader on demand.
+background-qualified generation and selected-file checks. Delayed events can
+require an inventory scan. A standby project is still observed and warms its reader on demand.
 Do not run `init` again just because its reader is not currently in memory.
 
 For `source_coverage.state=partial`, report omissions and use verified context
@@ -52,13 +50,13 @@ An explicit grant, identity or route conflict requires operator review. An
 ordinary refactor needs no Shin maintenance. Report reproducible misses to Shin
 with the expected evidence and a bounded diagnostic.
 
-A preparing status is pending: submit the useful `shin_query`. It waits up to
-20 seconds inside one call. No manual sleeps or status polling. After that wait
-expires or a real blocker appears, use direct sources; return at a useful
-checkpoint. No call quotas.
+When `query_available=true` during preparation, submit one useful `shin_query`.
+Allow up to 20 seconds for readiness, including queue time. Avoid polling
+or manual sleeps. On timeout or a blocker, use authorized direct sources.
+Return at a useful checkpoint. No call quotas.
 Do not manually build a managed index, alter limits or exclusions, release its
 ownership, select another index or use historical evidence to bypass refusal.
-Ordinary `rg`, `jq` and direct source reads remain valid; Shin use is not a quota.
+Ordinary `rg`, `jq` and direct source reads remain valid.
 
 ## Route And Setup
 
@@ -81,8 +79,9 @@ A fresh kit rebuilds the registered folders and preserves agent access.
 
 ## Conditional Procedures
 
-Operator procedures require explicit scope; never bypass native refusal.
-Load only the relevant reference.
+Load only the relevant reference and stay within the authorized scope.
+Never bypass a native refusal. Examples with `<shin-bin>` are templates.
+Substitute verified paths and quote arguments before running a command.
 
 | Task | Procedure |
 | --- | --- |

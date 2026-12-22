@@ -1,4 +1,5 @@
 #include "context_internal.h"
+#include "execution_io.h"
 #include "generated_io.h"
 #include "generated_snapshot.h"
 #include "source_read.h"
@@ -9,6 +10,7 @@
 #include <windows.h>
 #else
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace shin::context {
@@ -283,6 +285,50 @@ void range_and_path_safety(const fs::path& parent) {
 #endif
 }
 
+void batch_source_fences(const fs::path& parent) {
+    Fixture fixture(parent);
+    const auto root = fixture.options.root;
+    const auto path = "src/example.cpp";
+    fixture.write(path, "first");
+    SourceReadBatch batch(root);
+    expect(batch.read(path, 5) == "first", "initial batch content");
+    rejects([&] { (void)batch.read(path, 4); }, "execution-input-too-large");
+    rejects([&] { (void)batch.read("../example.cpp", 5); }, "unsafe-execution-file");
+    fixture.write(path, "later");
+    expect(batch.read(path, 5) == "later", "batch cached a file body");
+#ifndef _WIN32
+    const auto saved = fixture.base / "saved";
+    fs::rename(root / "src", root / "real");
+    fs::create_directory_symlink(root / "real", root / "src");
+    rejects([&] { (void)batch.read(path, 5); });
+    fs::remove(root / "src");
+    fs::rename(root / "real", root / "src");
+    fs::create_symlink(root / path, root / "leaf");
+    rejects([&] { (void)batch.read("leaf", 5); });
+    expect(::mkfifo((root / "pipe").c_str(), 0600) == 0, "create batch FIFO");
+    rejects([&] { (void)batch.read("pipe", 5); }, "unsafe-execution-file");
+    if (::geteuid() != 0) {
+        const auto mode = fs::status(root).permissions();
+        fs::permissions(root, fs::perms::owner_exec);
+        const bool restricted = ::access(root.c_str(), R_OK) != 0;
+        bool rejected = false;
+        try { (void)batch.read(path, 5); }
+        catch (const CliError& e) { rejected = e.code() == "access-denied"; }
+        fs::permissions(root, mode);
+        expect(!restricted || rejected, "batch retained revoked directory access");
+    }
+    fs::rename(root, saved);
+    fs::create_directory_symlink(saved, root);
+    rejects([&] { (void)batch.read(path, 5); }, "file-changed-during-verification");
+    fs::remove(root);
+    fs::create_directories(root / "src");
+    // An identical leaf inode cannot legitimize a replacement directory.
+    fs::create_hard_link(saved / path, root / path);
+    rejects([&] { (void)batch.read(path, 5); }, "file-changed-during-verification");
+    expect(SourceReadBatch(root).read(path, 5) == "later", "new batch did not bind to the new root");
+#endif
+}
+
 void redaction_and_limits(const fs::path& parent) {
     Fixture fixture(parent);
     const std::string secret = "sk-" + std::string(64, 'Q');
@@ -466,6 +512,7 @@ int main(int argc, char** argv) {
         shin::context::request_checks(argv[1]);
         shin::context::selected_snapshot(argv[1]);
         shin::context::range_and_path_safety(argv[1]);
+        shin::context::batch_source_fences(argv[1]);
         shin::context::redaction_and_limits(argv[1]);
         shin::context::concurrent_source_change(argv[1], false);
         shin::context::concurrent_source_change(argv[1], true);

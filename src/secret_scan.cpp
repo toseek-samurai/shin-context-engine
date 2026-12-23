@@ -276,12 +276,15 @@ struct SecretPatterns {
     RE2 openai{R"((?:^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_./+=-]{21,}))", scanner_options()};
     RE2 jwt{R"((?:^|[^A-Za-z0-9_])(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_./+=-]+))", scanner_options()};
     RE2 bearer{R"((?i:\bbearer)[ \t]+([A-Za-z0-9_./+=-]{20,}))", scanner_options()};
-    RE2 assignment{R"((?:^|[^A-Za-z0-9_$])["']?((?i:(?:[A-Za-z_$][A-Za-z0-9_$.-]*)?(?:secret|password|token|api_?key|access_key|private_key)(?:value)?))["']?[ \t]*[:=][ \t]*)", scanner_options()};
+    RE2 assignment{R"((?:^|[^A-Za-z0-9_$])["']?((?i:(?:[A-Za-z_$][A-Za-z0-9_$.-]*)?(?:secret|password|token|api_?key|access_key|private_key)(?:value)?))["']?[ \t]*([:=])[ \t]*)", scanner_options()};
     RE2 http_route_argument{R"re(^await[ \t]+[A-Za-z_$][A-Za-z0-9_$.]*\.(?:get|post|put|patch|delete)\([ \t]*(["'])(/api(?:/[a-z]+(?:-[a-z]+)*)+)(["'])[ \t]*,)re", scanner_options()};
     RE2 dotenv_key{R"([A-Za-z_][A-Za-z0-9_]*)", scanner_options()};
     RE2 dotenv_next_assignment{R"(^\r?\n[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=)", scanner_options()};
     RE2 literals{R"re("((?:\\(?s:.)|[^"\\])*)(?:"|$)|'((?:\\(?s:.)|[^'\\])*)(?:'|$)|`((?:\\(?s:.)|[^`\\])*)(?:`|$))re", scanner_options()};
     RE2 bare{R"(^[ \t\r\n]*([A-Za-z0-9_./+=-]{16,})[ \t]*(?:$|[,;}\r\n]))", scanner_options()};
+    RE2 schema_reference{R"re((?:\$ref|"\$ref"|'\$ref')[ \t]*:[ \t]*(["'])(#/(?:components/schemas|definitions|\$defs)/[A-Za-z_][A-Za-z0-9_.-]*)(["']))re", scanner_options()};
+    RE2 schema_description{R"re((?:description|"description"|'description')[ \t]*:[ \t]*(["'])([^"'\r\n]*)(["']))re", scanner_options()};
+    RE2 operation_link{R"(\[[^\[\]\r\n]+\]\((#operation/[A-Za-z_][A-Za-z0-9_.-]*)\))", scanner_options()};
     RE2 manifest_version{R"((?m)^[ \t]*apiVersion:[ \t]+[A-Za-z0-9./_-]+[ \t]*\r?$)", scanner_options()};
     RE2 manifest_kind{R"((?m)^[ \t]*kind:[ \t]+[A-Za-z][A-Za-z0-9]*[ \t]*\r?$)", scanner_options()};
     RE2 manifest_name{R"((?m)^[ \t]*metadata:[ \t]*\{[ \t]*name:[ \t]*([a-z0-9](?:[-a-z0-9.]*[a-z0-9])?)[ \t]*[,}])", scanner_options()};
@@ -289,6 +292,7 @@ struct SecretPatterns {
     SecretPatterns() {
         for (const auto* rule : {&private_key, &aws, &openai, &jwt, &bearer, &assignment, &http_route_argument,
                                 &dotenv_key, &dotenv_next_assignment, &literals, &bare,
+                                &schema_reference, &schema_description, &operation_link,
                                 &manifest_version, &manifest_kind, &manifest_name})
             if (!rule->ok()) throw std::logic_error("Invalid built-in secret scanner rule");
     }
@@ -347,6 +351,33 @@ Piece assignment_value(Piece input, bool& unfinished) {
     }
     unfinished = quote || parentheses;
     return input.substr(start);
+}
+
+// The assignment scanner can reach into a schema property named "token".
+// Remove only local reference targets from its candidate, before collecting
+// copies. Provider signatures and copies of real values still use raw source.
+void mask_schema_targets(Piece value, Piece local, const SecretPatterns& rules, std::string& candidate) {
+    if (local.find('#') == Piece::npos) return;
+    auto member = local;
+    while (!member.empty() && is_ascii_space(member.back())) member.remove_suffix(1);
+    if (member.starts_with('{') && member.ends_with('}')) {
+        member.remove_prefix(1);
+        member.remove_suffix(1);
+        while (!member.empty() && is_ascii_space(member.front())) member.remove_prefix(1);
+        while (!member.empty() && is_ascii_space(member.back())) member.remove_suffix(1);
+    } else {
+        if (value.starts_with('\r')) value.remove_prefix(1);
+        if (!value.starts_with("\n ") && !value.starts_with("\n\t")) return;
+    }
+    const auto mask = [&](Piece target) {
+        std::fill_n(candidate.begin() + (target.data() - local.data()), target.size(), ' ');
+    };
+    Piece quote, body, closing, target;
+    if (RE2::FullMatch(member, rules.schema_reference, &quote, &body, &closing) && quote == closing) {
+        mask(body);
+    } else if (RE2::FullMatch(member, rules.schema_description, &quote, &body, &closing) && quote == closing) {
+        while (RE2::FindAndConsume(&body, rules.operation_link, &target)) mask(target);
+    }
 }
 
 bool secret_value(Piece input, const SecretPatterns& rules, std::set<std::string>* copies = nullptr) {
@@ -450,10 +481,7 @@ bool private_key_material(Piece input, const SecretPatterns& rules, Observe obse
     return false;
 }
 
-bool ternary_branch(Piece input, Piece key, Piece remaining) {
-    auto separator = static_cast<std::size_t>(remaining.data() - input.data());
-    while (separator && is_ascii_space(input[separator - 1])) --separator;
-    if (!separator || input[separator - 1] != ':') return false;
+bool ternary_branch(Piece input, Piece key) {
     auto before = static_cast<std::size_t>(key.data() - input.data());
     while (before && is_ascii_space(input[before - 1])) --before;
     // `condition ? token : expression` reads token; it does not assign a value.
@@ -536,16 +564,16 @@ bool scan_secret_ranges(std::string_view text, std::string_view source_path,
         token_rule(rules.bearer, [](Piece value) { return alnum_count(std::string(value)) >= 16; }, SecretRule::bearer)) return true;
 
     if (!possible_assignment(text)) return false;
-    Piece remaining = input, key;
+    Piece remaining = input, key, separator;
     const bool dotenv = dotenv_source(source_path);
     auto* assignment_copies = copies ? &(*copies)[rule_index(SecretRule::assignment)] : nullptr;
-    while (RE2::FindAndConsume(&remaining, rules.assignment, &key)) {
+    while (RE2::FindAndConsume(&remaining, rules.assignment, &key, &separator)) {
         // Record the raw match, even when the enclosing expression later
         // makes the full-file value safe. A single line can differ.
         line_candidates = true;
         if (key.size() > 128 || !credential_key_side_is_sensitive(std::string(key)) || remaining.empty() ||
             remaining.front() == '=' || remaining.front() == '>') continue;
-        if (ternary_branch(input, key, remaining)) continue;
+        if (separator == ":" && ternary_branch(input, key)) continue;
         // In dotenv, a new assignment starts a separate field. It will still
         // be scanned under its own key, along with the whole-file signatures.
         if (dotenv && empty_dotenv_assignment(input, key, remaining, rules)) continue;
@@ -557,6 +585,7 @@ bool scan_secret_ranges(std::string_view text, std::string_view source_path,
         bool unfinished = false;
         const auto local = assignment_value(value, unfinished);
         std::string value_text(local);
+        if (separator == ":" && !unfinished) mask_schema_targets(value, local, rules, value_text);
         // An isolated line loses the rest of a computed assignment. Ignore
         // only a static API route argument when the enclosing call completes
         // in the source. Other literals, fields and signatures still scan.

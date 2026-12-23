@@ -8,10 +8,20 @@ int main(int argc, char** argv) {
     const std::string opaque = "kV8mQ2xL9sN4" "pT6wY3dR7jC5";
     const std::string role = "support-operator-admin";
     const std::string install = "installation-release-integrity";
+    const std::string schemas = "#/components/schemas/";
+    const std::string pointer = schemas + "AccessRecord";
+    const std::string link = "[issue credentials](#operation/createAccessRecord)";
     const std::string manifest =
         "\napiVersion: v1\nkind: Secret\nmetadata: {name: workflow-runtime-settings-secrets}\n"
         "stringData: {SERVICE_CONFIG: placeholder}\n";
     const std::vector<std::string> safe = {
+        "token: { $ref: '" + pointer + "' }",
+        "access_token:\r\n  $ref: \"" + pointer + "\"\r\n",
+        "password:\n  '$ref': '#/definitions/AccessRecord'",
+        "api_key: { $ref: '#/$defs/" "AccessRecordV2' }",
+        R"({"token":{"$ref":")" + pointer + R"("}})",
+        "authToken:\n  description: 'See " + link + "'\n  type: string",
+        "clientSecret: { description: \"See " + link + "\" }",
         "SAMPLE_SERVICE_AUTH_JWT_SECRET: local-development-auth-jwt-secret",
         "var token = IssueForRole(services, key, \"" + role + "\", \"" + install + "\");",
         "const token = await issuer.issue(\"" + install + "\");",
@@ -50,6 +60,20 @@ int main(int argc, char** argv) {
         "    : \"syntax-highlight-literal\"}>{token}</span>));",
     };
     const std::vector<std::string> blocked = {
+        "token: '" + pointer + "'",
+        "token: '" + link + "'",
+        "token: { value: '" + pointer + "' }",
+        "token: { $ref: '" + pointer + "'",
+        "token: { $ref: '" + pointer + "?key=" + opaque + "' }",
+        "token: { $ref: '" + pointer + "' + '" + opaque + "' }",
+        "token: { $ref: '" + pointer + "', example: '" + opaque + "' }",
+        "token: { $ref: 'https://host.test/" + opaque + "' }",
+        "token: { $ref: '" + schemas + "sk-" + opaque + "' }",
+        "token: { $ref: '" + pointer + "' }\npassword: '" + opaque + "'",
+        "token:\n  default: '" + pointer + "'",
+        "token:\n  description: 'See " + link + " " + opaque + "'",
+        "token:\n  description: '[credentials](https://host.test/" + opaque + ")'",
+        "token = { $ref: '" + pointer + "' }",
         "token = \"local-development-" + opaque + "\";",
         "const getSecret = (token = \"" + opaque + "\"): Promise<Response42> => {",
         "const getSecret = (options?: RequestInit): Promise<Response42> => { const key = \"" + opaque + "\"; }",
@@ -133,6 +157,17 @@ int main(int argc, char** argv) {
     for (const auto& line : blocked) {
         if (!shin::context::detect_secret_like_text(line, false).found) {
             std::cerr << "Missing secret finding for case " << &line - blocked.data() << '\n';
+            return 1;
+        }
+    }
+    {
+        // A real assignment elsewhere still protects its copies inside links.
+        auto source = "token: { $ref: '" + schemas + opaque + "' }\n"
+                      "password: '" + opaque + "'\n";
+        const auto redaction = shin::context::redact_source(source, "schema.yaml");
+        if (source.find(opaque) != std::string::npos || redaction.ranges.size() != 2 ||
+            !redaction.ranges.front().copied_rules || !redaction.ranges.back().rules) {
+            std::cerr << "A local reference bypassed a confirmed credential copy\n";
             return 1;
         }
     }

@@ -294,6 +294,40 @@ class SourceReadCliTests(unittest.TestCase):
         self.assertEqual(body["text"], "".join(lines))
         self.assertNotIn(opaque, json.dumps(result))
 
+    def test_schema_links_do_not_seed_copied_credentials(self):
+        profile_path = self.profiles / "read-fixture.json"
+        profile = json.loads(profile_path.read_text())
+        profile["sourceFactExtensions"].append(".yaml")
+        profile_path.write_text(json.dumps(profile))
+        path = "src/schema.yaml"
+        pointer = "#/components/schemas/AccessRecord"
+        operation = "#operation/createAccessRecord"
+        opaque = "Q7x9" * 8
+        lines = [
+            "properties:\n",
+            f"  page: {{ $ref: '{pointer}Page' }}\n",
+            f"  token: {{ $ref: '{pointer}' }}\n",
+            "  access_token:\n",
+            f"    description: 'See [issue credentials]({operation})'\n",
+            "    type: string\n",
+            f"  owner: {{ $ref: '{pointer}' }}\n",
+            f"  notes: 'See [details]({operation})'\n",
+            f"  password: '{opaque}'\n",
+            f"  copied: '{opaque}'\n",
+        ]
+        (self.root / path).write_bytes("".join(lines).encode())
+        self.call("build")
+        outline = self.call("inspect", path, "--require-current")
+        result = self.read({"schema_version": "shin.source-read-request.v2",
+                            "snapshot_id": outline["snapshot_id"], "file_paths": [path]})
+        body = result["evidence"]["bodies"][0]
+        self.assertEqual(body["redacted_line_ranges"], [
+            hidden_lines(9, 9, ["credential-assignment"]),
+            hidden_lines(10, 10, copied_rules=["credential-assignment"]),
+        ])
+        self.assertTrue(body["text"].startswith("".join(lines[:8])))
+        self.assertNotIn(opaque, json.dumps(result))
+
     def test_padded_jwt_fixture_is_visible_in_test_configuration(self):
         profile_path = self.profiles / "read-fixture.json"
         profile = json.loads(profile_path.read_text())

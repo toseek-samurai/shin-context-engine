@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.167)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/50702439410)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.169)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/51189520578)
 
 **Local code and documentation context for coding agents.**
 
@@ -14,8 +14,8 @@ Two can run at once while two wait.
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-**[Download preview 2.0.5-dev.167](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.167)** ·
-[Release notes](docs/releases/v2.0.5-dev.167.md) · [Documentation](docs/README.md) ·
+**[Download preview 2.0.5-dev.169](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.169)** ·
+[Release notes](docs/releases/v2.0.5-dev.169.md) · [Documentation](docs/README.md) ·
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
@@ -27,18 +27,17 @@ macOS Monitor in dev.167 with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
-**What's new in dev.167** — Ask “Where does the editor save a draft and
-reset its review?” Shin can show both operations, even when one lives in
-a large imported file. If the first response lists a fragment without its
-text, your agent can [read up to four fragments by number](docs/cli.md#read-numbered-fragments)
-in one MCP call.
+**What's new in dev.169** — Keep searching while your agent saves or
+resumes a task. Shin can serve verified files during a refresh and limits
+parallel background work when your machine is busy.
+[See how search stays available](docs/README.md#whats-new-in-dev169).
 
 ## Get started on macOS
 
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.167/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.169/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -113,8 +112,8 @@ can hide more paths or include a specific Git-ignored file. Setup requires no
 project profile, adoption marker or evaluation cases. A new kit rebuilds
 previously registered folders under these rules and keeps their
 agent access and history. Indexes live in the private data home.
-When upgrading to dev.167 from an earlier adapter, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
-to load the numbered `shin_read` option.
+After upgrading to dev.169, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
+in running MCP clients to load the updated adapter.
 
 During indexing, agents can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
 when the previous reader is available. Shin marks these results as partial.
@@ -133,8 +132,11 @@ messages in the original language. You can chat with your agent in any language.
 | “Who calls saveEntry in src/orders.ts?” | Scope the lookup to one declaration. [Follow incoming calls](docs/native-client-setup.md#review-change-impact) to see which code may be affected. |
 | “Where is saveEntry passed as a callback?” | Find code that passes the function to another API. Check the receiving code to see when it runs. |
 
-Check the source lines before editing. Shin distinguishes text matches from
-static references. Dynamic dispatch and runtime behavior still need verification.
+If a result lists a SOURCE number without its text, your agent can
+[read up to four fragments by number](docs/cli.md#read-numbered-fragments)
+in one MCP call. Check the source lines before editing. Shin distinguishes
+text matches from static references. Dynamic dispatch and runtime behavior
+still need verification.
 
 ## See your project's state
 
@@ -153,6 +155,7 @@ area and a full desktop window.
   native macOS it also lets you [review and remove the kit or its data](docs/local-kit.md#remove-shin-from-monitor).
 - **About Shin** shows the installed version, service and Core versions, release notes and licenses.
   Check for updates here or open **Last update** to review the previous installation.
+  An up arrow on the macOS menu bar icon marks an available update.
 
 Preparation, partial coverage and search quality have separate explanations.
 A search warning can coexist with available verified context; a safety or

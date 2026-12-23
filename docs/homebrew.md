@@ -16,6 +16,7 @@ to check the installed kit.
 | [Check approved agent instructions on service startup](native-client-setup.md#managed-instruction-updates) | dev.159 |
 | [Send four MCP searches on one connection](cli.md#parallel-mcp-searches) | dev.160 |
 | [Read up to four numbered fragments in one MCP call](cli.md#read-numbered-fragments) | dev.167 |
+| [Search during checkpoint and resume](cli.md#save-and-resume-a-task) | dev.169 |
 
 The project-owned tap distributes the complete macOS preview: Core, Observer,
 CLI, MCP, usage collector, Sand TUI and Shin Monitor. It builds from the pinned
@@ -183,9 +184,14 @@ selects a published preview with its complete macOS qualification receipt, verif
 the source commit, and derives the source checksum and dependency pins from that
 tag. Both Apple Silicon and Intel installation checks must pass before its own
 `GITHUB_TOKEN` advances the formula. Normal preview releases need no manual
-formula edits or additional personal token. Automation changes receive lightweight
-guard checks; the existing macOS lifecycle matrix runs for an actual candidate,
-without rebuilding the unchanged old formula for documentation or tooling edits.
+formula edits or additional personal token. A successful scheduled run can
+leave the formula unchanged if the macOS receipt was still pending. The next
+run checks again. Look for both installation jobs and a successful formula
+update in the [workflow history](https://github.com/toseek-samurai/homebrew-tap/actions/workflows/sync-preview.yml).
+
+Automation changes receive lightweight guard checks. The macOS lifecycle
+matrix runs only for a new candidate. Documentation or tooling edits alone
+leave the existing formula in place.
 
 On macOS, run `python3 -B tools/check_homebrew_upgrade.py` from the repository
 root to check automatic cleanup of old kegs. The check uses a disposable

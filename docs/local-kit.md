@@ -22,7 +22,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to [preview dev.167](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.167).
+Use the assets attached to [preview dev.169](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.169).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -30,7 +30,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.167/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.169/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -396,9 +396,8 @@ commands for full removal. The installer keeps its removal record for recovery.
 
 Open **About Shin → Check for updates** in Monitor or choose
 **Check for updates…** from the menu bar icon. A dot beside **About Shin**
-marks an available release. The menu bar icon shows a dot in dev.167 and
-an up arrow in the development build that follows it. Choose **Review update**
-to inspect the [release offer](#release-offers-in-monitor) before installing.
+and an up arrow on the menu bar icon mark an available release.
+Choose **Review update** to inspect the [release offer](#release-offers-in-monitor) before installing.
 **Last update** opens the saved result, even offline.
 
 Shin rebuilds each registered project's index in the background. The

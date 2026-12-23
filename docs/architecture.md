@@ -1,6 +1,6 @@
 # Architecture and scope
 
-This guide describes the working source, including changes after dev.167.
+This guide describes the search and indexing architecture in dev.169.
 For installed behavior, check the [published preview](README.md#current-preview)
 and the component versions in your kit. The [glossary](../GLOSSARY.md)
 distinguishes qualification, availability and coverage.
@@ -1586,7 +1586,7 @@ saved note nor a reader snapshot can supply that identity. Missing qualification
 evidence still requires normal validation. Standalone Core sessions retain
 their independent generated-output comparison.
 
-In the development build after dev.167, reads and session operations have
+Reads and session operations have
 separate per-project FIFO ordering among eligible requests. A search can run during a checkpoint,
 and a resume stays behind an earlier checkpoint for that project. The service
 still admits two executions in total. At most one can be a session operation.

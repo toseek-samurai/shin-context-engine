@@ -8,10 +8,10 @@
 
 ## Current preview
 
-[Download preview dev.167](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.167)
-or read the [release notes](releases/v2.0.5-dev.167.md).
-The packages use Core **2.0.5-dev.52** and Observer, CLI and MCP **2.0.5-dev.167**.
-The desktop packages also include Monitor **2.0.5-dev.167**.
+[Download preview dev.169](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.169)
+or read the [release notes](releases/v2.0.5-dev.169.md).
+The packages use Core **2.0.5-dev.53** and Observer, CLI and MCP **2.0.5-dev.169**.
+The desktop packages also include Monitor **2.0.5-dev.169**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -20,10 +20,30 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-When upgrading to dev.167 from an earlier adapter,
-[reconnect Shin once](native-client-setup.md#after-an-upgrade) in running
-MCP clients to load numbered `shin_read` requests. Shin rebuilds indexes in the
+### What's new in dev.169
+
+- [Search during a handoff](cli.md#save-and-resume-a-task). A checkpoint
+  or resume can run alongside a search for the same project. If a note needs
+  a newer snapshot, the search can still return independently verified files.
+- [Refresh under load](architecture.md#refresh-scheduling). Shin limits
+  parallel work under CPU or storage pressure. [Incremental indexing](architecture.md#incremental-indexing)
+  reuses verified work for unchanged files within the same kit.
+- [Understand a wait](cli.md#automatic-refresh-and-reader-preparation).
+  Diagnostics can show which check is running and how long the refresh
+  has been active. A request may have joined it partway through.
+- On macOS an up arrow on the [menu bar icon](local-kit.md#update-an-existing-kit)
+  marks an update. Open **About Shin** to review the offer.
+
+### After upgrading
+
+[Reconnect Shin once](native-client-setup.md#after-an-upgrade) in running MCP
+clients to load the updated adapter. A new kit rebuilds indexes in the
 background and keeps registered projects, exclusions, history and agent access.
+The installer records a point-in-time count of pending projects. Open
+**Projects** or run `shin-ce service-status --text` to check current progress.
+A ready project can load its reader on demand.
+
+### Working with an agent
 
 - [Read numbered fragments](cli.md#read-numbered-fragments) when the first
   response lists more source locations than it can show. One MCP call can
@@ -165,23 +185,6 @@ Finish action, saved results and unattended installation behavior.
 - [Terminal gallery](tui.md) and [screenshot provenance](images/README.md).
 
 ## Development and evidence
-
-**Working source after dev.167.** The following changes apply to a build
-from the updated source. The preview links above still point to dev.167.
-
-- [Refresh scheduling](architecture.md#refresh-scheduling) limits parallel
-  work under CPU or storage pressure. [Diagnostics](cli.md#automatic-refresh-and-reader-preparation)
-  distinguish the time a caller waited from the time a refresh has been running.
-- [Reader preparation](architecture.md#reader-preparation) and
-  [incremental indexing](architecture.md#incremental-indexing) share verified
-  work within a kit. A new kit still rebuilds derived state.
-- [Checkpoint and resume](cli.md#save-and-resume-a-task) can run alongside a
-  search for the same project. A session failure leaves an active search
-  subject to its own freshness checks.
-- On macOS an available update also adds an arrow to the
-  [menu bar icon](local-kit.md#update-an-existing-kit).
-
-### Maintainer resources
 
 - [Architecture](architecture.md), [domain glossary](../GLOSSARY.md), [contributing](../CONTRIBUTING.md) and [test ownership](../tests/README.md).
 - [Agent maintenance](agent-maintenance.md) covers managed discovery, authority and Core qualification.

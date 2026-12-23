@@ -270,7 +270,7 @@ A reader scheduling hint remains valid for at most 30 seconds after the initial
 request, allowing qualification to finish after an unrelated refresh releases the
 publisher. It neither extends the caller's wait nor overrides failure backoff.
 
-**Development build after dev.167.** While a refresh is active,
+While a refresh is active,
 `waiting-for-qualification` can include `active_refresh_stage` and
 `refresh_elapsed_ms`. The latter measures the whole background operation,
 including time before the request arrived. Under CPU or storage pressure,
@@ -334,7 +334,7 @@ Use up to four distinct one-based numbers from the latest unambiguous
 set `parent_request_id` to the query's `request_trace.request_id`, and omit
 `path` and `range`. Any explicit snapshot must match the query.
 
-If the client still shows only path-based reads after upgrading to dev.167,
+If the client still shows only path-based reads after an upgrade,
 [reconnect Shin](native-client-setup.md#after-an-upgrade) to reload the tool schema.
 
 ### Read a range by path
@@ -438,7 +438,7 @@ counts observations whose COMMIT was not acknowledged. Monitor marks either as a
 history gap. `retry_pending`, `recovery_attempts` and `recoveries` describe recovery
 for the current service run; missing observations are not reconstructed.
 
-In the development build after dev.167, idle history checks can reuse an
+Idle history checks can reuse an
 unchanged summary. The two-second checks still observe new commits, expiring
 events and changes in registered client activity. Adapter processes only write
 their own journal entries. The service produces the cross-client report.
@@ -513,7 +513,7 @@ worker exceeded its own deadline. Follow the recovery guidance and continue
 useful work with direct sources.
 No polling or manual index rebuild is needed. CLI project status keeps its
 existing waiting behavior. Query/inspect/read tools accept `diagnostic: true`
-for explicit probes. In the development build after dev.167, a resident
+for explicit probes. A resident
 reader also returns `verification_phases_ms` for these probes.
 `notifications` measures the final filesystem event fence, `source_bytes`
 measures selected file verification, and `projection` measures response
@@ -553,7 +553,7 @@ separate deadline of five seconds for native requests and up to 20 seconds
 for MCP queries. These limits apply to the service. The adapter also has a queue
 per connection.
 
-**Development build after dev.167.** During refresh, a request waiting for
+During refresh, a request waiting for
 the new snapshot keeps its place while the current reader handles eligible
 searches and pinned reads of verified, unchanged files. Requests eligible
 for the same reader run in arrival order. The service counts all intervals
@@ -663,7 +663,7 @@ source, snapshot and capacity checks still apply. A refusal with
 uncertain, inspect the saved note with `shin_resume` before replacing it
 with its exact revision.
 
-**Development build after dev.167.** Search can run alongside a save or
+Search can run alongside a save or
 resume for the same project. If the session reports `project-updating`,
 an active search can still return independently verified sources.
 At most one of the two execution slots can run session work across all

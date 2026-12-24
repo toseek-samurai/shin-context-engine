@@ -1,4 +1,6 @@
 #include "source_syntax.h"
+#include "script_surface.h"
+#include <set>
 #include "structure_syntax_detail.h"
 #include "objc_syntax.h"
 
@@ -42,6 +44,7 @@ struct ParseInput {
     std::string_view content;
     std::size_t progress_callbacks = 0;
     bool cancelled = false;
+    bool parser_failed = false;
     std::size_t syntax_nodes = 0;
 };
 
@@ -107,11 +110,15 @@ bool stop_at_progress_budget(TSParseState *state) noexcept {
 
 TreePtr parse_syntax_tree(ParseInput& input, const TSLanguage* grammar) {
     ParserPtr parser(ts_parser_new(), ts_parser_delete);
-    if (!parser || grammar == nullptr || !ts_parser_set_language(parser.get(), grammar))
+    if (!parser || grammar == nullptr || !ts_parser_set_language(parser.get(), grammar)) {
+        input.parser_failed = true;
         return TreePtr(nullptr, ts_tree_delete);
+    }
     TSInput source{&input, read_parse_input, TSInputEncodingUTF8, nullptr};
     TSParseOptions options{&input, stop_at_progress_budget};
-    return TreePtr(ts_parser_parse_with_options(parser.get(), nullptr, source, options), ts_tree_delete);
+    TreePtr tree(ts_parser_parse_with_options(parser.get(), nullptr, source, options), ts_tree_delete);
+    if (!tree) input.parser_failed = true;
+    return tree;
 }
 
 TreePtr parse_syntax_tree(ParseInput& input, SyntaxLanguage language) {
@@ -278,6 +285,16 @@ void append_declaration(SyntaxFacts &facts,
     facts.declarations.push_back({node_text(name, content), std::string(kind), top_level,
                                   source_line(ts_node_start_point(name)), source_line(start),
                                   source_end_line(end), ts_node_start_byte(name)});
+    if (kind == "method" && (language == SyntaxLanguage::TypeScript || language == SyntaxLanguage::Tsx) &&
+        structure::node_type(parent) == "class_body") {
+        const auto owner = structure::parent(parent);
+        if (structure::node_type(owner) != "class_declaration") return;
+        const auto id = declaration_name(owner);
+        if (!ts_node_is_null(id) && is_safe_declaration_name(id) && byte_range_valid(id, content)) {
+            auto& decl = facts.declarations.back();
+            decl.qualified_name = node_text(id, content) + "." + decl.name;
+        }
+    }
 }
 
 TSNode java_qualified_child(TSNode node) noexcept {
@@ -683,6 +700,8 @@ SyntaxFacts ParsedSource::facts(std::string_view path) const {
     std::size_t optional_gaps = 0;
     visit_tree(facts, tree.get(), language, content, path, visited, optional_gaps);
     const bool only_optional_gaps = facts.complete && optional_gaps && optional_gaps == facts.error_nodes;
+    if (language == SyntaxLanguage::Cpp && facts.complete)
+        structure::inspect_cpp_calls({facts, content}, ts_tree_root_node(tree.get()));
     if (facts.error_nodes != 0) facts.complete = false;
     if ((language == SyntaxLanguage::Java || facts.language == "csharp") && facts.complete)
         structure::inspect_member_links({facts, content}, ts_tree_root_node(tree.get()));
@@ -728,6 +747,9 @@ SyntaxChunking ParsedSource::partition(std::size_t max_bytes, std::size_t max_ch
     };
     if (!result.syntax_complete) {
         result.coverage_complete = window(0, content.size());
+        // A header can probe multiple grammars. A failed secondary parse
+        // must not freeze the first grammar's error recovery for this reader.
+        result.reusable_text_fallback = result.coverage_complete && tree && !input.cancelled && !input.parser_failed;
         return result;
     }
 
@@ -784,6 +806,42 @@ SyntaxChunking ParsedSource::partition(std::size_t max_bytes, std::size_t max_ch
 }
 
 }  // namespace
+
+namespace structure {
+ScriptInterface collect_script_exports(TSNode root, std::string_view source);
+}
+
+ScriptInterface script_interface(std::string_view source, std::string_view path) {
+    if (source_script_path(path)) {
+        const ParsedSource parsed(source, path);
+        if (parsed.tree && !parsed.input.cancelled) {
+            const auto root = ts_tree_root_node(parsed.tree.get());
+            if (!ts_node_has_error(root)) return structure::collect_script_exports(root, source);
+        }
+    }
+    return {{}, {}, false};
+}
+
+// Supplement the ordinary programming-language facts only for an explicit
+// inspection. Plain variables need not expand the persistent search index.
+SyntaxFacts inspection_declarations(std::string_view content, std::string_view path) {
+    const ParsedSource parsed(content, path);
+    auto facts = parsed.facts(path);
+    if (facts.complete && source_script_path(path)) {
+        const auto module = structure::collect_script_exports(ts_tree_root_node(parsed.tree.get()), content);
+        std::set<std::pair<int, std::string>> declared;
+        for (const auto& decl : facts.declarations) declared.emplace(decl.line, decl.name);
+        for (const auto& local : module.locals) {
+            if (local.kind == "import" || declared.contains({local.line, local.name})) continue;
+            facts.declarations.push_back({local.name, local.kind, true, local.line, local.line, local.end_line});
+        }
+        for (const auto& item : module.exports) {
+            if (item.kind == "expression")
+                facts.declarations.push_back({"default", "expression", true, item.line, item.line, item.end_line});
+        }
+    }
+    return facts;
+}
 
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path, SyntaxChunking* routing) {
     const ParsedSource parsed(content, path);

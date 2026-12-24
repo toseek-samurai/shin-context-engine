@@ -20,7 +20,7 @@ def apply_ranges(units, records):
         if group["text"] != row["text"] or row["record_id"] in group["ids"]:
             raise ValueError("Conflicting or duplicate exported range")
         group["ids"].add(row["record_id"])
-    changed = truncated = redacted = 0
+    changed = truncated = 0
     result = []
     flags = {(row["path"], row["start_line"], row["end_line"]): row for row in records}
     for original in units:
@@ -33,9 +33,8 @@ def apply_ranges(units, records):
             unit["text"] += "\nSource range: " + group["text"]
             changed += 1
             truncated += flags[key]["truncated"]
-            redacted += flags[key]["redacted"]
         result.append(unit)
-    return result, {"changed_units": changed, "byte_truncated_units": truncated, "redacted_units": redacted}
+    return result, {"changed_units": changed, "byte_truncated_units": truncated}
 
 
 def main():
@@ -53,9 +52,9 @@ def main():
     validate_spec(spec, output)
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
     policy["projection"] += (" Controlled core-bound-range-v1 amendment: append up to 2048 UTF-8 bytes "
-        "of Core-redacted, compact source text inside each published bound fact range. "
+        "of compact source text inside each published bound fact range. "
         "No adjacent comments, aliases, query selection or lexical-summary changes. "
-        "The native exporter verifies publication, full source hash and physical span before redaction/clipping.")
+        "The native exporter verifies publication, full source hash and physical span before clipping.")
     if args.chunks:
         policy["projection"] += (" Add native syntax-owned child ranges only for byte-clipped parents, excluding descendant scopes: "
             "at most 24 lines, 1024 text bytes and 16 children per parent. Preserve parent IDs, physical "

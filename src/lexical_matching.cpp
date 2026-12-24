@@ -9,39 +9,67 @@
 
 namespace shin::context {
 
-std::vector<FieldMatchInput> section_match_fields(const SectionRow& row) {
-    std::vector<FieldMatchInput> fields;
-    fields.reserve(7 + row.topics.size());
-    fields.emplace_back("document_id", row.document_id, 38, true);
-    fields.emplace_back("heading", row.heading, 34, true);
-    fields.emplace_back(row.indexed_text.empty() ? "preview" : "indexed_text",
-                        row.indexed_text.empty() ? row.preview : row.indexed_text, 16, true);
-    fields.emplace_back("path", row.path, 14, true);
-    fields.emplace_back("status", row.status, 10, true);
-    fields.emplace_back("authority_level", row.authority_level, 8, true);
-    fields.emplace_back("row_type", row.row_type, 6, true);
-    for (const auto& topic : row.topics) fields.emplace_back("topics", topic, 4, false);
-    return fields;
+namespace {
+// Keep the same field order for scoring and indexing. A request can reject
+// a field before constructing its per-field vocabulary and scratch strings.
+struct MatchFields {
+    const FieldKeyPlan* plan;
+    std::vector<FieldMatchInput> values;
+
+    MatchFields(const FieldKeyPlan* plan, std::size_t capacity) : plan(plan) {
+        values.reserve(capacity);
+    }
+
+    void add(std::string_view name, std::string_view text, int score, bool primary) {
+        if (!plan) {
+            values.emplace_back(name, text, score, primary);
+            return;
+        }
+        const auto mask = FieldKeyPlan::possible_bytes(text);
+        if (!plan->may_match_any(mask)) {
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::vocabulary.pruned_fields;
+            ++experiment::vocabulary.input_fields;
+#endif
+            return;
+        }
+        values.emplace_back(name, text, score, primary);
+        values.back().byte_mask = mask;
+    }
+};
+} // namespace
+
+std::vector<FieldMatchInput> section_match_fields(const SectionRow& row, const FieldKeyPlan* plan) {
+    MatchFields fields(plan, 7 + row.topics.size());
+    fields.add("document_id", row.document_id, 38, true);
+    fields.add("heading", row.heading, 34, true);
+    fields.add(row.indexed_text.empty() ? "preview" : "indexed_text",
+               row.indexed_text.empty() ? row.preview : row.indexed_text, 16, true);
+    fields.add("path", row.path, 14, true);
+    fields.add("status", row.status, 10, true);
+    fields.add("authority_level", row.authority_level, 8, true);
+    fields.add("row_type", row.row_type, 6, true);
+    for (const auto& topic : row.topics) fields.add("topics", topic, 4, false);
+    return std::move(fields.values);
 }
 
-std::vector<FieldMatchInput> fact_match_fields(const FactRow& row) {
-    std::vector<FieldMatchInput> fields;
-    fields.reserve(8 + row.identifier_terms.size() + row.topics.size());
-    fields.emplace_back("title", row.title, 36, true);
-    fields.emplace_back("summary", row.summary, 20, true);
-    fields.emplace_back("id", row.id, 22, true);
-    fields.emplace_back("record_type", row.record_type, 20, true);
-    fields.emplace_back("path", row.path, 12, true);
-    fields.emplace_back("status", row.status, 10, true);
-    fields.emplace_back("area", row.area, 10, true);
-    fields.emplace_back("authority_level", row.authority_level, 8, true);
+std::vector<FieldMatchInput> fact_match_fields(const FactRow& row, const FieldKeyPlan* plan) {
+    MatchFields fields(plan, 8 + row.identifier_terms.size() + row.topics.size());
+    fields.add("title", row.title, 36, true);
+    fields.add("summary", row.summary, 20, true);
+    fields.add("id", row.id, 22, true);
+    fields.add("record_type", row.record_type, 20, true);
+    fields.add("path", row.path, 12, true);
+    fields.add("status", row.status, 10, true);
+    fields.add("area", row.area, 10, true);
+    fields.add("authority_level", row.authority_level, 8, true);
     // Each reference is an independent lexical field, never a concatenated phrase.
     // Full identifier confirmation is owned by the separate Brief identity probe.
     for (const auto& identifier : row.identifier_terms) {
-        fields.emplace_back("identifier_references", identifier, 32, true);
+        fields.add("identifier_references", identifier, 32, true);
     }
-    for (const auto& topic : row.topics) fields.emplace_back("topics", topic, 3, false);
-    return fields;
+    for (const auto& topic : row.topics) fields.add("topics", topic, 3, false);
+    return std::move(fields.values);
 }
 
 bool section_has_non_body_query_match(const SectionRow& row, const PreparedTermGroups& groups,
@@ -237,6 +265,23 @@ static std::uint32_t initial_bit(std::string_view key) noexcept {
     return std::uint32_t{1} << (static_cast<unsigned char>(key.front()) & 31);
 }
 
+constexpr std::size_t kMaxProbeKeyBytes = 32;
+
+// All alternatives must use the same bounded substring check. A miss on
+// the shortest spelling also rules out any spelling that contains it.
+static unsigned char shared_probe_slot(const PreparedTermGroup& group) {
+    if (group.size() < 2 || group.size() > 255) return 0;
+    const auto shortest = std::min_element(group.begin(), group.end(), [](const auto& a, const auto& b) {
+        return a.compact.size() < b.compact.size();
+    });
+    if (shortest->compact.empty()) return 0;
+    for (const auto& term : group) {
+        if (term.compact.size() > kMaxProbeKeyBytes || has_non_ascii(term.compact) ||
+            term.compact.find(shortest->compact) == std::string::npos) return 0;
+    }
+    return static_cast<unsigned char>(1 + (shortest - group.begin()));
+}
+
 void FieldKeyPlan::bind(const PreparedTermGroups& groups) {
     // The ordinary matcher compares exactly these three spellings. Prefixes
     // can match other keys, so they require the complete vocabulary.
@@ -248,7 +293,11 @@ void FieldKeyPlan::bind(const PreparedTermGroups& groups) {
             if (term.allow_prefix) return;
             for (const auto* spelling : {&term.raw, &term.normalized, &term.compact}) {
                 const std::string_view key = *spelling;
-                common &= ascii_byte_mask(key, 0);
+                const auto mask = ascii_byte_mask(key, 0);
+                common &= mask;
+                // Every nonempty ASCII key sets at least one bit. This
+                // describes only query spellings, never the field being read.
+                if (!key.empty() && !mask) ascii_only_ = false;
                 if (!index_term_has_signal(key)) continue;
                 const auto end = keys_.begin() + count;
                 if (std::find(keys_.begin(), end, key) != end) continue;
@@ -259,9 +308,13 @@ void FieldKeyPlan::bind(const PreparedTermGroups& groups) {
             }
         }
         // A match may use any alias and any of its spellings.
-        if (i < required_.size() && !group.empty()) required_[i] = common;
+        if (i < required_.size() && !group.empty()) {
+            required_[i] = common;
+            shared_probe_[i] = shared_probe_slot(group);
+        }
     }
     std::sort(keys_.begin(), keys_.begin() + count);
+    group_count_ = groups.size();
     count_ = count; // Publish only a complete plan. Any earlier return disables it.
 }
 
@@ -286,6 +339,20 @@ std::vector<std::string> FieldKeyPlan::matching_terms(FieldMatchInput& field) co
         field.normalized_text = std::move(normalized);
         field.normalized_ready = true;
     }
+    return expand_mask(hits);
+}
+
+std::optional<std::uint64_t> FieldKeyPlan::term_mask(const std::vector<std::string>& terms) const {
+    std::uint64_t hits = 0;
+    for (const auto& term : terms) {
+        const auto it = std::lower_bound(keys_.begin(), keys_.begin() + count_, term);
+        if (it == keys_.begin() + count_ || *it != term) return std::nullopt;
+        hits |= std::uint64_t{1} << (it - keys_.begin());
+    }
+    return hits;
+}
+
+std::vector<std::string> FieldKeyPlan::expand_mask(std::uint64_t hits) const {
     std::vector<std::string> result;
     result.reserve(std::popcount(hits));
     for (; hits; hits &= hits - 1) result.emplace_back(keys_[std::countr_zero(hits)]);
@@ -302,19 +369,70 @@ bool can_prefix_complete_lookup_term(std::string_view term) {
 }
 
 
+// Both callers have a nonempty, bounded key. Prefer a byte different
+// from the first so a run of that letter cannot pass both comparisons.
+static std::size_t second_probe_offset(std::string_view key) noexcept {
+    const auto last = key.size() - 1;
+    auto offset = last;
+    while (offset && key[offset] == key.front()) --offset;
+    return offset ? offset : last;
+}
+
+// Check 16 possible starts together so the compiler can vectorize misses.
+// A matching pair only admits its own block to exact substring search.
+static bool contains_compact_spelling(std::string_view probe, std::string_view key) {
+    if (key.empty()) return true;
+    if (key.size() > probe.size()) return false;
+    constexpr std::size_t width = 16;
+    auto offset = second_probe_offset(key);
+    const auto positions = probe.size() - key.size() + 1;
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+    experiment::vocabulary.compact_positions += positions;
+#endif
+    std::size_t start = 0;
+    while (positions - start >= width) {
+        unsigned char possible = 0;
+        for (std::size_t i = 0; i < width; ++i) {
+            const auto mismatch = (probe[start + i] ^ key.front()) |
+                                  (probe[start + i + offset] ^ key[offset]);
+            possible |= mismatch == 0;
+        }
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+        if (!possible) experiment::vocabulary.compact_skipped += width;
+#endif
+        if (possible) {
+            // Include the entire key at the last start, even if it crosses
+            // the block boundary. A false hit on periodic text is a reason
+            // to try another byte in the next block.
+            const auto block = probe.substr(start, width + key.size() - 1);
+            if (block.find(key) != std::string_view::npos) return true;
+            offset = offset > 1 ? offset - 1 : key.size() - 1;
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::vocabulary.compact_false_blocks;
+#endif
+        }
+        start += width;
+    }
+    for (; start < positions; ++start) {
+        if (probe[start] == key.front() && probe[start + offset] == key[offset] &&
+            probe.substr(start, key.size()) == key) return true;
+    }
+    return false;
+}
+
 // Every lexical key preserves a contiguous sequence of the field's ASCII
 // letters/digits: normalization removes separators, but never intervening letters.
 // A possible hit still needs the ordinary word, phrase or prefix matcher.
-static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view compact) {
+static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view compact, bool ascii) {
     const auto text = field.text;
     // The ASCII byte probe cannot prove absence after Unicode case folding or
     // canonical composition. The authoritative vocabulary handles these fields.
-    if (has_non_ascii(compact)) return true;
+    if (!ascii && has_non_ascii(compact)) return true;
     if (compact.empty()) return true;
     // Reuse one folded field across query groups. Limit both scratch space
     // and the cost of substring search on repetitive input. Longer keys or
     // larger fields use the bounded streaming probes below.
-    if (text.size() <= kMaxSectionIndexedTextBytes && compact.size() <= 32) {
+    if (text.size() <= kMaxSectionIndexedTextBytes && compact.size() <= kMaxProbeKeyBytes) {
         auto& probe = field.ascii_probe;
         if (probe.empty()) {
             probe.resize(text.size());
@@ -331,7 +449,7 @@ static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view 
             }
             probe.resize(length);
         }
-        return probe.find(compact) != std::string::npos;
+        return contains_compact_spelling(probe, compact);
     }
     if (compact.size() > 128) {
         // Long phrase queries keep the original bounded-memory conservative probe.
@@ -362,38 +480,46 @@ static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view 
     return false;
 }
 
-LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTerm& term) {
-    return field_match_kind(field, term, nullptr);
-}
-
-LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTerm& term,
-                                  [[maybe_unused]] const FieldKeyPlan* plan) {
+static LexicalMatchKind match_term(FieldMatchInput& field, const PreparedMatchTerm& term,
+                                   const FieldKeyPlan* plan, bool already_probed) {
     if (field.text.empty() || term.raw.empty()) return LexicalMatchKind::none;
     // Once the field has all keys needed by this query, later groups and
     // aliases use binary lookup. The probes only avoid building a vocabulary.
-    if (!field.lexical_ready && !could_contain_lexical_term(field, term.compact)) return LexicalMatchKind::none;
-    if (!field.lexical_ready && !has_non_ascii(term.normalized) &&
+    const bool ascii = plan && plan->ascii_only();
+    if (!already_probed && !field.lexical_ready &&
+        !could_contain_lexical_term(field, term.compact, ascii)) return LexicalMatchKind::none;
+    if (!field.lexical_ready && (ascii || !has_non_ascii(term.normalized)) &&
         term.normalized == term.compact && index_term_has_signal(term.normalized)) {
-        // ASCII case folding cannot change byte positions. Confirm a complete
-        // word in any case before constructing the full field vocabulary.
+        // Search both cases in one pass. Looking for the absent case again
+        // at each hit can repeatedly scan the entire remaining suffix.
         const auto first = term.normalized.front();
         const auto upper = is_ascii_lower(static_cast<unsigned char>(first))
             ? static_cast<char>(first - 'a' + 'A') : first;
-        const auto next = [&](std::size_t from) {
-            const auto lower = field.text.find(first, from);
-            return first == upper ? lower : std::min(lower, field.text.find(upper, from));
-        };
-        for (auto start = next(0); start != std::string_view::npos; start = next(start + 1)) {
-            const auto end = start + term.normalized.size();
-            if (end > field.text.size() ||
-                !contains_ascii_case_insensitive(field.text.substr(start, term.normalized.size()), term.normalized)) continue;
+        const auto size = term.normalized.size();
+        const auto offset = second_probe_offset(term.normalized);
+        const auto expected = ascii_lower(static_cast<unsigned char>(term.normalized[offset]));
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+        if (size <= field.text.size()) experiment::vocabulary.word_positions += field.text.size() - size + 1;
+#endif
+        for (std::size_t start = 0; start + size <= field.text.size(); ++start) {
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::vocabulary.word_visited;
+#endif
+            if (field.text[start] != first && field.text[start] != upper) continue;
+            const auto end = start + size;
+            if (ascii_lower(static_cast<unsigned char>(field.text[start + offset])) != expected) continue;
             const bool left = start == 0 || (static_cast<unsigned char>(field.text[start - 1]) < 128 &&
                 !is_ascii_alnum(static_cast<unsigned char>(field.text[start - 1]))) ||
                 identifier_word_boundary(field.text, start);
+            if (!left) continue;
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::vocabulary.word_comparisons;
+#endif
+            if (!contains_ascii_case_insensitive(field.text.substr(start, size), term.normalized)) continue;
             const bool right = end == field.text.size() || (static_cast<unsigned char>(field.text[end]) < 128 &&
                 !is_ascii_alnum(static_cast<unsigned char>(field.text[end]))) ||
                 identifier_word_boundary(field.text, end);
-            if (left && right) return LexicalMatchKind::exact;
+            if (right) return LexicalMatchKind::exact;
         }
     }
     if (field.name == "path" && field.text.size() == term.raw.size() &&
@@ -439,6 +565,48 @@ LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTer
         }
     }
     return LexicalMatchKind::none;
+}
+
+LexicalMatchKind field_match_kind(FieldMatchInput& field, const PreparedMatchTerm& term) {
+    return match_term(field, term, nullptr, false);
+}
+
+int score_field_group(FieldMatchInput& field, const PreparedTermGroups& groups,
+                      std::size_t index, const FieldKeyPlan* plan) {
+    const auto& group = groups[index];
+    // A shared miss is conclusive only before vocabulary lookup. A hit
+    // skips just the substring probe, never the lexical confirmation.
+    const auto* shared = plan && !field.lexical_ready && field.text.size() <= kMaxSectionIndexedTextBytes
+        ? plan->shared_probe(group, index) : nullptr;
+    if (shared && !could_contain_lexical_term(field, shared->compact, true)) {
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+        ++experiment::vocabulary.shared_probe_misses;
+        experiment::vocabulary.skipped_terms += group.size() - 1;
+#endif
+        return 0;
+    }
+    bool prefix = false;
+    int best_exact_score = 0;
+    for (const auto& term : group) {
+        const auto kind = match_term(field, term, plan, &term == shared);
+        if (kind == LexicalMatchKind::exact) {
+            if (field.name != "identifier_references") return field.score;
+            if (!field.normalized_ready) {
+                field.normalized_text = normalize_match_text(field.text);
+                field.normalized_ready = true;
+            }
+            const bool complete_reference = field.normalized_text == term.normalized ||
+                (field.text.size() == term.raw.size() &&
+                 contains_ascii_case_insensitive(field.text, term.raw));
+            const bool compound_reference = field.normalized_text.find(' ') != std::string::npos;
+            if (complete_reference && (groups.size() == 1 || compound_reference)) return field.score;
+            // Bare words in a multi-group query are body evidence, even when a local
+            // identifier has the same spelling. Keep targeted compound lookups distinct.
+            best_exact_score = std::max(best_exact_score, 16);
+        }
+        prefix = prefix || kind == LexicalMatchKind::prefix;
+    }
+    return best_exact_score > 0 ? best_exact_score : (prefix ? 1 : 0);
 }
 
 bool field_contains_term(FieldMatchInput& field, const PreparedMatchTerm& term) {

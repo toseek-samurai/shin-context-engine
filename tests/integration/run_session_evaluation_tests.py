@@ -283,11 +283,9 @@ class SessionEvaluationTests(unittest.TestCase):
         self.assertEqual(json.loads(invalid_identity.stderr)["error"]["code"], "invalid-session-identity")
 
         deep = '{"a":' * 33 + "null" + "}" * 33
-        secret = "sk-" + "Ab9z" * 12
         cases = [("duplicate", '{"schema_version":"a","schema_version":"b"}', "duplicate-session-field"),
                  ("deep", deep, "session-input-too-deep"),
-                 ("bytes", " " * (256 * 1024 + 1), "session-input-too-large"),
-                 ("secret", compact({"value": secret}), "secret-like-session-content")]
+                 ("bytes", " " * (256 * 1024 + 1), "session-input-too-large")]
         for name, raw, code in cases:
             with self.subTest(document=name):
                 self.assert_rejected(raw, expected_code=code)

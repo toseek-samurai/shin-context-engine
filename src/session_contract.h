@@ -44,7 +44,6 @@ SessionCommandOptions parse_session_options(const std::vector<std::string>& args
                                             std::string_view input_override = {});
 void validate_session_evaluation_options(const SessionEvaluationOptions& options, bool resume);
 std::int64_t session_observed_at(const SessionEvaluationOptions& command);
-void require_session_safe_text(const std::string& text);
 RuntimeOptions canonical_session_options(const RuntimeOptions& options);
 Json read_session_input(const SessionCommandOptions& command, const fs::path& root);
 Json parse_session_document(std::string_view text);

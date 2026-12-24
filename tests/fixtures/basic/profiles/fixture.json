@@ -20,9 +20,6 @@
   "documentExcludePrefixes": [
     "docs/excluded"
   ],
-  "secretScanExcludePrefixes": [
-    "docs/operations.md"
-  ],
   "sourceFactRoots": [
     "src",
     "apps",

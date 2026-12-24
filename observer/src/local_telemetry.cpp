@@ -53,7 +53,8 @@ void bound_refresh_work(Json& work, const std::string& last_stage) {
             "idle_observation_failure", "idle_checkpoint_dropped", "source_files",
             "validation_verified_source_files", "validation_metadata_only_files", "validation_full_passes",
             "validation_drain_timeouts", "validation_drain_pending", "validation_peer_checks",
-            "validation_source_events", "validation_watch_unavailable", "source_peer_checks", "source_membership_walks",
+            "validation_source_events", "validation_watch_unavailable", "validation_watch_reused",
+            "source_peer_checks", "source_membership_walks",
             "source_transfer_walks"})
         if (work.contains(key)) brief[key] = work.at(key);
     work = std::move(brief);
@@ -126,27 +127,6 @@ void bound_local_service_status(Json& status) {
             if (detail.flag) telemetry[Json::json_pointer(detail.flag)] = true;
             bytes = status.dump().size();
         }
-    }
-    // The same redaction can appear in both a qualified project and a
-    // resident preparation. Keep the badge and count even if paths do not fit.
-    const auto prune_redaction_paths = [&](Json& row) {
-        if (bytes <= kLocalStatusByteLimit) return;
-        const auto coverage = row.find("source_coverage");
-        if (coverage == row.end() || !coverage->contains("redacted_files")) return;
-        const auto files = coverage->find("files");
-        if (files == coverage->end() || files->empty()) return;
-        (*coverage)["omitted_files"] = coverage->value("omitted_files", std::size_t{0}) + files->size();
-        *files = Json::array();
-        projection["truncated"] = true;
-        bytes = status.dump().size();
-    };
-    if (bytes > kLocalStatusByteLimit) {
-        if (auto residents = status.find("resident_projects"); residents != status.end())
-            for (auto& resident : *residents)
-                if (auto preparation = resident.find("preparation"); preparation != resident.end())
-                    prune_redaction_paths(*preparation);
-        if (auto projects = telemetry.find("project_states"); projects != telemetry.end())
-            for (auto& project : *projects) prune_redaction_paths(project);
     }
     if (bytes > kLocalStatusByteLimit)
         throw Error("service-status-too-large", "Essential local service status exceeds its byte budget.");
@@ -438,7 +418,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         "qualification_reused_output_bytes", "qualification_reused_output_files",
         "qualification_snapshot_ms", "qualification_generation_ms", "qualification_profile_ms",
         "qualification_doctor_ms", "qualification_adoption_ms",
-        "qualification_projection_ms", "qualification_freshness_ms",
+        "qualification_freshness_ms",
         "qualification_fingerprint_ms", "qualification_ready_ms",
         "validation_profile-check_ms", "validation_check_ms", "validation_doctor_ms", "validation_vacuum_ms",
         "validation_eval_ms", "validation_pack-eval_ms", "validation_adoption-check_ms",
@@ -473,17 +453,19 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         const auto trigger = diagnostic_code(supplied_work.value("trigger", Json()));
         if (trigger == "enrollment" || trigger == "initial" || trigger == "change" ||
             trigger == "publication" || trigger == "retry" || trigger == "periodic") work["trigger"] = trigger;
-        for (const auto* key : {"live_checks_reused", "transfer_observation_reused", "interactive", "temporary_worker"}) {
+        for (const auto* key : {"live_checks_reused", "transfer_observation_reused", "validation_watch_reused",
+                                "interactive", "temporary_worker"}) {
             const auto reused = supplied_work.value(key, Json());
             if (reused.is_boolean()) work[key] = reused;
         }
         static const std::set<std::string> miss_reasons{"not-eligible", "no-checkpoint", "binding-changed",
-            "observation-unavailable", "descriptor-budget", "filesystem-event", "reconciliation-failed", "response-budget"};
+            "observation-unavailable", "observation-deferred", "descriptor-budget", "filesystem-event",
+            "reconciliation-failed", "response-budget"};
         const auto miss = diagnostic_code(supplied_work.value("idle_checkpoint_miss", Json()));
         if (miss_reasons.contains(miss)) work["idle_checkpoint_miss"] = miss;
         static const std::set<std::string> observation_failures{"native-monitor-failed", "native-setup-failed",
             "event-token-overflow", "event-notification-failed", "event-callback-failed", "event-batch-overflow",
-            "event-byte-budget", "events-lost", "root-changed", "volume-changed"};
+            "event-byte-budget", "events-lost", "root-changed", "volume-changed", "native-start-deferred"};
         const auto observation = diagnostic_code(supplied_work.value("idle_observation_failure", Json()));
         if (miss == "observation-unavailable" && observation_failures.contains(observation))
             work["idle_observation_failure"] = observation;

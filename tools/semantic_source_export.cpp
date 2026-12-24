@@ -22,7 +22,7 @@ void limit_text(std::string& text, std::size_t limit) {
     text.resize(limit);
 }
 
-void redact_model_input(const fs::path& root, const fs::path& input_path) {
+void verify_model_input(const fs::path& root, const fs::path& input_path) {
     constexpr std::uintmax_t maximum_bytes = 300ULL * 1024 * 1024;
     if (!fs::is_regular_file(input_path) || fs::file_size(input_path) > maximum_bytes)
         throw std::runtime_error("Invalid model input file");
@@ -30,7 +30,6 @@ void redact_model_input(const fs::path& root, const fs::path& input_path) {
     if (!input) throw std::runtime_error("Missing model input");
     std::string line, previous_path, previous_hash, content;
     std::vector<std::size_t> offsets;
-    SourceRedaction redaction;
     std::size_t count = 0;
     std::uintmax_t input_bytes = 0, source_bytes = 0;
     while (std::getline(input, line)) {
@@ -38,8 +37,8 @@ void redact_model_input(const fs::path& root, const fs::path& input_path) {
         if (line.size() > kFileBytes || input_bytes > maximum_bytes || count == 130000)
             throw std::runtime_error("Model input budget exceeded");
         const Json row = Json::parse(line);
-        if (!row.is_object() || row.size() != 6 || !row.at("index").is_number_integer() || row.at("index") != count ||
-            !row.at("text").is_string() || !row.at("start_line").is_number_integer() || !row.at("end_line").is_number_integer())
+        if (!row.is_object() || row.size() != (row.contains("text") ? 6u : 5u) || !row.at("index").is_number_integer() || row.at("index") != count ||
+            (row.contains("text") && !row.at("text").is_string()) || !row.at("start_line").is_number_integer() || !row.at("end_line").is_number_integer())
             throw std::runtime_error("Invalid model input row");
         const auto path = row.at("path").get<std::string>();
         const auto hash = row.at("source_content_hash").get<std::string>();
@@ -47,25 +46,15 @@ void redact_model_input(const fs::path& root, const fs::path& input_path) {
             content = read_bound_source(root, path, hash, 16ULL * 1024 * 1024);
             source_bytes += content.size();
             if (source_bytes > maximum_bytes) throw std::runtime_error("Model source budget exceeded");
-            redaction = redact_source(content, path);
             offsets = source_line_offsets(content);
             previous_path = path;
             previous_hash = hash;
         }
         const int start = row.at("start_line").get<int>();
         const auto source = source_physical_range(content, offsets, start, row.at("end_line").get<int>());
-        const auto begin = offsets.at(static_cast<std::size_t>(start - 1));
-        const bool protected_lines = redaction.intersects(begin, begin + source.size());
-        std::string text = row.at("text").get<std::string>();
-        // For a protected file use the verified projection instead of caller
-        // text, which could contain a copied value outside its stated range.
-        if (!redaction.reason.empty()) {
-            text = compact_whitespace(source);
-            limit_text(text, kTextBytes);
-        }
-        const auto hit = source_range_secret(text, {});
-        if (hit.found) text = "[REDACTED:" + hit.kind + "]";
-        std::cout << Json({{"index", count}, {"text", text}, {"redacted", protected_lines || hit.found}}).dump() << '\n';
+        if (row.contains("text") && row.at("text").get_ref<const std::string&>() != source)
+            throw std::runtime_error("Model input differs from the verified source range");
+        std::cout << Json({{"index", count}}).dump() << '\n';
         ++count;
     }
     if (!input.eof() || !std::cout) throw std::runtime_error("Incomplete model input projection");
@@ -73,27 +62,24 @@ void redact_model_input(const fs::path& root, const fs::path& input_path) {
 }
 
 Json project_range(const FactRow& row, const std::string& content,
-                   const std::vector<std::size_t>& offsets, const SourceRedaction& redaction,
+                   const std::vector<std::size_t>& offsets,
                    std::size_t text_limit = kTextBytes) {
     const std::string raw = source_physical_range(content, offsets, row.start_line, row.end_line);
     if (row.span_hash.empty() || fnv1a64(raw) != row.span_hash) {
         throw std::runtime_error("Published span does not match its source bytes");
     }
-    const auto begin = offsets.at(static_cast<std::size_t>(row.start_line - 1));
-    const bool protected_lines = redaction.intersects(begin, begin + raw.size());
     std::string text = compact_whitespace(raw);
-    const auto redacted_bytes = text.size();
+    const auto text_bytes = text.size();
     limit_text(text, text_limit);
     return {{"path", row.path}, {"start_line", row.start_line}, {"end_line", row.end_line},
             {"record_id", row.id}, {"span_hash", row.span_hash}, {"range_origin", row.range_origin},
-            {"text", text}, {"truncated", redacted_bytes > text_limit},
-            {"redacted", protected_lines},
-            {"source_range_bytes", raw.size()}, {"redacted_text_bytes", redacted_bytes}};
+            {"text", text}, {"truncated", text_bytes > text_limit},
+            {"source_range_bytes", raw.size()}, {"text_bytes", text_bytes}};
 }
 
 Json chunk_range(const FactRow& row, const std::string& content,
                  const std::vector<std::size_t>& offsets, const std::set<Range>& scopes,
-                 const SourceRedaction& redaction, const Json& projection) {
+                 const Json& projection) {
     const Range parent{row.start_line, row.end_line};
     Json result = {{"chunks", Json::array()}, {"owned_lines", 0}, {"delegated_lines", 0},
                    {"emitted_lines", 0}, {"omitted_lines", 0}, {"clipped_chunks", 0}};
@@ -102,7 +88,7 @@ Json chunk_range(const FactRow& row, const std::string& content,
         return result;
     }
     if (row.end_line - row.start_line + 1 <= kChunkLines &&
-        projection.at("redacted_text_bytes").get<std::size_t>() <= kChunkBytes) {
+        projection.at("text_bytes").get<std::size_t>() <= kChunkBytes) {
         result["status"] = "short-range";
         return result;
     }
@@ -141,7 +127,7 @@ Json chunk_range(const FactRow& row, const std::string& content,
             child.start_line = start;
             child.end_line = end;
             child.span_hash = fnv1a64(source_physical_range(content, offsets, start, end));
-            Json projected = project_range(child, content, offsets, redaction, kChunkBytes);
+            Json projected = project_range(child, content, offsets, kChunkBytes);
             projected.erase("record_id");
             projected["range_origin"] = "semantic-line-window";
             projected["parent_start_line"] = row.start_line;
@@ -160,8 +146,7 @@ Json chunk_range(const FactRow& row, const std::string& content,
     return result;
 }
 
-void export_structural_file(const std::string& path, const std::string& hash, const std::string& content,
-                            const SourceRedaction& redaction) {
+void export_structural_file(const std::string& path, const std::string& hash, const std::string& content) {
     const auto plan = chunk_source_syntax(content, fs::path(path).extension().string());
     const auto offsets = source_line_offsets(content);
     const auto covered = plan.chunks.empty() ? 0 : plan.chunks.back().end;
@@ -169,7 +154,7 @@ void export_structural_file(const std::string& path, const std::string& hash, co
         {"supported", plan.supported}, {"syntax_complete", plan.syntax_complete},
         {"coverage_complete", plan.coverage_complete}, {"source_bytes", content.size()},
         {"covered_bytes", covered}, {"omitted_bytes", content.size() - covered},
-        {"chunks", plan.chunks.size()}, {"visited_nodes", plan.visited_nodes}, {"redacted", !redaction.reason.empty()}}).dump() << '\n';
+        {"chunks", plan.chunks.size()}, {"visited_nodes", plan.visited_nodes}}).dump() << '\n';
     std::size_t index = 0;
     for (const auto& chunk : plan.chunks) {
         const auto raw = content.substr(chunk.begin, chunk.end - chunk.begin);
@@ -179,7 +164,7 @@ void export_structural_file(const std::string& path, const std::string& hash, co
             {"index", index++}, {"byte_start", chunk.begin}, {"byte_end", chunk.end},
             {"start_line", start}, {"end_line", end}, {"span_hash", fnv1a64(raw)},
             {"range_origin", chunk.fallback ? "bounded-text-fallback" : "syntax-partition"},
-            {"text", raw}, {"redacted", redaction.intersects(chunk.begin, chunk.end)}}).dump() << '\n';
+            {"text", raw}}).dump() << '\n';
     }
 }
 
@@ -218,7 +203,7 @@ void export_sources(const fs::path& root, const fs::path& out, bool chunks, bool
         binding["max_text_bytes"] = 1024;
         binding["chunk_policy"] = {{"max_bytes", 1024}, {"max_chunks_per_file", 4096},
             {"max_source_bytes", 64ULL * 1024 * 1024}, {"ownership", "published-source-file"},
-            {"coordinates", "utf8-bytes-end-exclusive-lines-inclusive"}, {"redaction", "whole-file-before-partition"}};
+            {"coordinates", "utf8-bytes-end-exclusive-lines-inclusive"}};
         binding["selected_source_files"] = source_hashes.size();
     }
     if (chunks) binding["chunk_policy"] = {{"max_lines", kChunkLines}, {"max_text_bytes", kChunkBytes},
@@ -232,11 +217,10 @@ void export_sources(const fs::path& root, const fs::path& out, bool chunks, bool
             throw std::runtime_error("Fact has no published source binding");
         }
         auto content = read_bound_source(root, path, found->second, kFileBytes);
-        const auto redaction = redact_source(content, path);
         if (structural) {
             source_bytes += content.size();
             if (source_bytes > 64ULL * 1024 * 1024) throw std::runtime_error("Structural export source budget exceeded");
-            export_structural_file(path, found->second, content, redaction);
+            export_structural_file(path, found->second, content);
             ++count;
             continue;
         }
@@ -247,7 +231,7 @@ void export_sources(const fs::path& root, const fs::path& out, bool chunks, bool
             const auto range = std::pair{row.start_line, row.end_line};
             auto found_range = ranges.find(range);
             if (found_range == ranges.end()) {
-                found_range = ranges.emplace(range, project_range(row, content, offsets, redaction)).first;
+                found_range = ranges.emplace(range, project_range(row, content, offsets)).first;
             }
             if (found_range->second.at("span_hash") != row.span_hash) {
                 throw std::runtime_error("Identical ranges have inconsistent span hashes");
@@ -261,10 +245,10 @@ void export_sources(const fs::path& root, const fs::path& out, bool chunks, bool
             if (chunks) {
                 auto partition = partitions.find(range);
                 if (partition == partitions.end()) {
-                    partition = partitions.emplace(range, chunk_range(row, content, offsets, scopes, redaction, record)).first;
+                    partition = partitions.emplace(range, chunk_range(row, content, offsets, scopes, record)).first;
                 }
                 record["chunking"] = partition->second;
-                record["symbol"] = redact_sensitive_text(row.symbol_name);
+                record["symbol"] = row.symbol_name;
             }
             record["record_id"] = row.id;
             record["range_origin"] = row.range_origin;
@@ -287,8 +271,8 @@ void export_sources(const fs::path& root, const fs::path& out, bool chunks, bool
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 4 && std::string_view(argv[1]) == "--redact-model-input") {
-            shin::context::redact_model_input(std::filesystem::canonical(argv[2]), std::filesystem::canonical(argv[3]));
+        if (argc == 4 && std::string_view(argv[1]) == "--verify-model-input") {
+            shin::context::verify_model_input(std::filesystem::canonical(argv[2]), std::filesystem::canonical(argv[3]));
             return std::cout ? 0 : 1;
         }
         const bool chunks = argc == 4 && std::string_view(argv[3]) == "--chunks";

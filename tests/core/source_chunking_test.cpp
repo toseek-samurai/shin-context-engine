@@ -21,6 +21,7 @@ void compare_routing(const std::string& source, const std::string& path) {
             combined.relations.size() == facts.relations.size() && combined.script.size() == facts.script.size(),
             "routing changed the syntax verdict or declaration traversal");
     require(routing.supported == expected.supported && routing.syntax_complete == expected.syntax_complete &&
+            routing.reusable_text_fallback == expected.reusable_text_fallback &&
             routing.coverage_complete == expected.coverage_complete && routing.visited_nodes == expected.visited_nodes &&
             routing.chunks.size() == expected.chunks.size(), "shared parsing changed routing coverage or budgets");
     for (std::size_t i = 0; i < routing.chunks.size(); ++i) {
@@ -52,7 +53,8 @@ int main() {
         }
         const std::string units = "int a() { return 1; }\nint b() { return 2; }\nint c() { return 3; }\n";
         const auto parsed = chunk_source_syntax(units, ".cpp", 32);
-        require(parsed.supported && parsed.syntax_complete && parsed.coverage_complete, "valid C++ not parsed");
+        require(parsed.supported && parsed.syntax_complete && parsed.coverage_complete &&
+                !parsed.reusable_text_fallback, "valid C++ not parsed");
         require(parsed.chunks.size() == 3, "fitting declarations split");
         for (const auto& part : parsed.chunks) require(!part.fallback, "fitting syntax fell back");
         cover(units, ".cpp", 32);
@@ -120,12 +122,16 @@ int main() {
         }
         cover("class Handler { fun work(input: Int): Int = input }\n", "app/Handler.kt", 32);
         const auto broken = chunk_source_syntax("int main( { ???", ".cpp", 8);
-        require(broken.supported && !broken.syntax_complete && broken.coverage_complete, "broken syntax claims complete");
+        require(broken.supported && !broken.syntax_complete && broken.coverage_complete &&
+                broken.reusable_text_fallback, "completed error tree must keep only the fallback ranges");
+        for (const auto& part : broken.chunks) require(part.fallback, "error tree produced a syntax range");
+        const auto incomplete = chunk_source_syntax("int main( { ???", ".cpp", 8, 1);
+        require(!incomplete.coverage_complete && !incomplete.reusable_text_fallback, "cached a truncated partition");
         cover("int main( { ???", ".cpp", 8);
         cover("", ".cpp", 8);
         cover("  \n\r\n\t", ".ts", 4);
         const auto large = chunk_source_syntax(std::string(1048577, 'a'), ".cpp");
-        require(large.supported && !large.syntax_complete && large.coverage_complete,
+        require(large.supported && !large.syntax_complete && large.coverage_complete && !large.reusable_text_fallback,
                 "larger text windows must not claim syntax parsing");
         for (const auto& part : large.chunks) require(part.fallback, "large input lost fallback provenance");
         const auto over_budget = chunk_source_syntax(std::string(2097153, 'a'), ".cpp");
@@ -133,7 +139,8 @@ int main() {
         std::string nested = "int f() { return ";
         nested += std::string(100, '(') + "123456789" + std::string(100, ')') + "; }";
         cover(nested, ".cpp", 4);
-        require(!chunk_source_syntax(nested, ".cpp", 4).syntax_complete, "depth cap hidden");
+        const auto depth_capped = chunk_source_syntax(nested, ".cpp", 4);
+        require(!depth_capped.syntax_complete && !depth_capped.reusable_text_fallback, "depth cap hidden");
         for (const auto budget : {0U, 3U, 65537U}) {
             bool rejected = false;
             try { (void)chunk_source_syntax(units, ".cpp", budget); }

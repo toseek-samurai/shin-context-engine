@@ -451,26 +451,21 @@ bool context_hit_better(const ContextHit& a, const ContextHit& b) {
                     b.section.indexed_text, b.section.indexed_text_omitted_bytes);
 }
 
+// Compare a borrowed row before copying its text and score provenance into
+// the shortlist. The same key orders retained hits, including all ties.
+static auto fact_rank(const FactRow& row, int score, bool complete) {
+    return std::tuple{!complete, -static_cast<std::int64_t>(score),
+        std::tie(row.path, row.line, row.start_line, row.end_line, row.id, row.record_type,
+                 row.status, row.area, row.authority_level, row.title, row.summary, row.source,
+                 row.evidence_kind, row.verification_level, row.topics, row.identifier_terms)};
+}
+
+static auto fact_rank(const FactHit& hit) {
+    return fact_rank(hit.fact, hit.score, hit.complete_query_priority);
+}
+
 bool fact_hit_better(const FactHit& a, const FactHit& b) {
-    if (a.complete_query_priority != b.complete_query_priority) {
-        return a.complete_query_priority;
-    }
-    if (a.score != b.score) {
-        return a.score > b.score;
-    }
-    if (a.fact.path != b.fact.path) {
-        return a.fact.path < b.fact.path;
-    }
-    return std::tie(a.fact.line, a.fact.start_line, a.fact.end_line,
-                    a.fact.id, a.fact.record_type, a.fact.status,
-                    a.fact.area, a.fact.authority_level, a.fact.title, a.fact.summary,
-                    a.fact.source, a.fact.evidence_kind, a.fact.verification_level,
-                    a.fact.topics, a.fact.identifier_terms) <
-           std::tie(b.fact.line, b.fact.start_line, b.fact.end_line,
-                    b.fact.id, b.fact.record_type, b.fact.status,
-                    b.fact.area, b.fact.authority_level, b.fact.title, b.fact.summary,
-                    b.fact.source, b.fact.evidence_kind, b.fact.verification_level,
-                    b.fact.topics, b.fact.identifier_terms);
+    return fact_rank(a) < fact_rank(b);
 }
 
 void push_top_search_hit(std::vector<SearchHit>& hits, const SearchHit& hit, int limit) {
@@ -606,40 +601,36 @@ void push_brief_section_match(BriefResult& result,
                          per_doc_limit);
 }
 
-void push_brief_fact_match(BriefResult& result,
-                           const FactRow& fact,
-                           const MatchScore& match,
-                           int limit,
-                           int per_doc_limit) {
+template<class Insert>
+static void push_matching_fact(BriefResult& result, const FactRow& fact, const MatchScore& match,
+                               int limit, int per_doc_limit, Insert insert) {
     if (match.total <= 0) {
         return;
     }
     ++result.matched_facts;
-    const std::string group = brief_fact_group(fact);
-    if (!result.seen_fact_keys.insert(fact).second) {
+    if (!insert()) {
         ++result.deduplicated_facts;
         return;
     }
+    const std::string group = brief_fact_group(fact);
     auto push_group_hit = [&](std::vector<FactHit>& hits) {
+        if (limit <= 0 || per_doc_limit <= 0) return;
+        const bool complete = complete_brief_match_priority(result, match);
+        const auto rank = fact_rank(fact, match.total, complete);
+        // Counts and deduplication above still cover every matching row.
+        if (static_cast<int>(hits.size()) >= limit && fact_rank(hits.back()) < rank) return;
+        int same_path = 0;
+        auto worst = hits.end();
+        for (auto it = hits.begin(); it != hits.end(); ++it) {
+            if (it->fact.path != fact.path) continue;
+            ++same_path;
+            if (worst == hits.end() || fact_hit_better(*worst, *it)) worst = it;
+        }
+        if (same_path >= per_doc_limit && !(rank < fact_rank(*worst))) return;
         FactHit candidate{fact, match.total, match.components, match.matched_fields,
-                          match.matched_group_indices, complete_brief_match_priority(result, match)};
-        std::vector<std::size_t> same_path;
-        for (std::size_t index = 0; index < hits.size(); ++index) {
-            if (hits[index].fact.path == fact.path) {
-                same_path.push_back(index);
-            }
-        }
-        if (static_cast<int>(same_path.size()) >= per_doc_limit) {
-            const auto worst = std::max_element(
-                same_path.begin(), same_path.end(),
-                [&](std::size_t a, std::size_t b) { return fact_hit_better(hits[a], hits[b]); });
-            if (worst == same_path.end() || !fact_hit_better(candidate, hits[*worst])) {
-                return;
-            }
-            hits[*worst] = std::move(candidate);
-        } else {
-            hits.push_back(std::move(candidate));
-        }
+                          match.matched_group_indices, complete};
+        if (same_path >= per_doc_limit) *worst = std::move(candidate);
+        else hits.push_back(std::move(candidate));
         std::sort(hits.begin(), hits.end(), fact_hit_better);
         if (static_cast<int>(hits.size()) > limit) {
             hits.resize(static_cast<std::size_t>(limit));
@@ -658,6 +649,22 @@ void push_brief_fact_match(BriefResult& result,
         ++result.matched_other_facts;
         push_group_hit(result.facts);
     }
+}
+
+void push_brief_fact_match(BriefResult& result,
+                           const FactRow& fact,
+                           const MatchScore& match,
+                           int limit,
+                           int per_doc_limit) {
+    push_matching_fact(result, fact, match, limit, per_doc_limit,
+                       [&] { return result.seen_fact_keys.insert(fact).second; });
+}
+
+void push_indexed_brief_fact_match(BriefResult& result, MatchedFacts& seen,
+                                   const FactRow& fact, SnapshotFactRef ref,
+                                   const MatchScore& match, int limit, int per_doc_limit) {
+    push_matching_fact(result, fact, match, limit, per_doc_limit,
+                       [&] { return seen.insert(fact, ref); });
 }
 
 std::vector<ContextHit> select_context_sections(
@@ -1520,52 +1527,77 @@ PreparedTermGroups prepare_term_groups(const std::vector<std::vector<std::string
     return prepared_groups;
 }
 
-static int score_field_group(FieldMatchInput& field, const PreparedTermGroup& group,
-                             bool single_query_group, const FieldKeyPlan* plan = nullptr) {
-    bool prefix = false;
-    int best_exact_score = 0;
-    for (const auto& term : group) {
-        const auto kind = field_match_kind(field, term, plan);
-        if (kind == LexicalMatchKind::exact) {
-            if (field.name != "identifier_references") return field.score;
-            if (!field.normalized_ready) {
-                field.normalized_text = normalize_match_text(field.text);
-                field.normalized_ready = true;
-            }
-            const bool complete_reference = field.normalized_text == term.normalized ||
-                (field.text.size() == term.raw.size() &&
-                 contains_ascii_case_insensitive(field.text, term.raw));
-            const bool compound_reference = field.normalized_text.find(' ') != std::string::npos;
-            if (complete_reference && (single_query_group || compound_reference)) return field.score;
-            // Bare words in a multi-group query are body evidence, even when a local
-            // identifier has the same spelling. Keep targeted compound lookups distinct.
-            best_exact_score = std::max(best_exact_score, 16);
-        }
-        prefix = prefix || kind == LexicalMatchKind::prefix;
-    }
-    return best_exact_score > 0 ? best_exact_score : (prefix ? 1 : 0);
-}
+int FieldScoreCache::score(FieldMatchInput& field, std::size_t group) {
+    static_assert(kMaxQueryGroups <= 64);
+    const auto compare = [&] {
+        return score_field_group(field, groups_, group, &plan_);
+    };
+    if (field.text.empty() || field.text.size() > max_bytes || field.lexical_ready ||
+        group >= kMaxQueryGroups) return compare();
+    Kind kind;
+    if (field.name == "path") kind = Kind::path;
+    else if (field.name == "record_type") kind = Kind::record_type;
+    else if (field.name == "identifier_references") kind = Kind::identifier;
+    else return compare();
 
+    ++probes_;
+    auto& entry = entries_[std::hash<std::string_view>{}(field.text) % slots];
+    const auto bit = std::uint64_t{1} << group;
+    const bool same = entry.known && entry.kind == kind && entry.weight == field.score &&
+                      field.text == std::string_view(entry.bytes.data(), entry.size);
+    if (same && (entry.known & bit)) {
+        ++hits_;
+        // Subsequent groups must see the same projected vocabulary. Other
+        // scratch buffers (folded text and the ASCII probe) are lazy.
+        if (entry.prepares & bit) {
+            field.lexical_terms = plan_.expand_mask(entry.vocabulary);
+            field.lexical_ready = true;
+        }
+        return entry.scores[group];
+    }
+    const int value = compare();
+    if (value < 0 || value > 255) return value;
+    if (!same) {
+        entry.known = 0;
+        entry.prepares = 0;
+        entry.kind = kind;
+        entry.weight = field.score;
+        entry.size = static_cast<unsigned char>(field.text.size());
+        std::copy(field.text.begin(), field.text.end(), entry.bytes.begin());
+    }
+    // The field is discarded after the last group. Only earlier groups
+    // need to reproduce the transition to vocabulary lookup.
+    if (field.lexical_ready && group + 1 < groups_.size()) {
+        if (!entry.prepares) {
+            const auto mask = plan_.term_mask(field.lexical_terms);
+            if (!mask) return value;
+            entry.vocabulary = *mask;
+        }
+        entry.prepares |= bit;
+    }
+    entry.scores[group] = static_cast<unsigned char>(value);
+    entry.known |= bit;
+    return value;
+}
 
 static MatchScore score_fields(std::vector<FieldMatchInput>& fields,
                                const PreparedTermGroups& term_groups,
-                               int required_group_matches, const FieldKeyPlan* plan = nullptr) {
-    SHIN_BRIEF_PHASE(score);
+                               int required_group_matches, const FieldKeyPlan* plan = nullptr,
+                               FieldScoreCache* cache = nullptr) {
     // Visit the highest score bounds first so strong identifier evidence can
     // make a long summary irrelevant. Keep original positions for effective
     // ties: prefixes score one even when their nominal bounds differ.
     std::vector<std::size_t> order;
     order.reserve(fields.size());
-    for (std::size_t i = 0; i < fields.size(); ++i) {
-        order.push_back(i);
-        if (plan) fields[i].byte_mask = FieldKeyPlan::possible_bytes(fields[i].text);
-    }
+    for (std::size_t i = 0; i < fields.size(); ++i) order.push_back(i);
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+    experiment::vocabulary.input_fields += fields.size();
+#endif
     std::sort(order.begin(), order.end(), [&](auto left, auto right) {
         return fields[left].score != fields[right].score ? fields[left].score > fields[right].score : left < right;
     });
     MatchScore match;
     for (std::size_t group_index = 0; group_index < term_groups.size(); ++group_index) {
-        const PreparedTermGroup& group = term_groups[group_index];
         const auto required_bytes = plan ? plan->required_bytes(group_index) : 0;
         FieldMatchInput* best_primary = nullptr;
         int best_primary_score = 0;
@@ -1586,7 +1618,8 @@ static MatchScore score_fields(std::vector<FieldMatchInput>& fields,
             experiment::vocabulary.byte_mask_rejections += impossible;
 #endif
             if (impossible) continue;
-            const int field_score = score_field_group(field, group, term_groups.size() == 1, plan);
+            const int field_score = cache ? cache->score(field, group_index)
+                                          : score_field_group(field, term_groups, group_index, plan);
             if (field_score <= 0) {
                 continue;
             }
@@ -1673,7 +1706,7 @@ int section_match_upper_bound(const SectionRow& section, const PreparedTermGroup
             // Published body membership is only a possibility. Use its full
             // field score without normalizing or matching that large text.
             const int score = field.name == "indexed_text" || field.name == "preview"
-                ? field.score : score_field_group(field, groups[index], groups.size() == 1);
+                ? field.score : score_field_group(field, groups, index);
             auto& best = field.primary ? primary : booster;
             best = std::max(best, score);
         }
@@ -1694,7 +1727,8 @@ MatchScore score_section_match(const SectionRow& section,
 
 MatchScore score_uncached(const SectionRow& section, const PreparedTermGroups& term_groups,
                           int required_group_matches, std::vector<FieldMatchInput>* prepared_fields,
-                          [[maybe_unused]] const FieldKeyPlan* plan) {
+                          [[maybe_unused]] const FieldKeyPlan* plan, [[maybe_unused]] FieldScoreCache* cache) {
+    SHIN_BRIEF_PHASE(score);
 #ifdef SHIN_EXPERIMENT_AGGREGATE_RECOVERY
     experiment::record_aggregate_score();
 #endif
@@ -1714,8 +1748,8 @@ MatchScore score_uncached(const SectionRow& section, const PreparedTermGroups& t
     auto fresh = prepared ? std::vector<FieldMatchInput>{} : section_match_fields(section);
     match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches);
 #else
-    auto fields = section_match_fields(section);
-    match = score_fields(fields, term_groups, required_group_matches, plan);
+    auto fields = section_match_fields(section, plan);
+    match = score_fields(fields, term_groups, required_group_matches, plan, cache);
 #endif
     }
     apply_section_match_weights(match, section);
@@ -1733,7 +1767,8 @@ MatchScore score_fact_match(const FactRow& fact,
 
 MatchScore score_uncached(const FactRow& fact, const PreparedTermGroups& term_groups,
                           int required_group_matches, std::vector<FieldMatchInput>* prepared_fields,
-                          [[maybe_unused]] const FieldKeyPlan* plan) {
+                          [[maybe_unused]] const FieldKeyPlan* plan, [[maybe_unused]] FieldScoreCache* cache) {
+    SHIN_BRIEF_PHASE(score);
 #ifdef SHIN_EXPERIMENT_AGGREGATE_RECOVERY
     experiment::record_aggregate_score();
 #endif
@@ -1753,8 +1788,8 @@ MatchScore score_uncached(const FactRow& fact, const PreparedTermGroups& term_gr
     auto fresh = prepared ? std::vector<FieldMatchInput>{} : fact_match_fields(fact);
     match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches);
 #else
-    auto fields = fact_match_fields(fact);
-    match = score_fields(fields, term_groups, required_group_matches, plan);
+    auto fields = fact_match_fields(fact, plan);
+    match = score_fields(fields, term_groups, required_group_matches, plan, cache);
 #endif
     }
     if (match.total <= 0) {

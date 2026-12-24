@@ -22,7 +22,7 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to [preview dev.169](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.169).
+Use the assets attached to [preview dev.170](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.170).
 The release contains the kit and independent Updater ZIPs, their SHA-256 files,
 and `install.sh`.
 Public release downloads do not require a GitHub account.
@@ -30,7 +30,7 @@ Public release downloads do not require a GitHub account.
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.169/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.170/install.sh | sh
 ```
 
 You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
@@ -112,7 +112,7 @@ symlinks are excluded.
 
 Broken local Markdown links appear as documentation warnings while verified
 context stays available. The warning clears after the corrected sources qualify.
-Secret redaction, source freshness, index integrity, agent grants and resource
+Source freshness, index integrity, agent grants and resource
 limits still apply. Project details show omissions and the reason for a refusal.
 
 Open the menu bar application:
@@ -269,8 +269,14 @@ Use the reported coverage and omissions when interpreting an empty result.
 
 The managed reader's `project_files` identifies the exclusion revision and
 reports excluded entries, oversized files and binary content. An excluded
-directory counts once, regardless of how many children it contains. Sensitive lines stay hidden. Files with hidden lines are reported in
-`source_coverage`.
+directory counts once, regardless of how many children it contains.
+
+**Included text is visible to authorized clients.** From dev.171, Shin does not detect
+credentials or mask individual lines. Review `.gitignore` and `.shinignore`
+before an upgrade, especially when the latter re-includes ignored files.
+Exclude the entire sensitive file or move it outside the project. The same
+rule applies to test fixtures. Checkpoints and execution reports retain
+the supplied content, so omit credentials when preparing them.
 
 For projects with more than 8,192 eligible files or too much text for the
 full fragment index, Shin first ranks
@@ -286,7 +292,7 @@ limits. Aggregate indexing, parser work and the response to each query have
 their own bounds. Text discovery accepts UTF-8 text and rejects binary control bytes. Files
 without a supported parser may still provide text evidence. Binary,
 unsafe or unreadable input cannot supply source excerpts. A reported refusal
-or redaction includes the available diagnostic and preserves the limits.
+includes the available diagnostic and preserves the limits.
 
 ### Automatic model statistics
 
@@ -658,7 +664,7 @@ there is no historical index reader, format conversion or version-pair allowlist
 Downgrades are not normal updates. Transactional rollback uses the verified
 previous payload until the installation journal confirms activation.
 
-The current generator is `shin-generator-v30-block-lexical`. A fresh kit
+The current generator is `shin-generator-v31-block-lexical`. A fresh kit
 keeps the enrolled project folders, agent settings, grants and history. It
 rebuilds managed evidence from current files with its own discovery rules and
 each project's `.gitignore` files and optional root `.shinignore`. Existing client selections continue

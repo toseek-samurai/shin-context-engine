@@ -279,12 +279,6 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
         text_field(project.at("source_coverage"), "reason") == "profile-revision-pending")
         return {shin::ui::tr("Context partially available"), shin::ui::tr("The new file inventory has not passed checks yet. Verifiable files from the previous version remain available."),
             shin::ui::tr("You can use the available context. See profile diagnostics for the coverage gap.")};
-    if (presentation.searchable() && project.contains("source_coverage") &&
-        project.at("source_coverage").is_object() && count(project.at("source_coverage"), "redacted_files") > 0)
-        return {shin::ui::tr("Partial source coverage"),
-            std::string(shin::ui::tr("Files with hidden lines: ")) + std::to_string(count(project.at("source_coverage"), "redacted_files")) +
-                ". " + shin::ui::tr("Search and reading remain available for the other lines."),
-            shin::ui::tr("Review the listed files and scanner rules if the hidden lines affect your task.")};
     if (presentation.searchable() && presentation.search_warning)
         return {shin::ui::tr("Ready with search warnings"),
             search_warning_summary(), shin::ui::tr("Review the search diagnostics. The warning clears when the checks pass."),
@@ -331,9 +325,6 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
     if (code == "storage-free-space-low") return {shin::ui::tr("Free disk space needed"),
         shin::ui::tr("Shin preserved the disk reserve and did not publish a new context version."),
         shin::ui::tr("Open Shin → Storage to review free space and caches outside projects.")};
-    if ((code == "refresh-validation-failed" || code == "project-check-failed") && reason == "secret-like-source-content")
-        return {shin::ui::tr("Possible secret in sources"), shin::ui::tr("Context unavailable: secret detection triggered. The previous version was preserved."),
-            shin::ui::tr("Review the scanner finding. Keep protection enabled; Shin will update automatically after correction.")};
     if ((code == "refresh-validation-failed" || code == "project-check-failed") && reason == "missing-required-path") {
         const auto path = validation_expected_path_text(project.value("validation_diagnostic", Json()));
         const auto summary = path.empty()
@@ -374,10 +365,8 @@ inline RecoveryOptions recovery_options(const Json& project, bool connected) {
     const auto state = project_state(project, true);
     const auto coverage = project.value("source_coverage", Json());
     const bool limited = coverage.is_object() && text_field(coverage, "reason") == "source-observation-limited";
-    const bool has_hidden_lines = coverage.is_object() && count(coverage, "redacted_files") > 0;
-    const bool secret_finding = shin::observer::validation_failure_reason(project.value("validation_diagnostic", Json())) == "secret-like-source-content";
     if ((state == ProjectState::current || state == ProjectState::standby) &&
-        !active_issue(project) && !quality_warning(project) && !limited && !has_hidden_lines) return {};
+        !active_issue(project) && !quality_warning(project) && !limited) return {};
     auto code = error_code(project, "error_code");
     if (code.empty() && active_issue(project)) code = historical_code(project);
     const auto overview = diagnostic_overview(project, true);
@@ -388,8 +377,6 @@ inline RecoveryOptions recovery_options(const Json& project, bool connected) {
         return {false, RecoveryAction::updates, tr("Updates"), overview.next};
     if (state == ProjectState::blocked && (code == "refresh-worker-disconnected" || code == "refresh-worker-failed"))
         return {true, RecoveryAction::report, tr("Automatic recovery"), overview.next};
-    if ((state == ProjectState::current || state == ProjectState::standby) && has_hidden_lines && !limited)
-        return {false, RecoveryAction::folder, tr("Coverage details"), overview.next};
     if (code == "route-revision-conflict") return {false, RecoveryAction::profile,
         tr("Review required"), tr("Review project changes before accepting them. Shin keeps the existing approvals until you decide.")};
     if (code == "invalid-project-exclusions" || code == "unsafe-project-exclusions")
@@ -398,11 +385,11 @@ inline RecoveryOptions recovery_options(const Json& project, bool connected) {
         return {false, RecoveryAction::storage, tr("Action needed"), explain(code).next};
     if (code == "access-denied" || code == "root-unavailable" || code == "source-io-error" ||
         code == "incomplete-source-observation" || code == "refresh-incomplete-source" || code == "refresh-source-budget" ||
-        limited || has_hidden_lines || secret_finding)
+        limited)
         return {false, RecoveryAction::folder, tr("Action needed"),
             code == "incomplete-source-observation" || code == "refresh-incomplete-source" || code == "refresh-source-budget" ?
             tr("Review the reported source counts and limits. A root .shinignore can exclude files outside the intended search scope.") :
-            code.empty() || secret_finding ? overview.next : explain(code).next};
+            code.empty() ? overview.next : explain(code).next};
     if (quality_warning(project) || code == "refresh-validation-failed" || code == "project-check-failed")
         return {false, RecoveryAction::search, tr("Review required"), overview.next};
     // Only known technical retries qualify. An unfamiliar or authority-related
@@ -469,7 +456,6 @@ inline std::string diagnostic_summary(const Json& project, const Json& service,
     if (!validation.is_null()) summary["validation_diagnostic"] = validation;
     if (project.contains("source_coverage") && project.at("source_coverage").is_object()) {
         const auto& coverage = project.at("source_coverage");
-        summary["redacted_files"] = count(coverage, "redacted_files");
         summary["source_coverage"] = {{"state", text_field(coverage, "state", 64)},
             {"reason", text_field(coverage, "reason", 64)}};
         const auto counts = coverage.find("source_counts");

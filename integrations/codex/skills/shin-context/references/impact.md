@@ -1,6 +1,6 @@
 # Change-Aware Impact
 
-Use a current `shin-generator-v30-block-lexical` publication.
+Use a current `shin-generator-v31-block-lexical` publication.
 Older indexes are not readable and require an authorized rebuild of the same
 canonical output. A read does not migrate or manually rebuild a managed index.
 

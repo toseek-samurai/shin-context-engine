@@ -39,7 +39,7 @@ struct ReadRequest {
 ReadRequest parse_read_request(std::string_view input) {
     if (input.size() > kReadEnvelopeBytes)
         throw_usage_error("source-read-input-too-large", "Source read request exceeds 128 KiB.");
-    // Reuse the bounded duplicate-key/depth/secret-safe request parser. Never
+    // Reuse the bounded duplicate-key/depth-checked request parser. Never
     // forward a JSON parser diagnostic that could contain private input bytes.
     Json value;
     try { value = parse_session_document(input); }
@@ -261,7 +261,6 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
             throw CliError("source-read-byte-budget", "resource", "Source materialization exceeds four MiB.",
                            1, false, "Select fewer source files.");
         source_bytes += content.size();
-        const auto redaction = redact_source(content, path);
         const auto offsets = source_line_offsets(content);
         for (auto& [id, row] : rows) {
             if (row.path != path || omissions.contains(id)) continue;
@@ -290,12 +289,11 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
             if (fnv1a64(text) != row.span_hash)
                 throw_index_error("source-read-span-mismatch", "Selected span does not match its source bytes.", false);
             if (ranges.contains(key)) continue;
-            if (!request.ranged()) begin = offsets.at(static_cast<std::size_t>(row.start - 1));
             Json body = {{"path", path}, {"start_line", row.start}, {"end_line", row.end},
                 {"span_hash", row.span_hash}, {"source_content_hash", hash}, {"source_range_bytes", text.size()},
                 {"reason", nullptr}, {"text", text}};
             if (request.ranged()) body.update({{"byte_start", begin}, {"byte_end", end}, {"range_origin", "requested-range"}});
-            redaction.annotate_body(body, offsets, begin, begin + text.size());
+            body["state"] = "complete";
             ranges.emplace(key, std::move(body));
         }
     }
@@ -349,7 +347,7 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
                     {"max_materialization_source_bytes", kReadSourceBytes}, {"max_evidence_bytes", kReadEvidenceBytes},
                     {"max_fact_store_bytes", kReadFactStoreBytes}}},
         {"interpretation", {{"scope", request.whole_files && !request.ranged() ? "selected-published-source-files" : "selected-published-physical-ranges"}, {"read_only", true},
-            {"complete_means", request.whole_files && !request.ranged() ? "all-selected-files-delivered-unredacted" : "all-selected-ranges-delivered-unredacted"}, {"answer_completeness", "not-asserted"},
+            {"complete_means", request.whole_files && !request.ranged() ? "all-selected-files-delivered" : "all-selected-ranges-delivered"}, {"answer_completeness", "not-asserted"},
             {"source_byte_scope", selected_only ? "selected-source-files-only" :
                 "materialization-only-excludes-existing-current-admission-verification"},
             {"hash_authentication", false}, {"execution_proven", false}}}, {"evidence", std::move(evidence)}});

@@ -48,12 +48,7 @@ struct WorktreeMetadataObservation {
 };
 
 struct DoctorSourceAudit {
-    struct Finding {
-        std::string path, content_hash, rule;
-    };
-    int excluded_files = 0;
     std::size_t scanned_files = 0;
-    std::vector<Finding> findings;
 };
 
 WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
@@ -63,7 +58,9 @@ void require_worktree_metadata_stable(const RuntimeOptions& options, const Workt
 std::string worktree_metadata_payload(const WorktreeInventory& inventory);
 WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options,
                                                        const std::function<void()>& checkpoint = {});
-Json worktree_identity(const RuntimeOptions& options, const WorktreeInventory& inventory);
+class Fnv1a64Hasher;
+void hash_worktree_identity(Fnv1a64Hasher& hash, const RuntimeOptions& options, const WorktreeInventory& inventory);
+std::string worktree_id(const RuntimeOptions& options, const WorktreeInventory& inventory);
 bool worktree_observation_complete(const WorktreeInventory& inventory);
 Json compare_worktree(const RuntimeOptions& options, const Json& manifest,
                       const WorktreeInventory& inventory, int detail_limit);

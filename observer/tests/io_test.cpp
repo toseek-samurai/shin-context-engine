@@ -206,6 +206,47 @@ void json_and_file_safety() {
     rejects("state-unsafe", [&] { (void)state_reader.load(); });
 }
 
+void recheck_directory_ancestry() {
+    Fixture fixture;
+    const auto child = fixture.state / "child";
+    ensure_private_directory(child);
+    const auto identity = directory_identity(child, true);
+    const auto bound = [&] { return StateStore::read_bound(child, identity); };
+    check(!bound() && fs::is_empty(child), "a missing bound state created files");
+    rejects("directory-changed", [&] { (void)StateStore::read_bound(child, {}); });
+    write_private(child / "state.json", "{}");
+    StateStore reader(child, false);
+    check(reader.load().has_value(), "read through a private directory");
+    const fs::path truncated(child.string() + '\0' + "other");
+    rejects("unsafe-directory", [&] { (void)directory_identity(truncated, true); });
+    const auto moved = fixture.root / "moved";
+    fs::rename(fixture.state, moved);
+    fs::create_directory_symlink(moved, fixture.state);
+    // The held directory and the symlink destination have the same inode.
+    rejects("directory-changed", [&] { (void)reader.load(); });
+    rejects("unsafe-directory", bound);
+    rejects("unsafe-directory", [&] { (void)directory_identity(child, true); });
+    rejects("unsafe-file", [&] { (void)read_text(child / "state.json", 32, true); });
+    fs::remove(fixture.state);
+    fs::rename(moved, fixture.state);
+    if (::geteuid() != 0) {
+        check(::chmod(fixture.state.c_str(), 0100) == 0, "ancestor chmod failed");
+        rejects("access-denied", [&] { (void)reader.load(); });
+        rejects("access-denied", bound);
+        check(::chmod(fixture.state.c_str(), 0700) == 0, "restore ancestor permissions");
+    }
+    check(reader.load().has_value(), "original directory restored");
+    check(bound() == Json::object(), "a restored directory could not be read");
+    write_private(child / "state.json", "{\"changed\":true}");
+    check(bound() == Json{{"changed", true}}, "bound read reused previous file bytes");
+    check(::chmod((child / "state.json").c_str(), 0644) == 0, "state chmod failed");
+    rejects("state-unsafe", bound);
+    fs::rename(child, fixture.state / "old");
+    ensure_private_directory(child);
+    write_private(child / "state.json", "{\"changed\":true}");
+    rejects("directory-changed", bound);
+}
+
 void directory_replacement_is_rejected() {
     Fixture fixture;
     StateStore writer(fixture.state, true);
@@ -324,6 +365,7 @@ int main(int argc, char** argv) {
         writer_exclusion_and_atomic_state();
         pending_recovery_and_state_bounds();
         json_and_file_safety();
+        recheck_directory_ancestry();
         directory_replacement_is_rejected();
         archive_exclusive_create_and_write_failure();
         user_archive_ownership_and_removal();

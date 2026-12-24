@@ -225,7 +225,7 @@ std::string source_glossary(const GeneratedRows& rows) {
     Glossary glossary;
     std::map<std::string_view, const SourceDoc*> documents;
     for (const auto& doc : rows.docs)
-        if (doc.kind == "markdown" && current(doc.status) && doc.redaction_reason.empty())
+        if (doc.kind == "markdown" && current(doc.status))
             documents.emplace(doc.path, &doc);
     for (const auto& section : rows.sections) {
         if (!current(section.status) || section.authority_level == "history" || section.row_type != "section") continue;

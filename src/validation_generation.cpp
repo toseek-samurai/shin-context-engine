@@ -70,7 +70,7 @@ std::unique_ptr<AuditedWorktree> ValidationGeneration::finish_refresh(const Runt
 const DoctorSourceAudit* ValidationGeneration::refresh_audit(const RuntimeOptions& options) {
     const std::lock_guard guard(mutex_);
     if (!generated_ || disabled_ || !audit_ ||
-        audit_->scanned_files + audit_->excluded_files != sources_.source_facts.size()) return nullptr;
+        audit_->scanned_files != sources_.source_facts.size()) return nullptr;
     verify_inputs(options);
     return &*audit_;
 }

@@ -1195,6 +1195,23 @@ class LexicalRetrievalTests(unittest.TestCase):
         self.assertEqual(indexed["related_documents"], ["docs/CURRENT-CONTRACT.md"])
         self.assertEqual(indexed["related_documents"], self.context("CURRENT-CONTRACT.md", True)["related_documents"])
 
+    def test_owner_path_spellings_keep_the_same_manifest_identity(self):
+        self.document("Access-Mode.md", "# Access\n\nConcurrent ticket policy.\n")
+        self.invoke("build")
+        for spelling in ("docs/access-mode.md", "./DOCS/Access-Mode.md", "docs//Access-Mode.md",
+                         "docs/./Access-Mode.md", "docs/old/../Access-Mode.md"):
+            with self.subTest(spelling=spelling):
+                result = self.invoke("brief", spelling, "--require-current")
+                self.assertEqual(result["retrieval_mode"], "owner-scoped")
+                self.assertEqual(result["ranked_paths"][0]["path"], "docs/Access-Mode.md")
+
+    def test_humanized_owner_can_start_after_a_stop_word(self):
+        self.document("TheRelayBoardPageV2.md", "# Widgets\n\nHost settings.\n")
+        self.invoke("build")
+        result = self.invoke("brief", "relay board host page", "--require-current")
+        self.assertEqual(result["retrieval_mode"], "owner-scoped")
+        self.assertEqual(result["ranked_paths"][0]["path"], "docs/TheRelayBoardPageV2.md")
+
     def test_explicit_workflow_filename_beats_thematic_plan(self):
         profile_path = self.profiles / "lexical.json"
         profile = json.loads(profile_path.read_text())

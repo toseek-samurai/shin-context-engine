@@ -57,6 +57,7 @@ void hash_snapshot_artifacts(const std::vector<std::uintmax_t>& sizes,
 VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root,
                                        std::uintmax_t maximum_payload_bytes,
                                        std::uintmax_t maximum_file_bytes);
+std::vector<std::string> publication_paths(const Json& manifest);
 void verify_snapshot_manifest_file(const fs::path& out_root);
 void verify_manifest_bytes(const fs::path& out_root, std::string_view expected);
 void verify_snapshot_filesystem(const fs::path& out_root, const std::set<std::string>& expected_files);

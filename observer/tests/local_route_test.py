@@ -1406,7 +1406,7 @@ class LocalRouteTests(unittest.TestCase):
         before = self.grant_path().read_bytes()
         original = dict(self.profile)
         for field, value in [('evalCases', []), ('sourceFactMaxFiles', 900),
-                             ('secretScanExcludePrefixes', ['src']), ('sourceFactRoots', ['../outside'])]:
+                             ('sourceFactRoots', ['../outside'])]:
             with self.subTest(field=field):
                 modified = {**original, field: value}
                 self.f.profile_path.write_text(json.dumps(modified))

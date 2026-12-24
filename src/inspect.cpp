@@ -1,5 +1,6 @@
 #include "context_internal.h"
 #include "project_files.h"
+#include "inspection_analysis.h"
 #include "source_relations.h"
 
 #include <tuple>
@@ -68,13 +69,6 @@ std::vector<std::size_t> sample_sites(const SourceGraph& graph, const std::strin
     return result;
 }
 
-bool test_or_example(std::string_view path) {
-    for (const auto part : {"test/", "tests/", "e2e/", "__tests__/", "examples/", "demo/", "stories/"})
-        if (path.starts_with(part) || path.find(std::string("/") + part) != path.npos) return true;
-    return path.find(".spec.") != path.npos || path.find(".test.") != path.npos ||
-        path.find(".stories.") != path.npos || path.ends_with("Test.java") || path.ends_with("Tests.cs");
-}
-
 // A second edge into a caller file need not call that particular function.
 // Keep those review candidates separate from the exact, pageable direct sites.
 Json symbol_impact(const SourceGraph& graph, const std::string& path, const std::set<std::string>& direct,
@@ -140,6 +134,9 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
             edge["target_start_line"] = link.target_start_line;
             edge["target_end_line"] = link.target_end_line;
             edge["target_range_origin"] = link.target_range_origin;
+            if (!link.target_class.empty()) edge["target_class"] = link.target_class;
+            if (link.call_resolution != CallResolution::direct)
+                edge["call_resolution"] = call_resolution_name(link.call_resolution);
             if (!link.source_symbol.empty()) {
                 edge["source_symbol"] = link.source_symbol;
                 edge["source_start_line"] = link.source_start_line;
@@ -231,13 +228,23 @@ Json inspection_relation_page(const Json& inspection, std::size_t delivered) {
     return page;
 }
 
-Json RetrievalSession::inspect(const std::string& path, const std::string& symbol, const std::string& cursor) const {
+Json RetrievalSession::inspect(const std::string& path, const std::string& symbol, const std::string& cursor,
+                               const Json& analysis) const {
     validate_inspect_path(path);
     verify_project_exclusions();
-    if (symbol.size() > 128 || std::any_of(symbol.begin(), symbol.end(), [](unsigned char c) {
-            return c < 128 && !is_ascii_alnum(c) && c != '_' && c != '$';
+    const auto dot = symbol.find('.');
+    const bool qualified = analysis.is_object() && analysis.contains("view") && analysis.at("view") == "context" &&
+        dot != std::string::npos && dot > 0 && dot + 1 < symbol.size() && symbol.rfind('.') == dot;
+    if (symbol.size() > 128 || std::any_of(symbol.begin(), symbol.end(), [qualified](unsigned char c) {
+            return c < 128 && !is_ascii_alnum(c) && c != '_' && c != '$' && !(qualified && c == '.');
         }))
         throw_usage_error("invalid-inspect-symbol", "Use an exact declaration name of up to 128 bytes.");
+    if (!analysis.is_null()) {
+        validate_inspection(analysis, symbol);
+        auto result = inspect_analysis(options_, manifest(), freshness_.snapshot_id, path, symbol, cursor, analysis);
+        verify_project_exclusions();
+        return result;
+    }
     const auto offset = cursor_offset(cursor, options_.root.generic_string(), freshness_.snapshot_id, path, symbol);
     // Cursor pages enumerate links only. The declaration probe is bounded
     // independently and does not participate in resolving or verifying edges.
@@ -311,22 +318,26 @@ Json RetrievalSession::inspect(const std::string& path, const std::string& symbo
 
 int run_inspect(const RuntimeOptions& options, const std::vector<std::string>& args) {
     const auto invalid = [] {
-        throw_usage_error("invalid-inspect-arguments", "Use inspect PATH [--symbol NAME] [--cursor TOKEN] [--require-current].");
+        throw_usage_error("invalid-inspect-arguments", "Use inspect PATH [--view surface|context|impact] [--symbol NAME] [--line N] [--changes JSON] [--cursor TOKEN] [--require-current].");
     };
     if (args.empty()) invalid();
     bool current = false;
     std::string symbol, cursor;
+    Json analysis;
     for (std::size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--require-current" && !current) { current = true; continue; }
         if (i + 1 == args.size() || args[i + 1].empty() || args[i + 1].starts_with("--")) invalid();
         if (args[i] == "--symbol" && symbol.empty()) symbol = args[++i];
         else if (args[i] == "--cursor" && cursor.empty()) cursor = args[++i];
-        else invalid();
+        else if (args[i] == "--view" || args[i] == "--changes" || args[i] == "--line") {
+            inspection_option(analysis, args[i], args[i + 1]);
+            ++i;
+        } else invalid();
     }
     validate_inspect_path(args.front());
-    RetrievalSession session(options, current ? RetrievalSessionOpenMode::verified_current
+    RetrievalSession session(options, (current || !analysis.is_null()) ? RetrievalSessionOpenMode::verified_current
                                               : RetrievalSessionOpenMode::verified_snapshot);
-    emit_json_document(std::cout, session.inspect(args.front(), symbol, cursor));
+    emit_json_document(std::cout, session.inspect(args.front(), symbol, cursor, analysis));
     return 0;
 }
 

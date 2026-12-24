@@ -17,12 +17,22 @@ struct PhaseSample {
 inline thread_local std::array<PhaseSample, names.size()> samples;
 inline thread_local Json plan_summary;
 inline thread_local std::array<std::size_t, 5> candidate_strategies;
+struct SourceFactWork {
+    std::size_t considered = 0, admitted = 0, retained = 0;
+};
+inline thread_local SourceFactWork source_facts;
 struct VocabularyWork {
+    std::size_t input_fields = 0;
+    std::size_t pruned_fields = 0;
     std::size_t projected_fields = 0;
     std::size_t full_fields = 0;
     std::size_t retained_keys = 0;
     std::size_t field_group_pairs = 0;
     std::size_t byte_mask_rejections = 0;
+    std::size_t shared_probe_misses = 0;
+    std::size_t skipped_terms = 0;
+    std::size_t compact_positions = 0, compact_skipped = 0, compact_false_blocks = 0;
+    std::size_t word_positions = 0, word_visited = 0, word_comparisons = 0;
     std::size_t length_matches = 0;
     std::size_t exact_probes = 0;
     std::size_t phrase_normalizations = 0;
@@ -35,7 +45,9 @@ inline void record_brief_plan(const BriefResult& result) {
     plan_summary = {{"fallback", result.fallback_used}, {"routes", Json::array()},
                     {"candidate_row_visits", plan.value("candidate_row_visits", std::size_t{0})},
                     {"score_computations", plan.at("scoring_work").at("score_computations")},
-                    {"score_reuses", plan.at("scoring_work").at("score_reuses")}};
+                    {"score_reuses", plan.at("scoring_work").at("score_reuses")},
+                    {"field_score_probes", plan.at("scoring_work").at("field_score_probes")},
+                    {"field_score_reuses", plan.at("scoring_work").at("field_score_reuses")}};
     if (plan.contains("stages")) {
         for (const auto& stage : plan.at("stages"))
             plan_summary["routes"].push_back(stage.at("stage"));

@@ -115,7 +115,7 @@ public:
         good.store(false, std::memory_order_release);
     }
 
-    void start(std::vector<fs::path> stream_roots) noexcept {
+    void start(std::vector<fs::path> stream_roots, [[maybe_unused]] Start mode) noexcept {
         try {
             for (auto& root : roots) {
                 root = fs::absolute(root).lexically_normal();
@@ -128,7 +128,7 @@ public:
             std::sort(roots.begin(), roots.end());
             roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
 #ifdef __APPLE__
-            start_native(std::move(stream_roots));
+            start_native(std::move(stream_roots), mode);
 #else
             (void)stream_roots;
             start_native();
@@ -365,7 +365,40 @@ public:
         }
     };
 
-    static std::shared_ptr<MacStream> shared_stream(const std::vector<fs::path>& paths) {
+    template<class Task>
+    static void dispatch_task(std::unique_ptr<Task> task) {
+        dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), task.release(),
+            [](void* context) {
+                std::unique_ptr<Task> run(static_cast<Task*>(context));
+                (*run)();
+            });
+    }
+
+    static std::shared_ptr<MacStream> open_stream(const std::vector<fs::path>& paths, Start mode) {
+        const auto open = [](const auto& roots) {
+            auto created = std::make_shared<MacStream>(roots);
+            created->start();
+            return created;
+        };
+        if (mode == Start::required) return open(paths);
+        // FSEventStreamStart can queue behind a slow flush on another stream.
+        // Limit speculative native setup to one operation per process. A late
+        // result owns only its paths and stream, never a subscriber or the pool.
+        static std::atomic_flag opening = ATOMIC_FLAG_INIT;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+        using Open = std::packaged_task<std::shared_ptr<MacStream>()>;
+        auto task = std::make_unique<Open>([paths, open] {
+            struct Reset { ~Reset() { opening.clear(std::memory_order_release); } } reset;
+            return open(paths);
+        });
+        auto done = task->get_future();
+        if (opening.test_and_set(std::memory_order_acquire)) return {};
+        dispatch_task(std::move(task));
+        if (done.wait_until(deadline) != std::future_status::ready) return {};
+        return done.get();
+    }
+
+    static std::shared_ptr<MacStream> shared_stream(const std::vector<fs::path>& paths, Start mode) {
         static std::mutex pool_mutex;
         static std::map<std::vector<fs::path>, std::weak_ptr<MacStream>> pool;
         std::shared_ptr<MacStream> existing;
@@ -376,8 +409,8 @@ public:
             if (found != pool.end()) existing = found->second.lock();
         }
         if (existing && existing->reusable.load(std::memory_order_acquire)) return existing;
-        auto created = std::make_shared<MacStream>(paths);
-        created->start();
+        auto created = open_stream(paths, mode);
+        if (!created) return {};
         std::shared_ptr<MacStream> raced, selected;
         {
             std::lock_guard lock(pool_mutex);
@@ -391,7 +424,7 @@ public:
     }
 
     std::vector<std::pair<dev_t, ino_t>> identities;
-    void start_native(std::vector<fs::path> upstream) {
+    void start_native(std::vector<fs::path> upstream, Start mode) {
         if (!upstream.empty() && upstream != roots) {
             for (const auto& path : upstream) {
                 if (path == path.root_path() || !path.is_absolute() || path != path.lexically_normal() ||
@@ -408,7 +441,8 @@ public:
                 identities.emplace_back(status.st_dev, status.st_ino);
             }
         }
-        native = shared_stream(upstream.empty() ? roots : upstream);
+        native = shared_stream(upstream.empty() ? roots : upstream, mode);
+        if (!native) { failed("native-start-deferred"); return; }
         subscription = native->subscribe(this);
         verify_roots();
     }
@@ -426,14 +460,15 @@ public:
         if (native && !native->flush(timing)) failed();
         if (good.load(std::memory_order_acquire)) verify_roots();
     }
-    Membership flush_for_membership(FlushTiming* timing = nullptr, std::function<bool()>* completion = nullptr) {
+    Membership flush_for_membership(std::chrono::milliseconds wait, FlushTiming* timing = nullptr,
+                                    std::function<bool()>* completion = nullptr) {
         if (!native || !good.load(std::memory_order_acquire) || dispatch_get_specific(native.get()))
             return Membership::unavailable;
         if (native->pending_hint.test(std::memory_order_acquire)) return Membership::pending;
         // The OS can block a synchronous drain behind unrelated work. Use at
         // most one optional drain per shared stream, never on its callback
         // queue. The task owns only the native stream, not any subscriber.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+        const auto deadline = std::chrono::steady_clock::now() + wait;
         // A delayed drain can outlive both the request and its subscriber.
         // Keep timing storage in the task, never borrow the caller's buffer.
         using Drain = std::packaged_task<std::pair<bool, FlushTiming>()>;
@@ -448,11 +483,7 @@ public:
         });
         auto done = task->get_future();
         if (native->pending_hint.test_and_set(std::memory_order_acquire)) return Membership::pending;
-        dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), task.release(),
-            [](void* context) {
-                std::unique_ptr<Drain> run(static_cast<Drain*>(context));
-                (*run)();
-            });
+        dispatch_task(std::move(task));
         if (done.wait_until(deadline) != std::future_status::ready) {
             if (completion) *completion = [receipt = done.share()] {
                 return receipt.wait_for(std::chrono::seconds(0)) == std::future_status::ready && receipt.get().first;
@@ -676,9 +707,10 @@ public:
 };
 
 LocalChanges::LocalChanges(std::vector<fs::path> roots,
-    std::function<bool(const fs::path&, bool)> relevant, std::function<void()> notify, std::vector<fs::path> stream_roots)
+    std::function<bool(const fs::path&, bool)> relevant, std::function<void()> notify,
+    std::vector<fs::path> stream_roots, Start mode)
     : impl_(std::make_unique<Impl>(std::move(roots), std::move(relevant), std::move(notify))) {
-    impl_->start(std::move(stream_roots));
+    impl_->start(std::move(stream_roots), mode);
 }
 LocalChanges::~LocalChanges() = default;
 std::uint64_t LocalChanges::sequence() const noexcept {
@@ -706,6 +738,7 @@ std::string LocalChanges::failure_reason() const {
 }
 void LocalChanges::flush(FlushTiming* timing) {
     using Clock = std::chrono::steady_clock;
+    if (timing) *timing = {};
     const auto start = timing ? Clock::now() : Clock::time_point{};
 #ifdef __APPLE__
     impl_->flush(timing);
@@ -717,30 +750,40 @@ void LocalChanges::flush(FlushTiming* timing) {
 #ifdef __APPLE__
 bool LocalChanges::flush_for_query(std::function<bool()>& completed, FlushTiming* timing) {
     using Clock = std::chrono::steady_clock;
+    if (timing) *timing = {};
     const auto start = timing ? Clock::now() : Clock::time_point{};
     completed = {};
-    const auto result = impl_->flush_for_membership(timing, &completed);
+    // A query can start proving the inventory while its own drain is
+    // still in flight. Background membership probes have no such race.
+    const auto result = impl_->flush_for_membership(std::chrono::milliseconds(10), timing, &completed);
     if (result == Membership::pending || result == Membership::timed_out) impl_->verify_roots();
     if (result == Membership::unavailable || !healthy())
         throw Error("project-updating", "Source observation is unavailable.");
     if (timing) {
+        timing->delivery = result;
         timing->total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         if (result != Membership::quiet) timing->bounded_wait_ms = timing->total_ms;
     }
     return result == Membership::quiet;
 }
 #endif
-LocalChanges::Membership LocalChanges::membership_since(std::uint64_t epoch) noexcept {
+LocalChanges::Membership LocalChanges::drain_for_membership() noexcept {
     try {
 #ifdef __APPLE__
-        const auto result = impl_->flush_for_membership();
+        const auto result = impl_->flush_for_membership(std::chrono::milliseconds(20));
 #else
         flush();
         const auto result = Membership::quiet;
 #endif
-        if (!healthy()) return Membership::unavailable;
-        if (sequence() != epoch) return Membership::changed;
-        return result;
+        return healthy() ? result : Membership::unavailable;
     } catch (...) { return Membership::unavailable; }
+}
+bool LocalChanges::begin_observation() noexcept {
+    return drain_for_membership() == Membership::quiet;
+}
+LocalChanges::Membership LocalChanges::membership_since(std::uint64_t epoch) noexcept {
+    const auto result = drain_for_membership();
+    if (result == Membership::unavailable) return result;
+    return sequence() != epoch ? Membership::changed : result;
 }
 } // namespace shin::observer

@@ -80,8 +80,8 @@ preflight_error="$("$jq_bin" -nr \
       "README must point to docs/machine/shin-context-engine.manifest.json"
     elif (($codex | minimum_ok("Use")) and ($hermes | minimum_ok("Require")) and
           ($codex | contains("## Normal Work") and contains("shin_status") and contains("shin_query") and
-                    contains("shin-generator-v30-block-lexical")) and
-          ($hermes | contains("shin-generator-v30-block-lexical"))) then ""
+                    contains("shin-generator-v31-block-lexical")) and
+          ($hermes | contains("shin-generator-v31-block-lexical"))) then ""
     else "integration skills must retain approved per-client minimums, managed 2.0 guidance, and the current generator"
     end
   ')"
@@ -252,7 +252,7 @@ mkdir -p "$(dirname "$report")"
       equality_check("worktree-diff-command-documented"; ($machine_manifest.commands.worktreeDiff | type); "string"),
       equality_check("impact-command-documented"; ($machine_manifest.commands.impact | type); "string"),
       equality_check("impact-schema"; $machine_manifest.schemas.impactPack; "shin.impact-pack.v1"),
-      equality_check("source-syntax-runtime"; ($machine_manifest.dependencies | map(select(.id == "tree-sitter") | .version)); ["0.27.2"]),
+      equality_check("source-syntax-runtime"; ($machine_manifest.dependencies | map(select(.id == "tree-sitter") | .version)); ["0.27.3"]),
       equality_check("checkpoint-command-documented"; ($machine_manifest.commands.checkpoint | type); "string"),
       equality_check("resume-command-documented"; ($machine_manifest.commands.resume | type); "string"),
       equality_check("receipt-scope-command-documented"; ($machine_manifest.commands.receiptScope | type); "string"),

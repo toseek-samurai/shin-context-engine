@@ -99,10 +99,7 @@ bool quality_warning(const Json& project) {
 bool partial_coverage(const Json& project) {
     const auto& coverage = field(project, "source_coverage");
     const auto& reason = field(coverage, "reason");
-    const auto& redacted = field(coverage, "redacted_files");
-    const bool has_hidden_lines = redacted.is_number_unsigned() ? redacted.get<std::uint64_t>() > 0 :
-        redacted.is_number_integer() && redacted.get<std::int64_t>() > 0;
-    return field(coverage, "state") == "partial" || has_hidden_lines ||
+    return field(coverage, "state") == "partial" ||
         reason == "source-observation-limited" || reason == "profile-revision-pending";
 }
 
@@ -142,8 +139,7 @@ std::string local_status_text(const Json& status) {
         if (quality_warning(status))
             out << "Search warning: some checks missed expected evidence; verified current context remains available.\n";
         const auto& coverage = field(status, "source_coverage");
-        if (field(coverage, "state") == "partial")
-            out << "Coverage: partial | Files with hidden lines: " << number(field(coverage, "redacted_files")) << '\n';
+        if (field(coverage, "state") == "partial") out << "Coverage: partial\n";
         return out.str();
     }
     const auto& telemetry = field(status, "telemetry");

@@ -115,7 +115,6 @@ Json profile_check_counts_json(const ProfileCheckCounts& counts) {
         {"document_include_prefixes", counts.document_include_prefixes},
         {"document_exclude_prefixes", counts.document_exclude_prefixes},
         {"json_key_include_prefixes", counts.json_key_include_prefixes},
-        {"secret_scan_exclude_prefixes", counts.secret_scan_exclude_prefixes},
         {"agent_start_paths", counts.agent_start_paths},
         {"topic_rules", counts.topic_rules},
         {"aliases", counts.aliases},

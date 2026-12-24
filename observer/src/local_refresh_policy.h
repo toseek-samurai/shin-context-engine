@@ -9,6 +9,16 @@
 namespace shin::observer {
 inline constexpr auto kReaderDemandLifetime = std::chrono::seconds(30);
 
+enum class ReaderRetry { none, ordinary, automatic };
+enum class PreloadSlot { absent, occupied, released };
+
+// A byte mismatch can retire an automatic reader before its change
+// notification arrives. A late waiter may also use the slot released at
+// this publication, but neither case may displace another project.
+inline bool permits_waiting_preload(ReaderRetry retry, PreloadSlot slot, bool room) {
+    return slot == PreloadSlot::occupied || (room && (slot == PreloadSlot::released || retry == ReaderRetry::automatic));
+}
+
 // A successful read of unchanged sources can finish before publication.
 // Keep the hint with that reader only. It cannot request a refresh or
 // qualify a replacement, and a status poll cannot extend its lifetime.

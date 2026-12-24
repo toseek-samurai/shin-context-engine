@@ -80,7 +80,7 @@ void SourceVocabulary::observe_caller(const SourcePassageQuery& query, std::stri
     if (source_native_path(path)) return;
     // A fragment's strongest lexical header may be a different declaration.
     // Require the complete spoken name, its published line and an actual
-    // definition in this already opened, masked fragment.
+    // definition in this already opened fragment.
     if (nominated && !nominated->behavioral && nominated->path == path && nominated->line >= first_line &&
         text.find(nominated->name) != text.npos && query.spells_caller(nominated->name)) {
         const auto exact = std::popcount(query.terms(nominated->name).exact);

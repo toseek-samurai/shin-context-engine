@@ -2,7 +2,7 @@
   "schemaVersion": "shin.context-engine.manifest.v1",
   "project": {
     "name": "Shin Context Engine",
-    "version": "2.0.5-dev.54",
+    "version": "2.0.5-dev.55",
     "language": "C++20",
     "status": "development",
     "goal": "One fast typed KB and context engine for documented, source-only, and profile-selected structured projects so agents can load verified task context without repeated broad repository scans.",
@@ -33,7 +33,6 @@
       "src/adoption_plan.cpp",
       "src/authority.cpp",
       "src/core.cpp",
-      "src/secret_scan.cpp",
       "src/profiles.cpp",
       "src/project_ignore.cpp",
       "src/project_files.cpp",
@@ -57,7 +56,9 @@
       "src/source_relations.cpp",
       "src/symbol_chains.cpp",
       "src/source_syntax.cpp",
+      "src/cpp_calls.cpp",
       "src/jsx_structure.cpp",
+      "src/script_receivers.cpp",
       "src/script_modules.cpp",
       "src/member_links.cpp",
       "src/build_links.cpp",
@@ -80,6 +81,9 @@
       "src/brief_compact_render.cpp",
       "src/retrieval_session.cpp",
       "src/inspect.cpp",
+      "src/inspection_analysis.cpp",
+      "src/symbol_inspection.cpp",
+      "src/script_surface.cpp",
       "src/read.cpp",
       "src/source_read.cpp",
       "src/source_routing.cpp",
@@ -391,7 +395,7 @@
       "fail-closed provenance enum decoding and generator compatibility at every retrieval session open",
       "global unique-path rank equality across brief, eval, and diagnose plus bounded rank assertions and metrics",
       "verified deterministic snapshot comparison, exact physical-tree/output/integrity bijection, detail truncation, symlink rejection, and deadlock-free reverse lock order",
-      "secret diagnostics without secret-value disclosure"
+      "source binding and file scope diagnostics"
     ],
     "isolation": "Each run copies the fixture root into a unique temporary directory and removes it on exit."
   },
@@ -485,7 +489,7 @@
       "type": "fetched-static-source",
       "license": "BSD-3-Clause",
       "runtimeDependency": false,
-      "purpose": "Fixed secret scanning patterns with bounded memory use."
+      "purpose": "Bounded pattern matching for source queries and implementation evidence."
     },
     {
       "id": "abseil",
@@ -667,7 +671,8 @@
     },
     {
       "id": "tree-sitter",
-      "version": "0.27.2",
+      "version": "0.27.3",
+      "upstreamCommit": "a1e07467b9bcfffe154936c496450ef0f7c0e80a",
       "location": "third_party/tree-sitter",
       "type": "vendored-static-c11",
       "license": "MIT; bundled Unicode notices retained",
@@ -1174,7 +1179,7 @@
       "Retrieval uses Unicode NFC and full case folding, std::string_view field views with per-row normalization caches, and std::from_chars offset parsing.",
       "Parsed rows use field-aware scoring with score_components and matched_fields in returned context hits.",
       "Markdown authority sections are lifted into typed decision, contract, and runbook rows with authority_level metadata.",
-      "Generated text fields are redacted when the built-in scanner detects common secret-like values.",
+      "Generated text fields can contain original source literals.",
       "Build path uses one bounded std::jthread executor with shared stop_token cancellation for source reads and source-fact extraction.",
       "Fast freshness fingerprints source and generated files in parallel with fixed-size streaming buffers, so peak verification memory is bounded independently of corpus size.",
       "A publication-keyed persistent cache reuses a prior complete hash proof only while manifest, profile, roots, source-fact counts, and every source/generated path, status, size, modification time, and platform change identity still match.",
@@ -1247,13 +1252,12 @@
       "section line/start_line/end_line range consistency",
       "generated row-offset index count and byte-range consistency",
       "broken local links",
-      "secret-like source content in indexed docs and source fact files",
       "missing profile agentStartPaths",
       "empty topic and summary coverage for document-backed indexes",
       "healthy fact-only source indexes without mandatory document, section, or topic rows",
       "source fact caps and large-file skips",
       "structured-data candidate, indexed, and capped counters",
-      "explicit secret-scan path exclusions"
+      "explicit project exclusions"
     ],
     "issueSeverities": [
       "error",
@@ -1272,7 +1276,7 @@
       "at least one configured document, optional-root, or source-fact input",
       "rootFiles remain included by document path policy",
       "agentStartPaths existence under --root or generated output root",
-      "document, JSON-key include, and secret-scan prefixes are canonical relative paths without duplicates",
+      "document and JSON-key include prefixes are canonical relative paths without duplicates",
       "sourceExtensions and sourceFactExtensions token validity",
       "sourceFactExtractors known-id, uniqueness, and explicit non-empty selection validation",
       "sourceFactAttributeKeys single-alias array-of-strings shape, maximum 64 entries, maximum 128 bytes per token, token syntax, uniqueness, and Retool extractor dependency validation",
@@ -1582,27 +1586,10 @@
       "generated row paths and lines remain the final audit path for agents."
     ]
   },
-  "secretProtectionContract": {
-    "engine": "RE2 2025-11-05, statically linked with Abseil 20260817.0; pinned SHA-256 source archives; fixed Latin-1 byte patterns with a 256 KiB compiled-memory budget per pattern; compilation failure refuses scanning.",
-    "rules": "Built-in private-key, AWS access-key, OpenAI key, JWT, Bearer value and credential-assignment classes. RE2 is the matching engine, not the complete Gitleaks ruleset or a guarantee that all secrets are detected. Matches inspect token values; source code and template references are not credentials merely because their names contain secret/token. Assignment inspection preserves local statement boundaries and closes empty quoted URL parameters without borrowing subsequent statements; concatenated credential operands remain scanned. In multiline manifest literals with apiVersion and kind headers, a DNS-style name scalar in flow metadata is a resource identifier, not an assigned credential; other fields, data/stringData values and provider signatures remain scanned. A ternary branch that only reads a credential-named variable is not an assignment; credential object fields and later assignments still scan. PEM detection requires literal key material rather than a BEGIN header alone; complete short bodies and substantial truncated bodies remain protected, including escaped newlines and source-concatenated literals.",
-    "cutover": "Generator shin-generator-v30-block-lexical rebuilds derived publications and reader indexes from original project sources. Earlier publications require regeneration.",
-    "doctorCounter": "counts.secret_findings",
-    "profileExclusions": "secretScanExcludePrefixes contains only explicitly reviewed relative path prefixes; counts.secret_scan_excluded_files and secret-scan-path-policy-applied expose every applied policy.",
-    "doctorIssue": "secret-like-source-content",
-    "sourceProjection": "Generation and audit share detection over complete admitted files and their physical lines. Generation scans before deriving searchable text, headings, facts and relations. Matching lines, multiline material and exact token copies in the same file are replaced with spaces while retaining byte offsets and line breaks. Byte bindings verify original files; generated span hashes verify projected text. Suppression comments do not grant access.",
-    "redactionReadiness": "A source-redacted doctor notice requires a live finding, a matching source hash and independently verified safe publication artifacts. Findings without verified protection, stale bindings, malformed indexes and unsafe paths still fail strict checks.",
-    "redactionCoverage": "Local status, query, inspect and read report partial source_coverage with redacted_files, up to eight paths with scanner rule identifiers, and omitted_files. Reads that cross a protected line carry state=redacted and include the remaining text. Other ranges can be returned complete. Normal managed refresh restores full coverage when findings clear.",
-    "scannerScope": [
-      "profile source documents",
-      "profile opt-in sourceFactRoots/sourceFactExtensions files"
-    ],
-    "redaction": [
-      "documents summaries",
-      "section headings and previews",
-      "decision, typed reference, and fact text fields",
-      "source-derived fact declarations"
-    ],
-    "privacy": "doctor reports path, line, and finding class only; detected values are never emitted."
+  "sourceContentPolicy": {
+    "selection": "Exclude sensitive paths before indexing. Authorized agents can receive the original text of every eligible file.",
+    "storage": "Do not include credentials in checkpoint notes, reports or exported artifacts. Shin does not scan or mask content.",
+    "integrity": "Source hashes, snapshot identity, project authorization, scope and response limits apply."
   },
   "sourceFacts": {
     "mode": "profile-opt-in",
@@ -1630,7 +1617,7 @@
       "source_fact_sources[].content_hash"
     ],
     "liveSourceScan": "Explicit --source-scan search, context, and brief construct both document rows and source facts from the live root. --require-current rejects capped or skipped source-fact input as incomplete-source-scan; source-scan snapshot_id remains null.",
-    "structuredPropertyEvidence": "Profiles may select at most 64 RSX property keys of at most 128 bytes each. Values remain lexical, redacted source evidence attached to the owning opening-tag range; Core does not infer product semantics or negative facts.",
+    "structuredPropertyEvidence": "Profiles may select at most 64 RSX property keys of at most 128 bytes each. Values remain lexical source evidence attached to the owning opening-tag range; Core does not infer product semantics or negative facts.",
     "factRecordTypes": [
       "java-package",
       "java-class",
@@ -1786,7 +1773,7 @@
     "Structured document extraction is profile-driven, bounded, and reports candidate/indexed/capped counts.",
     "Generated artifacts are deterministic JSON/JSONL with stable generated_at_utc.",
     "Build and vacuum --apply publish complete snapshots; generated-index readers never intentionally consume a mixed old/new file set.",
-    "Doctor enforces secret-like source scanning before generated context is trusted.",
+    "Doctor verifies generated data, structure and project exclusions.",
     "Vacuum is dry-run by default and --apply is restricted to the selected generated output directory.",
     "Index pruning is dry-run by default, requires one explicit cache root, protects marker-derived active keys, and never deletes corrupt or unverified entries.",
     "Profile aliases and eval cases are deterministic and do not call LLMs.",

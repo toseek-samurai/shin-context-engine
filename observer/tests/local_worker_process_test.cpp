@@ -120,6 +120,39 @@ using namespace shin::observer;
 using Clock = LocalWorkerProcess::Clock;
 auto deadline(int seconds = 10) { return Clock::now() + std::chrono::seconds(seconds); }
 void check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+void resident_frame_checks() {
+    const auto encode = [](const Json& rpc, bool reusable) {
+        const auto frame = LocalResidentFrame::reply(rpc, reusable, Clock::now());
+        check(frame.payload.find('\n') == std::string::npos, "worker emitted an embedded newline");
+        const auto value = parse_json(frame.payload);
+        const auto& response = value.at("response");
+        const auto& metric = value.at("metric");
+        check(frame.reusable == reusable && value.at("reusable") == reusable &&
+              value.at("kind") == "response" && value.size() == 4, "worker frame shape changed");
+        check(metric.at("response_bytes") == response.dump().size() + 1 &&
+              metric.at("ok") == response.at("ok"), "metric did not describe the transmitted RPC");
+        return value;
+    };
+    auto rpc = local_rpc::reply("frame");
+    rpc["ok"] = true;
+    rpc["result"] = {{"ok", true}, {"phase_ms", {{"source", 0.25}}},
+                     {"text", "quote \" and \\ and \n},\"reusable\":false – 世界"}};
+    auto& text = rpc.at("result").at("text").get_ref<std::string&>();
+    text.push_back('\0');
+    text.append(128 * 1024 - 1 - rpc.dump().size(), 'x');
+    const auto exact = encode(rpc, true);
+    check(exact.at("response") == rpc && exact.at("metric").at("phase_ms") == rpc.at("result").at("phase_ms"),
+          "encoded response changed at the byte limit");
+    text.push_back('x');
+    const auto refused = encode(rpc, true);
+    check(refused.at("response").at("request_id") == "frame" &&
+          refused.at("response").at("error").at("code") == "service-frame-too-large" &&
+          !refused.at("response").contains("result") && !refused.at("metric").contains("phase_ms"),
+          "oversized frame retained evidence or stale phase metrics");
+    const auto error = local_rpc::failure("frame", "project-updating", "Try again.\n");
+    check(encode(error, false).at("response") == error, "non-reusable failure changed");
+}
+
 void write(const fs::path& path, const std::string& content) {
     std::ofstream out(path, std::ios::binary); out << content; out.close(); check(!out.fail(), "fixture write");
 }
@@ -153,6 +186,7 @@ Json refresh(const LocalProjectRequest& request, const fs::path& executable,
     return result;
 }
 void scenario() {
+    resident_frame_checks();
     Fixture fixture;
     const auto executable = fixture.path / "worker.exe";
     fs::copy_file(current_executable_path(), executable);
@@ -330,6 +364,8 @@ void scenario() {
         for (int i = 1; i <= 3; ++i) {
             resident.send(query(first), deadline());
             const auto response = resident.receive(deadline());
+            check(response.at("metric").at("response_bytes") == response.at("response").dump().size() + 1,
+                  "resident response size includes wrapper or misses terminator");
             const auto& work = response.at("response").at("result").at("work_performed");
             check(work.at("full_generations") == 0 && work.at("resident_hit") == true && work.at("request_sequence") == i,
                 "shared process lost resident session");
@@ -472,8 +508,9 @@ int main(int argc, char** argv) {
 #ifdef __APPLE__
         if (argc == 2) {
             const auto* policy = std::getenv("MallocSpaceEfficient");
-            const bool refresh = std::string_view(argv[1]) == "_refresh-worker";
-            check(refresh ? policy && std::string_view(policy) == "1" : !policy,
+            const auto role = std::string_view(argv[1]);
+            const bool persistent = role == "_refresh-worker" || role == "_resident-worker";
+            check(persistent ? policy && std::string_view(policy) == "1" : !policy,
                   "worker allocator policy crossed a role boundary");
         }
 #endif

@@ -163,6 +163,9 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
                 scope = std::string(kPythonSymbolScope) + target;
                 break;
             }
+            case SyntaxRelationDomain::script_method:
+                scope = script_method_scope(path, entry.qualifier, entry.kind == "static-method");
+                break;
             case SyntaxRelationDomain::script_export: {
                 if (entry.definition) {
                     const bool local = entry.qualifier.empty();
@@ -233,7 +236,7 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
         }
     }
     // Minified sources can put hundreds of declarations on one long line.
-    // Keep only the last fully redacted, bounded preview for this file.
+    // Keep only the last bounded preview for this file.
     std::optional<std::pair<int, int>> preview_range;
     std::string preview;
     for (const SyntaxDeclaration& declaration : syntax.declarations) {
@@ -284,6 +287,7 @@ void apply_syntax_source_facts(const Profile& profile, const std::string& path,
         rows.back().range_origin = "syntax-header";
     }
     relations.script = syntax.script;
+    relations.script.insert(relations.script.end(), syntax.method_calls.begin(), syntax.method_calls.end());
     for (const SyntaxImport& import : syntax.imports) {
         if (language == "ts") {
             relations.script.push_back({import.target, {}, {}, "source-import", import.line});

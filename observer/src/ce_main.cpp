@@ -15,6 +15,7 @@
 #include "local_route_guard.h"
 #include "shin/observer/model_usage.h"
 #include "context_internal.h"
+#include "inspection_analysis.h"
 #include "../ui/project_progress.h"
 #include <array>
 #include <cstdio>
@@ -165,7 +166,7 @@ int run(int argc, char** argv, char** environment) {
                      "Read commands also accept --service to require an explicit-root service.\n"
                      "shin-ce identity [--root DIR] [--home DIR] (read-only local identity, not login)\n"
                      "shin-ce query TEXT [--root DIR] [--home DIR]\n"
-                     "shin-ce inspect PATH --snapshot ID [--symbol NAME] [--cursor TOKEN] [--root DIR] [--home DIR]\n"
+                     "shin-ce inspect PATH --snapshot ID [--view surface|context|impact] [--symbol NAME] [--line N] [--changes JSON] [--cursor TOKEN] [--root DIR] [--home DIR]\n"
                      "shin-ce read PATH --snapshot ID [--root DIR] [--home DIR]\n"
                      "shin-ce read --record ID --snapshot ID [--root DIR] [--home DIR]\n";
         return 0;
@@ -323,12 +324,17 @@ int run(int argc, char** argv, char** environment) {
             continue;
         }
         const bool followup = request.command == "inspect" || request.command == "read";
-        if (request.command == "inspect" && (option == "--symbol" || option == "--cursor")) {
+        if (request.command == "inspect" && (option == "--symbol" || option == "--cursor" ||
+            option == "--view" || option == "--line" || option == "--changes")) {
             if (!seen.insert(option).second || i + 1 == argc || !*argv[i + 1] ||
                 std::string_view(argv[i + 1]).starts_with("--"))
                 throw Error("invalid-arguments", "Inspection option is duplicated or missing its value.");
             if (option == "--symbol") request.inspect_symbol = argv[++i];
-            else request.inspect_cursor = argv[++i];
+            else if (option == "--cursor") request.inspect_cursor = argv[++i];
+            else {
+                try { shin::context::inspection_option(request.inspect_analysis, option, argv[++i]); }
+                catch (const shin::context::CliError& e) { throw Error(e.code(), e.what()); }
+            }
             continue;
         }
         if ((option == "--snapshot" && followup) || (option == "--record" && request.command == "read")) {

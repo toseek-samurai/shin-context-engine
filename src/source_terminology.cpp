@@ -453,6 +453,54 @@ std::optional<SourceVocabulary::Target> SourceTerminology::behavior_target(const
                                     query.behavior & winner->traits, winner->end_line};
 }
 
+// A secondary snippet, never a binding. Intersect name postings before
+// inspecting any bodies. Ignore repetition, documentation and dense terms.
+std::optional<SourceVocabulary::Target> SourceTerminology::compound_hint(const SourcePassageQuery& query) const {
+    if (query.words.size() < 3 || query.words.size() > 16 || query.has_constraint() ||
+        query.words.contains("test") || query.words.contains("spec") || query.words.contains("mock")) return {};
+    std::unordered_map<unsigned, unsigned> votes;
+    std::size_t work = 0;
+    for (const auto& [stem, ordinal] : query.words) {
+        const auto it = postings.find(stem);
+        if (it == postings.end() || it->second.size() > max_frequency) continue;
+        work += it->second.size();
+        if (work > 2048) return {};
+        for (auto id : it->second)
+            if (!(id & description_bit)) votes[id] |= 1u << ordinal;
+    }
+    const Name* winner = nullptr;
+    int best = 0;
+    bool tied = false;
+    for (auto [id, mask] : votes) {
+        const auto& entry = names[id];
+        const int count = std::popcount(mask);
+        if (count < 2 || static_cast<unsigned>(count + 1) < entry.words) continue;
+        const auto file = std::string_view(*entry.path);
+        // A prototype and its definition can have identical names.
+        if (file.ends_with(".h") || file.ends_with(".hpp") || file.ends_with(".d.ts")) continue;
+        // Permit a reversal for close concepts ("totals of each cart").
+        // Widely separated words in reverse order are weak evidence.
+        if (count == 2) {
+            const auto tokens = query.tokenize(query.split_case(entry.spelling));
+            std::optional<std::size_t> prior;
+            bool supported = false;
+            for (const auto& token : tokens) {
+                const auto word = query.words.find(token.stem);
+                if (word == query.words.end()) continue;
+                if (prior && *prior != word->second && *prior <= word->second + 2) supported = true;
+                prior = word->second;
+            }
+            if (!supported) continue;
+        }
+        const int score = 3 * count - static_cast<int>(entry.words);
+        if (score > best) { winner = &entry; best = score; tied = false; }
+        else if (score == best && (winner->path != entry.path || winner->line != entry.line ||
+                                   winner->spelling != entry.spelling)) tied = true;
+    }
+    if (!winner || tied) return {};
+    return SourceVocabulary::Target{*winner->path, winner->spelling, winner->line};
+}
+
 // A short description cannot nominate a new file. Within the lexical
 // results, a two-part name must spell the exact object after the action.
 std::optional<SourceVocabulary::Target> SourceTerminology::short_name(const SourcePassageQuery& query) const {

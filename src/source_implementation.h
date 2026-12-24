@@ -6,17 +6,16 @@
 
 namespace shin::context {
 struct SourcePreference;
-struct SourceRedaction;
 class SourcePassageQuery;
 enum class QuestionIntent;
 
-// Refine only the leading file. The caller owns verification and redaction.
+// Refine only the leading file. The caller owns verification.
 struct MemberQuestion {
     std::string owner;
     std::vector<std::string> names;
     static MemberQuestion parse(std::string_view question, const std::string& path, QuestionIntent intent);
     void refine(const RuntimeOptions& options, std::string_view question, const SourcePassageQuery& words,
-                const std::string& masked, const SourceRedaction& redaction, Json& ranked) const;
+                const std::string& masked, Json& ranked) const;
 };
 
 // Resolve a single directly asserted call in the already selected examples.
@@ -31,23 +30,23 @@ struct LocalFunction {
     static std::optional<LocalFunction> find(const SourceGraph& graph, const Json& bodies,
                                              const SourcePreference& plan, std::string_view question);
     std::optional<Json> complement(const RuntimeOptions& options, const Json& body, const std::string& masked,
-                                   const SourceRedaction& redaction, const std::vector<std::size_t>& offsets) const;
+                                   const std::vector<std::size_t>& offsets) const;
 };
 
 struct ImplementationDetails {
     std::optional<Json> primary, companion;
 };
 
-// Request-local work on already verified, masked files. A lexical window
+// Request-local work on already verified files. A lexical window
 // cannot supply a symbol binding or establish a relationship.
 struct OperationWindows {
     const SourcePassageQuery* words;
     std::size_t remaining = 64 * 1024;
     std::vector<std::string> labels{};
     ImplementationDetails find(const std::string& path, std::string_view masked,
-                               const SourceRedaction& redaction, const Json* selected = nullptr);
+                               const Json* selected = nullptr);
     void observe(std::string_view excerpt);
-    void refine_guide(Json& row, std::string_view masked, const SourceRedaction& redaction);
+    void refine_guide(Json& row, std::string_view masked);
 };
 
 // The first result and at most one independently supported description
@@ -57,7 +56,7 @@ public:
     ImplementationSearch(const SourcePreference& preference, const Json& bodies, std::size_t selected_count);
     std::optional<std::size_t> description() const { return focus; }
     ImplementationDetails inspect(const RuntimeOptions& options, std::size_t index, std::string_view masked,
-                                  const SourceRedaction& redaction, const std::vector<std::size_t>& offsets);
+                                  const std::vector<std::size_t>& offsets);
 private:
     const SourcePreference& preference;
     const Json& bodies;

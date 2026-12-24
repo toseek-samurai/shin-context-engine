@@ -44,6 +44,46 @@ void check_tie_provenance() {
     expect_score(row, {"needle"}, 10, {{"status", 10}}, {"status"}, {0});
 }
 
+void check_brief_fact_shortlist() {
+    // Use a complete sort followed by path caps as an independent reference
+    // for the streaming shortlist. Later rows include ties and replacements.
+    BriefResult result;
+    result.fallback_used = true;
+    result.total_term_groups = kCompoundQueryCoverageThreshold;
+    std::vector<FactHit> all;
+    for (int i = 0; i < 120; ++i) {
+        FactRow row;
+        row.id = "symbol-" + std::to_string(i);
+        row.path = "unit-" + std::to_string((i / 5) % 6);
+        row.line = 100 - i % 100;
+        row.identifier_terms = {"name", row.id};
+        MatchScore match;
+        match.total = 1 + i % 4;
+        const bool complete = i % 7 == 0;
+        match.matched_groups = complete ? result.total_term_groups : 1;
+        match.components["title"] = match.total;
+        match.matched_fields = {"title"};
+        all.push_back({row, match.total, match.components, match.matched_fields, {}, complete});
+        push_brief_fact_match(result, row, match, 5, 2);
+        push_brief_fact_match(result, row, match, 5, 2);
+        std::sort(all.begin(), all.end(), fact_hit_better);
+        std::map<std::string, int> paths;
+        std::size_t kept = 0;
+        for (const auto& hit : all) {
+            if (++paths[hit.fact.path] > 2) continue;
+            const auto& actual = result.facts.at(kept++);
+            if (actual.fact != hit.fact || actual.score != hit.score ||
+                actual.complete_query_priority != hit.complete_query_priority ||
+                actual.score_components != hit.score_components || actual.matched_fields != hit.matched_fields)
+                throw std::runtime_error("streaming fact admission changed evidence or rank");
+            if (kept == 5) break;
+        }
+        if (result.facts.size() != kept) throw std::runtime_error("incorrect fact shortlist size");
+    }
+    if (result.matched_facts != 240 || result.matched_other_facts != 120 || result.deduplicated_facts != 120)
+        throw std::runtime_error("shortlist admission hid match or duplicate counts");
+}
+
 void check_effective_score_order() {
     FactRow row;
     // Prefix scores tie at one despite different nominal bounds (20/22/32).
@@ -255,6 +295,7 @@ int main() {
     try {
         shin::context::check_best_field_and_booster();
         shin::context::check_tie_provenance();
+        shin::context::check_brief_fact_shortlist();
         shin::context::check_effective_score_order();
         shin::context::check_independent_groups();
         shin::context::check_normalization_and_source_penalty();
@@ -263,7 +304,7 @@ int main() {
         shin::context::check_row_vocabulary_reuse();
         shin::context::check_section_score_bounds();
         shin::context::check_candidate_plans();
-        std::cout << "retrieval scoring: 10 checks passed\n";
+        std::cout << "retrieval scoring: 11 checks passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

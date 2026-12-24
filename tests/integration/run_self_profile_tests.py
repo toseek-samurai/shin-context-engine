@@ -72,7 +72,7 @@ class SelfProfileTests(unittest.TestCase):
         cls.root = cls.work / "root"
         root_files = json.loads((SOURCE_ROOT / "profiles/shin.json").read_text())["rootFiles"]
         root_files = root_files + ["LICENSE", "NOTICE", "THIRD_PARTY.md", "CONTRIBUTING.md", "SECURITY.md", "Makefile",
-                                   "tests/README.md"]  # Linked by the selected documentation indexes.
+                                   "tests/README.md", "tests/tooling/probe_installed_local_service.py"]
         copy_fixture(SOURCE_ROOT, cls.root, root_files)
         cls.profile = cls.read_json("profiles/shin.json")
         cls.history_documents = {"docs/archive-fixture.md"}

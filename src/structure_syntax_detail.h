@@ -75,7 +75,7 @@ struct Observations {
     std::string_view content;
 
     bool exhausted() const {
-        if (facts.declarations.size() + facts.relations.size() < kObservationLimit) return false;
+        if (facts.declarations.size() + facts.relations.size() + facts.method_calls.size() < kObservationLimit) return false;
         facts.complete = false;
         return true;
     }
@@ -111,6 +111,7 @@ void inspect_python(const Observations& out, TSNode node);
 void inspect_python_links(const Observations& out, TSNode root);
 void inspect_script_links(const Observations& out, TSNode root);
 void inspect_member_links(const Observations& out, TSNode root);
+void inspect_cpp_calls(const Observations& out, TSNode root);
 void inspect_kotlin(const Observations& out, TSNode node);
 void inspect_gradle(const Observations& out, TSNode node, std::string_view path);
 void inspect_gradle_catalog(const Observations& out, TSNode node);

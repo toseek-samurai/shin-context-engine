@@ -18,25 +18,51 @@ bool needs_source_file_routing(const SourceFactPathResult& paths) {
     return exceeds_eager_source_work(paths) || paths.paths.size() + paths.text_bytes / 512 >= kSourceIndexRows;
 }
 
-std::string source_search_projection(std::string_view text) {
-    std::string additions;
-    std::size_t at = 0;
+namespace {
+// Append only compound identifiers, preserving source order, spelling and
+// duplicates. A boundary requires an uppercase ASCII byte. Plain words pass
+// through without building a token or rescanning their contents.
+void append_compounds(std::string& row, std::string_view text, char separator) {
     const auto identifier_byte = [](unsigned char byte) { return is_ascii_alnum(byte) || byte == '_'; };
-    while (at < text.size()) {
-        if (!identifier_byte(static_cast<unsigned char>(text[at]))) { ++at; continue; }
-        const auto start = at;
-        while (at < text.size() && identifier_byte(static_cast<unsigned char>(text[at]))) ++at;
-        const auto token = text.substr(start, at - start);
-        bool compound = false;
-        for (std::size_t i = 1; i < token.size(); ++i) compound = compound || identifier_word_boundary(token, i);
-        if (!compound) continue;
-        if (!additions.empty()) additions += ' ';
-        for (std::size_t i = 0; i < token.size(); ++i) {
-            if (identifier_word_boundary(token, i)) additions += ' ';
-            additions += token[i];
+    for (std::size_t i = 1; i < text.size(); ++i) {
+        if (!is_ascii_upper(text[i]) || !identifier_word_boundary(text, i)) continue;
+        auto start = i - 1;
+        while (start && identifier_byte(text[start - 1])) --start;
+        row += separator;
+        separator = ' ';
+        row.append(text.substr(start, i - start));
+        start = i++;
+        while (i < text.size() && identifier_byte(text[i])) {
+            if (is_ascii_upper(text[i]) && identifier_word_boundary(text, i)) {
+                row += ' ';
+                row.append(text.substr(start, i - start));
+                start = i;
+            }
+            ++i;
         }
+        row += ' ';
+        row.append(text.substr(start, i - start));
     }
-    return std::string(text) + (additions.empty() ? "" : "\n" + additions);
+}
+} // namespace
+
+std::string source_search_projection(std::string_view text) {
+    std::string row(text);
+    append_compounds(row, text, '\n');
+    return row;
+}
+
+SourceFragmentProjection::SourceFragmentProjection(std::string_view path) : row(path), prefix(path.size() + 1) {
+    row += '\n';
+    append_compounds(path_terms, path, '\n');
+}
+
+const std::string& SourceFragmentProjection::project(std::string_view masked) {
+    row.resize(prefix);
+    row.append(masked);
+    row += path_terms;
+    append_compounds(row, masked, path_terms.empty() ? '\n' : ' ');
+    return row;
 }
 
 std::string source_routing_terms(const std::string& path, const std::string& content, const SyntaxChunking& plan) {

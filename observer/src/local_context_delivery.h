@@ -14,12 +14,12 @@ public:
     void followup(const Json& source, const Json& selection = nullptr);
     void summarize(double measured_retrieval_ms = 0) const;
 private:
-    Json wrap(const Json& source, const char* schema, const char* key) const;
+    Json view_binding(const char* schema) const;
     Json& response_;
     const Config& config_;
     Json receipt_;
     std::size_t upstream_ = 0;
     bool readable_ = false;
-    Json jsx_usage_, call_usage_, function_usage_;
+    Json jsx_usage_, call_usage_, function_usage_, call_path_;
 };
 } // namespace shin::observer

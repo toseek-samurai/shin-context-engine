@@ -291,16 +291,23 @@ void batch_source_fences(const fs::path& parent) {
     const auto path = "src/example.cpp";
     fixture.write(path, "first");
     SourceReadBatch batch(root);
+    BoundSourceReader evidence(root);
+    expect(evidence.read(path, fnv1a64("first"), 5) == "first", "initial verified read");
+    rejects([&] { (void)evidence.read(path, "", 5); }, "source-read-invalid-binding");
+    rejects([&] { (void)evidence.read(path, fnv1a64("first"), 4); }, "execution-input-too-large");
     expect(batch.read(path, 5) == "first", "initial batch content");
     rejects([&] { (void)batch.read(path, 4); }, "execution-input-too-large");
     rejects([&] { (void)batch.read("../example.cpp", 5); }, "unsafe-execution-file");
     fixture.write(path, "later");
     expect(batch.read(path, 5) == "later", "batch cached a file body");
+    rejects([&] { (void)evidence.read(path, fnv1a64("first"), 5); }, "source-read-hash-mismatch");
+    expect(evidence.read(path, fnv1a64("later"), 5) == "later", "each evidence read checks current bytes");
 #ifndef _WIN32
     const auto saved = fixture.base / "saved";
     fs::rename(root / "src", root / "real");
     fs::create_directory_symlink(root / "real", root / "src");
     rejects([&] { (void)batch.read(path, 5); });
+    rejects([&] { (void)evidence.read(path, fnv1a64("later"), 5); }, "unsafe-execution-file");
     fs::remove(root / "src");
     fs::rename(root / "real", root / "src");
     fs::create_symlink(root / path, root / "leaf");
@@ -314,6 +321,8 @@ void batch_source_fences(const fs::path& parent) {
         bool rejected = false;
         try { (void)batch.read(path, 5); }
         catch (const CliError& e) { rejected = e.code() == "access-denied"; }
+        if (restricted)
+            rejects([&] { (void)evidence.read(path, fnv1a64("later"), 5); }, "unsafe-execution-file");
         fs::permissions(root, mode);
         expect(!restricted || rejected, "batch retained revoked directory access");
     }
@@ -325,11 +334,12 @@ void batch_source_fences(const fs::path& parent) {
     // An identical leaf inode cannot legitimize a replacement directory.
     fs::create_hard_link(saved / path, root / path);
     rejects([&] { (void)batch.read(path, 5); }, "file-changed-during-verification");
+    rejects([&] { (void)evidence.read(path, fnv1a64("later"), 5); }, "file-changed-during-verification");
     expect(SourceReadBatch(root).read(path, 5) == "later", "new batch did not bind to the new root");
 #endif
 }
 
-void redaction_and_limits(const fs::path& parent) {
+void exact_text_and_limits(const fs::path& parent) {
     Fixture fixture(parent);
     const std::string secret = "sk-" + std::string(64, 'Q');
     const std::string body = "namespace Sensitive {\nint clean() { return 1; }\nint credential() {\n/*" +
@@ -340,29 +350,22 @@ void redaction_and_limits(const fs::path& parent) {
     fixture.write("src/escaped.cpp", "int escaped() {\n/*" + std::string(20000, '\\') + "*/\nreturn 4;\n}\n");
     fixture.publish();
     RetrievalSession session(fixture.options, true);
-    const Json redacted_request = {{"schema_version", "shin.source-read-request.v2"},
+    const Json bounded_request = {{"schema_version", "shin.source-read-request.v2"},
         {"snapshot_id", session.freshness().snapshot_id},
         {"file_paths", {"src/sensitive.cpp", "src/large.cpp", "src/ok.cpp", "src/escaped.cpp"}}};
-    const auto output = session.read(redacted_request.dump());
+    const auto output = session.read(bounded_request.dump());
     RetrievalSession resident(GeneratedSnapshot::load(fixture.options), false);
-    expect(resident.read_selected(redacted_request.dump()).at("evidence") ==
-        output.at("evidence"), "both read paths preserve masked text and output bounds");
+    expect(resident.read_selected(bounded_request.dump()).at("evidence") ==
+        output.at("evidence"), "both read paths preserve exact text and output bounds");
     expect(output.at("ok") == true && output.at("complete") == false, "valid incomplete response");
-    expect(output.dump().find(secret) == std::string::npos, "secret beyond preview not disclosed");
+    expect(output.dump().find(secret) != std::string::npos, "literal beyond preview retained");
     const auto& evidence = output.at("evidence");
     expect(evidence.at("omissions").size() == 2 && evidence.at("omissions")[0].at("reason") == "serialized-evidence-budget" &&
            evidence.at("omissions")[1].at("reason") == "serialized-evidence-budget",
            "whole oversized bodies omitted, including JSON escaping cost");
-    int redacted = 0;
-    for (const auto& span : evidence.at("bodies")) {
-        if (span.at("state") == "redacted") {
-            ++redacted;
-            expect(span.at("text").get_ref<const std::string&>().find("return 1;") != std::string::npos &&
-                span.at("text").get_ref<const std::string&>().find("return 2;") != std::string::npos,
-                "both safe portions of a protected file remain visible");
-        }
-    }
-    expect(redacted == 1, "protected file has one partial body");
+    const auto& first = evidence.at("bodies").at(0);
+    expect(first.at("state") == "complete" && first.at("text") == body &&
+           first.at("span_hash") == fnv1a64(body), "file bytes and span hash must match");
     expect(evidence.dump().size() <= 32768 && output.dump().size() + 1 <= 131072, "serialized hard caps");
 
     Fixture files(parent);
@@ -476,7 +479,7 @@ void whole_files(const fs::path& parent) {
     rejects([&] { (void)session.read(request.dump()); });
 }
 
-void whole_file_redaction_and_limits(const fs::path& parent) {
+void whole_file_exact_text_and_limits(const fs::path& parent) {
     Fixture fixture(parent);
     const std::string secret = "sk-" + std::string(64, 'Q');
     fixture.write("src/secret.cpp", "int clean() { return 1; }\n/*" + std::string(5000, 'x') +
@@ -488,12 +491,12 @@ void whole_file_redaction_and_limits(const fs::path& parent) {
     RetrievalSession session(fixture.options, false);
     const auto output = session.read(file_request(session, {
         "src/secret.cpp", "src/escaped.cpp", "src/huge.cpp", "src/ok.cpp"}).dump());
-    expect(output.at("complete") == false && output.dump().find(secret) == std::string::npos,
-           "secret outside declaration is never included");
+    expect(output.at("complete") == false && output.dump().find(secret) != std::string::npos,
+           "whole file includes text outside declarations");
     const auto& evidence = output.at("evidence");
-    expect(evidence.at("bodies")[0].at("state") == "redacted" &&
+    expect(evidence.at("bodies")[0].at("state") == "complete" &&
         evidence.at("bodies")[0].at("text").get_ref<const std::string&>().starts_with("int clean() { return 1; }\n"),
-        "whole-file read delivers clean lines and reports partial coverage");
+        "whole-file read preserves adjacent lines");
     expect(evidence.at("bodies")[1].at("text") == "int ok() { return 4; }\n", "later fitting file retained");
     expect(evidence.at("omissions").size() == 2 &&
            evidence.at("omissions")[0].at("reason") == "serialized-evidence-budget" &&
@@ -513,14 +516,14 @@ int main(int argc, char** argv) {
         shin::context::selected_snapshot(argv[1]);
         shin::context::range_and_path_safety(argv[1]);
         shin::context::batch_source_fences(argv[1]);
-        shin::context::redaction_and_limits(argv[1]);
+        shin::context::exact_text_and_limits(argv[1]);
         shin::context::concurrent_source_change(argv[1], false);
         shin::context::concurrent_source_change(argv[1], true);
         shin::context::concurrent_source_change(argv[1], false, true);
         shin::context::concurrent_source_change(argv[1], true, true);
         shin::context::whole_files(argv[1]);
-        shin::context::whole_file_redaction_and_limits(argv[1]);
-        std::cout << "source-read: exact bytes, admission, parity, redaction and bounds passed\n";
+        shin::context::whole_file_exact_text_and_limits(argv[1]);
+        std::cout << "source-read: exact bytes, admission, parity, text and bounds passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

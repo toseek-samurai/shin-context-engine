@@ -52,6 +52,17 @@ OTHER_CONTRACTS = [
 class CheckoutMetadataTests(unittest.TestCase):
     """Exercise the actual checkout before the fixture tests substitute versions."""
 
+    def test_tree_sitter_runtime_pin(self):
+        upstream = json.loads((ROOT / "third_party/tree-sitter/UPSTREAM.json").read_text())
+        dependencies = json.loads((ROOT / MACHINE).read_text())["dependencies"]
+        syntax = json.loads((ROOT / "docs/machine/source-member-ranges-v1.json").read_text())["sourceSyntax"]
+        runtime, = (entry for entry in dependencies if entry["id"] == "tree-sitter")
+        self.assertEqual(upstream["version"], "v" + runtime["version"])
+        self.assertEqual(syntax["treeSitter"]["core"]["version"], upstream["version"])
+        self.assertEqual(runtime["upstreamCommit"], upstream["commit"])
+        self.assertRegex(upstream["commit"], r"^[0-9a-f]{40}$")
+        self.assertRegex(upstream["sourceArchiveSha256"], r"^[0-9a-f]{64}$")
+
     def test_current_component_versions(self):
         project = json.loads((ROOT / MACHINE).read_text())["project"]
         lane = json.loads((ROOT / POLICY).read_text())["developmentLane"]
@@ -261,7 +272,7 @@ class ReleaseContractGateTests(unittest.TestCase):
         for relative in (codex, hermes):
             text = (self.root / relative).read_text(encoding="utf-8")
             (self.root / relative).write_text(
-                text.replace("shin-generator-v30-block-lexical", "shin-generator-v22-compact-lexical"),
+                text.replace("shin-generator-v31-block-lexical", "shin-generator-v22-compact-lexical"),
                 encoding="utf-8",
             )
             self.run_gate(setup_error="integration skills must retain approved per-client minimums")
@@ -289,7 +300,7 @@ class ReleaseContractGateTests(unittest.TestCase):
         text = path.read_text()
         for changed, error in (
             (text + "\nCurrent stable release\n", "README must not duplicate"),
-            (text + "\nshin-generator-v30-block-lexical\n", "README must not declare a literal generator"),
+            (text + "\nshin-generator-v31-block-lexical\n", "README must not declare a literal generator"),
             (text.replace("`VERSION`", "VERSION"), "README must point to `VERSION`"),
             (text.replace("docs/machine/shin-context-engine.manifest.json", "removed.json"),
              "README must point to docs/machine/shin-context-engine.manifest.json"),

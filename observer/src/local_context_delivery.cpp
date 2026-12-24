@@ -59,14 +59,14 @@ Json source_read_selection(const LocalProjectRequest& request) {
     return selection;
 }
 
-Json LocalContextDelivery::wrap(const Json& source, const char* schema, const char* key) const {
+Json LocalContextDelivery::view_binding(const char* schema) const {
     return {{"schema_version", schema}, {"binding_key", config_.binding_key},
         {"project_id", config_.binding.at("project_id")}, {"workspace_id", config_.binding.at("workspace_id")},
-        {"live_source_verified", true}, {key, source}};
+        {"live_source_verified", true}};
 }
 
 void LocalContextDelivery::query(Json documents, const Json& source, const Json& scope) {
-    auto projection = project_source_view(wrap(source, "shin.observer-source-context.v1", "source_context"));
+    auto projection = project_source_view(view_binding("shin.observer-source-context.v1"), 8192, &source);
     receipt_ = std::move(projection.receipt);
     const auto& context = source.at("context");
     upstream_ = context.at("omissions").size();
@@ -78,6 +78,10 @@ void LocalContextDelivery::query(Json documents, const Json& source, const Json&
     });
     jsx_usage_ = direct_usage(bodies, shown, Usage::jsx);
     call_usage_ = direct_usage(bodies, shown, Usage::calls);
+    if (context.contains("call_path")) {
+        call_path_ = context.at("call_path");
+        call_path_["all_fragments_shown"] = call_path_.contains("steps") && shown.size() == bodies.size();
+    }
     function_usage_ = direct_usage(bodies, shown, Usage::values);
     response_["source_context"] = std::move(projection.text);
     response_["source_scope"] = scope;
@@ -89,10 +93,10 @@ void LocalContextDelivery::query(Json documents, const Json& source, const Json&
 
 void LocalContextDelivery::followup(const Json& source, const Json& selection) {
     if (response_.at("command") == "inspect") {
-        response_["source_inventory"] = parse_json(source_view(wrap(source,
-            "shin.observer-source-inspection.v1", "source_inspection")));
+        response_["source_inventory"] = parse_json(project_source_view(
+            view_binding("shin.observer-source-inspection.v1"), 8192, &source).text);
     } else {
-        auto projection = project_source_view(wrap(source, "shin.observer-source-read.v1", "source_read"), 32768);
+        auto projection = project_source_view(view_binding("shin.observer-source-read.v1"), 32768, &source);
         if (source.contains("range") || selection.is_array()) {
             const auto& omissions = source.at("evidence").at("omissions");
             if (!omissions.empty() && omissions.front().at("reason") == "source-file-too-large")
@@ -143,6 +147,7 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
             {"memory_scope", "reader-process-lifetime-peak-not-query-allocation"}}}};
     auto& summary = result["context_result"];
     if (!call_usage_.empty()) summary["call_usage"] = call_usage_;
+    if (!call_path_.is_null()) summary["call_path"] = call_path_;
     if (!function_usage_.empty()) summary["function_value_usage"] = function_usage_;
     if (!jsx_usage_.empty()) summary["jsx_usage"] = jsx_usage_;
 
@@ -150,20 +155,19 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
     // site count alone says nothing about whether the question was answered.
     if (measured) {
         const auto& omitted = receipt_.at("omitted_for_view_budget");
-        const auto& redacted = receipt_.at("redacted");
         if (!omitted.empty()) summary["omitted_sources"] = omitted;
-        if (!redacted.empty()) summary["redacted_sources"] = redacted;
         if (upstream_) summary["upstream_omissions"] = upstream_;
-        if (has_visible_site(call_usage_) || has_visible_site(function_usage_) || has_visible_site(jsx_usage_)) {
+        if (call_path_.is_object() && call_path_.value("status", "") == "observed") {
+            summary["source_basis"] = "static-reference-examples";
+            summary["guidance"] = call_path_.at("all_fragments_shown") == true ?
+                "Check each call line and the final declaration. A static path cannot prove execution." :
+                "Read the omitted path fragments at this snapshot before relying on this static path.";
+        } else if (has_visible_site(call_usage_) || has_visible_site(function_usage_) || has_visible_site(jsx_usage_)) {
             summary["source_basis"] = "static-reference-examples";
             summary["guidance"] = "Check the shown sites and their relation kinds. Static references cannot prove execution.";
         } else if (readable_) {
             summary["source_basis"] = "search-candidates";
             summary["guidance"] = "Verify the relevant statement in TEXT. For missing context read a narrow range at this snapshot.";
-        } else if (!redacted.empty()) {
-            summary["source_basis"] = "withheld";
-            summary["next_action"] = "respect-hidden-ranges";
-            summary["guidance"] = "No readable source text was shown. Respect hidden ranges and report the limitation.";
         } else if (!omitted.empty()) {
             summary["source_basis"] = "locators-only";
             summary["guidance"] = "No source text fit. Read a narrow range of a relevant SOURCE at this snapshot.";
@@ -174,8 +178,6 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
     } else {
         summary["source_basis"] = "not-assessed";
     }
-    if (summary.contains("redacted_sources") && readable_)
-        summary["guidance"].get_ref<std::string&>() += " Hidden lines remain unknown.";
     const auto readiness = result.value("background_readiness", result.value("readiness", Json::object()));
     const bool resource_warning = readiness.value("qualified_resources", Json::object())
         .value("resource_check", Json::object()).value("ok", true) == false;

@@ -80,7 +80,7 @@ static int run_help() {
         {{"name", "search"}, {"arguments", "QUERY [--limit N] [--require-current]"}},
         {{"name", "context"}, {"arguments", "QUERY [--limit N] [--per-doc N] [--require-current]"}},
         {{"name", "brief"}, {"arguments", "QUERY [--limit N] [--per-doc N] [--projection full|compact] [--require-current]"}},
-        {{"name", "inspect"}, {"arguments", "PATH [--symbol NAME] [--cursor TOKEN] [--require-current]"}},
+        {{"name", "inspect"}, {"arguments", "PATH [--view surface|context|impact] [--symbol NAME] [--line N] [--changes JSON] [--cursor TOKEN] [--require-current]"}},
         {{"name", "read"}, {"arguments", "--input FILE|-"}},
         {{"name", "pack"}, {"arguments", "--input FILE [--jobs N] [--projection full|compact] [--telemetry] [--require-current] [--strict]"}},
         {{"name", "pack-diff"}, {"arguments", "--from OUT_DIR --to OUT_DIR --input FILE [--jobs N] [--limit N] [--require-current] [--strict]"}},

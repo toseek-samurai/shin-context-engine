@@ -32,7 +32,6 @@ for route in alpha beta; do
     optionalRootFiles: [],
     sourceExtensions: [".md", ".json"],
     documentExcludePrefixes: [],
-    secretScanExcludePrefixes: [],
     sourceFactRoots: [],
     sourceFactExtensions: [],
     sourceFactExtractors: [],

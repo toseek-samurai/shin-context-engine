@@ -166,14 +166,14 @@ int telemetry_scenario() {
                 validation_failure_expected_paths(header_detail) != std::vector<std::string>{"docs/expected.md"} ||
                 !header_detail.value("truncated", false)) return 40;
         }
-        const Json doctor_failure{{"id", "doctor"}, {"reasons", Json::array({"secret-like-source-content"})},
+        const Json doctor_failure{{"id", "doctor"}, {"reasons", Json::array({"invalid-compact-terms"})},
             {"cases", Json::array()}};
         const Json eval_failure{{"id", "eval"}, {"reasons", Json::array({"query-failures"})},
             {"cases", Json::array({{{"id", "missing-owner"}, {"reasons", Json::array({"missing-required-path"})},
                 {"expected_paths", Json::array({"docs/expected.md"})}}})}};
         const Json mixed_failure{{"schema_version", "shin.validation-diagnostic.v1"},
             {"gates", Json::array({doctor_failure, eval_failure})}};
-        if (validation_failure_reason(mixed_failure) != "secret-like-source-content" ||
+        if (validation_failure_reason(mixed_failure) != "invalid-compact-terms" ||
             !validation_failure_expected_paths(mixed_failure).empty()) return 37;
         auto excessive = detail;
         excessive["gates"] = Json::array();
@@ -529,7 +529,7 @@ int telemetry_scenario() {
                     {"source_index_ms", 7.0}, {"source_persist_ms", 3.0},
                     {"source_freshness_ms", 11.0}, {"source_terminology_ms", 2.0}, {"source_routing_ms", 0.0},
                     {"source_membership_ms", 1.0}, {"source_inputs_ms", 6.0}, {"source_outputs_ms", 3.0},
-                    {"qualification_projection_ms", 4.0}, {"qualification_freshness_ms", 2.0},
+                    {"validation_watch_reused", true}, {"qualification_freshness_ms", 2.0},
                     {"source_transfer_ms", 111.123456789}, {"source_transfer_verify_ms", 22.123456789},
                     {"source_transfer_inputs_ms", 10.5}, {"source_transfer_walks", 4u},
                     {"source_transfer_snapshot_ms", 33.123456789}, {"validation_generation_runs", 1},
@@ -573,6 +573,13 @@ int telemetry_scenario() {
                           {"source_transfer_inputs_ms", -1.0}, {"metadata_open_ms", -1},
                           {"metadata_verify_ms", "/private"}, {"metadata_close_ms", true}}}});
             if (!over_bound.snapshot().at("refresh_diagnostics").back().at("work").empty()) return 47;
+            for (const Json& deferred : {Json{{"idle_checkpoint_miss", "observation-deferred"}},
+                                         Json{{"idle_checkpoint_miss", "observation-unavailable"},
+                                              {"idle_observation_failure", "native-start-deferred"}}}) {
+                over_bound.refresh_result("/private/project", {{"outcome", "success"},
+                    {"phase", "coalescing"}, {"work", deferred}});
+                if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != deferred) return 102;
+            }
             const Json idle_work{{"idle_checkpoint_hit", true}, {"metadata_reconciliation_ms", 8.0},
                 {"metadata_open_ms", 0.5}, {"metadata_verify_ms", 5.25}, {"metadata_close_ms", 1.75}};
             over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"phase", "current"},
@@ -592,8 +599,9 @@ int telemetry_scenario() {
                 current[3]["work"]["source_transfer_inputs_ms"] != 10.5 ||
                 current[3]["work"]["source_transfer_walks"] != 4u ||
                 current[3]["work"]["source_membership_ms"] != 1.0 || current[3]["work"]["source_inputs_ms"] != 6.0 ||
-                current[3]["work"]["source_outputs_ms"] != 3.0 || current[3]["work"]["qualification_projection_ms"] != 4.0 ||
+                current[3]["work"]["source_outputs_ms"] != 3.0 ||
                 current[3]["work"]["qualification_freshness_ms"] != 2.0 ||
+                current[3]["work"]["validation_watch_reused"] != true ||
                 current[3]["work"]["source_freshness_ms"] != 11.0 ||
                 current[3]["work"]["source_terminology_ms"] != 2.0 ||
                 current[3]["work"]["source_routing_ms"] != 0.0 ||
@@ -842,23 +850,11 @@ int telemetry_scenario() {
         const auto crowded_status_projection = crowded_status;
         bound_local_service_status(crowded_status);
         if (crowded_status != crowded_status_projection) return 57;
-        Json coverage{{"state", "partial"}, {"redacted_files", 10}, {"omitted_files", 2}, {"files", Json::array()}};
-        for (int i = 0; i < 8; ++i)
-            coverage["files"].push_back({{"path", "src/" + std::string(460, 's') + std::to_string(i)},
-                                         {"reason", "secret-like-source-content"}});
-        const Json quarantine_row{{"source_coverage", coverage}, {"query_phase", "standby"}};
-        Json quarantines{{"telemetry", {{"project_states", Json(16, quarantine_row)}}},
-                         {"resident_projects", Json(4, Json{{"preparation", quarantine_row}})}};
-        bound_local_service_status(quarantines);
-        const auto& projects = quarantines.at("telemetry").at("project_states");
-        if (quarantines.dump().size() > kLocalStatusByteLimit ||
-            quarantines.at("telemetry").at("projection").at("truncated") != true || projects.size() != 16) return 59;
-        for (const auto& row : projects) {
-            const auto& reported = row.at("source_coverage");
-            if (row.at("query_phase") != "standby" || reported.at("state") != "partial" ||
-                reported.at("redacted_files") != 10 ||
-                reported.at("omitted_files").get<std::size_t>() + reported.at("files").size() != 10) return 60;
-        }
+        const Json partial_notice{{"source_coverage", {{"state", "partial"}, {"reason", "source-observation-limited"}}},
+                           {"query_phase", "standby"}};
+        Json projects{{"telemetry", {{"project_states", Json(16, partial_notice)}}}};
+        bound_local_service_status(projects);
+        if (projects.at("telemetry").at("project_states") != Json(16, partial_notice)) return 59;
         status["essential"] = std::string(65536, 'x');
         try { bound_local_service_status(status); return 40; }
         catch (const Error& error) { if (error.code != "service-status-too-large") return 41; }

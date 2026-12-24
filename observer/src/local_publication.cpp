@@ -613,15 +613,24 @@ void verify_cache_owner(const std::string& bytes, const StorageProject& project,
     require(prepared == SQLITE_OK && sqlite3_step(query)==SQLITE_ROW && sqlite3_column_type(query,0)==SQLITE_TEXT &&
         sqlite3_column_bytes(query,0) <= static_cast<int>(kMaximumStateBytes),"storage-cache-unverified","Cache ownership is unavailable.");
     const auto payload = parse_json(reinterpret_cast<const char*>(sqlite3_column_text(query,0)));
-    require(payload.size()==7 && payload.at("files").is_number_unsigned() && payload.at("files").get<std::uintmax_t>()<=65536 &&
+    // Cleanup recognizes retired layouts only with their original schema.
+    // Readers and incremental builders require the current format.
+    const auto& binding = payload.at("binding"); const auto& identity = binding.at("identity");
+    const bool current = binding.at("format") == core::SourceCache::format;
+    const bool valid_header = current
+        ? payload.size() == 6 && !payload.contains("redacted_files")
+        : payload.size() == 7 && payload.at("redacted_files").is_number_unsigned() &&
+          payload.at("redacted_files").get<std::uintmax_t>() <= payload.at("files").get<std::uintmax_t>();
+    require(valid_header && payload.at("fallback_chunks").is_number_unsigned() &&
+        payload.at("fallback_chunks").get<std::uintmax_t>() <= payload.at("chunks").get<std::uintmax_t>() &&
+        payload.at("files").is_number_unsigned() && payload.at("files").get<std::uintmax_t>()<=65536 &&
         payload.at("chunks").is_number_unsigned() && payload.at("chunks").get<std::uintmax_t>()<=65536 &&
         payload.at("source_bytes").get<std::uintmax_t>()<=64ULL*1024*1024 &&
         payload.at("indexed_text_bytes").get<std::uintmax_t>()<=core::SourceCache::maximum_bytes,
         "storage-cache-unverified","Cache metadata is outside its format bounds.");
-    const auto& binding = payload.at("binding"); const auto& identity = binding.at("identity");
     const bool known_format = (binding.at("format") == "shin.source-cache.v2" && tables == legacy_tables) ||
                              (binding.at("format") == "shin.source-cache.v3" && tables == v3_tables) ||
-                             (binding.at("format") == core::SourceCache::format && tables == current_tables);
+                             ((current || binding.at("format") == "shin.source-cache.v4") && tables == current_tables);
     require(known_format && identity.at("root") == project.root.generic_string() &&
         identity.at("index") == project.output.generic_string() && core::fnv1a64(identity.dump()).substr(8)==key,
         "storage-cache-unverified", "Cache belongs to a different project or index.");

@@ -15,6 +15,11 @@ bool profile_relative_path_valid(const std::string& value, bool allow_dot) {
     if (value.back() == '/') {
         return false;
     }
+#ifndef _WIN32
+    // The scanner supplies a single entry at a time. On POSIX a name
+    // without a separator has no root or other components to inspect.
+    if (value.find('/') == std::string::npos) return value != "." && value != "..";
+#endif
     const fs::path path(value);
     if (path.is_absolute()) {
         return false;
@@ -307,8 +312,6 @@ static Profile load_profile_file(const fs::path& path) {
         json_string_array_any(root, {"documentExcludePrefixes", "document_exclude_prefixes"});
     profile.json_key_include_prefixes =
         json_string_array_any(root, {"jsonKeyIncludePrefixes", "json_key_include_prefixes"});
-    profile.secret_scan_exclude_prefixes =
-        json_string_array_any(root, {"secretScanExcludePrefixes", "secret_scan_exclude_prefixes"});
     profile.agent_start_paths = json_string_array_any(root, {"agentStartPaths", "agent_start_paths"});
     profile.topic_rules = extract_topic_rules(root);
     profile.aliases = extract_alias_rules(root);
@@ -461,7 +464,7 @@ static std::string extract_summary(const Profile& profile,
         for (const char* key : {"summary", "purpose", "goal", "status", "decision", "scope", "conclusion"}) {
             std::string value = json_string_value(*json_doc, key);
             if (!value.empty()) {
-                return truncate_text(redact_sensitive_text(compact_whitespace(value)), 280);
+                return truncate_text(compact_whitespace(value), 280);
             }
         }
     }
@@ -473,7 +476,7 @@ static std::string extract_summary(const Profile& profile,
         if (kind == "json" && (compact == "{" || compact == "}" || compact == "[" || compact == "]")) {
             continue;
         }
-        return truncate_text(redact_sensitive_text(compact), 280);
+        return truncate_text(compact, 280);
     }
     return "";
 }
@@ -501,6 +504,9 @@ bool document_path_allowed(const Profile& profile, const std::string& path) {
 }
 
 bool shin_internal_control_path(const std::string& path) {
+    // Lexical normalization can drop components, but cannot create this
+    // filename prefix. Keep the normalized test for every possible match.
+    if (!contains_ascii_case_insensitive(path, ".shin-context")) return false;
     const std::string normalized = fs::path(path).lexically_normal().generic_string();
     return starts_with(to_lower(normalized), "docs/kb/.shin-context");
 }
@@ -648,7 +654,6 @@ static SourceDoc read_source_doc(const Profile& profile, const fs::path& root, c
         ? read_project_text(root, path, static_cast<std::size_t>(profile.source_fact_max_file_bytes))
         : read_file(root / path);
     doc.content_hash = fnv1a64(doc.content);
-    doc.redaction_reason = redact_source(doc.content, path).reason;
     doc.lines = split_lines(doc.content);
     doc.line_count = static_cast<int>(doc.lines.size());
     doc.byte_count = static_cast<int>(doc.content.size());
@@ -660,7 +665,6 @@ static SourceDoc read_source_doc(const Profile& profile, const fs::path& root, c
     }
     doc.title = extract_title(profile, path, doc.kind, doc.lines, json_doc_ptr);
     doc.summary = extract_summary(profile, doc.kind, doc.lines, json_doc_ptr);
-    if (doc.summary.empty() && !doc.redaction_reason.empty()) doc.summary = "Sensitive source lines are hidden.";
     doc.doc_type = detect_doc_type(path, doc.kind, doc.title, doc.content);
     doc.area = detect_area(path);
     doc.status = detect_status(path, doc.content, json_doc_ptr);

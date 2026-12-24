@@ -232,6 +232,28 @@ void test(const fs::path& base, const fs::path& registry) {
            !assess_index_freshness(options, true).current, "self-consistent forged output bypassed expected bytes");
     write(manifest_path, manifest_bytes);
     write(artifact, original_artifact);
+
+    // Change only whitespace, retaining both size and meaning. A parsed
+    // manifest must not authorize an edit made during the source audit.
+    write(manifest_path, manifest_bytes + " ");
+    const auto revised = manifest_bytes + "\t";
+    bool armed = false, edited = false, refused = false;
+    auto doctor = options;
+    doctor.validation_generation = ValidationGeneration::for_refresh(options, [&] {
+        if (armed && !edited) {
+            write(manifest_path, revised);
+            edited = true;
+        }
+        return true;
+    });
+    doctor.validation_generation->start_refresh(doctor, observe_worktree(doctor));
+    expect(bool(doctor.validation_generation->acquire(doctor)), "missing doctor baseline");
+    armed = true;
+    try { (void)inspect_generated_kb_health(doctor, true); }
+    catch (const CliError& error) { refused = error.code() == "snapshot-integrity-failed"; }
+    write(manifest_path, manifest_bytes);
+    expect(edited && refused, "doctor accepted a replaced manifest during its source audit");
+    expect(inspect_generated_kb_health(plain, true).counts.errors == 0, "doctor retained the changed manifest");
 }
 }
 int main(int argc, char** argv) {

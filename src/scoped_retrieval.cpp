@@ -203,10 +203,16 @@ void sort_and_cap_fact_hits(std::vector<FactHit>& hits, int limit) {
 
 std::string normalized_owner_path(std::string raw) {
     std::replace(raw.begin(), raw.end(), '\\', '/');
-    raw = to_lower(trim(raw));
+    raw = to_lower(trim(std::move(raw)));
     while (starts_with(raw, "./")) {
         raw.erase(0, 2);
     }
+    // Ordinary relative paths already have their generic spelling. Leave
+    // roots, dot components, repeated separators and drive syntax to fs.
+    if (!raw.empty() && raw.front() != '/' && raw.front() != '.' && raw.back() != '/' &&
+        raw.find(':') == std::string::npos && raw.find("//") == std::string::npos &&
+        raw.find("/.") == std::string::npos)
+        return raw;
     return fs::path(raw).lexically_normal().generic_string();
 }
 
@@ -239,10 +245,10 @@ void for_each_manifest_source_path(const Json& manifest, Callback callback,
             continue;
         }
         for (const Json& source : *sources) {
-            const std::string path = json_string_value(source, "path");
-            if (!path.empty()) {
-                callback(path);
-            }
+            const Json* field_path = find_json_field(source, "path");
+            if (!field_path || !field_path->is_string()) continue;
+            const auto& path = field_path->get_ref<const std::string&>();
+            if (!path.empty()) callback(path);
         }
     }
 }
@@ -330,7 +336,9 @@ bool trailing_version_segment(const std::string& segment) {
 std::set<std::string> humanized_document_owner_paths(const Json& manifest,
                                                       const QueryRequest& request) {
     const std::vector<std::string> query_segments = literal_query_segments(request);
-    if (query_segments.empty()) {
+    // Only a match with at least one interposed segment can win. A
+    // contiguous match can veto it, but cannot return an owner on its own.
+    if (query_segments.size() <= kMinHumanizedOwnerSegments) {
         return {};
     }
     std::size_t best_specificity = 0;
@@ -338,6 +346,8 @@ std::set<std::string> humanized_document_owner_paths(const Json& manifest,
     std::size_t best_contiguous_specificity = 0;
     std::set<std::string> paths;
     for_each_manifest_source_path(manifest, [&](const std::string& path) {
+        // Both kinds of match require the exact first identifier segment.
+        if (!contains_ascii_case_insensitive(path, query_segments.front())) return;
         std::vector<std::string> owner_segments =
             identifier_segments(fs::path(path).stem().string());
         if (!owner_segments.empty() && trailing_version_segment(owner_segments.back())) {

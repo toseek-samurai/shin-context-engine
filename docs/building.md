@@ -24,7 +24,7 @@ Windows uses native cryptography. A system SQLite development package is not nee
 CMake downloads pinned dependencies and checks their hashes.
 
 Core links [RE2 2025-11-05](https://github.com/google/re2/tree/2025-11-05)
-and checksum-pinned [Abseil 20260817.0](https://github.com/abseil/abseil-cpp/tree/20260817.0) statically for secret scanning.
+and checksum-pinned [Abseil 20260817.0](https://github.com/abseil/abseil-cpp/tree/20260817.0) statically for pattern matching in source retrieval.
 Index generation also uses Abseil's `InlinedVector` for short posting lists.
 They require no additional runtime installation. CMake
 verifies both source archives and includes their licenses in packaged tools;
@@ -125,14 +125,17 @@ The project folder stays separate from that home. A source build does not
 install the commands, replace another kit or enable login startup. In WSL, use
 a UTF-8 interactive terminal such as Windows Terminal. The Linux route has no
 native desktop Monitor. A prebuilt Ubuntu 24.04 x86_64 terminal archive is also
-available from [preview dev.169](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.169).
-Download [the terminal archive](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.169/shin-terminal-2.0.5-dev.169-linux-x86_64.tar.gz)
-and [its checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.169/shin-terminal-2.0.5-dev.169-linux-x86_64.tar.gz.sha256)
+available from [preview dev.170](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.170).
+Before upgrading to dev.171 or later, review [which files agents can read](local-kit.md#project-text-and-exclusions).
+Shin no longer masks credentials in included text.
+
+Download [the terminal archive](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.170/shin-terminal-2.0.5-dev.170-linux-x86_64.tar.gz)
+and [its checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.170/shin-terminal-2.0.5-dev.170-linux-x86_64.tar.gz.sha256)
 into the same directory. Verify the archive before extracting it.
 
 ```sh
-sha256sum -c shin-terminal-2.0.5-dev.169-linux-x86_64.tar.gz.sha256 &&
-  tar -xzf shin-terminal-2.0.5-dev.169-linux-x86_64.tar.gz
+sha256sum -c shin-terminal-2.0.5-dev.170-linux-x86_64.tar.gz.sha256 &&
+  tar -xzf shin-terminal-2.0.5-dev.170-linux-x86_64.tar.gz
 ```
 
 The TUI's Updates guidance links to Releases; there is no automatic Linux installer.

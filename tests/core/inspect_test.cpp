@@ -53,6 +53,140 @@ public:
     RuntimeOptions options;
 };
 
+void inspect_analysis_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions = {".ts", ".tsx", ".js", ".py", ".cpp"};
+    f.write("src/index.ts",
+        "export * from './lib';\n"
+        "export { default as Save, type Options } from './actions.js';\n"
+        "export { build } from './lib';\n");
+    f.write("src/lib/index.ts",
+        "import { commit as apply } from '../actions';\n"
+        "export { apply as build };\n"
+        "export default apply;\n");
+    f.write("src/actions.ts",
+        "export interface Options { name: string }\n"
+        "export const limit = 10;\n"
+        "export function commit() {\n  return limit;\n}\n"
+        "export default commit;\n");
+    f.write("src/a.ts", "export const id = 1; export default id;\n");
+    f.write("src/b.ts", "export const id = 2;\n");
+    f.write("src/conflict.ts", "export * from './a'; export * from './b';\n");
+    f.write("src/override.ts", "export * from './a'; export * from './b'; export {id} from './b';\n");
+    f.write("src/cycle.ts", "export * from './cycle'; export const local = true;\n");
+    f.write("src/unknown.ts", "export { external } from 'pkg'; export * from '../private';\n");
+    f.write("private.ts", "export const notScanned = true;\n");
+    f.write("src/main.ts", "import {commit} from './actions';\n"
+        "export function store() { return commit() }\n"
+        "export function route() { return store() }\n"
+        "export function pass() { enqueue(commit) }\n");
+    f.write("src/save.test.ts", "import {commit} from './actions';\ncommit();\n");
+    f.write("src/overload.cpp", "int run(int n) { return n; }\n"
+        "double run(double n) { return n; }\n");
+    f.write("src/merged.ts", "export const Key = Symbol();\nexport type Key = typeof Key;\n"
+            "export function count(x: number): number;\nexport function count(x: number) { return x; }\n");
+    f.write("src/delegated.ts", "export type { Key } from './merged';\n");
+    f.write("src/group.ts", "export class Group {\n  apply() {\n    return 2;\n  }\n}\n");
+    f.write("src/instantiate.ts", "import {Group} from './group'; new Group();\n");
+    std::string package;
+    for (int i = 0; i < 32; ++i) {
+        const auto id = std::to_string(i);
+        f.write("src/unit" + id + ".ts", "export const item = " + id + ";\n");
+        package += "export { item as named" + id + " } from './unit" + id + "';\n";
+    }
+    f.write("src/entry.ts", package);
+    f.write("src/huge.ts", "export function large() {\n  return '" + std::string(2000, 'x') + "';\n}\n");
+    f.write("src/mod.py", "def evaluate(x):\n    return x ** 2\n");
+    std::string wide;
+    for (int i = 0; i < 55; ++i) wide += "export const entry" + std::to_string(i) + " = 1;\n";
+    f.write("src/wide.ts", wide);
+    f.publish();
+    const auto snapshot = GeneratedSnapshot::load(f.options);
+    RetrievalSession warm(snapshot, true);
+    const Json surface{{"view", "surface"}}, context{{"view", "context"}};
+    const auto inspect = [&](std::string file, std::string symbol = "", Json args = nullptr, std::string cursor = "") {
+        auto result = warm.inspect("src/" + file, symbol, cursor, args.is_null() ? surface : args);
+        expect(result.dump(2).size() < 65536 && result.at("analysis").dump(0).size() <= 6144, "analysis budget");
+        return result.at("analysis");
+    };
+    const auto api = inspect("index.ts");
+    expect(api.at("gaps").empty() && api.at("observed") == 3, "export count without star default");
+    const auto& names = api.at("items");
+    expect(names[0].at("name") == "Options" && names[0].at("export_kind") == "type" &&
+           names[1].at("name") == "Save" && names[1].at("declared_name") == "commit" &&
+           names[2].at("name") == "build" && names[2].at("path") == "src/actions.ts" &&
+           names[2].at("via").size() == 3, "named export, import alias and type export");
+    expect(inspect("conflict.ts").at("items")[0].at("status") == "ambiguous-export", "star conflict");
+    expect(inspect("override.ts").at("items")[0].at("path") == "src/b.ts", "explicit export wins");
+    expect(inspect("cycle.ts").dump().find("\"cycle\"") != std::string::npos, "cycle reported");
+    const auto missing = inspect("unknown.ts");
+    expect(!missing.at("gaps").empty() && missing.dump().find("notScanned") == std::string::npos,
+           "no external or excluded module reads");
+    rejects([&] { warm.inspect("private.ts", "", "", surface); }, "source-read-unknown-file");
+    const auto value = inspect("actions.ts", "limit", context);
+    expect(value.at("items")[0].at("line") == 2, "top-level constant");
+    const auto body = inspect("huge.ts", "large", context).at("items")[0];
+    expect(body.at("text_status") == "prefix" && body.at("shown_end_line") == 1 &&
+           body.at("end_line") == 3 && body.at("text") == "export function large() {\n", "verified signature");
+    const auto ambiguous = inspect("overload.cpp", "run", context);
+    expect(ambiguous.at("observed") == 2 && !ambiguous.at("gaps").empty() &&
+           ambiguous.at("items")[0].at("role") == "candidate", "overload requires selection");
+    const auto second = inspect("overload.cpp", "run", {{"view", "context"}, {"line", 2}});
+    expect(second.at("items")[0].at("text") == "double run(double n) { return n; }\n", "overload by line");
+    expect(inspect("mod.py", "evaluate", context).at("items")[0].at("end_line") == 2, "Python target");
+    const Json edit{{"start_line", 4}, {"end_line", 4}};
+    const Json impact{{"view", "impact"}, {"changes", Json::array({edit, edit, Json{{"deleted", true}}})}};
+    const auto review = inspect("actions.ts", "", impact);
+    expect(review.at("declarations") == 1 && review.at("direct_sites") == 3 &&
+           review.at("test_or_example_sites") == 1, "changes deduplicated without losing callback or test");
+    expect(review.at("items").back().at("role") == "indirect" &&
+           review.at("items").back().at("chains").at("distinct_owners_by_hop") == Json::array({1, 1, 0}),
+           "callback does not extend a call chain");
+    expect(review.at("gaps") == Json::array({"deleted-source"}), "deletion needs a previous snapshot");
+    rejects([&] { inspect("actions.ts", "", {{"view", "impact"}, {"changes", Json::array({
+        Json{{"start_line", 7}, {"end_line", 7}}})}}); }, "invalid-inspect-view");
+    const auto merged = inspect("merged.ts");
+    expect(merged.at("items")[0].at("export_kind") == "type-and-value" &&
+           merged.at("items")[0].at("type_line") == 2 && merged.at("items")[1].at("line") == 4,
+           "type and value namespaces, overloaded implementation");
+    expect(inspect("delegated.ts").at("items")[0].at("line") == 2, "type-only alias retains type location");
+    const auto changed_line = [&](int n) {
+        return inspect("group.ts", "", {{"view", "impact"},
+            {"changes", Json::array({Json{{"start_line", n}, {"end_line", n}}})}});
+    };
+    expect(changed_line(1).at("direct_sites") == 1 && changed_line(3).at("direct_sites") == 0 &&
+           changed_line(3).at("items")[0].at("name") == "apply", "method change does not select its entire class");
+    std::string continuation;
+    std::size_t delivered = 0;
+    do {
+        const auto batch = inspect("entry.ts", "", surface, continuation);
+        expect(batch.at("gaps").empty() && batch.at("offset") == delivered && batch.at("observed") == 32,
+               "resolve only the modules needed for this page");
+        delivered += batch.at("items").size();
+        continuation = batch.at("next_cursor").is_null() ? "" : batch.at("next_cursor").get<std::string>();
+    } while (!continuation.empty());
+    expect(delivered == 32, "late exports survive the module cap");
+    const auto page = inspect("wide.ts");
+    auto next = page.at("next_cursor");
+    rejects([&] { inspect("index.ts", "", surface, next); }, "invalid-inspect-cursor");
+    rejects([&] { inspect("wide.ts", "entry0", context, next); }, "invalid-inspect-cursor");
+    std::set<std::string> all;
+    auto current = page;
+    for (;;) {
+        for (const auto& item : current.at("items")) expect(all.insert(item.at("name")).second, "page duplicate");
+        if (current.at("next_cursor").is_null()) break;
+        current = inspect("wide.ts", "", surface, current.at("next_cursor"));
+    }
+    expect(all.size() == 55, "all exports across pages");
+    {
+        RetrievalSession disk(f.options, true);
+        expect(disk.inspect("src/index.ts", "", "", surface).at("analysis") == api, "resident surface parity");
+    }
+    f.write("src/actions.ts", "export function commit() {return false;}\n");
+    rejects([&] { inspect("index.ts"); }, "source-read-hash-mismatch");
+    rejects([&] { inspect("actions.ts", "commit", context); }, "source-read-hash-mismatch");
+}
+
 void inspect_checks(const fs::path& parent) {
     Fixture fixture(parent);
     const std::string path = "src/pipeline space.cpp";
@@ -266,6 +400,7 @@ int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::runtime_error("expected fixture parent");
         shin::context::inspect_checks(argv[1]);
+        shin::context::inspect_analysis_checks(argv[1]);
         shin::context::inspect_limits(argv[1]);
         shin::context::inspect_relations_checks(argv[1]);
         shin::context::inspect_relation_limits(argv[1]);

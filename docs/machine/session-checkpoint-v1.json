@@ -116,7 +116,7 @@
     "jobs": 8,
     "trustedProducers": 16
   },
-  "inputSafety": "Unknown fields, duplicate JSON keys, invalid enums/types, numeric overflow, path traversal, control characters in session strings, and built-in secret-like patterns are rejected. Keys, values, and session CLI text are checked; source suppressions such as gitleaks:allow have no effect on session input. Parser errors omit input excerpts. Files must be regular non-symlink files resolving outside the consumer; stdin is accepted only for drafts. This heuristic scanner is not proof that arbitrary free text is secret-free; the host must omit credentials and transcripts.",
+  "inputSafety": "Reject unknown fields, duplicate keys, invalid enums and types, numeric overflow, traversal and control characters in session strings. Omit input excerpts from parser errors. Authors must leave credentials and transcripts out of notes.",
   "concurrency": "One RetrievalSession pins the published snapshot with a shared lock. Worktree inventories and metadata are rechecked after hashing and again before output. Source state is an observation, not a lock on concurrent external writers.",
   "hostIntegration": {
     "savePoints": [

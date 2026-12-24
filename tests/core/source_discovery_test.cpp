@@ -1,5 +1,8 @@
 #include "source_discovery.h"
 #include "source_glossary.h"
+#include "source_terminology.h"
+#include "source_passage.h"
+#include "source_postings.h"
 #include "source_behavior.h"
 #include "source_evidence.h"
 #include "source_query_terms.h"
@@ -17,6 +20,7 @@
 #include "incremental_sources.h"
 #include "generation_admission.h"
 
+#include <bit>
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -89,6 +93,18 @@ void check(const fs::path& parent) {
     const std::string unicode = "\xd0\xba\xd0\xbe\xd0\xb4";
     expect(source_search_projection(unicode + " SqlRowWindow") == unicode + " SqlRowWindow\nSql Row Window",
            "raw non-ASCII text preserved");
+    SourceFragmentProjection projection("XMLHttp/ReadAPI.cpp");
+    expect(projection.project("a2B a2B foo_bar") ==
+           "XMLHttp/ReadAPI.cpp\na2B a2B foo_bar\nXML Http Read API a2 B a2 B",
+           "path and repeated source terms must retain their order and frequency");
+    expect(projection.project("x") == "XMLHttp/ReadAPI.cpp\nx\nXML Http Read API" &&
+           projection.project("") == "XMLHttp/ReadAPI.cpp\n\nXML Http Read API",
+           "shorter rows must replace all earlier text and identifier suffixes");
+    SourceFragmentProjection plain("plain.cpp");
+    for (const std::string& value : {unicode + "XMLHttp|aFoo_bBar", std::string("plain"), std::string(1024, 'X'),
+                                    std::string("A\0aB", 4), std::string("HTTPServer9ID\nIDs")})
+        expect(plain.project(value) == source_search_projection("plain.cpp\n" + value),
+               "file projection changed a separator, acronym, or raw byte");
     Fixture f(parent);
     f.write("src/auth.cpp", "// authentication boundary needleExactMarker\nint authorize() { return 1; }\n");
     f.write("src/query.sql", "SELECT uniquePayloadMarker FROM source_table;\n");
@@ -97,7 +113,7 @@ void check(const fs::path& parent) {
     f.write("src/secret.cpp", "// privateMarker token = \"" + secret + "\";\n");
     f.publish();
     auto result = discover_source_candidates(f.options, {"needleExactMarker", "uniquePayloadMarker", "nonexistentZZUnique", "\" OR * NOT"});
-    expect(result.at("ok") == true && result.at("redacted_files") == 1 && result.at("files") == 4, "source inventory and redaction");
+    expect(result.at("ok") == true && !result.contains("redacted_files") && result.at("files") == 4, "source inventory");
     expect(result.at("results")[0].at("candidates")[0].at("path") == "src/auth.cpp", "source rather than document");
     expect(result.at("results")[1].at("candidates")[0].at("path") == "src/query.sql", "source without extracted declaration");
     expect(result.at("results")[2].at("candidates").empty(), "no lexical evidence means empty");
@@ -191,8 +207,7 @@ void web_source_checks(const fs::path& parent) {
     }
     expect(result.at("results")[8].at("candidates").empty(), "profile exclusion bypassed for web text");
     expect(result.at("results")[9].at("candidates")[0].at("path") == "src/private.css" &&
-        result.at("results")[10].at("candidates").empty() && result.at("redacted_files") == 1 &&
-        result.dump().find(secret) == std::string::npos, "web source search retains safe lines and excludes masked lines");
+        result.at("results")[10].at("candidates")[0].at("path") == "src/private.css", "CSS values remain searchable");
     const auto& scope = result.at("source_scope");
     expect(scope.at("whole_project_coverage") == false && scope.at("compiler_semantics") == false &&
         scope.at("extensions").size() == 6 && scope.at("omitted_extensions") == 0, "source scope unavailable");
@@ -204,6 +219,179 @@ void web_source_checks(const fs::path& parent) {
         bounded.at("extensions").size() == 64 && bounded.at("omitted_extensions") == 36, "source scope bound");
     f.write("src/theme.css", ".changed { outline: none; }\n");
     rejected([&] { discover_source_candidates(f.options, {"focus"}); });
+}
+
+void chunk_score_checks() {
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open BM25 reference");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    register_source_concepts(raw);
+    const auto execute = [&](const std::string& sql) {
+        expect(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, "prepare BM25 rows");
+    };
+    for (const bool sparse : {false, true}) {
+        execute("CREATE VIRTUAL TABLE chunks USING fts5(body, tokenize='porter unicode61')");
+        std::vector<std::int64_t> ids;
+        constexpr int rows = 48;
+        for (int i = 0; i < rows; ++i) {
+            const auto id = sparse ? (std::int64_t{i / 3 + 1} << 40) + i % 3 : i + 1;
+            if (sparse) ids.push_back(id);
+            std::string text = "playing café ";
+            if (i % 4 == 0) text += "red parcel red parcel ";
+            for (int j = 0; j <= i; ++j) text += "word" + std::to_string((j * 7 + i) % 19) + " ";
+            execute("INSERT INTO chunks(rowid,body) VALUES(" + std::to_string(id) + ",'" + text + "')");
+        }
+        std::vector<std::uint16_t> lengths(rows);
+        SourceTokenCounts counts{ids, lengths};
+        {
+            sqlite3_stmt* query = nullptr;
+            expect(sqlite3_prepare_v2(raw, "SELECT bm25(chunks),shin_chunk_score(chunks,?2) FROM chunks "
+                "WHERE chunks MATCH ?1 ORDER BY rowid", -1, &query, nullptr) == SQLITE_OK, "prepare score comparison");
+            std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(query, sqlite3_finalize);
+            bind_source_token_counts(query, 2, counts);
+            const auto compare = [&](const std::string& expression) {
+                expect(sqlite3_bind_text(query, 1, expression.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK, "bind MATCH");
+                int rc, found = 0;
+                while ((rc = sqlite3_step(query)) == SQLITE_ROW) {
+                    expect(std::bit_cast<std::uint64_t>(sqlite3_column_double(query, 0)) ==
+                           std::bit_cast<std::uint64_t>(sqlite3_column_double(query, 1)),
+                           "source score must equal SQLite BM25 bit for bit");
+                    ++found;
+                }
+                expect(rc == SQLITE_DONE && sqlite3_reset(query) == SQLITE_OK, "complete score comparison");
+                return found;
+            };
+            expect(compare("\"red parcel\"") == 12 && lengths.front() == 7 && lengths[1] == 0,
+                   "only matching source rows populate the length table");
+            expect(compare("nonexistent") == 0, "empty postings must not reuse phrase evidence");
+            std::string terms = "played";
+            for (int i = 0; i < 32; ++i) {
+                expect(compare(terms) == rows, "changing the phrase count must keep every match");
+                terms += " OR word" + std::to_string(i % 19);
+            }
+            expect(compare("cafe OR \"red parcel\"") == rows && compare("\"red parcel\"") == 12,
+                   "warm scores retain phrases, stemming and diacritic folding");
+            if (sparse) ++ids.front();
+            else counts.lengths = counts.lengths.first(rows - 1);
+            expect(sqlite3_bind_text(query, 1, "played", -1, SQLITE_STATIC) == SQLITE_OK, "bind invalid row probe");
+            int rc;
+            do { rc = sqlite3_step(query); } while (rc == SQLITE_ROW);
+            expect(rc == SQLITE_CORRUPT, "a missing row must not alias another row's token count");
+        }
+        execute("DROP TABLE chunks");
+    }
+}
+
+void posting_window_checks() {
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open posting reference");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    register_source_concepts(raw);
+    const auto execute = [&](const std::string& sql) {
+        expect(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, "prepare posting rows");
+    };
+    constexpr std::size_t rows = 321;
+    using Term = SourcePostings::Term;
+    const auto never = SteadyClock::time_point::max();
+    for (bool sparse : {false, true}) {
+        execute("CREATE VIRTUAL TABLE chunks USING fts5(body, tokenize='porter unicode61')");
+        std::vector<std::int64_t> ids;
+        for (std::int64_t i = 0; i < static_cast<std::int64_t>(rows); ++i) {
+            const auto id = sparse ? ((i / 17 + 1) << 40) + i % 17 : i + 1;
+            if (sparse) ids.push_back(id);
+            std::string text = "playing item" + std::to_string(i);
+            if (i % 7 == 0) text += " orchard apple apple";
+            if (i == 127 || i == 128 || i == 255 || i == 320) text += " comet";
+            execute("INSERT INTO chunks(rowid,body) VALUES(" + std::to_string(id) + ",'" + text + "')");
+        }
+        SourcePostings index;
+        std::vector<std::uint16_t> lengths(rows);
+        SourceTokenCounts counts{ids, lengths};
+        const auto compare = [&](std::initializer_list<Term> keys, int limit) {
+            std::string match;
+            for (auto term : keys) {
+                if (!match.empty()) match += " OR ";
+                match += "\"" + std::string(term.spelling) + "\"";
+            }
+            auto result = index.first_page(raw, counts, keys, limit, never);
+            expect(result.has_value(), "eligible terms did not take the posting route");
+            sqlite3_stmt* s = nullptr;
+            expect(sqlite3_prepare_v2(raw, "SELECT bm25(chunks),rowid FROM chunks WHERE chunks MATCH ?1 "
+                "ORDER BY 1,rowid LIMIT ?2", -1, &s, nullptr) == SQLITE_OK, "prepare reference ordering");
+            std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> query(s, sqlite3_finalize);
+            expect(sqlite3_bind_text(s, 1, match.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                   sqlite3_bind_int(s, 2, limit) == SQLITE_OK, "bind reference ordering");
+            SourcePostings::Window reference;
+            int rc;
+            while ((rc = sqlite3_step(s)) == SQLITE_ROW)
+                reference.emplace_back(sqlite3_column_double(s, 0), sqlite3_column_int64(s, 1));
+            expect(rc == SQLITE_DONE && reference == *result, "ordered postings differ from SQLite BM25");
+        };
+        constexpr Term play{"plai", "playing"}, apple{"appl", "apple"}, comet{"comet", "comet"};
+        compare({play}, 32);
+        expect(index.terms() == 1 && index.postings() == rows, "a posting must cover all rows, even beyond the window");
+        compare({{"plai", "played"}}, 96);
+        compare({{"absent", "absent"}}, 1);
+        expect(index.terms() == 1 && index.postings() == rows, "duplicate or absent stems polluted the dictionary");
+        compare({apple, play, comet}, 160);
+        compare({comet, apple}, 8);
+        const std::array terms{play, apple};
+        rejected([&] { index.first_page(raw, counts, terms, 32, SteadyClock::time_point{}); },
+                 "source-discovery-timeout");
+        auto other = lengths;
+        rejected([&] { index.first_page(raw, {ids, other}, terms, 32, never); }, "source-discovery-sql");
+        const std::array phrase{Term{"apple", "red apple"}};
+        expect(!index.first_page(raw, counts, phrase, 8, never), "multi-token spelling needs FTS phrase positions");
+        const auto available = index.postings();
+        sqlite3_progress_handler(raw, 1, [](void*) { return 1; }, nullptr);
+        const std::array interrupted{Term{"orchard", "orchard"}};
+        rejected([&] { index.first_page(raw, counts, interrupted, 8, never); }, "source-discovery-timeout");
+        sqlite3_progress_handler(raw, 0, nullptr, nullptr);
+        expect(index.postings() == available, "interrupted list was published");
+        compare({interrupted.front(), apple}, 8);
+        for (std::size_t i = 0; i < 275; ++i) {
+            const auto name = "item" + std::to_string(i);
+            compare({{name, name}, play}, 4);
+            expect(index.terms() <= 256 && index.postings() <= rows * index.terms(), "posting cache exceeded its bounds");
+        }
+        expect(index.terms() < 64, "test did not exercise recycling");
+        compare({comet, apple, play}, 96);
+        execute("DROP TABLE chunks");
+    }
+    // This dense worst case must decline before touching SQL or reserving storage.
+    SourcePostings dense;
+    std::vector<std::uint16_t> lengths(kSourceIndexRows);
+    const std::array wide{Term{"one","one"}, Term{"two","two"}, Term{"red","red"}, Term{"ten","ten"}};
+    expect(!dense.first_page(raw, {{}, lengths}, wide, 32, never) && !dense.allocated(),
+           "over-budget posting scan must go directly to FTS");
+}
+
+void lexical_window_checks(const fs::path& parent) {
+    Fixture f(parent);
+    std::string dense;
+    for (int i = 0; i < 3000; ++i) dense += "SELECT codecanchor, codecanchor, codecanchor;\n";
+    f.write("src/dense.sql", dense);
+    for (int i = 0; i < 6; ++i)
+        f.write("src/tail" + std::to_string(i) + ".sql",
+                "SELECT codecanchor, title, enabled, label, rank, key, stamp FROM history;\n");
+    f.write("src/words.sql", "SELECT café, playing, player FROM history;\n");
+    f.publish();
+    const auto run = discover_source_candidates(f.options,
+        {"codecanchor", "playing", "played playing", "CAFÉ", "cafe", "codecanchor"});
+    const auto& queries = run.at("results");
+    const auto& rows = queries[0].at("candidates");
+    expect(rows.size() == 8 && rows[0].at("path") == "src/dense.sql" && rows[1].at("path") == "src/dense.sql",
+           "repeated hits dominate the initial page");
+    for (int i = 0; i < 6; ++i)
+        expect(rows[i + 2].at("path") == "src/tail" + std::to_string(i) + ".sql",
+               "file diversity continues past the first page in rowid order");
+    expect(queries[1].at("candidates").size() == 1 &&
+           queries[1].at("candidates") == queries[2].at("candidates"),
+           "two inflections cannot inflate one stem's BM25 score");
+    expect(queries[3].at("candidates").size() == 1 &&
+           queries[3].at("candidates") == queries[4].at("candidates"),
+           "query tokenizer retains unicode61 case and diacritic behavior");
+    expect(rows == queries[5].at("candidates"), "no token or rank state leaks across queries");
 }
 
 std::string billing_source() {
@@ -271,6 +459,11 @@ void passage_checks(const fs::path& parent) {
         const auto partial = index.selected_context_at_snapshot(binding, question);
         expect(partial.at("context").dump().find("implementation-continuation") == std::string::npos,
                "a selected-only refresh never infers a continuation");
+        index.release_cached_pages();
+        index.release_cached_pages();
+        expect(index.selected_context_at_snapshot(binding, question).at("context") == partial.at("context") &&
+               index.context_at_snapshot(binding, question).at("context") == context,
+               "reloading private pages changed the selected or complete evidence");
         if (pass == 0) stable = context;
         else expect(stable == context && result.at("cache").at("status") == "restored",
                     "cold and restored readers select the same passages");
@@ -384,7 +577,10 @@ void member_window_checks(const fs::path& parent) {
         for (const auto* query : {"SignalPanel.blink", "SignalPanel.unlock", "SignalPanel.write",
                                   "Who calls SignalPanel.flash?", "Where is SignalPanel.flash not called?"}) {
             const auto result = reader.context_at_snapshot(binding, query);
-            expect(result.dump().find(secret) == std::string::npos, "a member lookup never discloses masked bytes");
+            if (std::string_view(query) == "SignalPanel.unlock") {
+                expect(result.dump().find(secret) != std::string::npos, "member lookup skipped a literal line");
+                continue;
+            }
             for (const auto& candidate : result.at("results")[0].at("candidates"))
                 expect(!candidate.contains("target_symbol"),
                        "nested, hidden, ambiguous and caller requests retain ordinary lexical results");
@@ -940,6 +1136,191 @@ void repeated_partition_checks(const fs::path& parent) {
                    "both excerpts retain the hash of their own bounded bytes");
         }
     }
+}
+
+void question_role_checks() {
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open role tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    {
+        SourceConcepts labels;
+        labels.prepare({{"term", "term"}, {"page", "page"}, {"form", "form"}},
+                       {{"page", {{"sheet", "sheet"}}}});
+        SourceConcepts::Support support;
+        labels.count("", support);
+        labels.count("4erm", support); // same first-byte bit as term
+        labels.count("term" + std::string(32, 'x'), support); // same length bucket
+        expect(!support.groups && !support.exact, "stem filter collision became a concept");
+        labels.count("sheet", support);
+        expect(support.groups && !support.exact, "alias lost or promoted to a direct match");
+        const auto group = support.groups;
+        labels.count("page", support);
+        expect(support.groups == group && support.exact == group, "alias duplicated its family");
+        labels.count("term", support);
+        expect(support.anchored(), "a direct term was filtered out");
+
+        SourcePassageQuery names(db.get(), "read HTTP URLs", true, false);
+        expect(names.word_bits("readHTTPURLs") == names.word_bits("read HTTPURLs") &&
+               names.word_bits("readURLs") == names.word_bits("read URLs") &&
+               names.word_bits("readURLs") != names.word_bits("read"),
+               "acronym plurals changed during identifier splitting");
+        SourcePassageQuery passage(db.get(), "archive parcel", true, false);
+        expect(passage.match("void archiveParcel() { }").strength &&
+               passage.match("void parcelArchive() { }").strength &&
+               !passage.match("void archiveUnknownParcel() { }").strength,
+               "streamed tokens changed identifier adjacency");
+        SourcePassageQuery scoring(db.get(), "archive parcel shipment", true, false);
+        expect(scoring.concepts().active(), "scoring fixture requires three independent concepts");
+        SourceConcepts::Ranking weights;
+        weights.weights.fill(100);
+        const std::string declaration = "// transfer\nvoid archiveParcel() { }";
+        const auto named = scoring.support(declaration, "src/job.cpp", weights, nullptr, true);
+        const auto optional = scoring.support(declaration, "src/job.cpp", weights, nullptr, false);
+        expect(named.score > 0 && named.score == optional.score && named.header == 12 && optional.header == named.header,
+               "deferring name evaluation changed the score or the original header offset");
+        expect(!scoring.support("// archiveParcel() { }", "archiveParcel.cpp", weights, nullptr, false).score &&
+               !scoring.support("archive(parcel);", "src/job.cpp", weights, nullptr, true).score &&
+               scoring.support("archive(parcel);", "src/job.cpp", weights, nullptr, false).score,
+               "required names and independently supported statements have different eligibility");
+        SourcePassageQuery diagnostic(db.get(), "parcel weight mismatch", true, false);
+        const std::string message = "parcel weight mismatch";
+        const auto log = [&](std::size_t bytes) {
+            return diagnostic.match("weight(); /* skip */ log(\"" + message +
+                                    std::string(bytes - message.size(), ' ') + "\");");
+        };
+        expect(log(192).strength == 1 && !log(193).strength &&
+               !diagnostic.match("weight(); // \"parcel weight mismatch\"").strength &&
+               !diagnostic.match("weight(); /* \"parcel weight mismatch\" */").strength &&
+               !diagnostic.match("log(\"parcel weight mismatch\");").strength,
+               "only a bounded diagnostic with independent code evidence can support a passage");
+    }
+    const auto score = [&](std::string_view question, std::string_view text) {
+        return SourcePassageQuery(db.get(), question, true, false).statement_score(text, "src/unit.cpp");
+    };
+    for (const auto* question : {"Where do we increment the total for delivered parcels?",
+                                 "How are delivered parcels counted?",
+                                 "Where is the number of delivered parcels increased?"}) {
+        const auto hit = score(question, "++delivered_parcels;");
+        expect(hit && hit > score(question, "total += parcels.size();"),
+               "a measure word cannot replace the object being counted");
+    }
+    constexpr auto empty = "How does a parcel dispatch handle an empty shipment?";
+    const auto absence = SourcePassageQuery(db.get(), empty, true, false);
+    expect(score(empty, "if (dispatch_shipment.size() == 0) skip();") &&
+           score(empty, "if (dispatch_shipment.empty()) skip();") &&
+           absence.statement_score("if (n == 0) skip();", "src/dispatch.cpp",
+                                   "const int n = shipment.size();\n") &&
+           !score(empty, "if (!dispatch_shipment.empty()) skip();") &&
+           !score(empty, "if (dispatch_shipment.size() == 0 + fee) skip();") &&
+           !score(empty, "dispatch_shipment.size = 0;") &&
+           !score(empty, "// if (dispatch_shipment.size() == 0) skip();") &&
+           !score("How do we handle a non-empty shipment in dispatch?", "if (dispatch_shipment.empty()) skip();") &&
+           !absence.statement_score("if (n == 0) skip();", "src/dispatch.cpp",
+                                    "const int n = shipment.size();\nchange(n);\n"),
+           "empty guards require executable evidence for the operand, including across a contiguous boundary");
+    constexpr auto bound = "Where does the dispatch quota constrain the parcel batch size?";
+    expect(score(bound, "dispatch.parcel_batch_size = quota;") &&
+           !score(bound, "dispatch.parcel_batch_size = make_quota();") &&
+           !score(bound, "dispatch.parcel_batch_size = parcel_size;") &&
+           !score(bound, "dispatch.parcel_batch_size == quota;"),
+           "a bound must supply the assigned value");
+    expect(score("Where does the parcel cursor advance?", "parcel_cursor++;") &&
+           !score("Where does the parcel cursor advance?", "send(parcel_cursor, i++);"),
+           "unrelated increments within an argument list do not advance the requested object");
+    constexpr auto release = "Where are pending parcels cleared before incrementing a dispatch counter?";
+    expect(score(release, "pending_parcels.clear();") && !score(release, "++dispatch_counter;") &&
+           !score("How do we restore a dispatch counter after clearing pending parcels?", "pending_parcels.clear();") &&
+           !score("Where are pending parcels cleared and the dispatch counter increased?", "pending_parcels.clear();"),
+           "a secondary action or an ambiguous conjunction stole the main predicate");
+    constexpr auto reset = "Where is the pending delivery flag reset?";
+    expect(score(reset, "pending_delivery = false;") && score(reset, "pending_delivery = 0;") &&
+           !score(reset, "if (pending_delivery == 0) wait();") && !score(reset, "pending_delivery != 0;") &&
+           !score(reset, "pending_delivery += 0;") && !score(reset, "pending_delivery = 0 + active;"),
+           "a comparison or arithmetic expression is not a direct reset");
+    constexpr auto erase = "Where do we remove the reserved seat?";
+    expect(score(erase, "const auto slot = reservedSeat();\nitems.erase(slot);") &&
+           !score(erase, "const auto slot = reservedSeat();\nitems.erase(other);") &&
+           !score(erase, "const auto slot = reservedSeat();\nitems.erase(other.slot);") &&
+           !score(erase, "const auto slot = reservedSeat();\nitems.erase(slot());") &&
+           !score(erase, "const auto slot = reservedSeat();\nslot = changed();\nitems.erase(slot);") &&
+           !score(erase, "{ const auto slot = reservedSeat(); }\nitems.erase(slot);") &&
+           !score(erase, "// const auto slot = reservedSeat();\nitems.erase(slot);"),
+           "local operand evidence requires an adjacent initializer and the same bare name");
+    constexpr auto condition = "Where is the pickup list disposed when no riders remain?";
+    expect(score(condition, "if (!riders.empty()) {\n    pickupList.dispose();") <
+           score(condition, "if (riders.empty()) {\n    pickupList.dispose();"),
+           "negative and positive emptiness checks have opposite meanings");
+    expect(source_question_intent({"how", "does", "dispatch", "enforce", "a", "callback", "budget"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"where", "is", "budget", "passed", "as", "a", "callback"}) ==
+               QuestionIntent::callback,
+           "a singular callback can qualify a budget without asking for callback sites");
+}
+
+void operation_statement_checks(const fs::path& parent) {
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open statement tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const auto score = [&](std::string_view question, std::string_view text) {
+        return SourcePassageQuery(db.get(), question, true, false).statement_score(text, "src/unit.cpp");
+    };
+    constexpr auto count = "Where does the warehouse increment its packed parcel counter?";
+    expect(score(count, "++packed_parcels;\n") && score(count, "packedParcels += size;\n") &&
+           !score(count, "--packed_parcels;") && !score(count, "for (; packedParcels < capacity; ++i) {}") &&
+           !score(count, "send(packedParcels); ++i;") && !score(count, "log(\"++packed_parcels;\");") &&
+           !score(count, "// ++packed_parcels;\n") && !score(count, "/*\n++packed_parcels;\n") &&
+           !score(count, "++packed_parcels;\n*/") &&
+           !score("Which tests increment the packed parcel counter?", "++packed_parcels;"),
+           "a counter needs a matching operand in code, with the requested direction");
+    expect(score("How are failed deliveries decremented?", "failed_deliveries--;") &&
+           score("How are unused addresses removed?", "addresses.erase(unused);") &&
+           score("Where are the input buffers swapped?", "std::swap(input, buffers);") &&
+           !score("Where do we remove and increment failed deliveries?", "++failed_deliveries;"),
+           "independent operations should not supply evidence for each other");
+    constexpr auto compare = "Where do we reject orders greater than the credit limit?";
+    expect(score(compare, "if (order > creditLimit) return;") &&
+           !score(compare, "if (order < creditLimit) return;") &&
+           !score(compare, "auto v = parse<creditLimit>(order);") &&
+           !score(compare, "log(\"order > creditLimit\");"),
+           "a comparison needs the right direction and actual operands");
+    constexpr auto mask = "How do we blank selected columns of a record?";
+    expect(score(mask, "for (auto column : selected) record[column] = ' ';") &&
+           !score(mask, "record[selectedColumn] = '*';") &&
+           !score(mask, "/* record[selectedColumn] = ' '; */"),
+           "only a space written by executable code supports a blanking request");
+    expect(score("Where does the ledger reject duplicate parcel keys?",
+                 "if (!ledger.insert(parcelKey).second) fail();") &&
+           !score("Where does the ledger reject duplicate parcel keys?", "ledger.insert(parcelKey);"),
+           "an unchecked insertion alone is not a duplicate guard");
+    expect(source_question_intent({"where", "does", "work", "stop", "after", "too", "many", "callbacks"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"where", "are", "callbacks", "passed", "to", "the", "limit", "handler"}) ==
+               QuestionIntent::callback &&
+           source_question_intent({"where", "is", "limit", "passed", "as", "a", "callback"}) ==
+               QuestionIntent::callback,
+           "counted events and function-value queries take different routes");
+
+    Fixture f(parent);
+    // Strong name hits can fill the shortlist without performing the update.
+    for (int i = 0; i < 12; ++i)
+        f.write("src/note" + std::to_string(i) + ".cpp",
+                "int warehouse_increment_packed_parcel_counter() { return 0; }\n");
+    const std::string code = "void finish() {\n    ++packed_parcels;\n}\n";
+    f.write("src/shelf.cpp", code);
+    const auto read = [&] {
+        f.publish();
+        SourceDiscoveryIndex reader(f.options);
+        return reader.context(f.options, count).at("results")[0].at("candidates");
+    };
+    const auto selected = read();
+    expect(selected.size() == 8 && selected.front().at("path") != "src/shelf.cpp" &&
+           selected[1].at("path") == "src/shelf.cpp" && selected[1].at("range_origin") == "implementation-detail",
+           "a statement can supplement the lexical lead inside a full shortlist");
+    f.write("src/other.cpp", code);
+    const auto tied = read();
+    expect(std::none_of(tied.begin(), tied.end(), [](const Json& row) {
+        return row.at("range_origin") == "implementation-detail";
+    }), "equally supported statements in different files cannot nominate one file");
 }
 
 void statement_search_checks(const fs::path& parent) {
@@ -1648,6 +2029,18 @@ void behavior_checks(const fs::path& parent) {
     f.publish();
     expect(read_file(file).find("\tcedarReport\trefineBlossom\t") == std::string::npos,
            "different callers with identical names invalidate the unique context");
+    const auto masked = [](const std::string& part) {
+        auto expected = part;
+        for (auto& c : expected) if (c != '\n') c = ' ';
+        return expected;
+    };
+    for (const std::string part : {"/* a\nb */", "// text\r", "\"a\\\"b\"", "'a\\'b'", "`one\n\\`two`",
+                                   "  # hidden", "\"\"''/**/", "\"café\""}) {
+        const auto input = "keep\n" + part + "\nnext";
+        const auto expected = "keep\n" + masked(part) + "\nnext";
+        expect(source_code_only(input) == expected && behavior_code(input) == expected,
+               "prose must preserve byte offsets and newlines without hiding adjacent code");
+    }
     const auto prose = behavior_code("/* if (x.front() == '/') */\n"
             "const char* s = \"x.front() == '0' or x.trim().split()\";\n");
     expect(source_behavior(prose) == 0, "comments and quoted samples supply no body evidence");
@@ -1906,8 +2299,8 @@ void glossary_checks(const fs::path& parent) {
     expect(index.find("punchCard\tconfirms evening") != index.npos &&
            index.find("punchCard\tvalidates return") != index.npos,
            "two test subjects stay separate even when they point to one definition");
-    expect(index.find("excludeddescription") == index.npos && index.find("weekend passenger") == index.npos,
-           "masked text and setup calls do not contribute terms");
+    expect(index.find("excludeddescription") != index.npos && index.find("weekend passenger") == index.npos,
+           "retain literal description and exclude incidental setup calls");
     for (const auto name : {"pickDesk", "skipSlot", "fakeSlot", "oldSlot", "approveItem",
                             "tearCard", "issueCard", "prepareDesk", "tryDas", "issueXyz"})
         expect(index.find(std::string(name) + "\t\n") != index.npos, "ambiguous or obsolete hints are ignored");
@@ -2223,8 +2616,8 @@ void packed_declaration_previews(const Profile& profile) {
            rows[1].summary == lines[0], "one shared header must preserve each declaration");
     expect(rows[2].summary == lines[0] + " " + lines[1] && rows[3].summary == lines[1],
            "a header must match both endpoints of the source range");
-    expect(rows[4].summary.starts_with("[REDACTED:") && rows[4].summary == rows[5].summary &&
-           rows[4].summary.find(secret) == std::string::npos, "shared headers exposed unmasked text");
+    expect(rows[4].summary == secret && rows[4].summary == rows[5].summary,
+           "shared headers retain the complete literal");
 }
 
 void automatic_source_checks(const fs::path& parent) {
@@ -2258,7 +2651,7 @@ void automatic_source_checks(const fs::path& parent) {
 
     const auto doctor = inspect_generated_kb_health(f.options, true);
     expect(doctor.counts.errors == 0 && doctor.counts.warnings == 0 && doctor.counts.documents == 0 &&
-           doctor.counts.redacted_files == 1 && doctor.counts.facts > 3, "automatic source-only doctor and redaction");
+           doctor.counts.facts > 3, "automatic source-only doctor");
     const auto facts = read_file(f.options.out_root / kGeneratedDir / "facts.jsonl");
     const auto links = read_file(f.options.out_root / kGeneratedDir / "links.jsonl");
     expect(facts.find("app=apps/desk/nested") != std::string::npos &&
@@ -2281,12 +2674,13 @@ void automatic_source_checks(const fs::path& parent) {
     expect(hits[0].at("candidates")[0].at("path") == "bin/rotate" &&
            hits[1].at("candidates")[0].at("path") == "infra/deploy.tf" &&
            hits[2].at("candidates")[0].at("path") == "data/lookup.sql", "automatic structural and extensionless inputs");
-    for (std::size_t i = 3; i < hits.size(); ++i)
-        expect(hits[i].at("candidates").empty(), "excluded files and masked lines must be absent");
+    for (std::size_t i = 3; i + 1 < hits.size(); ++i)
+        expect(hits[i].at("candidates").empty(), "excluded and binary files must be absent");
+    expect(hits.back().at("candidates").at(0).at("path") == "config/isolated.custom", "literal line missing");
     const auto projected = reader.context_at_snapshot(binding, "EagerWitness").at("context");
     expect(projected.at("bodies")[0].at("path") == "config/isolated.custom" &&
            projected.dump().find("EagerConclusion") != std::string::npos &&
-           projected.dump().find(secret) == std::string::npos, "eager search retains unmasked lines");
+           projected.dump().find(secret) != std::string::npos, "eager search keeps the full text");
     const auto& scope = found.at("source_scope");
     expect(scope.at("selection") == "automatic-project-text" && scope.at("roots") == Json::array({"."}) &&
            scope.at("extensions").empty() && scope.at("whole_project_coverage") == false, "effective automatic scope");
@@ -2316,6 +2710,7 @@ void automatic_source_checks(const fs::path& parent) {
            "selected evidence does not certify the rest of a snapshot");
     const auto rule = f.options.root / "bin/.gitignore";
     const auto modified = fs::last_write_time(rule);
+    reader.release_cached_pages();
     f.write("bin/.gitignore", "rotate\n");
     fs::last_write_time(rule, modified);
     rejected([&] { (void)session.manifest(); }, "project-exclusions-changed");
@@ -2738,6 +3133,106 @@ void script_partial_checks(const fs::path& parent) {
            "recovery preserves each incomplete syntax marker");
 }
 
+void script_receiver_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("types.ts",
+        "export class East {\n"
+        "  pay() { return 1; }\n"
+        "  run() { return this.pay(); }\n"
+        "  static batch() { return 3; }\n"
+        "  bind() { return () => this.pay(); }\n"
+        "  bad() { return function() { return this.pay() }; }\n"
+        "}\n"
+        "export class West {\n"
+        "  pay() { return 2; }\n"
+        "  static pay() { return 33; }\n"
+        "}\nexport function pay() {}\n");
+    f.write("barrel.ts", "export { East as Main, West } from './types';\n");
+    f.write("use.ts",
+        "import { Main as A, West } from './barrel';\n"
+        "import * as pkg from './types';\n"
+        "import type { East as E } from './types';\n"
+        "const client = new A();\n"
+        "client.pay();\n"
+        "client.batch();\n"
+        "A.batch();\n"
+        "A.pay();\n"
+        "new A().pay();\n"
+        "new pkg.East().pay();\n"
+        "const w = new West();\n"
+        "w.pay();\n"
+        "West.pay();\n"
+        "function release(c: A) { c.pay() }\n"
+        "function tryRelease(c?: E) { c?.pay() }\n"
+        "function wrong(client: unknown) { client.pay() }\n"
+        "function block(){ const client = new West(); client.pay() }\n"
+        "function factory(){ const client = make(); client.pay() }\n"
+        "function typedFactory(){ const client: A = make(); client.pay() }\n"
+        "function branch(){ let copy = new A(); copy = new West(); copy.pay() }\n"
+        "function props(client: A|West){client.pay()}\n"
+        "function generic<A>(c: A) {c.pay()}\n"
+        "function inner(A: any){ const obj = new A(); obj.pay() }\n"
+        "function late() {let later: A; setup(()=>later = new A()); test(()=>later.pay())}\n"
+        "function nope(){ const c = new A(); c.pay = () => 3; c.pay() }\n"
+        "function direct(){ return client.run() }\n"
+        "client['pay'](); client.unknown();\n"
+        "const text = 'client.pay()'; const ref = client.pay;\n");
+    f.write("fallback.js", "export default class Order {\n submit() { return true }\n}\n");
+    f.write("fallback-user.js", "import Ticket from './fallback'; new Ticket().submit()\n");
+    f.write("left.ts", "export class Ledger { save() {} }\n");
+    f.write("right.ts", "export class Ledger { save() {} }\n");
+    f.write("mix.ts", "export * from './left'; export * from './right';\n");
+    f.write("conflict.ts", "import { Ledger } from './mix'; new Ledger().save();\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    RetrievalSession session(binding.generated_snapshot, true);
+    const auto graph = reader_source_graph(binding);
+    std::map<int, std::pair<std::string, int>> calls;
+    for (const auto& edge : graph->links) {
+        if (edge.path != "use.ts" || edge.target_class.empty()) continue;
+        expect(edge.kind == "source-call" && edge.resolved_path == "types.ts", "method call binding");
+        expect(calls.emplace(edge.line, std::make_pair(edge.target_class, edge.target_start_line)).second,
+               "one resolved target at each unambiguous use");
+    }
+    expect(calls == std::map<int, std::pair<std::string, int>>{
+        {5, {"East", 2}}, {7, {"East", 4}}, {9, {"East", 2}}, {10, {"East", 2}},
+        {12, {"West", 9}}, {13, {"West", 10}}, {14, {"East", 2}}, {15, {"East", 2}},
+        {17, {"West", 9}}, {24, {"East", 2}}, {26, {"East", 3}}},
+        "explicit constructor/type proof, lexical shadows, overrides and delayed setup");
+    const auto inspect = [&](const std::string& file, const std::string& name) {
+        return session.inspect(file, name).at("relation_page").at("total").get<int>();
+    };
+    expect(inspect("fallback.js", "submit") == 1 && inspect("left.ts", "save") == 0 &&
+           inspect("right.ts", "save") == 0, "JS default class and ambiguous TS star");
+    const auto context = session.inspect("types.ts", "pay", "", {{"view", "context"}, {"line", 2}}).at("analysis");
+    expect(context.at("direct_sites") == 8 && context.at("items")[0].at("text").get<std::string>().find("return 1") !=
+           std::string::npos, "method inspection is scoped to a single definition");
+    const auto named = session.inspect("types.ts", "East.pay", "", {{"view", "context"}}).at("analysis");
+    expect(named.at("items") == context.at("items") && named.at("items")[0].at("qualified_name") == "East.pay",
+           "class selector and exact line agree");
+    expect(session.inspect("types.ts", "Other.pay", "", {{"view", "context"}}).at("analysis").at("items").empty(),
+           "qualified method never falls back to a different class");
+    const auto changed = session.inspect("types.ts", "", "", {{"view", "impact"},
+        {"changes", Json::array({Json{{"start_line", 2}, {"end_line", 2}}})}}).at("analysis");
+    expect(changed.at("direct_sites") == 8 && changed.at("declarations") == 1, "no class-wide impact");
+    const auto& chain = changed.at("items").back();
+    expect(chain.at("role") == "indirect" &&
+           chain.at("chains").at("examples")[0][1].at("symbol") == "direct", "exact method owner in named chains");
+    SourceDiscoveryIndex index(binding);
+    const auto query = [&](const std::string& question) {
+        return index.context_at_snapshot(binding, question).at("context").at("bodies");
+    };
+    for (const auto* question : {"Who calls East.pay?", "Who calls `East.pay` in types.ts?"})
+        expect(query(question)[0].at("call_sites") == 8, question);
+    for (const auto* question : {"Who calls pay?", "Who calls Other.pay?", "Who calls West.pay?",
+                                 "Who does not call East.pay?", "Who calls East.pay or West.pay?"})
+        expect(query(question).dump().find("\"call_sites\"") == std::string::npos, question);
+}
+
 void script_usage_checks(const fs::path& parent) {
     Fixture f(parent);
     f.options.profile.automatic_project_files = true;
@@ -2859,6 +3354,203 @@ void script_usage_checks(const fs::path& parent) {
            std::string::npos, "no callback inference from selected-only context");
 }
 
+void script_dispatch_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("base.ts", R"ts(export class Root {
+  send() { return 1; }
+  ping() { return 1; }
+  static stat() { return 1; }
+  get level(){ return 1; }
+}
+export class Mid extends Root {
+  send(){ return super.send()+1; }
+}
+export class Shield extends Root {
+  get send(){return () => 1;}
+  ping = () => 2
+}
+export class Wrapped extends Root {
+ constructor() {super(); this.send = this.send.bind(this)}
+}
+)ts");
+    f.write("api.ts", R"ts(import { Mid as Parent, Root } from './base'
+export class Leaf extends Parent {
+ refresh(){this.send(); this.ping(); }
+ static create(){return new Leaf()}
+ static bar(){return super.stat()}
+}
+export function make() { return new Leaf() }
+export const build = () => new Leaf()
+export const rest = () => new Root()
+export function mixed(x: boolean){if(x)return new Leaf(); return new Root()}
+export async function later(){return new Leaf()}
+)ts");
+    f.write("lib.ts", R"ts(export { Leaf as Child, make as acquire, build, mixed, later } from './api'
+)ts");
+    f.write("calls.ts", R"ts(import {Child, acquire, build, mixed, later} from './lib'
+import {Shield, Wrapped, Root} from './base'
+new Child().send()
+new Child().ping()
+Child.stat()
+const c = acquire()
+c.send()
+acquire().ping()
+build().send()
+Child.create().send()
+const byStatic = Child.create()
+byStatic.ping()
+mixed().ping()
+later().ping()
+new Shield().send()
+new Shield().ping()
+new Wrapped().send()
+function substitute(){}
+const r = new Root()
+r.send = substitute
+r.send()
+r.ping()
+const x = new Child()
+Object.defineProperty(x, 'send', {value: substitute})
+x.send()
+x.ping()
+const y = new Root()
+const z = y
+z.send = substitute
+y.send()
+)ts");
+    f.write("unsafe.ts", R"ts(import { Root as R } from './base'
+export class Writes {
+  pay(){return 1}
+}
+export class Factory {
+  static make(){return new R()}
+}
+const shadow = new R()
+const alias = shadow
+Reflect.set(alias, 'send', () => 0)
+shadow.send()
+const a = new R()
+if (flag) a.ping = custom
+a.ping()
+const b = new R()
+delete b.send
+b.send()
+const d = new R()
+d[dynamic] = custom
+d.send()
+const f = Factory.make()
+f.send()
+const branch = new R()
+if(flag) { branch.ping = custom; }
+branch.ping()
+const x = new R()
+x.send = custom
+if(flag) x.send()
+function custom(){}
+export class A extends B {one(){}}
+export class B extends A {two(){}}
+new A().one()
+new A().two()
+class A2 extends R{ send() {super.send()} }
+new A2().send()
+class Rebound extends R {send() { return 1 }}
+Rebound.prototype.send = custom
+new Rebound().send()
+const g = new R()
+Object.assign(g, {color: 1})
+g.send()
+class Accessor extends R { set send(v) {} }
+const setter = new Accessor()
+setter.send = custom
+setter.send()
+const unknown = new Unknown()
+unknown.send = custom
+unknown.send()
+class Redirect extends R {constructor(){super(); return new Accessor()}}
+new Redirect().ping()
+const blocked = new R()
+Object.assign(blocked, {send: custom})
+blocked.send()
+blocked.ping()
+const changed = new R()
+Object.defineProperties(changed, {ping: {value: custom}})
+changed.send()
+changed.ping()
+function hidden(R: any){ return new R() }
+hidden(null).ping()
+)ts");
+    f.write("confidence.js", R"js(class Base {
+ send(){return "base"}
+}
+class Fields extends Base { send = () => 1 }
+class Sub extends Fields {send(){return "sub"}}
+new Sub().send()
+class Construct extends Base {constructor(){super();this.send = other}}
+class Inherit extends Construct {send(){return "inherited"}}
+new Inherit().send()
+class Works extends Base {send(){return "child"}}
+const p = Works.prototype
+p.send = other
+new Works().send()
+class Prototype extends Base {send(){return "prototype"}}
+Prototype["prototype"].send = other
+new Prototype().send()
+class Maybe extends Base {}
+const value = new Maybe()
+let alias
+alias = value
+alias.send = other
+value.send()
+class Repaired extends Base {run(){return super.send()}}
+Object.setPrototypeOf(Repaired.prototype, Other.prototype)
+new Repaired().send()
+const fresh = new Base()
+fresh.other = 3
+fresh.send()
+)js");
+    std::string fluent = "import {check} from 'external';\nimport {Root} from './base';\n";
+    for (int i = 0; i < 540; ++i) fluent += "check(1).matches(1);\n";
+    f.write("suite.ts", fluent + "new Root().ping();\n");
+    f.publish();
+    const auto graph = load_source_graph(f.options);
+    using Route = CallResolution;
+    using Site = std::tuple<int, std::string, std::string, int, Route>;
+    std::map<std::string, std::set<Site>> calls;
+    for (const auto& edge : graph.links) {
+        if (edge.target_class.empty() && edge.call_resolution == Route::direct) continue;
+        expect(edge.kind == "source-call" && edge.status == "resolved", "only resolved calls have provenance");
+        expect(calls[edge.path].emplace(edge.line, edge.target_class, edge.target,
+                                         edge.target_start_line, edge.call_resolution).second,
+               "one dispatch record per source and implementation");
+    }
+    expect(calls["base.ts"] == std::set<Site>{{8, "Root", "send", 2, Route::super_call}} &&
+           calls["api.ts"] == std::set<Site>{{3, "Mid", "send", 8, Route::inherited},
+               {3, "Root", "ping", 3, Route::inherited}, {5, "Root", "stat", 4, Route::super_call}},
+           "nearest instance and static ancestors across aliased imports");
+    expect(calls["calls.ts"] == std::set<Site>{
+        {3, "Mid", "send", 8, Route::inherited}, {4, "Root", "ping", 3, Route::inherited},
+        {5, "Root", "stat", 4, Route::inherited}, {7, "Mid", "send", 8, Route::factory_inherited},
+        {8, "Root", "ping", 3, Route::factory_inherited}, {9, "Mid", "send", 8, Route::factory_inherited},
+        {10, "Leaf", "create", 4, Route::direct}, {10, "Mid", "send", 8, Route::factory_inherited},
+        {11, "Leaf", "create", 4, Route::direct}, {12, "Root", "ping", 3, Route::factory_inherited},
+        {17, "Root", "send", 2, Route::inherited}, {21, "", "substitute", 18, Route::assigned},
+        {22, "Root", "ping", 3, Route::direct}, {26, "Root", "ping", 3, Route::inherited}},
+        "factory routes, fields, getters, self-binding and named replacement without an old receiver edge");
+    expect(calls["unsafe.ts"] == std::set<Site>{
+        {21, "Factory", "make", 6, Route::direct}, {22, "Root", "send", 2, Route::factory},
+        {34, "Root", "send", 2, Route::super_call}, {35, "A2", "send", 34, Route::direct},
+        {41, "Root", "send", 2, Route::direct}, {54, "Root", "ping", 3, Route::direct},
+        {57, "Root", "send", 2, Route::direct}},
+        "cycles, setters, alias mutation, shadowing and computed writes must not invent a target");
+    expect(calls["confidence.js"] == std::set<Site>{{28, "Base", "send", 2, Route::direct}},
+           "own instance slots beat subclass methods and prototype aliases invalidate lookup");
+    expect(calls["suite.ts"] == std::set<Site>{{543, "Root", "ping", 3, Route::direct}},
+           "unproved fluent calls must not crowd out concrete receivers");
+}
+
 void script_reuse_checks(const fs::path& parent) {
     Fixture f(parent);
     f.options.profile.automatic_project_files = true;
@@ -2908,6 +3600,44 @@ void script_reuse_checks(const fs::path& parent) {
     expect(count(refresh()) == 1, "reuse partial syntax but recheck callback targets");
     f.write("caller.ts", "import {submit} from 'lib';\nfunction own(){submit()}\nexport function unfinished(\n");
     expect(!count(refresh()), "an unrelated syntax error invalidates recovered sites");
+
+    f.write("left.ts", "export class Desk { post() {} }\n");
+    f.write("right.ts", "export class Broker {\n post() {}\n}\n");
+    f.write("barrel.ts", "export { Desk as Cart } from './left';\n");
+    f.write("caller.ts", "import {Cart} from './barrel';\nconst cart = new Cart();\nexport function save(){cart.post()}\n");
+    auto methods = [](const SourceGraph& current) {
+        Json result = Json::array();
+        for (const auto& link : current.links)
+            if (link.path == "caller.ts" && link.kind == "source-call" && link.target == "post")
+                result.push_back(Json::array({link.target_class, link.target_start_line, link.source_symbol}));
+        return result;
+    };
+    expect(methods(refresh()) == Json::array({Json::array({"Desk", 1, "save"})}), "initial class binding");
+    f.write("barrel.ts", "export { Broker as Cart } from './right';\n");
+    expect(methods(refresh()) == Json::array({Json::array({"Broker", 2, "save"})}),
+           "rebind an unchanged method call through an edited export");
+    f.write("right.ts", "export class Broker {\n static post() {}\n}\n");
+    expect(methods(refresh()).empty(), "static replacement invalidates an instance call");
+    f.write("right.ts", "export class Broker {\n\n post() {}\n}\n");
+    expect(methods(refresh()) == Json::array({Json::array({"Broker", 3, "save"})}), "moved method definition");
+    f.write("right.ts", "export class Broker { reset() {} }\n");
+    expect(methods(refresh()).empty(), "removing a method drops prior edges");
+    f.write("right.ts", "export class Broker { post() {} }\n");
+    f.write("barrel.ts", "import {Broker} from './right'; export class Cart extends Broker {}\n"
+                         "export const open = () => new Cart();\n");
+    f.write("caller.ts", "import {open} from './barrel'; export function save(){open().post()}\n");
+    expect(methods(refresh()) == Json::array({Json::array({"Broker", 1, "save"})}),
+           "a factory result can inherit an implementation");
+    f.write("patch.ts", "import {Broker} from './right'; Broker.prototype.post = other;\n");
+    expect(methods(refresh()).empty(), "a separate module can invalidate a reused prototype");
+    f.write("patch.ts", "export const clean = true;\n");
+    expect(methods(refresh()) == Json::array({Json::array({"Broker", 1, "save"})}),
+           "removing the patch rebinds both unchanged files");
+    f.write("barrel.ts", "import {Desk} from './left'; export const open = () => new Desk();\n");
+    expect(methods(refresh()) == Json::array({Json::array({"Desk", 1, "save"})}),
+           "a different factory result invalidates the old inherited edge");
+    f.write("barrel.ts", "import {Desk} from './left'; export const open = () => flag ? new Desk() : null;\n");
+    expect(methods(refresh()).empty(), "a factory with multiple outcomes loses its target");
 }
 
 void module_impact(const fs::path& parent) {
@@ -3042,9 +3772,9 @@ void jsx_controls(const fs::path& parent) {
     }) == 12, "no closing tags, type imports, shadowed or ambiguous names may count as uses");
     const auto masked = index.context(f.options, "NoticePanel");
     const auto& notice = masked.at("context").at("bodies")[0];
-    expect(notice.at("range_origin") == "jsx-declaration-window" && notice.at("state") == "redacted" &&
-           notice.at("redacted_line_ranges")[0].at("start_line") == 2 && masked.dump().find(secret) == std::string::npos,
-           "a JSX locator must preserve the redaction marker and withhold the hidden line");
+    expect(notice.at("range_origin") == "jsx-declaration-window" && notice.at("state") == "complete" &&
+           notice.at("text").get<std::string>().find(secret) != std::string::npos,
+           "JSX declaration must include the original literal");
     const auto names = index.query(f.options, {"Where is Button used?", "Where is DemoTable used?",
         "shared TypeScript UI components for tables and dialogs"});
     const auto& button = names["results"][0]["candidates"][0];
@@ -3246,6 +3976,11 @@ void large_automatic_source_checks(const fs::path& parent) {
     const std::string last = "first line\n" + std::string(2100, ' ') +
         "\nThe Quillmarimba identifier crosses the final archive boundary. Лимонник cr\xc3\xa8me.\n";
     f.write("zz/final", last);
+    f.write("batch/a.custom", "RoutedBatch before\n");
+    const std::string tail = "RoutedBatch second\n";
+    f.write("batch/b.custom", tail);
+    const std::string broken = "int incomplete( { return BrokenRouteMarker;\n";
+    f.write("batch/syntax.cpp", broken);
     f.write("src/owners.ts", "export class Grove {\n  harvest() {}\n  plant() {}\n}\n");
     f.write("src/billing.cpp", billing_source());
     f.write("ui/rows.tsx", "export const FruitTable = () => <table />;\n");
@@ -3274,8 +4009,7 @@ void large_automatic_source_checks(const fs::path& parent) {
     const auto routing = f.options.out_root / kSourceRoutingFile;
     expect(fs::exists(routing), "large automatic publication has a file vocabulary");
     const auto terms = read_file(routing);
-    expect(terms.find("Routedquarantine") == std::string::npos && terms.find(secret) == std::string::npos,
-           "masked terms never enter the file vocabulary");
+    expect(terms.find("Routedquarantine") != std::string::npos, "literal lines enter the file vocabulary");
     {
         auto binding = f.options;
         binding.generated_snapshot = GeneratedSnapshot::load(f.options);
@@ -3380,12 +4114,34 @@ void large_automatic_source_checks(const fs::path& parent) {
                "a verified guide can route to a file without a literal query term inside a saturated file limit");
         const auto projected = reader->context_at_snapshot(binding, "RoutedWitness").at("context");
         expect(projected.at("bodies")[0].at("path") == "private.custom" &&
-               projected.at("bodies")[0].at("redacted_line_ranges") == Json::array({
-                   {{"start_line", 2}, {"end_line", 2}, {"rules", Json::array({"openai-api-key"})},
-                    {"copied_rules", Json::array()}}}) &&
+               projected.at("bodies")[0].at("state") == "complete" &&
                projected.dump().find("RoutedConclusion") != std::string::npos &&
-               projected.dump().find(secret) == std::string::npos,
-               "file-first search refines unmasked lines from a protected file");
+               projected.dump().find(secret) != std::string::npos,
+               "file-first search preserves literal content");
+        const auto batch = reader->context_at_snapshot(binding, "RoutedBatch").at("context");
+        const auto fallback = reader->query_at_snapshot(binding, {"BrokenRouteMarker", "Quillmarimba", "BrokenRouteMarker"});
+        const auto& candidates = fallback.at("results").at(0).at("candidates");
+        expect(!candidates.empty() && candidates.front().at("path") == "batch/syntax.cpp" &&
+               candidates.front().at("range_origin") == "bounded-text-fallback" &&
+               candidates == fallback.at("results").at(2).at("candidates"),
+               "repeated syntax errors must preserve fallback provenance and scores");
+        f.write("batch/syntax.cpp", "int incomplete( { return StolenRouteMarker;\n");
+        rejected([&] { reader->query_at_snapshot(binding, {"BrokenRouteMarker"}); }, "source-read-hash-mismatch");
+        f.write("batch/syntax.cpp", broken);
+        expect(batch.at("file_coverage").at("verified_files") == 2,
+               "both files enter the temporary fragment index");
+        const auto stamp = fs::last_write_time(f.options.root / "batch/b.custom");
+        f.write("batch/b.custom", "RoutedBatch edited\n");
+        fs::last_write_time(f.options.root / "batch/b.custom", stamp);
+        rejected([&] { reader->context_at_snapshot(binding, "RoutedBatch"); }, "source-read-hash-mismatch");
+        // The first file has already been inserted. A failed second read
+        // must not contaminate the next window, even when the row IDs recur.
+        expect(reader->context_at_snapshot(binding, "Quillmarimba").at("context") == result.at("context"),
+               "failed route left fragments in the next query");
+        f.write("batch/b.custom", tail);
+        expect(reader->context_at_snapshot(binding, "RoutedBatch").at("context") == batch &&
+               reader->context_at_snapshot(binding, "RoutedWitness").at("context") == projected,
+               "repeated routing must preserve the verified ranges and text");
         reader.reset();
         SourceDiscoveryIndex restored(binding, cache);
         expect(restored.context_at_snapshot(binding, "shared UI controls for tables").at("context") == ui,
@@ -3394,7 +4150,7 @@ void large_automatic_source_checks(const fs::path& parent) {
                "restored file vocabulary keeps safe evidence from protected files");
         const auto again = restored.query_at_snapshot(binding, {"Quillmarimba", "Routedquarantine", "QUILLMARIMBA",
                                                                 "ЛИМОННИК", "creme"});
-        expect(again.at("cache").at("status") == "restored" && again.at("results")[1].at("candidates").empty() &&
+        expect(again.at("cache").at("status") == "restored" && !again.at("results")[1].at("candidates").empty() &&
                again.at("results")[0].at("candidates") == result.at("results")[0].at("candidates"),
                "file routing survives cache restore with identical locators");
         for (std::size_t i = 2; i < 5; ++i)
@@ -3412,11 +4168,34 @@ void large_automatic_source_checks(const fs::path& parent) {
     std::string dense;
     for (int i = 0; i < 1900; ++i) dense += line;
     for (int i = 0; i < 35; ++i) f.write("fillers/dense" + std::to_string(i) + ".js", dense);
+    // Distinct spellings in the vocabulary collapse into one FTS term.
+    // They occupy over 65 matched 8 KiB rows in a single file. Other
+    // matching owners must still be found beyond the resident prefix.
+    std::string spellings;
+    for (unsigned i = 0; i < 32768; ++i) {
+        std::string word = "orchardvocabulary";
+        for (unsigned bit = 0; bit < 15; ++bit)
+            if (i & (1U << bit)) word[bit] = static_cast<char>(word[bit] - 'a' + 'A');
+        spellings += word + '\n';
+    }
+    f.write("rows/owner.custom", spellings);
+    for (int i = 0; i < 16; ++i)
+        f.write("rows/other" + std::to_string(i) + ".custom", "orchardvocabulary\n");
     f.publish();
     const auto row_limited = discover_source_candidates(f.options, {"Quillmarimba"});
     expect(row_limited.at("selected_source_bytes").get<std::size_t>() < kSourceIndexBytes &&
            row_limited.at("results")[0].at("candidates")[0].at("path") == "zz/final",
            "actual fragment count routes a byte-bounded project without losing its final source");
+    SourceDiscoveryIndex split(f.options);
+    const auto matches = split.query(f.options, {"orchardvocabulary", "Quillmarimba", "orchardvocabulary"});
+    const auto& first = matches.at("results").at(0);
+    const auto& repeat = matches.at("results").at(2);
+    expect(first.at("file_coverage").at("verified_files") == 16 &&
+           first.at("file_coverage").at("more_matching_files") == true &&
+           first.at("file_coverage").at("matching_files_complete") == false &&
+           first.at("file_coverage") == repeat.at("file_coverage") &&
+           first.at("candidates") == repeat.at("candidates"),
+           "multiple vocabulary rows per file lost the continuation or changed its ordering");
 }
 
 void compound_identifier_checks(const fs::path& parent) {
@@ -3449,6 +4228,132 @@ bool retry(const Entry& entry, const Entry& expected) {
                first.at("text").get<std::string>().find("entry.parcel_id == expected.parcel_id") != std::string::npos,
                "compound identifiers locate the predicate, not a report listing the component words");
     }
+}
+
+void compound_hint_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.write("src/math.cpp", "int compute_cart_totals(int price) { return price * 2; }\n"
+                            "int update_user_limits() { return 2; }\nint clear_user_limits() { return 3; }\n");
+    f.publish();
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    std::map<std::string, std::string> sources{{"src/math.cpp", ""}};
+    SourceTerminology terms;
+    terms.build(db.get(), f.options, sources);
+    const auto hint = [&](std::string_view q) {
+        return terms.compound_hint(SourcePassageQuery(db.get(), q, true, false));
+    };
+    const auto owner = hint("How are totals of each cart calculated?");
+    expect(owner && owner->name == "compute_cart_totals", "nearby reversed concepts support a declaration hint");
+    expect(!hint("Where are user limits stored?"), "tied names cannot establish a unique hint");
+    expect(!hint("Where are cart totals tested?"), "explicit test questions do not nominate implementation hints");
+    expect(!hint("How are totals reported before clearing pending cart entries?"), "distant reversed words are insufficient");
+}
+
+void call_path_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("rates.h", "namespace fees { int rate(int amount); }\n");
+    f.write("rates.cpp", "#include \"rates.h\"\nnamespace fees { int rate(int amount) { return amount + 5; } }\n");
+    f.write("invoice.cpp", R"cpp(#include "rates.h"
+namespace fees {
+int apply(int x) { return rate(x); }
+int checkout() {
+    const auto price = [&](int x = {}) { return apply(x); };
+    return price(7);
+}
+int hidden(int (*apply)(int)) { return apply(4); }
+int redirected(int (*external)(int)) {
+    const auto relay = [](int x) { return apply(x); };
+    { auto relay = external; return relay(7); }
+}
+int preview() { return 0; }
+int preview(int x) { return x; }
+int ambiguous() { return preview(); }
+}
+namespace foreign { int unrelated() { return rate(1); } }
+int qualified() { return fees::apply(5); }
+)cpp");
+    f.write("unrelated.cpp", "namespace fees { int noHeader() { return rate(6); } }\n");
+    f.write("route.ts", "function endRoute() {}\nfunction middle() { endRoute() }\n"
+                        "function startRoute() { middle(); endRoute() }\nfunction pass() { register(endRoute) }\n");
+    f.write("deep.cpp", "int tail(){return 0;}\nint fourth(){return tail();}\nint third(){return fourth();}\n"
+                        "int second(){return third();}\nint first(){return second();}\nint over(){return first();}\n");
+    f.write("large.cpp", "int wide(){return 0;}\nint enter(){return wide();" + std::string(520, ' ') + "}\n");
+    f.write("one.cpp", "static int single(){return 0;}\nint forked(){return single();}\n");
+    f.write("two.cpp", "static int single(){return 0;}\nint forked(){return single();}\n");
+    f.publish();
+    auto bound = f.options;
+    bound.generated_snapshot = GeneratedSnapshot::load(bound);
+    SourceDiscoveryIndex index(bound);
+    const auto ask = [&](const char* question) { return index.context_at_snapshot(bound, question).at("context"); };
+    const auto answer = ask("How does checkout reach rate?");
+    const auto& trace = answer.at("call_path");
+    expect(trace.at("status") == "observed" && trace.at("runtime_reachability_proven") == false &&
+           trace.at("steps").size() == 3 && trace.at("steps")[0].at("callee") == "price" &&
+           trace.at("steps")[1].at("caller") == "price" && trace.at("steps")[2].at("caller") == "apply" &&
+           answer.at("bodies").size() == 4 && answer.at("bodies").back().at("path") == "rates.cpp" &&
+           answer.at("bodies").front().at("text").get<std::string>().find("price(7)") != std::string::npos,
+           "static path binds local lambda, call line and header-backed definition");
+    expect(ask("Trace qualified to rate").at("call_path").at("steps").size() == 2,
+           "explicit namespace selects its own definition");
+    expect(ask("Trace startRoute to endRoute").at("call_path").at("steps").size() == 1,
+           "breadth-first search prefers a direct call");
+    for (const auto* query : {"Trace hidden to apply", "Trace unrelated to rate", "Trace noHeader to rate",
+                              "Trace ambiguous to preview", "Trace pass to endRoute", "Trace rate to checkout",
+                              "Trace redirected to relay"})
+        expect(ask(query).at("call_path").at("status") == "not-observed", query);
+    const auto collision = ask("Trace forked to single").at("call_path");
+    expect(collision.at("status") == "ambiguous" && collision.at("examples").size() == 2 &&
+           !collision.contains("steps"), "homonymous endpoints are not a path");
+    expect(ask("Trace over to tail").at("call_path").at("status") == "limited",
+           "a chain beyond four hops cannot prove absence");
+    const auto wide = ask("Trace enter to wide");
+    expect(wide.at("call_path").at("status") == "evidence-unavailable" &&
+           !wide.at("call_path").contains("steps") && !wide.at("bodies").empty(),
+           "a rejected call line leaves the lexical response intact");
+    expect(!index.selected_context_at_snapshot(bound, "Trace checkout to rate").at("context").contains("call_path"),
+           "selected-only requests cannot traverse a prior graph");
+    expect(!ask("How does checkout not reach rate?").contains("call_path"), "negation is not a path request");
+}
+
+void cpp_reuse_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("price.h", "int price(int amount);\n");
+    f.write("price.cpp", "#include \"price.h\"\nint price(int x) { return x; }\n");
+    f.write("caller.cpp", "#include \"price.h\"\nint checkout() { return price(10); }\n");
+    IncrementalSources::Files previous;
+    const auto check_binding = [&](bool expected) {
+        IncrementalSources delta([](const std::string& data) { return fnv1a64(data); });
+        const bool reused = !previous.empty();
+        delta.previous = std::move(previous);
+        auto fast = generate_outputs(f.options.profile, f.options.root, nullptr, &delta);
+        const auto clean = generate_outputs(f.options.profile, f.options.root);
+        expect(fast.files == clean.files, "incremental C++ facts and links must equal clean generation");
+        if (reused) expect(delta.reused() >= 2, "unchanged C++ syntax is reused across publication");
+        previous = std::move(delta.next);
+        f.publish();
+        const auto graph = load_source_graph(f.options);
+        const auto path = static_call_path(graph, "Trace checkout to price");
+        expect((path.status == "observed") == expected, "cross-file C++ call follows current declaration");
+    };
+    check_binding(true);
+    f.write("price.h", "int price(double amount);\n");
+    check_binding(false);
+    f.write("price.h", "int price(int);\n");
+    check_binding(true);
+    f.write("price.cpp", "int price(int amount) { return amount; }\n");
+    check_binding(false);
+    f.write("price.cpp", "#include \"price.h\"\nint price(int amount) { return amount * 2; }\n");
+    check_binding(true);
+    fs::remove(f.options.root / "price.cpp");
+    check_binding(false);
 }
 
 void scoped_relation_checks(const fs::path& parent) {
@@ -3962,12 +4867,12 @@ void context_checks(const fs::path& parent) {
     withheld.publish();
     SourceDiscoveryIndex guarded(withheld.options);
     const auto incomplete = guarded.context(withheld.options, "guardedContextNeedle");
-    expect(incomplete.dump().find(secret) == std::string::npos, "linked secret suppression cannot opt out");
-    expect(incomplete.at("context").at("bodies").size() == 1, "no secret large or ambiguous linked body");
+    expect(incomplete.dump().find(secret) != std::string::npos, "linked literal must be available");
+    expect(incomplete.at("context").at("bodies").size() == 2, "no large or ambiguous linked body");
     expect(incomplete.at("context").at("collection_complete") == false, "omissions are not hidden");
     std::set<std::string> reasons;
     for (const auto& row : incomplete.at("context").at("omissions")) reasons.insert(row.at("reason"));
-    expect(reasons == std::set<std::string>{"redacted", "related-file-too-large"}, "specific omission reasons");
+    expect(reasons == std::set<std::string>{"related-file-too-large"}, "specific omission reasons");
     for (const auto& edge : incomplete.at("context").at("relations"))
         expect(edge.at("target_path") != "src/dual.ts" && edge.at("target_path") != "src/dual.tsx", "no invented ambiguous link");
 
@@ -4012,11 +4917,11 @@ void context_checks(const fs::path& parent) {
             const auto result = read(row, full);
             const auto& bodies = result.at("bodies");
             const auto& extra = bodies.back();
-            const auto& expected = row == owner ? call : definition;
+            const auto expected = row == owner ? code.substr(definition.size()) : definition;
             expect(bodies.size() == 2 && extra.at("text") == expected && extra.at("span_hash") == fnv1a64(expected) &&
                    extra.at("target_symbol") == "scaleCost" && result.at("materialization_source_bytes") == code.size() &&
-                   result.dump().find(secret) == std::string::npos && result.at("relations").empty(),
-                   "local calls and definitions reuse one verified file without spanning hidden lines or adding edges");
+                   result.at("relations").empty(),
+                   "local calls and definitions reuse one verified file without adding edges");
             expect(read(row, SourceContextScope::selected).at("bodies").size() == 1 &&
                    read(row, full, "other/prices.tsx").at("bodies").size() == 1,
                    "selected-only and explicitly different owners cannot expand a same-file call");
@@ -4119,8 +5024,8 @@ void context_checks(const fs::path& parent) {
     expect(collect_import("openChannel closeChannel", SourceContextScope::selected).at("bodies").size() == 1,
            "ambiguous declaration escaped direct-only selection");
     const auto hidden = collect_import("readChannel", SourceContextScope::selected);
-    expect(hidden.dump().find(secret) == std::string::npos && hidden.at("bodies")[0].at("state") == "redacted",
-           "a directly matched declaration must still apply source redaction");
+    expect(hidden.dump().find(secret) != std::string::npos && hidden.at("bodies")[0].at("state") == "complete",
+           "directly matched declarations preserve original bytes");
     const auto match = collect_import("How does openChannel connect?");
     const auto& picked = match.at("bodies").at(1);
     expect(picked.at("range_origin") == "query-matched-declaration" && picked.at("target_symbol") == "openChannel" &&
@@ -4143,10 +5048,8 @@ void context_checks(const fs::path& parent) {
            "an oversized declaration retains a precise follow-up address");
     const auto masked = collect_import("readChannel");
     const auto& safe = masked.at("bodies").at(1);
-    expect(masked.dump().find(secret) == std::string::npos && masked.at("collection_complete") == false &&
-           safe.at("state") == "redacted" && safe.at("redacted_line_ranges").at(0).at("start_line") == 9 &&
-           safe.at("text").get_ref<const std::string&>().find("return channel.read()") != std::string::npos,
-           "a recovered definition preserves the scanner's line markers and safe text");
+    expect(safe.at("state") == "complete" && safe.at("text").get<std::string>().find(secret) != std::string::npos,
+           "a recovered definition preserves its literal text");
     imports.write("src/channels.ts", channels + "// changed outside the declaration\n");
     rejected([&] { collect_import("openChannel"); }, "source-read-hash-mismatch");
 
@@ -4180,9 +5083,8 @@ void context_checks(const fs::path& parent) {
            many.at("materialization_source_bytes") == client.size(),
            "distinct callees in one excerpt cannot win by source order");
     const auto linked_masked = collect_use(sensitive);
-    expect(linked_masked.at("bodies").size() == 2 && linked_masked.at("bodies").back().at("state") == "redacted" &&
-           linked_masked.at("bodies").back().at("redacted_line_ranges").at(0).at("start_line") == 9 &&
-           linked_masked.dump().find(secret) == std::string::npos, "related candidates keep line redaction");
+    expect(linked_masked.at("bodies").size() == 2 && linked_masked.at("bodies").back().at("state") == "complete" &&
+           linked_masked.dump().find(secret) != std::string::npos, "related candidates preserve literal text");
     uses.write("src/channels.ts", channels + "// later edit\n");
     rejected([&] { collect_use(repeated); }, "source-read-hash-mismatch");
 
@@ -4725,7 +5627,13 @@ int main(int argc, char** argv) {
         shin::context::natural_language_checks(argv[1]);
         shin::context::english_question_checks(argv[1]);
         shin::context::scoped_relation_checks(argv[1]);
+        shin::context::compound_hint_checks(argv[1]);
+        shin::context::call_path_checks(argv[1]);
+        shin::context::cpp_reuse_checks(argv[1]);
         shin::context::passage_checks(argv[1]);
+        shin::context::chunk_score_checks();
+        shin::context::posting_window_checks();
+        shin::context::lexical_window_checks(argv[1]);
         shin::context::script_passage_checks(argv[1]);
         shin::context::member_window_checks(argv[1]);
         shin::context::terminology_checks(argv[1]);
@@ -4751,6 +5659,8 @@ int main(int argc, char** argv) {
         shin::context::glossary_location_checks(argv[1]);
         shin::context::repeated_partition_checks(argv[1]);
         shin::context::adjacent_declaration_checks(argv[1]);
+        shin::context::question_role_checks();
+        shin::context::operation_statement_checks(argv[1]);
         shin::context::statement_search_checks(argv[1]);
         shin::context::implementation_detail_checks(argv[1]);
         shin::context::web_source_checks(argv[1]);
@@ -4764,6 +5674,8 @@ int main(int argc, char** argv) {
         shin::context::script_resolution_checks(argv[1]);
         shin::context::script_partial_checks(argv[1]);
         shin::context::script_usage_checks(argv[1]);
+        shin::context::script_receiver_checks(argv[1]);
+        shin::context::script_dispatch_checks(argv[1]);
         shin::context::script_reuse_checks(argv[1]);
         shin::context::module_impact(argv[1]);
         shin::context::jsx_controls(argv[1]);
@@ -4776,7 +5688,7 @@ int main(int argc, char** argv) {
         shin::context::disk_checks(argv[1]);
         shin::context::prepared_cache_checks(argv[1]);
         shin::context::published_cache_transfer_checks(argv[1]);
-        std::cout << "source discovery: source binding, selection, limits and redaction passed\n";
+        std::cout << "source discovery: source binding, selection, limits and text passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

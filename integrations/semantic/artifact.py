@@ -125,7 +125,7 @@ class Artifact:
         require(isinstance(manifest, dict) and set(manifest) == {
             "schema_version", "binding", "model", "projection", "selection", "units", "files"})
         require(manifest["schema_version"] == "shin.semantic-artifact.v1")
-        require(manifest["projection"] in ("core-bound-range-v1", "core-bound-range-redacted-v2")
+        require(manifest["projection"] in ("core-bound-range-v1", "core-bound-range-v3")
                 and manifest["selection"] == "code-anchor-source-resolution-v1")
         binding = manifest["binding"]
         require(isinstance(binding, dict) and set(binding) == {

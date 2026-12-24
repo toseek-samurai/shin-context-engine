@@ -280,6 +280,19 @@ class ImpactTests(unittest.TestCase):
                 self.assertTrue(result["coverage"]["inspection_complete"])
                 self.assertEqual(result["next_actions"], [])
 
+    def test_cpp_review_joins_previous_template_start_and_exact_caller(self):
+        self.change_profile(sourceFactExtensions=[".cpp", ".ts", ".js", ".rsx", ".json"])
+        owner = self.root / "src" / "fees.cpp"
+        owner.write_text("template<typename T>\nT applyFee(T x) {return x + 1;}\n"
+                         "int compute(int x) {return applyFee(x);}\n"
+                         "int submit() {return compute(2);}\n")
+        self.build()
+        owner.write_text(owner.read_text().replace("x + 1", "x + 2"))
+        record = self.record(self.impact("--depth", "2"), "src/fees.cpp")
+        review, = record["symbol_chains"]
+        self.assertEqual((review["symbol"], review["declaration_line"]), ("applyFee", 1))
+        self.assertEqual([s["symbol"] for s in review["examples"][0]], ["compute", "submit"])
+
     def test_review_follows_previous_owner_not_neighboring_export(self):
         leaf = self.root / "src" / "leaf.ts"
         leaf.write_text("export function compute() {return 1}\nexport function sibling() {}\n")

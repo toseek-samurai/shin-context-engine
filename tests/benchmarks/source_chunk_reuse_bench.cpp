@@ -50,6 +50,7 @@ std::size_t retained_size(const std::string& scope, const std::string& parser_ve
 bool same_plan(const SyntaxChunking& left, const SyntaxChunking& right,
                std::string_view left_source, std::string_view right_source) {
     if (left.supported != right.supported || left.syntax_complete != right.syntax_complete ||
+        left.reusable_text_fallback != right.reusable_text_fallback ||
         left.coverage_complete != right.coverage_complete || left.visited_nodes != right.visited_nodes ||
         left.chunks.size() != right.chunks.size()) return false;
     for (std::size_t i = 0; i < left.chunks.size(); ++i) {

@@ -21,8 +21,6 @@ struct ProfileReviewSnapshot {
     std::string error;
     Json review;
     bool partial = false;
-    std::uint64_t partial_files = 0;
-    Json partial_details = Json::array();
     std::uint64_t baseline_failures = 0;
     std::optional<double> baseline_success_age_ms;
     bool baseline_success_age_available = false;
@@ -104,8 +102,7 @@ public:
     void observed(const std::string& root, std::optional<double> success_age_ms, bool success_age_available,
                   std::uint64_t failures,
                   bool still_conflicted, bool active_issue, const std::string& phase,
-                  bool partial, std::uint64_t partial_files = 0,
-                  Json partial_details = Json::array()) {
+                  bool partial) {
         std::lock_guard lock(mutex_);
         if (snapshot_.root != root || snapshot_.status != "accepted-waiting") return;
         const bool newly_failed = failures > snapshot_.baseline_failures;
@@ -122,8 +119,6 @@ public:
         if (new_success) {
             snapshot_.status = partial ? "partial" : "success";
             snapshot_.partial = partial;
-            snapshot_.partial_files = partial_files;
-            snapshot_.partial_details = std::move(partial_details);
         }
     }
 

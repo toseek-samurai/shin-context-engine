@@ -45,11 +45,11 @@ class NativeReplay(unittest.TestCase):
             self.assertEqual(len(rows[0]["line_edges"]["bodies"]), len(rows[0]["bodies"]))
             self.assertEqual(report["counts"]["replay"]["after_visible_complete"], 1)
             self.assertFalse(report["changes"])
-            hidden = [dict(labels[0], alternatives=[[["queue.cpp", 2, 2]]])]
-            self.assertEqual(rows[0]["line_edges"]["candidate_hidden"]["1"], [[2, 2]])
-            counts = compare(hidden, rows, rows)["counts"]["replay"]
+            token_line = [dict(labels[0], alternatives=[[["queue.cpp", 2, 2]]])]
+            self.assertNotIn("candidate_hidden", rows[0]["line_edges"])
+            counts = compare(token_line, rows, rows)["counts"]["replay"]
             for stage in ("candidates", "native", "visible"):
-                self.assertEqual(counts["after_" + stage + "_missing"], 1)
+                self.assertEqual(counts["after_" + stage + "_complete"], 1)
             batch["questions"].append(dict(batch["questions"][0]))
             duplicate = replay()
             self.assertNotEqual(duplicate.returncode, 0)

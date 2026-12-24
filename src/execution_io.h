@@ -8,7 +8,8 @@ namespace shin::context {
 // their workers join. No file descriptor or body survives the batch.
 class SourceReadBatch {
 public:
-    explicit SourceReadBatch(const fs::path& root);
+    enum class Purpose { observation, execution };
+    explicit SourceReadBatch(const fs::path& root, Purpose purpose = Purpose::observation);
     ~SourceReadBatch();
     SourceReadBatch(const SourceReadBatch&) = delete;
     SourceReadBatch& operator=(const SourceReadBatch&) = delete;

@@ -23,7 +23,7 @@ class LineEdges {
 public:
     explicit LineEdges(const shin::context::RuntimeOptions& options) : root(options.root) {}
 
-    Json operator()(const Json& row, Json* candidate_hidden = nullptr) {
+    Json operator()(const Json& row) {
         using namespace shin::context;
         const auto& path = row.at("path").get_ref<const std::string&>();
         const auto& hash = row.at("source_content_hash").get_ref<const std::string&>();
@@ -32,7 +32,6 @@ public:
         if (fresh) {
             file.hash = hash;
             file.text = read_bound_source(root, path, hash, 4 * 1024 * 1024);
-            file.redaction = redact_source(file.text, path);
             file.lines = source_line_offsets(file.text);
         }
         const auto begin = row.at("byte_start").get<std::size_t>();
@@ -43,13 +42,7 @@ public:
         if (row.at("span_hash") != fnv1a64(bytes) ||
             (row.contains("text") && row.at("text").is_string() &&
              row.at("text").get_ref<const std::string&>() != bytes))
-            throw std::runtime_error("Replay span differs from its masked source");
-        if (candidate_hidden && file.redaction.intersects(begin, end)) {
-            Json annotation;
-            file.redaction.annotate_body(annotation, file.lines, begin, end);
-            for (const auto& range : annotation.at("redacted_line_ranges"))
-                candidate_hidden->push_back(Json::array({range.at("start_line"), range.at("end_line")}));
-        }
+            throw std::runtime_error("Replay span differs from its source");
         const auto count = [&](std::size_t a, std::size_t b) {
             const auto part = std::string_view(file.text).substr(a, b - a);
             return std::count_if(part.begin(), part.end(), [](unsigned char c) { return !is_ascii_space(c); });
@@ -77,7 +70,6 @@ private:
     struct File {
         std::string hash, text;
         std::vector<std::size_t> lines;
-        shin::context::SourceRedaction redaction;
     };
     const shin::context::fs::path& root;
     std::map<std::string, File> files;
@@ -91,20 +83,13 @@ Json record(const Json& result, const std::string& project, const std::string& i
     Json cuts{{"candidates", Json::array()}, {"bodies", Json::array()}};
     for (const auto& row : query.at("candidates")) {
         candidates.push_back(span(row));
-        Json hidden = Json::array();
-        cuts["candidates"].push_back(edges(row, &hidden));
-        if (!hidden.empty()) cuts["candidate_hidden"][std::to_string(candidates.size())] = std::move(hidden);
+        cuts["candidates"].push_back(edges(row));
     }
     for (const auto& row : result.at("context").at("bodies")) {
         cuts["bodies"].push_back(edges(row));
-        Json hidden = Json::array();
-        if (!row.at("text").is_string() || (row.at("state") != "complete" && row.at("state") != "redacted")) {
-            hidden.push_back(Json::array({row.at("start_line"), row.at("end_line")}));
-        } else if (row.at("state") == "redacted") {
-            for (const auto& interval : row.at("redacted_line_ranges"))
-                hidden.push_back(Json::array({interval.at("start_line"), interval.at("end_line")}));
-        }
-        bodies.push_back({{"range", span(row)}, {"hidden", std::move(hidden)}});
+        if (!row.at("text").is_string() || row.at("state") != "complete")
+            throw std::runtime_error("Incomplete source body");
+        bodies.push_back({{"range", span(row)}, {"hidden", Json::array()}});
     }
     // context() checks the live inputs on both sides of the query. Fixed
     // width fixture IDs reproduce Observer's envelope without any grants.

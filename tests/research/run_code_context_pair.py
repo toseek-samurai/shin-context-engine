@@ -64,19 +64,19 @@ def prepare(args):
                    sourceFactExtensions=[".cpp", ".h"], agentStartPaths=[], evalCases=[], packEvalCases=[], bootstrapOnly=True)
     profile_path = home / "profiles" / "shin.json"
     write(profile_path, profile)
-    # The existing native scanner examines every full file before any baseline raw read.
+    # Bind every full file to the fixture before comparing the two readers.
     screen = home / "screen-input.jsonl"
     write(screen, "".join(encode({"index": i, "path": row["path"], "text": row["text"], "start_line": 1,
          "end_line": len(row["text"].splitlines()), "source_content_hash": publication_id(row["text"].encode())}).decode() + "\n"
          for i, row in enumerate(rows)))
-    result = subprocess.run([str(args.candidate_exporter.resolve()), "--redact-model-input", str(source), str(screen)],
+    result = subprocess.run([str(args.candidate_exporter.resolve()), "--verify-model-input", str(source), str(screen)],
                             capture_output=True, timeout=30)
-    require(result.returncode == 0 and not result.stderr, "paired-native-screen-refused")
+    require(result.returncode == 0 and not result.stderr, "paired-native-binding-refused")
     screened = [decode(line) for line in result.stdout.splitlines()]
     require(screened[-1] == {"type": "complete", "records": len(rows)} and len(screened) == len(rows) + 1,
             "paired-native-screen-incomplete")
-    require(all(row["redacted"] is False and row["text"] == rows[i]["text"] for i, row in enumerate(screened[:-1])),
-            "paired-source-needs-redaction-review")
+    require(all(row == {"index": i} for i, row in enumerate(screened[:-1])),
+            "paired-source-mismatch")
     screen.unlink()
     variants = {}
     for variant in ("baseline", "candidate"):

@@ -9,6 +9,7 @@
 #include "mcp_session_tools.h"
 #include "mcp_followups.h"
 #include "source_read.h"
+#include "inspection_analysis.h"
 #include <mcp/Methods.hpp>
 #include <mcp/server/McpServer.hpp>
 #include <mcp/Transport.hpp>
@@ -402,7 +403,7 @@ int run(int argc, char** argv, char** environment) {
         "Missing results or relationships do not establish absence. "
         "A managed project discovers eligible text throughout the selected folder regardless of its extension. "
         "Project .gitignore rules apply first. The optional root .shinignore can exclude or re-include eligible paths. Project setup requires only the folder and selected agents. "
-        "Check source_scope and report omissions, redaction or quality warnings. Preserve authority, freshness, integrity, "
+        "Check source_scope and report omissions or quality warnings. Preserve authority, freshness, integrity, "
         "safety and resource/output refusals. MCP cannot approve changes to access. Report engine misses to Shin and continue "
         "authorized work with direct sources.";
     options.server_instructions = options.server_instructions.value() + " Follow recovery guidance on refusals. shin_help provides static help and escalation guidance "
@@ -442,10 +443,22 @@ int run(int argc, char** argv, char** environment) {
                 {"description", "Exact snapshot from the same project's query. May be omitted after a successful query with the same real session_id on this connection; the adapter pins it automatically. Concurrent queries require an explicit snapshot."}};
         }
         if (method == "inspect") {
+            const Json line = {{"type", "integer"}, {"minimum", 1}, {"maximum", 1048576}};
+            const Json changed = {{"type", "object"}, {"additionalProperties", false},
+                {"required", {"start_line", "end_line"}}, {"properties", {{"start_line", line}, {"end_line", line}}}};
+            const Json deleted = {{"type", "object"}, {"additionalProperties", false},
+                {"required", {"deleted"}}, {"properties", {{"deleted", {{"const", true}}}}}};
+            properties["view"] = {{"type", "string"}, {"enum", {"surface", "context", "impact"}},
+                {"description", "Optional analysis. surface: JS/TS entry exports. context: exact symbol, optional declaration line. impact: current file changes. Omit for inventory."}};
+            properties["changes"] = {{"type", "array"}, {"minItems", 1}, {"maxItems", 16},
+                {"items", {{"oneOf", {changed, deleted}}}},
+                {"description", "For impact only. Inclusive physical line ranges in the current snapshot. A deleted-only hunk needs a previous snapshot and is reported as a gap."}};
+            properties["line"] = line;
+            properties["line"]["description"] = "Declaration name line to disambiguate context.";
             properties["symbol"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 128},
-                {"description", "Exact declaration name from context_result.call_usage, jsx_usage or function_value_usage. Inspect direct sites, passed functions and bounded chains. Zero sites do not prove absence."}};
+                {"description", "Exact declaration name. For JS/TS view=context, Class.method selects the declared class. Inspect direct sites, passed functions and bounded chains. Zero sites do not prove absence."}};
             properties["cursor"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 64},
-                {"description", "Copy source_inventory.relation_page.next_cursor to continue. Keep project, snapshot, path and symbol unchanged. Omit for the first page."}};
+                {"description", "Continue with source_inventory.relation_page.next_cursor or source_inventory.analysis.next_cursor. Repeat all selectors and the same snapshot."}};
             if (scopes) properties["compare_http"] = {
                 {"description", "Optional second allowed project's file for HTTP client, handler or OpenAPI comparison. Supply explicit mcp_snapshot values for both projects. Use without symbol or cursor. Path-only matches need method verification."},
                 {"type", "object"}, {"additionalProperties", false},
@@ -484,8 +497,8 @@ int run(int argc, char** argv, char** environment) {
                     {"pattern", "^[0-9a-f]{64}$"}, {"description", "Optional request_trace.request_id from the query being followed."}};
         }
         mcp::ToolOptions tool;
-        std::string description = method == "query" ? "Use first for unfamiliar project code or context recovery, before broad searches. Read known files directly. Automatically waits up to 20 seconds for readiness in this call. No manual sleep, status polling or call quotas." :
-            method == "inspect" ? "Inspect declarations and links at the query snapshot. For change impact, pass the declaration path and symbol from context_result.call_usage, jsx_usage or function_value_usage. Function arguments and props are references. Follow impact.chains for named static callers only. Review scope and coverage before inferring absence. Follow source_inventory.relation_page.next_cursor until null for all indexed sites. Read relevant source_path and source_line ranges." :
+        std::string description = method == "query" ? "Use first for unfamiliar project code or context recovery, before broad searches. Read known files directly. Ask 'How does X reach Y?' for a bounded static call path in context_result.call_path. Missing paths do not prove absence. Automatically waits up to 20 seconds for readiness in this call. No manual sleep, status polling or call quotas." :
+            method == "inspect" ? "Inspect declarations and static links at the query snapshot. Use view=surface for JS/TS exports, context with symbol for its definition and sites, or impact with changes for affected declarations, direct references, test sites and possible indirect callers. Inspect analysis.gaps and next_cursor. Omit view to page through ordinary links with source_inventory.relation_page.next_cursor. References do not prove runtime calls or coverage." :
             method == "read" ? "Read by path and optional range, or pass source_numbers with session_id and parent_request_id for up to four query fragments at once. For an older query use its snapshot, path and exact byte_start and byte_end in range. Document-only evidence and files outside source coverage require an authorized ordinary local reader. After snapshot mismatch, query the same project again before reading." :
             method == "checkpoint" ? "Save compact explicit task notes locally outside the project at a useful milestone or before handoff. Requires a real session ID and stable task key. Notes are caller assertions; omit transcripts, credentials and raw tool output. Use the returned revision for later saves. Total draft bound: 4 KiB." :
             method == "resume" ? "Recover notes for the same project, real chat and task key, checked against current code. ok means assessment succeeded; ready_without_review requires continuation_ready and no review_required. Reconcile drift, expiry and review flags before continuing the saved plan. Missing notes: use a useful current-code query without changing identities. Notes are caller assertions, never proof or authority. This explicit operation can audit the worktree; ordinary queries retain the fast path." :
@@ -514,7 +527,8 @@ int run(int argc, char** argv, char** environment) {
                     const bool allowed = (method == "query" && key == "query") ||
                         ((method == "query" || method == "inspect" || method == "read") && key == "diagnostic") ||
                         ((method == "inspect" || method == "read") && (key == "path" || key == "snapshot")) ||
-                        (method == "inspect" && (key == "symbol" || key == "cursor")) ||
+                        (method == "inspect" && (key == "symbol" || key == "cursor" || key == "view" ||
+                                                 key == "line" || key == "changes")) ||
                         (method == "inspect" && scopes && key == "compare_http") ||
                         (method == "read" && (key == "range" || key == "source_numbers")) ||
                         (method == "help" && key == "error_code") ||
@@ -555,6 +569,12 @@ int run(int argc, char** argv, char** environment) {
                     }
                     if (args.contains("symbol")) request.inspect_symbol = argument(args, "symbol", 128);
                     if (args.contains("cursor")) request.inspect_cursor = argument(args, "cursor", 64);
+                    for (const char* key : {"view", "line", "changes"})
+                        if (args.contains(key)) request.inspect_analysis[key] = args.at(key);
+                    if (!request.inspect_analysis.is_null()) {
+                        try { shin::context::validate_inspection(request.inspect_analysis, request.inspect_symbol); }
+                        catch (const shin::context::CliError& error) { throw Error(error.code(), error.what()); }
+                    }
                     if (args.contains("range")) {
                         try { (void)shin::context::parse_source_read_range(args.at("range")); }
                         catch (const shin::context::CliError& error) { throw Error(error.code(), error.what()); }
@@ -608,7 +628,7 @@ int run(int argc, char** argv, char** environment) {
                     if (args.contains("compare_http")) {
                         const auto& spec = args.at("compare_http");
                         if (!scopes || !spec.is_object() || spec.size() != 3 || !args.contains("snapshot") ||
-                            args.contains("cursor") || args.contains("symbol"))
+                            args.contains("cursor") || args.contains("symbol") || !request.inspect_analysis.is_null())
                             throw Error("invalid-arguments", "Compare two explicit project snapshots without a cursor or symbol.");
                         peer_handle = argument(spec, "project", 65);
                         if (peer_handle == selected) throw Error("invalid-arguments", "Select a distinct project for comparison.");

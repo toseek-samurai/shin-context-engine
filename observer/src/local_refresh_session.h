@@ -116,6 +116,11 @@ public:
             miss_reason_ = reason;
             return false;
         };
+        // The worker discards the session on every non-current reply. If this
+        // exact binding survived a full check without a checkpoint, establish
+        // observation synchronously on reconciliation. Otherwise fast checks
+        // can repeatedly outrun a single slow native setup and never go idle.
+        const bool reconcile = !checkpoint_ && !key_.empty() && key_ == key;
         if (!changes_ || key_ != key || !changes_->healthy()) {
             if (changes_ && !changes_->healthy()) observation_unavailable();
             else if (checkpoint_ && key_ != key) miss_reason_ = "binding-changed";
@@ -151,7 +156,8 @@ public:
                         if (local_path_below(path, base) || (directory && local_path_below(base, path))) return true;
                     }
                     return path == workspace / "state.json";
-                }, std::function<void()>{}, local_refresh_monitor_roots(roots));
+                }, std::function<void()>{}, local_refresh_monitor_roots(roots),
+                reconcile ? LocalChanges::Start::required : LocalChanges::Start::optional);
             // WatchRoot can pin every ancestor of several roots. A failed or
             // expensive monitor must release those handles before full Core IO.
             if (!changes_->healthy()) {
@@ -167,6 +173,19 @@ public:
         // Start before the opening inventory. Keep source events sticky for
         // this entire attempt, independently of our own staging activity.
         source_changed_.store(false, std::memory_order_release);
+        if (!checkpoint_ && !reconcile) {
+            // No prior inventory is eligible. The fresh full read must not
+            // depend on an unfinished drain or offer it as a peer witness.
+            if (changes_->begin_observation()) {
+                attempt_epoch_ = changes_->sequence();
+            } else {
+                if (!changes_->healthy()) observation_unavailable();
+                else miss_reason_ = "observation-deferred";
+                changes_.reset();
+            }
+            return false;
+        }
+        // Reusing an existing checkpoint still requires both delivery fences.
         LocalChanges::FlushTiming opening, closing;
         changes_->flush(&opening);
         attempt_epoch_ = changes_->sequence();
@@ -253,6 +272,13 @@ public:
             // Compaction is optional. The completed full check still stands.
             reset_checkpoint();
         }
+    }
+    void release_for_descriptor_pressure() {
+        // Retain only the binding for the next reconciliation. No watcher,
+        // source membership witness or cached reply survives the eviction.
+        changes_.reset();
+        source_changed_.store(true, std::memory_order_release);
+        reset_checkpoint();
     }
     std::size_t weight() const {
         return checkpoint_ ? sizeof(*this) + checkpoint_->retained_bytes() + result_.capacity() + key_.capacity() + 2 : 0;

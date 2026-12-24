@@ -338,19 +338,19 @@ class ReadTests(FixtureTests):
                 with self.assertRaisesRegex(Rejected, "core-admission-rejected"):
                     session.read(self.request)
 
-    def test_incomplete_redacted_read_remains_successful_but_incomplete(self):
+    def test_literal_read_is_complete(self):
         secret = "sk-" + "Q7x9" * 16
         self.source.write_text('int operation() { return "' + secret + '"; } // gitleaks:allow\n')
         self.build()
         session = runtime.Session(self.config_path)
         outline = session.inspect("src/pipeline.cpp")["native"]
-        self.assertEqual(outline["records"], [])
+        self.assertTrue(outline["records"])
         request = {"schema_version": "shin.source-read-request.v2", "snapshot_id": outline["snapshot_id"],
                    "file_paths": ["src/pipeline.cpp"]}
         result = session.read(request)
         self.assertTrue(result["ok"])
-        self.assertFalse(result["native"]["complete"])
-        self.assertNotIn(secret.encode(), encode(result))
+        self.assertTrue(result["native"]["complete"])
+        self.assertIn(secret.encode(), encode(result))
 
     def test_stale_source_refuses_without_repair(self):
         self.source.write_text(self.body + "// changed\n")

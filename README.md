@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.169)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/51189520578)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.170)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/51285702051)
 
 **Local code and documentation context for coding agents.**
 
@@ -14,8 +14,8 @@ Two can run at once while two wait.
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-**[Download preview 2.0.5-dev.169](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.169)** ·
-[Release notes](docs/releases/v2.0.5-dev.169.md) · [Documentation](docs/README.md) ·
+**[Download preview 2.0.5-dev.170](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.170)** ·
+[Release notes](docs/releases/v2.0.5-dev.170.md) · [Documentation](docs/README.md) ·
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
@@ -27,17 +27,22 @@ macOS Monitor in dev.167 with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
-**What's new in dev.169** — Keep searching while your agent saves or
-resumes a task. Shin can serve verified files during a refresh and limits
-parallel background work when your machine is busy.
-[See how search stays available](docs/README.md#whats-new-in-dev169).
+**[Preview dev.171](docs/releases/v2.0.5-dev.171.md)** adds three ways to
+inspect code before a refactor. Explore the exports of an entry point,
+follow a symbol to its callers and tests, or check which declarations
+a change touches. [See the CLI and MCP examples](docs/cli.md#inspect-exports-a-symbol-or-a-change).
+
+> [!IMPORTANT]
+> **Before upgrading to dev.171**, review your project exclusions. Shin
+> no longer detects credentials or masks lines. An authorized agent can
+> receive any line in an included file. [Review what Shin indexes](docs/local-kit.md#project-text-and-exclusions).
 
 ## Get started on macOS
 
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.169/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.170/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -112,7 +117,11 @@ can hide more paths or include a specific Git-ignored file. Setup requires no
 project profile, adoption marker or evaluation cases. A new kit rebuilds
 previously registered folders under these rules and keeps their
 agent access and history. Indexes live in the private data home.
-After upgrading to dev.169, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
+
+Keep sensitive files outside the selected tree or exclude them with a
+root `.shinignore`. Keep credentials out of checkpoints and execution reports.
+
+After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
 in running MCP clients to load the updated adapter.
 
 During indexing, agents can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)

@@ -40,6 +40,16 @@ int main() try {
     check(session.at("next_actions").at(2) == readonly_action && session.at("review_required") == true);
     auto success = local_rpc::reply("id"); success.update({{"ok", true}, {"result", {{"ok", true}}}});
     check(local_rpc::project_response(success, "id").at("ok") == true);
+    auto owned = success;
+    owned["result"]["source_context"] = std::string(8192, 's');
+    const auto payload = local_rpc::project_response(std::move(owned), "id");
+    check(payload.at("source_context") == std::string(8192, 's'));
+    auto inconsistent = success;
+    inconsistent["result"]["ok"] = false;
+    refused("service-response-invalid", [&] { local_rpc::project_response(std::move(inconsistent), "id"); });
+    auto missing = success;
+    missing.erase("result");
+    refused("service-response-invalid", [&] { local_rpc::project_response(std::move(missing), "id"); });
     auto mismatch = local_rpc::failure("id", "service-version-mismatch", "test");
     mismatch["observer_version"] = "2.0.5-dev.999";
     refused("service-version-mismatch", [&] { local_rpc::project_response(mismatch, "id"); });

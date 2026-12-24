@@ -107,7 +107,6 @@ assert_contains "$work_root/profile-check.json" '"ok": true'
 assert_contains "$work_root/profile-check.json" '"command": "profile-check"'
 assert_contains "$work_root/profile-check.json" '"document_exclude_prefixes":1'
 assert_contains "$work_root/profile-check.json" '"json_key_include_prefixes":1'
-assert_contains "$work_root/profile-check.json" '"secret_scan_exclude_prefixes":1'
 assert_contains "$work_root/profile-check.json" '"source_fact_extractors":2'
 assert_contains "$work_root/profile-check.json" '"source_fact_attribute_keys":5'
 
@@ -290,10 +289,8 @@ assert_contains "$work_root/doctor.json" '"json_key_candidate_sections":7'
 assert_contains "$work_root/doctor.json" '"json_key_indexed_sections":4'
 assert_contains "$work_root/doctor.json" '"json_key_capped_sections":3'
 assert_contains "$out/docs/kb/generated/manifest.json" '"json_key_include_prefixes":["docs/widget-schema.json"]'
-assert_contains "$work_root/doctor.json" '"secret_scan_excluded_files":1'
 assert_contains "$work_root/doctor.json" 'json-key-limit-applied'
 assert_contains "$work_root/doctor.json" 'jsonl-row-limit-applied'
-assert_contains "$work_root/doctor.json" 'secret-scan-path-policy-applied'
 assert_contains "$out/docs/kb/generated/facts.jsonl" 'Widget runtime event completed'
 assert_contains "$out/docs/kb/generated/facts.jsonl" 'shared-event-line-2'
 assert_contains "$out/docs/kb/generated/facts.jsonl" 'deps=Query23'
@@ -1034,8 +1031,7 @@ fi
 
 secret_value="sk-proj-""z9Y8x7W6v5U4t3S2r1Q0p"
 printf '\nexport const fixtureApiKey = "%s";\n' "$secret_value" >>"$root/src/widget.ts"
-expect_failure "$work_root/doctor-secret.json" shin doctor
-assert_contains "$work_root/doctor-secret.json" 'secret-like-source-content'
+shin doctor >"$work_root/doctor-secret.json"
 assert_not_contains "$work_root/doctor-secret.json" "$secret_value"
 
 python3 "$source_root/tests/fixtures/json-output/test_json_output.py" "$tool"

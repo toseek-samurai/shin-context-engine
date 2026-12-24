@@ -5,8 +5,6 @@
 namespace shin::context { struct Profile; class GeneratedSnapshot; class GenerationAdmission; struct PreloadedSourceCache; }
 
 namespace shin::observer {
-Json source_coverage_summary(const Json& manifest);
-Json source_coverage_from_doctor(const Json& doctor);
 struct LocalReaderQualification {
     std::shared_ptr<const shin::context::GeneratedSnapshot> snapshot;
     std::shared_ptr<const shin::context::GenerationAdmission> admission;
@@ -30,6 +28,8 @@ public:
     // A scheduling hint only. Never admits a lookup or establishes freshness.
     bool idle_change_pending();
     bool can_retain_sources() const;
+    // Once per serial reader, without changing its snapshot or readiness.
+    void release_for_selection() noexcept;
     enum class ReadMode { current, notify_on_edit, selected_only };
     // A deferred lookup returns null before delivering any evidence.
     Json execute(const LocalProjectRequest& request, ReadMode mode = ReadMode::current,

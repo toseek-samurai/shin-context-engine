@@ -186,8 +186,6 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
         auto content = read_bound_source(options.root, path, current->content_hash,
                                                static_cast<std::size_t>(current->byte_count));
         read_bytes += content.size();
-        const auto redaction = redact_source(content, path);
-        if (!redaction.reason.empty()) record["redaction_reason"] = redaction.reason;
         SourceRelationInputs unused_relations;
         inspect_source_fact_content(options.profile, options.root, path, content, rows, unused_relations, selected_paths, file_routing);
         std::vector<FactRow> changed;
@@ -241,21 +239,23 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
     // The graph belongs to the publication. Join only declarations whose
     // previous span disappeared, never an identically named new declaration.
     if (candidate.depth == 0 && depth > 0 && (state == "changed" || state == "removed") &&
-        !record.at("current_reread_omitted").get<bool>() && !record.contains("redaction_reason")) {
+        !record.at("current_reread_omitted").get<bool>()) {
         Json chains = Json::array();
         std::set<std::pair<std::string, int>> seen;
         for (const auto& row : prior.facts) {
-            if (!row.record_type.starts_with("ts-") || row.range_origin != "syntax" ||
+            const bool cpp = row.record_type == "cpp-function";
+            if ((!cpp && !row.record_type.starts_with("ts-")) || row.range_origin != "syntax" ||
                 row.symbol_name.empty() || row.span_hash.empty() ||
                 current_spans.contains(row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash) ||
                 !seen.emplace(row.symbol_name, row.line).second) continue;
             if (!chain_budget || chains.size() == 3) { record["chain_review_limited"] = true; break; }
-            auto review = symbol_chains(graph, path, row.symbol_name, static_cast<unsigned>(depth), chain_budget, row.line);
+            const auto declaration = cpp ? row.start_line : row.line;
+            auto review = symbol_chains(graph, path, row.symbol_name, static_cast<unsigned>(depth), chain_budget, declaration);
             if (review.at("budget_exhausted") == true) record["chain_review_limited"] = true;
             if (review.at("distinct_owners_by_hop").at(0) == 0) continue;
             review["basis"] = "historical-snapshot";
             review["symbol"] = row.symbol_name;
-            review["declaration_line"] = row.line;
+            review["declaration_line"] = declaration;
             chains.push_back(std::move(review));
         }
         if (!chains.empty()) record["symbol_chains"] = std::move(chains);

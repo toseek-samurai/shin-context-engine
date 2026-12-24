@@ -29,16 +29,16 @@
     "inherit": "source-read-v1.json",
     "currentness": "Mandatory exact current snapshot verification before and after materialization under existing publication ownership.",
     "source": "Shared no-follow descriptor reader; whole source content hash and stable metadata; regular files only. Reject unindexed/excluded/not-scanned paths before materialization. All selected files must be admitted before any result is emitted.",
-    "secrets": "Scan the entire selected file, including content outside the requested span. Mask sensitive lines that intersect the returned span and report their physical lines and scanner rules.",
+    "content": "Return original text for admitted ranges. Exclude private files before indexing.",
     "sizes": "128 KiB request/output, 1 MiB per source, 4 MiB materialization, 32 KiB serialized evidence. Bound complete bodies including JSON escaping cost and report omissions explicitly.",
-    "result": "evidence.files and evidence.bodies/omissions retain request indices, paths, physical ranges and source content hashes. Complete means delivery of all requested source bytes without redaction."
+    "result": "evidence.files and evidence.bodies/omissions retain request indices, paths, physical ranges and source content hashes. Complete means delivery of all requested source bytes."
   },
   "negativeCases": [
     "v1 file selector / v2 record selector / mixed fields / duplicate JSON keys",
     "empty or >4 selections / non-string / control / noncanonical / absolute / traversal paths",
     "unknown, document-only, skipped or excluded source binding",
     "wrong snapshot / stale source / changed publication / symlink / special file / concurrent mutation",
-    "secret outside indexed declaration / late secret / suppression comment",
+    "literal inside a selected range / excluded file / stale snapshot",
     "reversed, mixed or out-of-file coordinates / bytes inside a UTF-8 character",
     "source-file size / serialized evidence size / escaped byte cost / no silent clipping"
   ],

@@ -297,22 +297,19 @@ class ProducerTests(fixtures.FixtureTests):
         with self.assertRaisesRegex(Rejected, "donor-scope-mismatch"):
             self.produce(route)
 
-    def test_native_redaction_precedes_model_input_and_export_is_not_persisted(self):
+    def test_literal_model_input_and_ephemeral_export(self):
         secret = "sk-" + "Q7x9" * 16
         self.source.write_text('export function credentialExample() { return "' + secret + '"; } // gitleaks:allow\n')
         self.build()
         self.produce()
-        self.assertFalse(any(secret in text for text in self.inputs))
-        self.assertTrue(any("[REDACTED:" in text for text in self.inputs))
+        self.assertTrue(any(secret in text for text in self.inputs))
+        self.assertFalse(any("[REDACTED:" in text for text in self.inputs))
         self.assertFalse(list(self.store.rglob("source-ranges.jsonl")))
 
-    @unittest.expectedFailure
-    def test_core_suppression_policy_observation(self):
-        # Existing Core suppression policy is separate from the stricter producer.
-        # Retain the failing expectation until that compatibility decision is made.
+    def test_native_brief_keeps_source_literal(self):
         secret = "sk-" + "Q7x9" * 16
         self.source.write_text('export function credentialExample() { return "' + secret + '"; } // gitleaks:allow\n')
-        for number, binary in enumerate([CORE, *([STABLE_CORE] if STABLE_CORE else [])]):
+        for number, binary in enumerate([CORE]):
             with self.subTest(binary=str(binary)):
                 index = self.base / ("brief-control-" + str(number))
                 prefix = [str(binary), "--root", str(self.fixture.root), "--profile", "observer-fixture", "--profile-dir",
@@ -322,23 +319,23 @@ class ProducerTests(fixtures.FixtureTests):
                 query = subprocess.run([*prefix, "--from-index", "brief", "credentialExample", "--projection", "compact", "--require-current"],
                                        capture_output=True, timeout=10)
                 self.assertEqual(query.returncode, 0)
-                self.assertFalse(secret.encode() in query.stdout)
+                self.assertIn(secret.encode(), query.stdout)
 
-    def test_full_document_span_is_scanned_despite_source_suppression(self):
+    def test_document_inputs_preserve_source_literals(self):
         secret = "sk-" + "Z8w2" * 16
         self.fixture.write_source('# Example\n\nconst api_key = "' + secret + '"; // gitleaks:allow\n')
         self.build()
         result = self.produce()
-        self.assertGreater(result["projection"]["fully_redacted_units"], 0)
-        self.assertFalse(any(secret[:8] in text for text in self.inputs))
+        self.assertGreater(result["projection"]["model_input_bytes"], 0)
+        self.assertTrue(any(secret[:8] in text for text in self.inputs))
 
-    def test_secret_after_summary_clipping_redacts_complete_model_input(self):
+    def test_normal_clipping_applies_to_long_inputs(self):
         secret = "sk-" + "Z8w2" * 16
         self.source.write_text('export function longExample() { return "' + "x" * 2030 +
                                " " + secret + '"; } // gitleaks:allow\n')
         self.build()
         result = self.produce()
-        self.assertGreater(result["projection"]["fully_redacted_units"], 0)
+        self.assertGreater(result["projection"]["model_input_bytes"], 0)
         self.assertFalse(any(secret[:8] in text for text in self.inputs))
 
     def test_projection_rejects_source_changed_between_export_and_metadata_read(self):

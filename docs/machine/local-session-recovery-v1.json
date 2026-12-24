@@ -26,7 +26,7 @@
       "maximum": 604800
     },
     "write": "Private owner-only StateStore, allocation/writer leases, inode and binding checks, atomic pending/fsync/rename. Existing notes require their exact expected_revision for replacement. Malformed/replaced state is preserved and refused; there is no silent reset or automatic deletion.",
-    "privacy": "Explicit notes are private local content, not numerical telemetry. Core secret screening remains in force. No note bodies, query text, raw session IDs or task keys enter the MCP activity journal. Nothing is uploaded."
+    "privacy": "Explicit notes are private local content, not numerical telemetry. Authors must omit credentials. Shin preserves submitted note text. No note bodies, query text, raw session IDs or task keys enter the MCP activity journal. Nothing is uploaded."
   },
   "cost": "Starting with dev.169, explicit session operations can run alongside reads using one of two execution slots. A worker with a matching admission verifies complete membership and live source and output bytes. The continuation pack reports session-qualified-generation for that path. Missing receipts still require qualification. work_performed.full_generations counts actual generations across preparation and evaluation. session_preparation.live_checks_reused identifies structural check reuse. session_evaluation_ms measures the note operation after preparation. Ordinary query/read/inspect freshness and publication authority are unchanged. Only native background qualification can rebuild a managed index.",
   "observation": {

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <tuple>
+#include <re2/re2.h>
 
 namespace shin::context {
 namespace {
@@ -78,5 +79,69 @@ Json symbol_chains(const SourceGraph& graph, const std::string& path, const std:
     return {{"scope", "static-named-callers"}, {"runtime_reachability_proven", false},
             {"max_hops", depth_limit}, {"edges_examined", initial_budget - remaining}, {"budget_exhausted", limited},
             {"distinct_owners_by_hop", std::move(by_depth)}, {"examples", std::move(witnesses)}};
+}
+
+// Resolve both endpoints in the observed call graph. Traverse by identity,
+// never by a bare name or by all edges of a file. A caller need not be a
+// callee, and a terminal declaration need not have outgoing edges.
+CallPath static_call_path(const SourceGraph& graph, std::string_view question) {
+    if (question.size() > 384) return {};
+    static const re2::RE2 syntax(
+        R"((?i)\s*(?:trace(?: the)?(?: call path)?(?: from)?|how does|call path from)\s+([a-z_$][a-z0-9_$]{0,127})\s+(?:reach|to|call)\s+([a-z_$][a-z0-9_$]{0,127})[?.]?\s*)");
+    std::string from, to;
+    if (!re2::RE2::FullMatch(question, syntax, &from, &to)) return {};
+    std::set<Identity> starts, goals;
+    const auto observe = [&](const std::string& path, const std::string& name, int line) {
+        if (from == name && starts.size() < 4) starts.emplace(path, name, line);
+        if (to == name && goals.size() < 4) goals.emplace(path, name, line);
+    };
+    for (auto id : graph.named_callers) {
+        const auto& edge = graph.links[id];
+        if (edge.kind != "source-call" || edge.status != "resolved" || edge.source_start_line < 1 ||
+            edge.target_start_line < 1 || edge.target_range_origin != "syntax-declaration") continue;
+        observe(edge.path, edge.source_symbol, edge.source_start_line);
+        observe(edge.resolved_path, edge.target, edge.target_start_line);
+    }
+    if (starts.size() > 1 || goals.size() > 1) {
+        CallPath path{"ambiguous", {}};
+        for (const auto& [file, symbol, line] : starts.size() > 1 ? starts : goals)
+            if (file.size() <= 256)
+                path.candidates.push_back({{"path", file}, {"symbol", symbol}, {"declaration_line", line}});
+        return path;
+    }
+    if (starts.empty() || goals.empty() || from == to) return {"not-observed", {}};
+    const auto start = starts.begin(), goal = goals.begin();
+    struct Step { Identity owner; std::size_t previous; const GraphLink* edge; unsigned depth; };
+    std::vector<Step> queue{{*start, 0, nullptr, 0}};
+    std::set<Identity> seen{*start};
+    bool limited = false;
+    unsigned remaining = CallPath::max_probes;
+    for (std::size_t pos = 0; pos < queue.size(); ++pos) {
+        const auto current = queue[pos];
+        if (current.depth == CallPath::max_hops) { limited = true; continue; }
+        const auto [path, name, line] = current.owner;
+        const auto& ids = graph.calls_by_owner;
+        auto it = std::lower_bound(ids.begin(), ids.end(), name,
+            [&](auto id, auto key) { return graph.links[id].source_symbol < key; });
+        for (; it != ids.end(); ++it) {
+            const auto& edge = graph.links[*it];
+            if (edge.source_symbol != name) break;
+            if (!remaining) return {"limited", {}};
+            --remaining;
+            if (edge.path != path || edge.source_start_line != line || edge.kind != "source-call" ||
+                edge.status != "resolved" || edge.target_start_line < 1 || edge.target_range_origin != "syntax-declaration")
+                continue;
+            Identity next{edge.resolved_path, edge.target, edge.target_start_line};
+            if (!seen.insert(next).second) continue;
+            if (next == *goal) {
+                CallPath result{"observed", {&edge}};
+                for (auto back = pos; back; back = queue[back].previous) result.edges.push_back(queue[back].edge);
+                std::reverse(result.edges.begin(), result.edges.end());
+                return result;
+            }
+            queue.push_back({next, pos, &edge, current.depth + 1});
+        }
+    }
+    return {limited ? "limited" : "not-observed", {}};
 }
 } // namespace shin::context

@@ -97,6 +97,17 @@ void admission_retries_share_the_serial_worker() {
 void resource_admission() {
     using namespace std::chrono_literals;
     const auto start = Clock::now();
+    check(permits_waiting_preload(ReaderRetry::automatic, PreloadSlot::absent, true),
+          "a same-size edit lost early preparation after reader retirement");
+    for (auto retry : {ReaderRetry::none, ReaderRetry::ordinary, ReaderRetry::automatic}) {
+        check(!permits_waiting_preload(retry, PreloadSlot::absent, false), "preload displaced another project");
+        check(permits_waiting_preload(retry, PreloadSlot::occupied, false), "parked reader could not donate its own slot");
+        check(permits_waiting_preload(retry, PreloadSlot::released, true) &&
+              !permits_waiting_preload(retry, PreloadSlot::released, false),
+              "a late waiter lost a free replacement slot or displaced another project");
+        if (retry != ReaderRetry::automatic)
+            check(!permits_waiting_preload(retry, PreloadSlot::absent, true), "unrelated waiter started a speculative reader");
+    }
     SelectionDemand demand;
     check(!demand.permits_preload(start, false, false), "an idle reader requested early preparation");
     demand.served(start);

@@ -5,6 +5,17 @@ contract discovery, before broad filesystem or other semantic searches. Known pa
 Do not duplicate successful searches. Give narrow delegates paths and evidence;
 request fresh discovery only when needed. No per-read calls or usage quotas.
 
+When `shin_inspect` advertises `view`, keep the same project, snapshot and
+path. Use `surface` for JS/TS entry exports, `context` with `symbol` for a
+definition and nearby sites, or `impact` with `changes` for 1–16 inclusive
+`start_line`/`end_line` ranges in that file. Mark a deletion with
+`{"deleted":true}` and check the earlier revision separately. For ambiguous
+context, add the declaration name's `line`. For JS/TS methods, ask “Who calls
+Queue.flush in src/queue.ts?” and use `symbol=Queue.flush` with `view=context`.
+Review `target_class`, optional `call_resolution` and `source_inventory.analysis.gaps`
+on every page. Continue with its `next_cursor` and unchanged selectors.
+Use `shin_read` for clipped bodies. Static links do not prove execution.
+
 SOURCE follow-ups require the same project and query snapshot. Document paths in
 `document_context` are not SOURCE bindings: use authorized ordinary readers for docs
 and build files without SOURCE locators. Refusal does not prove a file is absent.
@@ -56,8 +67,7 @@ read/inspect following a query, also pass its `request_trace.request_id` as
 
 Honor explicit `retrieval_ready` when present. Otherwise use a successful
 `ok=true`, `local_ready=true` response. Managed projects qualify current
-evidence under the kit's automatic checks. Report partial coverage, redaction
-and real warnings. A source entry can still be withheld after a change.
+evidence under the kit's automatic checks. Report partial coverage and real warnings. A source entry can still be withheld after a change.
 Respect authority, freshness, integrity, safety and resource refusals.
 
 ## Pending reader status
@@ -85,8 +95,7 @@ connection require the exact returned snapshot. Check `context_result.source_bas
 and `guidance` when available. `found` only confirms evidence delivery.
 For `search-candidates`, verify the relevant statement in shown TEXT. A static
 reference cannot prove execution. If a statement is missing, use a narrow
-snapshot-bound read or an authorized source. Respect hidden ranges and report
-unresolved gaps. Engine misses do not require restructuring project documentation.
+snapshot-bound read or an authorized source. Report unresolved gaps. Engine misses do not require restructuring project documentation.
 
 For a JSX refactor, compare `sites_shown` and `sites_found` in
 `context_result.jsx_usage`. To list direct sites, pass the entry's `symbol`

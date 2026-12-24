@@ -68,7 +68,7 @@
     "deterministic": true,
     "bounded": true,
     "malformed": "Preserve ordinary file evidence and report extraction failure.",
-    "secrets": "Redact configured secret-valued fields before clipping or rendering."
+    "content": "Exclude private files before extraction. Selected fields can contain original literals."
   },
   "compoundRetrievalContract": {
     "activation": "The profile opts brief queries with at least eight term groups into first-term-must/rest-should scope retrieval. An explicit extensionless directory path activates the same policy below that threshold.",

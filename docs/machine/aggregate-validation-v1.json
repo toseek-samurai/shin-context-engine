@@ -115,7 +115,7 @@
       "failure_classes"
     ],
     "failureClasses": {
-      "safety_findings": "Non-info doctor issues whose stable id begins with unsafe- or secret-like-.",
+      "safety_findings": "Non-info doctor issues whose stable id begins with unsafe-.",
       "configuration_failures": "Failed configuration-domain gates.",
       "index_integrity_failures": "Failed index-integrity-domain gates.",
       "retrieval_quality_failures": "Failed retrieval-quality-domain gates.",

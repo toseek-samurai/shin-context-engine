@@ -174,18 +174,11 @@ void context_delivery() {
     delivery.summarize();
     check(response.at("context_result").at("source_basis") == "search-candidates");
     check(response.at("context_result").at("jsx_usage")[0].at("sites_shown") == 0);
-    auto protected_line = body("     \n");
-    protected_line.update({{"state", "redacted"}, {"end_line", 7}, {"redacted_line_ranges", Json::array({
-        {{"start_line", 7}, {"end_line", 7}, {"rules", Json::array({"bearer-token"})},
-         {"copied_rules", Json::array()}}})}});
-    auto protected_source = envelope(Json::array({protected_line})).at("source_context");
-    protected_source["context"]["omissions"].push_back({{"path", "other.cpp"}, {"reason", "related-file-too-large"}});
-    delivery.query({{"evidence", Json::array()}}, protected_source, scope);
+    auto source = envelope(Json::array({body("token = test_value")})).at("source_context");
+    source["context"]["omissions"].push_back({{"path", "other.cpp"}, {"reason", "related-file-too-large"}});
+    delivery.query({{"evidence", Json::array()}}, source, scope);
     delivery.summarize();
-    const auto& hidden = response.at("context_result");
-    check(hidden.at("redacted_sources") == Json::array({1}) && hidden.at("upstream_omissions") == 1);
-    check(hidden.at("source_basis") == "withheld" && hidden.at("evidence") == "empty");
-    check(hidden.at("next_action") == "respect-hidden-ranges");
+    check(response.at("context_result").at("upstream_omissions") == 1);
     auto empty = envelope(Json::array()).at("source_context");
     delivery.query({{"evidence", Json::array({{{"path", "docs/example.md"}}})}}, empty, scope);
     delivery.summarize();
@@ -217,6 +210,19 @@ int main() {
         const auto saved = original;
         const auto view = source_view(original);
         check(verify(view).at(1) == source && original == saved && view.size() <= 8192);
+        // A fast path for unescaped lines must produce exactly the library's
+        // wire bytes, including empty lines, controls and segment boundaries.
+        const std::vector<std::string> segments{
+            "\n", "plain line\n", "spaces only     ", "with \"quotes\" and \\\n",
+            "a\tb\r\n", std::string("a\0b\n", 4), "\x7f\n", "café\n",
+            std::string(255, 'x') + "\n", std::string(256, 'y')};
+        for (const auto& segment : segments) {
+            const auto rendered = source_view(envelope(Json::array({body(segment)})));
+            check(rendered.find("\nL7+0 " + Json(segment).dump() + "\n") != std::string::npos);
+            check(verify(rendered).at(1) == segment);
+        }
+        const auto invalid = envelope(Json::array({body(std::string("x\xff\n", 3))}));
+        rejects([&] { (void)source_view(invalid); });
         const auto compact_header = Json::parse(view.substr(5, view.find('\n') - 5));
         const auto& columns = compact_header.at("locator_columns");
         check(std::find(columns.begin(), columns.end(), "path") != columns.end() &&
@@ -240,6 +246,14 @@ int main() {
         grouped_omissions();
         const auto projection = shin::observer::project_source_view(original);
         check(projection.text == view && projection.receipt == Json::parse(view.substr(view.rfind("\nEND ") + 5)));
+        auto binding = original;
+        binding.erase("source_context");
+        const auto& borrowed_source = original.at("source_context");
+        const auto borrowed = shin::observer::project_source_view(binding, 8192, &borrowed_source);
+        check(borrowed.text == projection.text && borrowed.receipt == projection.receipt);
+        rejects([&] { shin::observer::project_source_view(original, 8192, &borrowed_source); });
+        binding["live_source_verified"] = false;
+        rejects([&] { shin::observer::project_source_view(binding, 8192, &borrowed_source); });
 #if SHIN_OBSERVER_SOURCE_DISCOVERY
         context_delivery();
 #endif
@@ -255,42 +269,12 @@ int main() {
         check(verify(source_view(envelope(Json::array({body(unicode)})), 32768)).at(1) == unicode);
         check(verify(source_view(envelope(Json::array({body("")})))).at(1).empty());
 
-        auto redacted = envelope(Json::array({body("must-not-leak")}));
-        redacted["source_context"]["context"]["bodies"][0]["state"] = "redacted";
-        redacted["source_context"]["context"]["bodies"][0]["text"] = nullptr;
-        redacted["source_context"]["context"]["omissions"].push_back({{"path", "hidden.cpp"}, {"reason", "redacted"}});
-        const auto hidden = source_view(redacted);
-        check(verify(hidden).empty() && hidden.find("OMISSION ") != std::string::npos);
-        check(hidden.find("must-not-leak") == std::string::npos);
-        const std::string visible = "safe before\r\n\r\n     \r\n   \r\n    \r\nsafe after\r\n";
-        auto& redacted_body = redacted["source_context"]["context"]["bodies"][0];
-        redacted_body["text"] = visible;
-        redacted_body["end_line"] = 12;
-        const auto markers = Json::array({
-            {{"start_line", 9}, {"end_line", 10}, {"rules", Json::array({"private-key-block"})},
-             {"copied_rules", Json::array()}},
-            {{"start_line", 11}, {"end_line", 11}, {"rules", Json::array()},
-             {"copied_rules", Json::array({"bearer-token"})}},
-        });
-        redacted_body["redacted_line_ranges"] = markers;
-        redacted["source_context"]["context"]["collection_complete"] = false;
-        const auto partial = shin::observer::project_source_view(redacted);
-        check(verify(partial.text).at(1) == visible);
-        check(partial.text.find("\nREDACTED L9-L10 {\"copied_rules\":[],\"rules\":[\"private-key-block\"]}\nL9+") != std::string::npos &&
-              partial.text.find("\nREDACTED L11 {\"copied_rules\":[\"bearer-token\"],\"rules\":[]}\nL11+") != std::string::npos &&
-              partial.text.find("\nREDACTED L8") == std::string::npos);
-        check(partial.receipt.at("shown") == Json::array({1}) &&
-            partial.receipt.at("redacted") == Json::array({1}) &&
-            partial.receipt.at("all_native_bodies_shown") == false);
-        redacted_body["redacted_line_ranges"][0]["start_line"] = 7;
-        rejects([&] { source_view(redacted); });
-        redacted_body["redacted_line_ranges"] = markers;
-        redacted_body["text"] = std::string(5000, 'x') + "\r\n\r\n     \r\n   \r\n    \r\nsafe after\r\n";
-        const auto omitted_partial = shin::observer::project_source_view(redacted, 2048);
-        check(verify(omitted_partial.text).empty() &&
-              omitted_partial.text.find("\nREDACTED L9-L10 ") == std::string::npos &&
-              omitted_partial.receipt.at("omitted_for_view_budget") == Json::array({1}));
-
+        auto invalid_body = envelope(Json::array({body("unexpected")}));
+        invalid_body["source_context"]["context"]["bodies"][0]["state"] = "unknown";
+        rejects([&] { source_view(invalid_body); });
+        const std::string visible = "before\\r\\n\\r\\ntoken = test_value\\r\\n   \\r\\n    \\r\\nafter\\r\\n";
+        auto excerpt = body(visible);
+        excerpt["end_line"] = 12;
         const auto capped = source_view(envelope(Json::array({body(std::string(5000, 'x'))})), 2048);
         check(verify(capped).empty() && capped.find("SOURCE 1") != std::string::npos);
         check(capped.find("\"omitted_for_view_budget\":[1]") != std::string::npos && capped.size() <= 2048);
@@ -316,14 +300,14 @@ int main() {
             additional = true;
         }
         check(additional);
-        auto mixed = envelope(Json::array({primary, redacted_body, body(tiny, "extra.cpp")}));
+        auto mixed = envelope(Json::array({primary, excerpt, body(tiny, "extra.cpp")}));
         mixed["source_context"]["context"]["bodies"][1]["text"] = visible;
         bool mixed_marker = false;
         for (std::size_t limit = 2800; limit <= 4600; limit += 67) {
             const auto packed = source_view(mixed, limit);
             const auto decoded = verify(packed);
             if (!decoded.contains(2)) continue;
-            check(decoded.at(2) == visible && packed.find("\nREDACTED L9-L10 ") != std::string::npos);
+            check(decoded.at(2) == visible && packed.find("token = test_value") != std::string::npos);
             if (packed.find("Count decoded newlines") != std::string::npos) mixed_marker = true;
         }
         check(mixed_marker);

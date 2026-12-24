@@ -1,5 +1,7 @@
 #include "context_internal.h"
+#include "request_scoring.h"
 #include <bit>
+#include <utility>
 
 namespace shin::context {
 
@@ -151,22 +153,31 @@ bool section_cannot_improve_unit(const SectionRow& row, const PlannedUnit& unit,
            cannot_win(section_match_upper_bound(row, groups, possible_groups));
 }
 
-void retain_planned_evidence(PlannedUnit& document, const PlannedEvidence& evidence) {
+void retain_planned_evidence(PlannedUnit& document, PlannedEvidence&& evidence, bool preserve_row_ranking) {
     document.best_score = std::max(document.best_score, evidence.score());
-    const std::string type = planned_evidence_type_key(evidence);
-    const auto current_type = document.best_evidence_by_type.find(type);
-    if (current_type == document.best_evidence_by_type.end() ||
-        planned_evidence_better(evidence, current_type->second)) {
-        document.best_evidence_by_type.insert_or_assign(type, evidence);
+    const auto& groups = evidence.matched_groups();
+    document.matched_groups.insert(groups.begin(), groups.end());
+
+    const auto keep = [](auto& table, const auto& key, auto&& candidate) {
+        auto [it, inserted] = table.try_emplace(key, std::forward<decltype(candidate)>(candidate));
+        if (!inserted && planned_evidence_better(candidate, it->second))
+            it->second = std::forward<decltype(candidate)>(candidate);
+    };
+    // Section pruning consults both maps. The subsequent fact pass only
+    // needs representatives for the selection route that will consume them.
+    if (evidence.is_fact() && preserve_row_ranking) {
+        const auto type = planned_evidence_type_key(evidence);
+        keep(document.best_evidence_by_type, type, std::move(evidence));
+        return;
     }
-    for (int group_index : evidence.matched_groups()) {
-        document.matched_groups.insert(group_index);
-        auto current = document.best_evidence_by_group.find(group_index);
-        if (current == document.best_evidence_by_group.end() ||
-            planned_evidence_better(evidence, current->second)) {
-            document.best_evidence_by_group.insert_or_assign(group_index, evidence);
-        }
-    }
+    if (!evidence.is_fact())
+        keep(document.best_evidence_by_type, planned_evidence_type_key(evidence), evidence);
+
+    if (groups.empty()) return;
+    for (std::size_t i = 0; i + 1 < groups.size(); ++i)
+        keep(document.best_evidence_by_group, groups[i], evidence);
+    const int last = groups.back();
+    keep(document.best_evidence_by_group, last, std::move(evidence));
 }
 
 int count_new_groups(const PlannedUnit& document, const std::set<int>& covered_groups) {
@@ -176,11 +187,14 @@ int count_new_groups(const PlannedUnit& document, const std::set<int>& covered_g
                                           }));
 }
 
-bool planned_unit_better(const RetrievalUnitKey& left_key,
-                             const PlannedUnit& left,
-                             const RetrievalUnitKey& right_key,
-                             const PlannedUnit& right,
-                             const std::set<int>& covered_groups) {
+bool better_at_equal_coverage(const RetrievalUnitKey& left_key, int left_score,
+                              const RetrievalUnitKey& right_key, int right_score) {
+    return left_score != right_score ? left_score > right_score : left_key < right_key;
+}
+
+bool planned_unit_better(const RetrievalUnitKey& left_key, const PlannedUnit& left,
+                         const RetrievalUnitKey& right_key, const PlannedUnit& right,
+                         const std::set<int>& covered_groups) {
     const int left_new = count_new_groups(left, covered_groups);
     const int right_new = count_new_groups(right, covered_groups);
     if (left_new != right_new) {
@@ -189,11 +203,60 @@ bool planned_unit_better(const RetrievalUnitKey& left_key,
     if (left.matched_groups.size() != right.matched_groups.size()) {
         return left.matched_groups.size() > right.matched_groups.size();
     }
-    if (left.best_score != right.best_score) {
-        return left.best_score > right.best_score;
-    }
-    return left_key < right_key;
+    return better_at_equal_coverage(left_key, left.best_score, right_key, right.best_score);
 }
+
+using PlannedUnits = std::map<RetrievalUnitKey, PlannedUnit>;
+
+// A source fact is its own unit. For identical matched groups every round
+// compares the same score and unit key, until one winner covers the entire
+// group set. In K rounds at most K-1 other paths can have reached their
+// per-file limit first. Keep the best unit on each of the best K paths.
+// Document rows can gain coverage from later siblings and never enter here.
+class SourceFactChoices {
+public:
+    SourceFactChoices(PlannedUnits& units, const std::set<std::string>& documents, std::size_t limit)
+        : units_(units), documents_(documents), limit_(limit) {}
+
+    PlannedUnit* admit(const FactRow& fact, const MatchScore& match) {
+        // Bound auxiliary storage independently of how many different subsets
+        // occur. Untracked sets take the exhaustive path, without dropping rows.
+        if (limit_ > kMaxQueryGroups || match.matched_group_indices.size() > kMaxQueryGroups ||
+            (by_groups_.size() >= kMaxQueryGroups && !by_groups_.contains(match.matched_group_indices)))
+            return &units_[retrieval_unit_key(fact, documents_)];
+        auto& choices = by_groups_[match.matched_group_indices];
+        auto slot = std::find_if(choices.begin(), choices.end(), [&](auto it) {
+            return it->first.path == fact.path;
+        });
+        if (slot == choices.end() && choices.size() == limit_) {
+            slot = std::max_element(choices.begin(), choices.end(), [](auto a, auto b) {
+                return better_at_equal_coverage(a->first, a->second.best_score, b->first, b->second.best_score);
+            });
+        }
+        // Most rejected records need no serialized unit key or evidence copy.
+        if (slot != choices.end()) {
+            const auto& previous = **slot;
+            if (match.total < previous.second.best_score ||
+                (match.total == previous.second.best_score && fact.path > previous.first.path))
+                return nullptr;
+        }
+        auto key = retrieval_unit_key(fact, documents_);
+        if (slot != choices.end()) {
+            const auto& previous = **slot;
+            if (!better_at_equal_coverage(key, match.total, previous.first, previous.second.best_score)) return nullptr;
+            units_.erase(*slot);
+        }
+        const auto winner = units_.try_emplace(std::move(key)).first;
+        if (slot == choices.end()) choices.push_back(winner);
+        else *slot = winner;
+        return &winner->second;
+    }
+private:
+    PlannedUnits& units_;
+    const std::set<std::string>& documents_;
+    std::size_t limit_;
+    std::map<std::vector<int>, std::vector<PlannedUnits::iterator>> by_groups_;
+};
 
 std::optional<PlannedEvidence> representative_evidence(const PlannedUnit& document,
                                                         const std::set<int>& covered_groups) {
@@ -459,7 +522,7 @@ BriefResult collect_brief_from_index_document_coverage_plan(const RuntimeOptions
                     section_groups[row] |= std::uint64_t{1} << group.group_index;
     }
     std::size_t pruned_section_scores = 0;
-    std::map<RetrievalUnitKey, PlannedUnit> units;
+    PlannedUnits units;
     std::set<RetrievalUnitKey> anchored_documents;
     std::vector<ContextHit> near_sections;
     for_each_generated_section_candidate(options, candidates,
@@ -495,7 +558,7 @@ BriefResult collect_brief_from_index_document_coverage_plan(const RuntimeOptions
             if (match.matched_group_indices.size() == static_cast<std::size_t>(required_group_matches - 1))
                 near_sections.push_back(hit);
         }
-        retain_planned_evidence(units[unit], PlannedEvidence(std::move(hit)));
+        retain_planned_evidence(units[unit], PlannedEvidence(std::move(hit)), preserve_row_ranking);
     });
 
     // A sibling heading can anchor a near-complete body in the same declared
@@ -505,27 +568,47 @@ BriefResult collect_brief_from_index_document_coverage_plan(const RuntimeOptions
             append_planned_section(result, std::move(hit));
     }
 
-    std::set<FactRow> matched_fact_keys;
-    for_each_generated_fact_matching_terms(options, candidates, request.prepared_term_groups, 1,
-                                            [&](const FactRow& fact) {
-        MatchScore match = score_fact_match(fact, request.prepared_term_groups, 1, nullptr, request.scoring.get());
-        if (match.total <= 0) {
-            return;
-        }
-        if (!matched_fact_keys.insert(fact).second) {
+    const int unit_limit = std::max(1, request.limit);
+    SourceFactChoices choices(units, result.planner_document_paths, unit_limit);
+    MatchedFacts matched_fact_keys;
+    for_each_generated_fact_candidate(options, candidates, [&](const FactRow& fact, SnapshotFactRef ref) {
+        // A row-preserving plan can precede another ranking pass. Document
+        // facts can also be revisited when following lifecycle relations.
+        const bool standalone = !preserve_row_ranking && starts_with(fact.source, "source-fact:");
+        MatchScore match = standalone && request.scoring
+            ? request.scoring->coverage_fact(fact, groups)
+            : score_fact_match(fact, groups, 1, nullptr, request.scoring.get());
+        if (match.total <= 0) return;
+        if (!matched_fact_keys.insert(fact, ref)) {
             ++result.deduplicated_facts;
             return;
         }
         ++result.matched_facts;
         count_planned_fact_group(result, fact);
-        FactHit hit{fact, match.total, match.components, match.matched_fields,
-                    match.matched_group_indices, complete_brief_match_priority(result, match)};
-        if (match.matched_group_indices.size() >=
-                static_cast<std::size_t>(required_group_matches)) {
-            append_planned_fact(result, hit);
+        const bool ordinary = match.matched_group_indices.size() >= static_cast<std::size_t>(required_group_matches);
+        PlannedUnit* unit = nullptr;
+        if (!ordinary && starts_with(fact.source, "source-fact:")) {
+            // A standalone record below the row threshold can never qualify
+            // through a document. It can still win a coverage-only round.
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::source_facts.considered;
+            const auto before = units.size();
+#endif
+            if (preserve_row_ranking) return;
+            unit = choices.admit(fact, match);
+            if (!unit) return;
+#ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
+            ++experiment::source_facts.admitted;
+            experiment::source_facts.retained += units.size() - before;
+#endif
+        } else {
+            unit = &units[retrieval_unit_key(fact, result.planner_document_paths)];
         }
-        retain_planned_evidence(units[retrieval_unit_key(fact, result.planner_document_paths)],
-                                PlannedEvidence(std::move(hit)));
+        const bool complete = complete_brief_match_priority(result, match);
+        FactHit hit{fact, match.total, std::move(match.components), std::move(match.matched_fields),
+                    std::move(match.matched_group_indices), complete};
+        if (ordinary) append_planned_fact(result, hit);
+        retain_planned_evidence(*unit, PlannedEvidence(std::move(hit)), preserve_row_ranking);
     });
 
     std::set<RetrievalUnitKey> selected_units;
@@ -550,7 +633,6 @@ BriefResult collect_brief_from_index_document_coverage_plan(const RuntimeOptions
             }
         }
     }
-    const int unit_limit = std::max(1, request.limit);
     while (!preserve_row_ranking && static_cast<int>(selected_units.size()) < unit_limit) {
         auto best = units.end();
         for (auto current = units.begin(); current != units.end(); ++current) {

@@ -103,12 +103,10 @@ void search_warning_overview() {
 void coverage_availability() {
     using namespace shin::ui;
     const Json available{{"phase", "current"}, {"query_ready", true}, {"active_issue", false},
-        {"source_coverage", {{"state", "partial"}, {"redacted_files", 2}}}};
+        {"source_coverage", {{"state", "partial"}, {"reason", "profile-revision-pending"}}}};
     const auto overview = diagnostic_overview(available, true);
-    assert(overview.title == tr("Partial source coverage"));
-    assert(overview.summary.find(std::string(tr("Files with hidden lines: ")) + "2") != std::string::npos);
+    assert(overview.title == tr("Context partially available"));
     assert(project_state(available, true) == ProjectState::current);
-    assert(recovery_options(available, true).title == tr("Coverage details"));
     auto blocked = available;
     blocked["active_issue"] = true; blocked["error_code"] = "access-denied";
     assert(diagnostic_overview(blocked, true).title != overview.title);
@@ -259,8 +257,8 @@ int check_language() try {
     project["query_ready"] = true;
     assert(project_state(project, true) == ProjectState::current);
     assert(diagnostic_overview(project, true).title == shin::ui::tr("Ready"));
-    project["source_coverage"] = {{"state", "partial"}, {"redacted_files", 1}};
-    assert(diagnostic_overview(project, true).title == shin::ui::tr("Partial source coverage"));
+    project["source_coverage"] = {{"state", "partial"}, {"reason", "profile-revision-pending"}};
+    assert(diagnostic_overview(project, true).title == shin::ui::tr("Context partially available"));
     assert(diagnostic_overview(project, false).title == shin::ui::tr("Service offline"));
     project.erase("source_coverage");
     project["query_ready"] = false;
@@ -275,10 +273,6 @@ int check_language() try {
     project["active_issue"] = true;
     assert(project_state(project, true) == ProjectState::blocked);
     assert(diagnostic_overview(project, true).title == shin::ui::tr("Check failed"));
-    project["validation_diagnostic"] = {{"schema_version", "shin.validation-diagnostic.v1"},
-        {"gates", Json::array({{{"id", "doctor"}, {"reasons", Json::array({"secret-like-source-content"})}}})}};
-    assert(diagnostic_overview(project, true).title == shin::ui::tr("Possible secret in sources"));
-    assert(diagnostic_overview(project, true).summary.find(expected("Context unavailable", "Контекст недоступен")) != std::string::npos);
     assert(diagnostic_overview(project, false).title == shin::ui::tr("Service offline"));
     project["validation_diagnostic"] = {{"schema_version", "shin.validation-diagnostic.v1"},
         {"gates", Json::array({{{"id", "eval"}, {"reasons", Json::array({"query-failures"})},
@@ -365,7 +359,7 @@ int check_language() try {
     for (const auto* code : {"refresh-worker-disconnected", "refresh-worker-failed", "snapshot-memory-budget-exceeded"}) {
         const bool budget = std::string_view(code) == "snapshot-memory-budget-exceeded";
         const Json failed_project{{"phase", "blocked"}, {"active_issue", true}, {"error_code", code},
-            {"source_coverage", {{"redacted_files", 1}}}};
+            {"source_coverage", {{"reason", "profile-revision-pending"}}}};
         const auto overview = diagnostic_overview(failed_project, true);
         const auto recovery = recovery_options(failed_project, true);
         assert(overview.title == (budget ? expected("Index size limit", "Лимит размера индекса") :

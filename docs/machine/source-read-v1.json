@@ -3,7 +3,7 @@
   "document": "source-read-v1",
   "status": "accepted",
   "title": "Selected Source Body Reading",
-  "summary": "Native read-only materialization of selected published source-fact physical ranges with exact current-source admission and conservative secret suppression.",
+  "summary": "Native read-only materialization of selected published source-fact physical ranges with exact current-source admission and exact source bytes.",
   "introducedIn": "Core2.0.0-dev.20; development only, not Stable1.27.3",
   "compatibility": "Source read requires a current publication. Generator v26 hashes projected spans and keeps original file hashes for freshness. Rebuild older publications.",
   "interface": {
@@ -38,12 +38,12 @@
     "records": "Distinct requested published records retain request_indices, ID, type, path, physical lines, original source, span hash, range origin, status, authority, evidence kind and verification level. body_index refers to a separately bounded body.",
     "bodies": "One body per identical path/start_line/end_line, even for distinct same-line declarations. The whole-file hash binds original bytes. The span hash binds delivered text. Complete text preserves exact physical bytes, newline style and EOF; whole-line ranges can include neighboring declarations.",
     "omissions": "One descriptor per omitted distinct record, preserving its request indices and an explicit reason. Later records can still fit after a prior whole-record omission.",
-    "completeness": "complete=true means every selected range was delivered unredacted, not that the selection answers the task or covers a compiler declaration, all callers or an entire implementation.",
+    "completeness": "complete=true means every selected range was delivered in full, not that the selection answers the task or covers a compiler declaration, all callers or an entire implementation.",
     "trust": "No authentication, validation, execution or deployment claim. Published provenance is transported, not upgraded. Source hashes are existing noncryptographic content identities."
   },
   "safety": {
     "reader": "Reuse the descriptor-based no-follow reader: regular files only, no symlink components, byte caps and metadata stability. Match full selected file bytes and full physical span before any output.",
-    "redaction": "Scan the complete selected file and its physical lines with source suppression disabled. Publication and audit use the same detection policy. Mask every affected physical line and preserve byte offsets, line breaks and unaffected text. Apply the same projection before index publication. A body crossing masked lines carries state=redacted, masked text and redacted_line_ranges. Each range gives inclusive start_line and end_line within the delivered body, direct scanner matches in rules and originating scanner rules for copied values in copied_rules. Split adjacent lines when their rule sets differ. The MCP source view shows these rules beside each REDACTED marker. The body-level reason summarizes the first hidden range. Redaction makes the read incomplete.",
+    "content": "Admitted source bodies retain original bytes, line endings, coordinates and hashes.",
     "atomicity": "Build output in memory, then reverify current source/publication and selected file metadata. Any refusal discards all pending body output. This is bounded observation, not a lock preventing arbitrary external source edits after verification.",
     "noSideEffects": [
       "source write",

@@ -17,6 +17,11 @@ to check the installed kit.
 | [Send four MCP searches on one connection](cli.md#parallel-mcp-searches) | dev.160 |
 | [Read up to four numbered fragments in one MCP call](cli.md#read-numbered-fragments) | dev.167 |
 | [Search during checkpoint and resume](cli.md#save-and-resume-a-task) | dev.169 |
+| [Inspect exports, a symbol or a change](cli.md#inspect-exports-a-symbol-or-a-change) | dev.171 |
+
+Before upgrading to dev.171 or later, check your [project exclusions](local-kit.md#project-text-and-exclusions).
+Included source text reaches authorized agents without credential masking.
+Keep sensitive values out of task notes and execution reports.
 
 The project-owned tap distributes the complete macOS preview: Core, Observer,
 CLI, MCP, usage collector, Sand TUI and Shin Monitor. It builds from the pinned
@@ -208,7 +213,7 @@ settings during installation, fetch dependencies from moving branches, or
 silently change project approval policy during `brew upgrade`.
 
 Keep the `shin_re2` and `shin_abseil` source tags and SHA-256 pins aligned with
-[SecretScanner.cmake](../shared/cmake/SecretScanner.cmake). The
+[Regex.cmake](../shared/cmake/Regex.cmake). The
 formula stages them before offline CMake configuration. `brew test` checks
 that both licenses ship with the package.
 

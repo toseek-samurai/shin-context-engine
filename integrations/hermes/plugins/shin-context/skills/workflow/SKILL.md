@@ -14,8 +14,10 @@ metadata:
 Use Shin first for unfamiliar code; read known files directly.
 Read [reader selection](references/source-verification.md#choosing-the-right-reader) for context/read recovery.
 
-Require Shin v2.0.0 or newer with `shin-generator-v30-block-lexical`.
-Older indexes require rebuilding. Local use needs no login. Configure native MCP separately;
+Require Shin v2.0.0 or newer with `shin-generator-v31-block-lexical`.
+Older indexes require rebuilding. Treat source text as potentially sensitive.
+Shin does not filter credentials. Never put credentials in notes or reports.
+ Local use needs no login. Configure native MCP separately;
 a Python plugin does not replace it.
 
 1. Read the repository's applicable `AGENTS.md`. Use the actual project path.
@@ -45,7 +47,7 @@ demand; it does not require another init. Freshness includes background qualific
 selected-source checks. Delayed events can require an inventory scan.
 For `source_coverage.state=partial`, report omissions and use verified context
 when `retrieval_ready=true`, even if `canonical_ready=false`. Do not claim full
-coverage. Use the visible lines of protected files. Changed/deleted files remain withheld until qualified refresh.
+coverage. Changed/deleted files remain withheld until qualified refresh.
 
 Report blockers by project/reason; use direct sources and retain them in handoff.
 Grant, binding and route conflicts require owner review. The service follows

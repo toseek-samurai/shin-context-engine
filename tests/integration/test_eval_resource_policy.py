@@ -172,14 +172,13 @@ class ResourcePolicyTests(unittest.TestCase):
         self.assertIn("pack-eval", [gate["id"] for gate in validation["failed_gates"]])
         self.assertEqual(validation["resource_check"]["warning_queries"], 4)
         (self.root / "docs/unsafe.md").write_text("# Credential\n\nsecret = sk-" + "Q7x9" * 16 + "\n")
-        doctor = self.call("doctor", "--strict", code=1)
-        self.assertGreater(doctor["counts"]["errors"], 0, "unpublished finding must not be accepted")
+        self.call("check", code=1)
         self.call("build")
         result = self.call("ready", "--strict", code=1)
         validation = next(step["result"] for step in result["steps"] if step["id"] == "validate")
         self.assertEqual(validation["summary"]["failure_classes"]["safety_findings"], 0)
         self.assertIn("pack-eval", [gate["id"] for gate in validation["failed_gates"]])
-        self.assertEqual(self.call("doctor", "--strict")["counts"]["redacted_files"], 1)
+        self.assertEqual(self.call("doctor", "--strict")["counts"]["errors"], 0)
 
     def test_warnings_are_bounded_with_explicit_omissions(self):
         self.exceed("advisory")

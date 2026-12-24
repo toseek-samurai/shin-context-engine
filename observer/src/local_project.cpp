@@ -57,22 +57,21 @@ template<class Invoke> Json core_result(Invoke&& invoke) {
     return result;
 }
 
-void add_doctor_notices(Json& result, const Json& doctor, bool report_coverage) {
+void add_doctor_notices(Json& result, const Json& doctor) {
     result["documentation_warnings"] = doctor.at("counts").at("broken_links");
-    if (report_coverage) {
-        auto coverage = source_coverage_from_doctor(doctor);
-        if (!coverage.is_null()) result["source_coverage"] = std::move(coverage);
-    }
 }
 
 void copy_bootstrap_notices(Json& result, const Json& readiness) {
     result["documentation_warnings"] = readiness.value("documentation_warnings", Json(0));
-    if (readiness.contains("source_coverage")) result["source_coverage"] = readiness.at("source_coverage");
 }
 
 struct SourceWatch {
     std::shared_ptr<LocalChanges> changes;
     std::uint64_t epoch = 0;
+
+    bool unchanged() const {
+        return changes && changes->healthy() && changes->sequence() == epoch;
+    }
 
     std::function<bool()> hint() const {
         if (!changes) return {};
@@ -119,8 +118,7 @@ struct ValidationObservation {
         if (state != Membership::pending) return state == Membership::quiet;
         // An earlier call is still draining. Spend this call's single
         // wait on the independent watch that predates the opening read.
-        if (!attempt || !attempt->confirm_sources() || !source.changes->healthy() ||
-            source.changes->sequence() != source.epoch) return false;
+        if (!attempt || !attempt->confirm_sources() || !source.unchanged()) return false;
         ++confirmed;
         return true;
     }
@@ -152,7 +150,7 @@ Json bootstrap_readiness(const core::RuntimeOptions& input_options,
             auto detail = core_result(invoke);
             const bool ok = local_gate_ready(true, name, detail);
             if (std::string_view(name) == "doctor")
-                add_doctor_notices(result, detail, ok);
+                add_doctor_notices(result, detail);
             // Use the same gate envelope as canonical validation so bounded
             // diagnostics retain real bootstrap failures rather than empty gates.
             result["gates"].push_back({{"id", name}, {"status", ok ? "passed" : "failed"},
@@ -207,7 +205,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                        const std::function<void(const std::string&)>& progress = {},
                        const std::string& marker = {}, const Json& previous = nullptr,
                        std::unique_ptr<core::AuditedWorktree> expected = {},
-                       const LocalRefreshSession* attempt = nullptr) {
+                       const LocalRefreshSession* attempt = nullptr, SourceWatch source_watch = {}) {
     refresh_progress(progress, "observation");
     // Only a complete, live observation from this tick can seed the expected
     // inventory. Generation independently re-reads and compares it below.
@@ -215,7 +213,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
     expected.reset();
     if (!core::worktree_observation_complete(inventory))
         throw Error("refresh-incomplete-source", "Incomplete source observation cannot replace the active index.");
-    if (core::fnv1a64(core::worktree_identity(options, inventory).dump()) != expected_worktree)
+    if (core::worktree_id(options, inventory) != expected_worktree)
         throw Error("refresh-superseded", "Source changed after the coalesced observation.");
     std::set<std::string> counted;
     std::uintmax_t source_bytes = 0;
@@ -276,7 +274,14 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                                                                 generated.files, options.out_root);
         } else shin::generated_io::publish_snapshot(candidate.path, core::kGeneratedDir, generated.files);
     }
-    const auto source_watch = grant ? SourceWatch{} : watch_sources(options);
+    // Keep the subscription and its original epoch across staging, never the
+    // observation lock or its verdict. The opening audit still reads all inputs.
+    // A queued change is caught by the drain below, even after this cheap check.
+    const bool reuse_watch = incremental && source_watch.unchanged();
+    if (!grant && !reuse_watch) {
+        source_watch = {};
+        source_watch = watch_sources(options);
+    }
     refresh_progress(progress, "candidate-inputs");
     std::vector<std::string> validation_args{"--strict", "--summary"};
     if (grant && !marker.empty()) {
@@ -389,6 +394,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         {"source_read_scan_ms", metrics.at("read_scan_ms")}, {"source_chunking_ms", metrics.at("chunking_ms")},
         {"source_index_ms", metrics.at("sql_index_ms")}, {"source_persist_ms", metrics.at("persist_ms")}};
     validation.record(work);
+    if (reuse_watch) work["validation_watch_reused"] = true;
     if (cache_watch.confirmed) work["source_peer_checks"] = cache_watch.confirmed;
     if (const auto& segments = options.incremental_sources) {
         work["retained_source_segments"] = segments->retained_segments;
@@ -557,7 +563,7 @@ void add_followup_context(LocalContextDelivery& delivery, const Config& config, 
         throw Error("source-snapshot-mismatch", "Follow-up must use the current prepared snapshot returned by query.");
     if (request.command == "inspect") {
         const auto source = inspect_source(config, request.path, request.snapshot, options.generation_admission,
-                                           request.inspect_symbol, request.inspect_cursor);
+                                           request.inspect_symbol, request.inspect_cursor, request.inspect_analysis);
         delivery.followup(source.at("source_inspection"));
     } else {
         const auto source = read_source(config, source_read_selection(request).dump(), options.generation_admission);
@@ -708,9 +714,8 @@ SourceWatch watch_sources(const core::RuntimeOptions& options) {
         auto changes = std::make_shared<LocalChanges>(std::vector<fs::path>{options.root},
             [policy = std::move(policy)](const fs::path& path, bool directory) {
                 return local_source_relevant(policy, path, directory);
-            });
-        changes->flush();
-        if (!changes->healthy()) return {};
+            }, std::function<void()>{}, std::vector<fs::path>{}, LocalChanges::Start::optional);
+        if (!changes->begin_observation()) return {};
         const auto epoch = changes->sequence();
         return {std::move(changes), epoch};
     } catch (...) { return {}; } // Optional reuse; full native verification remains the fallback.
@@ -811,13 +816,13 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                 auto value = m.measure(metric, [&] { return core_result(invoke); });
                 const bool ready = local_gate_ready(options.profile.bootstrap_only, id, value);
                 if (std::string_view(id) == "doctor")
-                    add_doctor_notices(notices, value, ready && options.profile.bootstrap_only);
+                    add_doctor_notices(notices, value);
                 checks.push_back({{"id", id}, {"ok", ready}});
                 return ready;
             };
             // A service-local identity can deduplicate only the structural
             // doctor verdict. Both processes still verify every artifact, the
-            // full inventory, exclusions, links, live secret scan and profile.
+            // full inventory, exclusions, links, source hashes and profile.
             // Publication, manual routes and the first check always run doctor.
             std::string identity;
             if (live && !candidate && (current || reader_snapshot))
@@ -829,15 +834,11 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
             if (same) {
                 const auto& manifest = materialized ? materialized->manifest() : snapshot.manifest;
                 notices["documentation_warnings"] = manifest.value("broken_local_link_count", 0);
-                const auto coverage = source_coverage_summary(manifest);
-                if (!coverage.is_null()) notices["source_coverage"] = coverage;
                 checks.push_back({{"id", "doctor"}, {"ok", true}, {"reused", true}});
             } else {
-                double projection_ms = 0;
                 ok = check("doctor", "qualification_doctor_ms", [&] {
-                    return core::run_doctor(options, {"--strict"}, &projection_ms);
+                    return core::run_doctor(options, {"--strict"});
                 }) && ok;
-                m.values["qualification_projection_ms"] = projection_ms;
             }
             if (binding.value("marker", Json("")) != "") {
                 const auto adopted = m.measure("qualification_adoption_ms", [&] { return core_result([&] { return core::run_adoption_check(options.root, config.profile_dir,
@@ -1448,15 +1449,9 @@ Json attached_project(const LocalProjectRequest& request, const fs::path& root, 
                             binding.at("generator_version") == core::kGeneratorVersion));
     auto result = envelope(request.command, local_ready);
     LocalContextDelivery delivery(result, config);
-    // The held publication and final byte fence cover this request-owned load.
-    // Reuse its parsed manifest instead of verifying and parsing the same output
-    // again just to project coverage; readers still materialize/check every byte.
-    std::optional<core::VerifiedSnapshot> coverage_snapshot;
+    // A standalone status request still verifies the entire published snapshot.
     if (runtime_ready && !reader_snapshot)
-        coverage_snapshot = core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
-    const auto coverage = runtime_ready ? source_coverage_summary(
-        reader_snapshot ? reader_snapshot->manifest() : coverage_snapshot->manifest) : Json();
-    if (!coverage.is_null()) result["source_coverage"] = coverage;
+        (void)core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
     if (runtime_ready) result["source_scope"] = core::source_discovery_scope(options.profile);
     result.update({{"binding_kind", "existing-route"}, {"local_ready", local_ready}, {"retrieval_ready", local_ready}, {"canonical_ready", canonical_ready},
         {"readiness_scope", "selected-canonical-route"}, {"project_quality", runtime_ready ? (canonical_ready ? "declared-checks-passed" : "degraded") : "blocked"},
@@ -1571,7 +1566,6 @@ Json attached_project(const LocalProjectRequest& request, const fs::path& root, 
             {"prepared_new_snapshot", local_ready && loaded->at("prepared_snapshot") != binding.at("prepared_snapshot")},
             {"next_action", result.at("next_action")}});
         tick["quality_warning"] = result.at("quality_warning");
-        if (local_ready && !coverage.is_null()) tick["source_coverage"] = coverage;
         tick["refresh_work"] = qualification_metrics.values;
         if (published_qualification && published_qualification->work.is_object())
             tick["refresh_work"].update(published_qualification->work);
@@ -2032,7 +2026,8 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         refresh_stage(request, "observation");
         CurrentObservation current;
         const bool capture = checking_automatic && options.profile.automatic_project_files;
-        if (capture) current.membership = source_membership_observation(options);
+        auto source_watch = capture ? watch_sources(options) : SourceWatch{};
+        current.membership = source_watch.hint();
         auto observation = capture ?
             sample_for_qualification(config, root_identity, current, request.maintenance_progress) :
             sample_worktree(config, root_identity, fresh_kit, request.maintenance_progress);
@@ -2109,7 +2104,7 @@ static Json local_project_impl(const LocalProjectRequest& input) {
             }
             published_qualification = publish_refreshed(options, config, data, home, request.maintenance_worktree,
                 authority, nullptr, repair, {}, request.maintenance_progress, {}, previous,
-                previous.is_object() ? std::move(expected) : nullptr, idle_session.get());
+                previous.is_object() ? std::move(expected) : nullptr, idle_session.get(), std::move(source_watch));
             result["rebuilt"] = true;
             result["refresh_work"] = published_qualification->work;
         }
@@ -2124,7 +2119,7 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         const auto read = current.lock ? nullptr : core::lock_index_for_read(options.out_root);
         RefreshMeasurements publication_metrics;
         const auto readiness = readiness_for_generation(current.lock ? &current : nullptr, &publication_metrics);
-        for (const auto* key : {"qualification_doctor_ms", "qualification_projection_ms", "qualification_freshness_ms"})
+        for (const auto* key : {"qualification_doctor_ms", "qualification_freshness_ms"})
             if (publication_metrics.values.contains(key)) result["refresh_work"][key] = publication_metrics.values.at(key);
         if (readiness.at("ok") != true)
             throw Error("refresh-not-current", "Source changed during refresh; no current context is declared.");
@@ -2283,13 +2278,14 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         // source change; its lock alone must not evict this generation.
         const auto authority = [config = Config(config), workspace = workspace, binding = Json(binding), root = root,
                                 data, guard_enrollment, config_document = config_document,
+                                data_identity = binding.at(private_slot ? "data_identity" : "workspace_identity").get<std::string>(),
+                                settings_identity = directory_identity(data / "config", true),
                                 output_identity = directory_identity(config.out_dir), lifecycle = lifecycle] {
             if (require_local_project_active(workspace) != lifecycle)
                 throw Error("project-detached", "Project lifecycle changed; prepare a new resident reader.");
-            StateStore current(data, false);
-            StateStore settings(data / "config", false);
             guard_enrollment();
-            if (current.load() != std::optional<Json>(binding) || settings.load() != config_document ||
+            const auto current = StateStore::read_bound(data, data_identity);
+            if (!current || *current != binding || StateStore::read_bound(data / "config", settings_identity) != config_document ||
                 core::make_profile(config.profile, config.profile_dir).config_hash != binding.at("profile_config_hash").get<std::string>() ||
                 directory_identity(root) != binding.at("root_identity").get<std::string>() ||
                 directory_identity(workspace, true) != binding.at("workspace_identity").get<std::string>() ||
@@ -2373,6 +2369,9 @@ namespace {
 // index steps past the regular 15-second reconciliation delay.
 constexpr std::array<unsigned, 7> kIdleDelaysMs{1000, 2000, 4000, 8000, 15000, 30000, 60000};
 constexpr unsigned kRegularIdleLimit = 4;
+// One early observation and one confirmation per quiet generation. Neither
+// changes the two-observation publication rule or a failed check's backoff.
+constexpr auto kEditConfirmation = std::chrono::milliseconds(100);
 
 // A scheduling hint, never a readiness decision. No new kit, pending
 // publication or manual grant may take the read-only startup path.
@@ -2523,8 +2522,11 @@ public:
             idle_checks = 0;
             // Loss of native notifications restores the regular scan cadence,
             // never a 20ms scan storm or indefinite suppression of refresh.
-            if (!failures && !storage_retry)
-                due = std::min(due, last_completed + std::chrono::seconds(1));
+            if (!failures && !storage_retry) {
+                const bool fresh_change = changes->healthy() && !changed_during_check &&
+                    (state.at("phase") == "current" || state.at("phase") == "partial");
+                due = std::min(due, last_completed + (fresh_change ? kEditConfirmation : std::chrono::milliseconds(1000)));
+            }
         }
         if (now < due) return false;
         if (!queued && !prepared_turn) queued = now;
@@ -2683,10 +2685,19 @@ public:
             state.at("refresh_authority") == "private-bootstrap";
         const auto idle_limit = extended_idle ? static_cast<unsigned>(kIdleDelaysMs.size() - 1) : kRegularIdleLimit;
         idle_checks = idle ? std::min(idle_limit, idle_checks + 1) : 0;
+        const bool confirm_edit = state.at("phase") == "coalescing" && result.value("ok", false) &&
+            !request.maintenance_worktree.empty() && monitor_stable && !monitor_requalification && !confirming;
+        // A read interrupted by an edit has no worktree to confirm. Keep its
+        // ordinary retry delay, but do not spend the first stable observation's
+        // short confirmation or rearm it in the middle of a burst.
+        const bool interrupted = !result.value("ok", false) &&
+            result.value("retry_reason", "") == "file-changed-during-verification";
+        confirming = state.at("phase") == "coalescing" && (confirming || !interrupted);
+        changed_during_check = !monitor_stable;
         state["retry_after_ms"] = failures ?
             refresh_failure_delay_ms(result.contains("error") && result.at("error").is_object() ?
                 result.at("error").value("code", "") : "", failures) :
-            kIdleDelaysMs[idle_checks];
+            confirm_edit ? static_cast<unsigned>(kEditConfirmation.count()) : kIdleDelaysMs[idle_checks];
         state["change_monitor_healthy"] = changes->healthy() && !monitor_requalification;
         state["change_monitor_restarts"] = monitor_restarts;
         state["change_monitor_recoveries"] = monitor_recoveries;
@@ -2787,6 +2798,7 @@ private:
     std::uint64_t monitor_restarts = 0, monitor_recoveries = 0;
     bool monitor_requalification = false;
     bool dirty = false;
+    bool confirming = false, changed_during_check = false;
     std::optional<RefreshIntent::Clock::time_point> queued;
     std::optional<RefreshIntent> prepared_turn;
     std::string last_monitor_error;

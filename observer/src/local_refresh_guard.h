@@ -116,7 +116,7 @@ inline std::string qualification_image_digest(const fs::path& executable, bool r
             [executable](const fs::path& path, bool directory) {
                 return path == executable || (directory &&
                     std::mismatch(executable.begin(), executable.end(), path.begin(), path.end()).second == path.end());
-            });
+            }, std::function<void()>{}, std::vector<fs::path>{}, LocalChanges::Start::optional);
     }
     const auto epoch = changes->sequence();
     // Native delivery is optional for this cache only. On macOS the

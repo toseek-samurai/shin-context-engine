@@ -180,9 +180,6 @@ bool extension_allowed(const std::vector<std::string>& extensions, const std::st
 std::string basename_of(const std::string& path);
 bool contains_any(const std::string& lower_text, const std::vector<std::string>& terms);
 void append_unique_string(std::vector<std::string>& values, const std::string& value);
-SecretScanHit detect_secret_like_text(const std::string& text, bool allow_source_suppression = true,
-                                     std::string_view source_path = {});
-std::string redact_sensitive_text(const std::string& text);
 std::string detect_area(const std::string& path);
 std::string detect_doc_type(const std::string& path,
                             const std::string& format,
@@ -306,10 +303,11 @@ PreparedTermGroups prepare_term_groups(const std::vector<std::vector<std::string
 PreparedMatchTerm prepare_match_term(std::string_view term);
 std::string normalize_match_text(std::string_view text);
 std::vector<std::string> lexical_match_terms(std::string_view text, bool sorted = true);
-std::vector<FieldMatchInput> section_match_fields(const SectionRow& row);
+class FieldKeyPlan;
+std::vector<FieldMatchInput> section_match_fields(const SectionRow& row, const FieldKeyPlan* plan = nullptr);
 bool section_has_non_body_query_match(const SectionRow& row, const PreparedTermGroups& groups,
                                      bool include_document_identity = true);
-std::vector<FieldMatchInput> fact_match_fields(const FactRow& row);
+std::vector<FieldMatchInput> fact_match_fields(const FactRow& row, const FieldKeyPlan* plan = nullptr);
 bool identifier_word_boundary(std::string_view text, std::size_t index);
 std::string render_document_row_index(const GeneratedRows& rows);
 std::set<std::string> whole_document_paths(const RuntimeOptions& options, const Json* manifest = nullptr);
@@ -389,6 +387,23 @@ void push_brief_section_match(BriefResult& result,
                               const SectionRow& section,
                               const MatchScore& match,
                               int per_doc_limit);
+// Borrowed only while the supplying immutable snapshot lives. File and
+// sequential scans have no stable row bytes and pass an empty reference.
+struct SnapshotFactRef {
+    std::string_view bytes;
+    FactRow (*decode)(std::string_view) = nullptr;
+};
+// Keep this lookup local to one visit. No borrowed row enters a BriefResult.
+class MatchedFacts {
+public:
+    bool insert(const FactRow& fact, SnapshotFactRef ref);
+private:
+    std::map<std::string, SnapshotFactRef> first_;
+    std::set<FactRow> rows_;
+};
+void push_indexed_brief_fact_match(BriefResult& result, MatchedFacts& seen,
+                                   const FactRow& fact, SnapshotFactRef ref,
+                                   const MatchScore& match, int limit, int per_doc_limit);
 void push_brief_fact_match(BriefResult& result,
                            const FactRow& fact,
                            const MatchScore& match,
@@ -481,6 +496,9 @@ void for_each_generated_section_matching_terms(
 void for_each_generated_section_candidate(
     const RuntimeOptions& options, const CandidateRows& candidates,
     const std::function<void(int, const SectionRow&)>& handle);
+void for_each_generated_fact_candidate(
+    const RuntimeOptions& options, const CandidateRows& candidates,
+    const std::function<void(const FactRow&, SnapshotFactRef)>& handle);
 void for_each_generated_fact_matching_terms(
     const RuntimeOptions& options,
     const CandidateRows& candidates,
@@ -492,12 +510,12 @@ GeneratedPathProbe probe_generated_path(const RuntimeOptions& options,
                                         std::size_t max_rows_per_store = 512);
 void for_each_jsonl_line_if_exists(const fs::path& path,
                                    const std::function<void(const std::string&)>& handle);
-SectionRow parse_section_row(const std::string& line);
+SectionRow parse_section_row(std::string_view line);
 SourceDoc parse_document_row(const std::string& line);
 LinkRow parse_link_row(const std::string& line);
-FactRow parse_generated_fact_row(const std::string& line);
-FactRow parse_decision_as_fact_row(const std::string& line);
-FactRow parse_typed_reference_as_fact_row(const std::string& line);
+FactRow parse_generated_fact_row(std::string_view line);
+FactRow parse_decision_as_fact_row(std::string_view line);
+FactRow parse_typed_reference_as_fact_row(std::string_view line);
 [[noreturn]] void throw_file_changed_during_verification(const fs::path& path);
 
 int run_profile_check(const RuntimeOptions& options, const std::vector<std::string>& args);
@@ -509,8 +527,7 @@ int run_adoption_plan(const fs::path& root,
                       const fs::path& profile_dir,
                       const std::optional<std::string>& candidate_profile_id,
                       const std::vector<std::string>& args);
-bool published_projection_matches(const RuntimeOptions& options);
-int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args, double* projection_ms = nullptr);
+int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args);
 DoctorResult inspect_generated_kb_health(const RuntimeOptions& options, bool strict);
 int run_context(const RuntimeOptions& options, const std::vector<std::string>& args);
 int run_brief(const RuntimeOptions& options, const std::vector<std::string>& args);

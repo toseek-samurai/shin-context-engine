@@ -21,8 +21,7 @@ tui::Snapshot fixture() {
             {{"name", "shin-context-engine"}, {"root", "/workspace/shin-context-engine"}, {"id", "shin"},
              {"phase", "current"}, {"query_ready", true}, {"source_coverage", {{"state", "complete"}}}},
             {{"name", "atlas-workspace"}, {"root", "/workspace/atlas-workspace"}, {"id", "atlas"},
-             {"phase", "current"}, {"query_ready", true}, {"source_coverage", {{"state", "partial"}, {"redacted_files", 1},
-                {"files", Json::array({{{"path", "tests/example-config.txt"}, {"reason", "credential-assignment"}}})}}}},
+             {"phase", "current"}, {"query_ready", true}, {"source_coverage", {{"state", "partial"}, {"reason", "profile-revision-pending"}}}},
             {{"name", "kestrel-api"}, {"root", "/workspace/kestrel-api"}, {"id", "api"},
              {"phase", "checking"}, {"query_ready", false}},
             {{"name", "console-web"}, {"root", "/workspace/console-web"}, {"id", "web"},
@@ -54,8 +53,6 @@ tui::Snapshot fixture() {
         project["publications"] = 17 + i;
         project["last_success_age_ms"] = 4000;
         project["failures"] = i == 3 ? 2 : 0;
-        if (project.contains("source_coverage") && !project["source_coverage"].contains("redacted_files"))
-            project["source_coverage"]["redacted_files"] = 0;
         history["projects"].push_back({{"id", project["id"]}, {"requests", requests[i]}, {"errors", i == 3 ? 2 : 0}});
         s.storage["projects"].push_back({{"root", project["root"]}, {"used_bytes", sizes[i] * 1048576ULL},
             {"cache_bytes", (sizes[i] - 12) * 1048576ULL}, {"reason", "external-caches-only"}});
@@ -224,9 +221,9 @@ int main(int argc, char** argv) {
         require(render(historical, historical_state).plain.find("Ready: 1 · Blocked: 0 · Notices: 0") != std::string::npos,
             "historical failures reported as a current readiness warning");
         auto partial = historical;
-        partial.service["telemetry"]["project_states"][0]["source_coverage"] = {{"state", "partial"}, {"redacted_files", 2}};
+        partial.service["telemetry"]["project_states"][0]["source_coverage"] = {{"state", "partial"}, {"reason", "profile-revision-pending"}};
         require(render(partial, historical_state).plain.find("Ready: 1 · Blocked: 0 · Notices: 1") != std::string::npos,
-            "quarantined files made a searchable project look blocked");
+            "partial selection made a searchable project look blocked");
         tui::State state;
         auto result = render(snapshot, state);
         require(result.plain.find(SHIN_OBSERVER_VERSION) != std::string::npos, "kit version absent");
@@ -282,14 +279,13 @@ int main(int argc, char** argv) {
         combined_detail.project = "/workspace/shin-context-engine";
         combined_detail.detail = true;
         const auto combined = render(advisory_snapshot, combined_detail, 80, 24, false, true).plain;
-        require(combined.find("Partial source coverage") != std::string::npos &&
+        require(combined.find("Context partially available") != std::string::npos &&
             combined.find("Some search checks missed expected evidence.") != std::string::npos &&
             combined.find("Broken documentation links: 2.") != std::string::npos, "one project warning hid another");
         require(tui::project_status(snapshot.service["telemetry"]["project_states"][3], true).tone == tui::Tone::error, "blocked state not red");
         state.project = "/workspace/atlas-workspace"; state.detail = true;
         result = render(snapshot, state);
-        require(result.plain.find("tests/example-config.txt") != std::string::npos &&
-            result.plain.find("credential-assignment") != std::string::npos, "excluded file detail absent");
+        require(result.plain.find("Coverage: partial") != std::string::npos, "partial coverage missing");
         if (argc == 2) capture(result, argv[1], "project-detail-en");
         for (const auto& [tab, name, expected] : std::array{
                 std::tuple{2, "timing-en", "Queries: 246"},

@@ -436,8 +436,12 @@ void only_the_callers_drain_can_stop_a_scan() {
           "no event to delay for the read fence");
     std::function<bool()> own, peer = [] { return true; };
     auto waiting = std::async(std::launch::async, [&] {
-        return !changes.flush_for_query(own) && own && !own() &&
-               !changes.flush_for_query(peer) && !peer;
+        LocalChanges::FlushTiming timing;
+        if (changes.flush_for_query(own, &timing) || !own || own() ||
+            timing.delivery != LocalChanges::Membership::timed_out) return false;
+        timing.inventory_ms = 1;
+        return !changes.flush_for_query(peer, &timing) && !peer &&
+               timing.delivery == LocalChanges::Membership::pending && timing.inventory_ms == 0;
     });
     const auto status = waiting.wait_for(std::chrono::seconds(1));
     release.send();
@@ -473,7 +477,8 @@ void shared_callback_does_not_pin_peer_teardown() {
         const auto epoch = peer->sequence();
         const auto slow = peer->membership_since(epoch);
         const auto next = peer->membership_since(epoch);
-        return slow == LocalChanges::Membership::timed_out && next == LocalChanges::Membership::pending;
+        return slow == LocalChanges::Membership::timed_out && next == LocalChanges::Membership::pending &&
+            !peer->begin_observation();
     });
     if (probe.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
         release.set_value();

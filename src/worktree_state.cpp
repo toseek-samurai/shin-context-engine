@@ -96,20 +96,6 @@ std::map<std::string, SourceState> current_document_sources(const RuntimeOptions
     return result;
 }
 
-struct TextAudit {
-    std::string hash;
-    SecretScanHit hit;
-
-    void record(const std::string& path, DoctorSourceAudit& audit) const {
-        if (hit.found) audit.findings.push_back({path, hash, hit.kind});
-        ++audit.scanned_files;
-    }
-};
-
-TextAudit audit_source_text(const std::string& path, const std::string& content) {
-    return {fnv1a64(content), source_range_secret(content, path)};
-}
-
 std::map<std::string, SourceState> current_source_fact_sources(
     const RuntimeOptions& options,
     const SourceFactPathResult& paths,
@@ -126,18 +112,16 @@ std::map<std::string, SourceState> current_source_fact_sources(
             return;
         }
         FileFingerprint fingerprint;
-        if (audit && !path_matches_any_profile_prefix(path, options.profile.secret_scan_exclude_prefixes)) {
+        if (audit) {
             const auto content = read_project_text(options.root, path,
                 static_cast<std::size_t>(options.profile.source_fact_max_file_bytes));
             if (content.size() != metadata.byte_count ||
                 source_file_metadata(full_path, "verify-source-metadata") != metadata)
                 throw_source_changed_during_verification("verify-source-metadata");
-            auto checked = audit_source_text(path, content);
-            checked.record(path, *audit);
-            fingerprint = {metadata, std::move(checked.hash)};
+            fingerprint = {metadata, fnv1a64(content)};
+            ++audit->scanned_files;
         } else {
             fingerprint = source_fingerprint_file(full_path, "read-source-content", &metadata);
-            if (audit) ++audit->excluded_files;
         }
         states[index] = {path, "scanned", fingerprint.content_hash,
                          fingerprint.metadata.byte_count, fingerprint.metadata, true};
@@ -223,27 +207,17 @@ CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSou
     ProjectFiles::TextVisitor visit;
     if (audit && options.profile.automatic_project_files) {
         visit = [&](std::span<const ProjectFiles::VerifiedText> batch) {
-            // The bounded reads have joined. Borrow their buffers and keep the
-            // same two-worker ceiling. Only the caller updates the shared audit.
-            std::vector<TextAudit> checked(batch.size());
-            const auto workers = std::min(ProjectFiles::max_text_workers, worker_count_for_items(batch.size(), 8));
-            parallel_for_indices(batch.size(), [&](std::size_t i) {
-                checked[i] = audit_source_text(batch[i].path, batch[i].content);
-            }, workers);
+            // Hash each bounded, verified buffer before it leaves the batch.
             for (std::size_t i = 0; i < batch.size(); ++i) {
                 const auto& item = batch[i];
-                checked[i].record(item.path, *audit);
+                ++audit->scanned_files;
                 inventory.source_facts.emplace(item.path, SourceState{item.path, "scanned",
-                    std::move(checked[i].hash), item.metadata.byte_count, item.metadata, true});
+                    fnv1a64(item.content), item.metadata.byte_count, item.metadata, true});
             }
         };
     }
     const auto selection = select_worktree(options, "enumerate-source-root", visit);
-    if (visit && selection.facts.capped_file_count == 0) {
-        std::sort(audit->findings.begin(), audit->findings.end(), [](const auto& left, const auto& right) {
-            return left.path < right.path;
-        });
-    } else {
+    if (!visit || selection.facts.capped_file_count != 0) {
         if (visit) {
             // Capping selects paths in sorted order, independent of traversal order.
             inventory.source_facts.clear();
@@ -383,32 +357,17 @@ void append_source_changes(const std::string& scope,
     }
 }
 
-Json inventory_identity(const RuntimeOptions& options,
-                        const CurrentInventory& inventory) {
-    Json identity = {
-        {"profile", options.profile.id},
-        {"profile_config_hash", profile_config_hash(options.profile)},
-        {"source_fact_candidate_files", inventory.source_fact_candidate_files},
-        {"source_fact_capped_files", inventory.source_fact_capped_files},
-        {"sources", Json::array()}
-    };
-    auto append = [&](const std::string& scope,
-                      const std::map<std::string, SourceState>& states) {
-        for (const auto& [path, state] : states) {
-            identity["sources"].push_back({
-                {"scope", scope},
-                {"path", path},
-                {"status", state.status},
-                {"content_hash", state.content_hash.empty() ? Json(nullptr)
-                                                               : Json(state.content_hash)},
-                {"bytes", state.byte_count}
-            });
-        }
-    };
-    append("document", inventory.documents);
-    append("source-fact", inventory.source_facts);
-    if (!inventory.exclusions.revision.empty()) identity["project_exclusions"] = inventory.exclusions.revision;
-    return identity;
+void hash_json_string(Fnv1a64Hasher& hash, const std::string& value) {
+    // Keep the JSON writer's escaping and strict UTF-8 checks on the slow path.
+    if (std::any_of(value.begin(), value.end(), [](unsigned char c) {
+            return c < 0x20 || c >= 0x80 || c == '"' || c == '\\';
+        })) {
+        hash.update(Json(value).dump());
+        return;
+    }
+    hash.update("\"");
+    hash.update(value);
+    hash.update("\"");
 }
 
 int manifest_nonnegative_int(const Json& object,
@@ -480,8 +439,45 @@ WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& opti
     return {std::move(payload), std::move(selection.facts.paths)};
 }
 
-Json worktree_identity(const RuntimeOptions& options, const WorktreeInventory& inventory) {
-    return inventory_identity(options, inventory);
+void hash_worktree_identity(Fnv1a64Hasher& hash, const RuntimeOptions& options, const WorktreeInventory& inventory) {
+    // Preserve the compact, key-sorted JSON byte stream without constructing
+    // a JSON object for every path. The sources array is the final field.
+    Json header{{"profile", options.profile.id}, {"profile_config_hash", profile_config_hash(options.profile)},
+                {"source_fact_candidate_files", inventory.source_fact_candidate_files},
+                {"source_fact_capped_files", inventory.source_fact_capped_files}};
+    if (!inventory.exclusions.revision.empty()) header["project_exclusions"] = inventory.exclusions.revision;
+    auto bytes = header.dump();
+    bytes.pop_back();
+    hash.update(bytes);
+    hash.update(R"(,"sources":[)");
+    bool first = true;
+    const auto append = [&](std::string_view scope, const WorktreeInventory::Selection& states) {
+        for (const auto& [path, state] : states) {
+            if (!first) hash.update(",");
+            first = false;
+            hash.update(R"({"bytes":)");
+            hash.update(std::to_string(state.byte_count));
+            hash.update(R"(,"content_hash":)");
+            if (state.content_hash.empty()) hash.update("null");
+            else hash_json_string(hash, state.content_hash);
+            hash.update(R"(,"path":)");
+            hash_json_string(hash, path);
+            hash.update(R"(,"scope":")");
+            hash.update(scope);
+            hash.update(R"(","status":)");
+            hash_json_string(hash, state.status);
+            hash.update("}");
+        }
+    };
+    append("document", inventory.documents);
+    append("source-fact", inventory.source_facts);
+    hash.update("]}");
+}
+
+std::string worktree_id(const RuntimeOptions& options, const WorktreeInventory& inventory) {
+    Fnv1a64Hasher hash;
+    hash_worktree_identity(hash, options, inventory);
+    return hash.digest();
 }
 
 bool worktree_observation_complete(const WorktreeInventory& inventory) {
@@ -584,13 +580,12 @@ Json compare_worktree(const RuntimeOptions& options, const Json& manifest,
     const int total_changes = metadata_changes + document_changes.total() +
                               source_fact_changes.total();
     const bool current = total_changes == 0;
-    const Json identity = inventory_identity(options, inventory);
 
     Json output = Json::object();
     output["current"] = current;
     output["worktree"] = {
         {"root", options.root.generic_string()},
-        {"worktree_id", fnv1a64(identity.dump())},
+        {"worktree_id", worktree_id(options, inventory)},
         {"profile", options.profile.id},
         {"profile_config_hash", current_profile_hash},
         {"documents", inventory.documents.size()},

@@ -165,8 +165,6 @@ private:
                     bool success_age_available = false, has_issue = false;
                     std::optional<double> success_age;
                     std::uint64_t failures = 0;
-                    std::uint64_t partial_files = 0;
-                    Json partial_details = Json::array();
                     std::string phase;
                     for (const auto& row : rows) {
                         if (row.value("root", std::string{}) != review.root) continue;
@@ -181,21 +179,12 @@ private:
                         success_age = shin::ui::age_ms(row, "last_success_age_ms", elapsed);
                         if (row.contains("source_coverage") && row.at("source_coverage").is_object()) {
                             partial = row.at("source_coverage").value("state", std::string{}) == "partial";
-                            partial_files = shin::ui::count(row.at("source_coverage"), "redacted_files");
-                            const auto files = row.at("source_coverage").value("files", Json::array());
-                            if (files.is_array()) for (const auto& file : files) {
-                                if (!file.is_object() || partial_details.size() >= 8) continue;
-                                const auto path = file.value("path", std::string{});
-                                const auto reason = file.value("reason", std::string{});
-                                if (path.empty() || path.size() > 160 || fs::path(path).is_absolute() ||
-                                    std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 32 || c == 127; })) continue;
-                                partial_details.push_back({{"path", path}, {"reason", shin::context::source_redaction_rule(reason)}});
-                            }
+
                         }
                         break;
                     }
                     profile_review->observed(review.root, success_age, success_age_available, failures,
-                        !found || conflicted, has_issue, phase, partial, partial_files, std::move(partial_details));
+                        !found || conflicted, has_issue, phase, partial);
                 }
             } catch (const Error& error) {
                 if (stop.stop_requested()) return;
@@ -1093,17 +1082,7 @@ void render_profile_review(const ViewState& view, const std::string& current_roo
     if (state.status == "success" || state.status == "partial") {
         if (state.status == "success") profile_review_message(shin::ui::tr("Changes accepted. Project context updated."), green);
         else {
-            const auto message = state.partial_files
-                ? std::to_string(state.partial_files) + shin::ui::tr(" files contain hidden lines. Other lines remain available.")
-                : shin::ui::tr("Project context is partially available; see project status for the reason.");
-            profile_review_message(message.c_str(), amber);
-            for (const auto& file : state.partial_details) {
-                const auto path = file.value("path", std::string{});
-                const auto reason = file.value("reason", std::string{});
-                const auto detail = path + " · " + std::string(shin::context::source_redaction_rule(reason));
-                profile_review_message(detail.c_str(), muted);
-            }
-            profile_review_message(shin::ui::tr("Details are also available in project status."), muted);
+            profile_review_message(shin::ui::tr("Project context is partially available; see project status for the reason."), amber);
         }
         ImGui::EndChild();
         return;

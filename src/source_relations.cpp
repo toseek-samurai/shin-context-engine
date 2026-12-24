@@ -57,6 +57,13 @@ bool named_source_relation_kind(std::string_view kind) noexcept {
         kind == "source-handler" || kind == "source-member";
 }
 
+bool test_or_example(std::string_view path) {
+    for (const auto part : {"test/", "tests/", "e2e/", "__tests__/", "examples/", "demo/", "stories/"})
+        if (path.starts_with(part) || path.find(std::string("/") + part) != path.npos) return true;
+    return path.find(".spec.") != path.npos || path.find(".test.") != path.npos ||
+        path.find(".stories.") != path.npos || path.ends_with("Test.java") || path.ends_with("Tests.cs");
+}
+
 bool jsx_usage_site(const GraphLink& link) noexcept {
     const auto& path = link.path;
     return link.kind == "source-jsx" && link.target_start_line > 0 &&
@@ -151,6 +158,8 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                     links.back().target_end_line = binding.end_line;
                     links.back().target_range_origin = binding.range_origin;
                     links.back().source_symbol = reference.source_symbol;
+                    links.back().target_class = reference.target_class;
+                    links.back().call_resolution = reference.call_resolution;
                     links.back().source_start_line = reference.source_start_line;
                 }
             }
@@ -169,7 +178,8 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
     for (const LinkRow& link : links) require_relation_fields(link);
     const auto key = [](const LinkRow& row) {
         return std::tie(row.path, row.line, row.kind, row.target, row.status, row.resolved_path,
-                        row.source_symbol, row.source_start_line, row.resolution_reason);
+                        row.source_symbol, row.source_start_line, row.resolution_reason,
+                        row.target_class, row.target_start_line, row.target_end_line, row.call_resolution);
     };
     std::sort(links.begin(), links.end(), [&](const LinkRow& a, const LinkRow& b) { return key(a) < key(b); });
     links.erase(std::unique(links.begin(), links.end(), [&](const LinkRow& a, const LinkRow& b) {
@@ -245,7 +255,8 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         graph.links.push_back({*source, label(link.kind), display, std::move(link.target),
             label(link.status), *destination, link.line, link.target_start_line, link.target_end_line,
             label(link.target_range_origin), *symbol, link.source_start_line,
-            label(link.resolution_reason)});
+            label(link.resolution_reason), link.target_class.empty() ? empty :
+                *graph.target_classes.emplace(std::move(link.target_class)).first, link.call_resolution});
         const auto& edge = graph.links.back();
         if (!edge.source_symbol.empty() && (edge.kind == "source-call" || edge.kind == "source-construct"))
             graph.calls_by_owner.push_back(index);

@@ -28,8 +28,6 @@ def child_units(units, records):
             elif part["chunks"]:
                 skipped_unclipped += 1
             seen.add(key)
-        if row["redacted"] and part["chunks"]:
-            raise ValueError("Redacted parent cannot export child text")
         if not row["truncated"]:
             continue
         prior_end = row["start_line"] - 1
@@ -51,9 +49,9 @@ def child_units(units, records):
             item = children.setdefault(location, {"project": parent["project"], "path": row["path"],
                 "start_line": start, "end_line": end, "source_sha256": parent["source_sha256"],
                 "span_hash": child["span_hash"], "unit_kind": "semantic-subrange",
-                "body": child["text"], "truncated": child["truncated"], "redacted": child["redacted"],
+                "body": child["text"], "truncated": child["truncated"],
                 "parents": {}, "symbols": set(), "record_ids": set()})
-            if any(item[field] != child[field] for field in ("span_hash", "truncated", "redacted")) or item["body"] != child["text"]:
+            if any(item[field] != child[field] for field in ("span_hash", "truncated")) or item["body"] != child["text"]:
                 raise ValueError("Conflicting child text or binding")
             binding = item["parents"].setdefault(key[1:], {"start_line": row["start_line"],
                 "end_line": row["end_line"], "span_hash": row["span_hash"], "record_ids": set(),

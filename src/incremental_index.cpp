@@ -52,7 +52,7 @@ void visit_descriptors(sqlite3* db, Visit visit) {
     int rc;
     while ((rc = sqlite3_step(query.get())) == SQLITE_ROW) {
         const auto row = Json::parse(bytes(query.get(), 1));
-        check(row.is_array() && row.size() == 14);
+        check(row.is_array() && row.size() == 13);
         const auto first = row.at(3).get<std::int64_t>();
         const auto count = row.at(4).get<std::size_t>();
         check(first > prior && first <= last && count <= kSourceIndexRows - total &&
@@ -104,15 +104,14 @@ void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path&
         file.bytes = row.at(5).get<std::size_t>();
         file.indexed = row.at(6).get<std::size_t>();
         file.fallback = row.at(7).get<std::size_t>();
-        file.redacted = row.at(8).get<bool>();
-        file.facts.count = row.at(11).get<std::size_t>();
-        file.facts.bytes = row.at(12).get<std::size_t>();
-        file.facts.identity = row.at(13).get<std::string>();
+        file.facts.count = row.at(10).get<std::size_t>();
+        file.facts.bytes = row.at(11).get<std::size_t>();
+        file.facts.identity = row.at(12).get<std::string>();
         check(file.sha256.size() == 64 && file.bytes <= kSourceIndexBytes && file.indexed <= SourceCache::maximum_bytes &&
               file.fallback <= count);
         auto id = first;
         std::string_view buffer;
-        std::size_t field = 9;
+        std::size_t field = 8;
         for (auto* data : {&file.extraction, &file.document}) {
             auto length = row.at(field++).get<std::size_t>();
             check(length <= capacity && length <= IncrementalSources::max_file);
@@ -199,7 +198,7 @@ void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, bo
         };
         const auto extraction = take(file.extraction), document = take(file.document);
         insert(write.get(), -file.first, Json::array({path, file.content_hash, file.sha256, file.first,
-            file.count, file.bytes, file.indexed, file.fallback, file.redacted, extraction.size(), document.size(),
+            file.count, file.bytes, file.indexed, file.fallback, extraction.size(), document.size(),
             file.facts.count, file.facts.bytes, file.facts.identity}).dump());
         if (update) {
             const auto old = delta.previous.find(path);
@@ -207,7 +206,7 @@ void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, bo
                 const auto& input = old->second;
                 check(input.first == file.first);
                 // Reuse immutable prior objects only. A changed dependency,
-                // redaction or budget decision can replace even a matching path.
+                // extraction or budget decision can replace even a matching path.
                 if (input.extraction == (extraction.empty() ? nullptr : file.extraction) &&
                     input.document == (document.empty() ? nullptr : file.document)) {
                     if (!extraction.empty() || !document.empty()) ++delta.retained_segments;
@@ -259,7 +258,7 @@ bool assign_source_ranges(IncrementalSources& delta, bool use_prior) {
 }
 
 bool same_source_projection(const IncrementalSources::File& a, const IncrementalSources::File& b) {
-    return a.sha256 == b.sha256 && a.content_hash == b.content_hash && a.redacted == b.redacted;
+    return a.sha256 == b.sha256 && a.content_hash == b.content_hash;
 }
 
 void remove_changed_rows(sqlite3* db, const IncrementalSources& delta) {

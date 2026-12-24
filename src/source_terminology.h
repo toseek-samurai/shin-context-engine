@@ -12,7 +12,7 @@ struct RuntimeOptions;
 struct SourceGraph;
 
 // An inverted vocabulary for this immutable publication. Paths borrow the
-// reader's admitted source map. No unmasked file contents or user queries
+// reader's admitted source map. No file bodies or user queries
 // are retained, and the entries are never authority for a read.
 class SourceTerminology {
 public:
@@ -20,6 +20,7 @@ public:
                const std::map<std::string, std::string>& sources);
     std::optional<SourceVocabulary::Target> select(const SourcePassageQuery& query) const;
     std::optional<SourceVocabulary::Target> short_name(const SourcePassageQuery& query) const;
+    std::optional<SourceVocabulary::Target> compound_hint(const SourcePassageQuery& query) const;
     std::optional<SourceVocabulary::Target> exact_declaration(sqlite3* db, std::string_view subject) const;
     // A zero last line is a declaration start only. It carries no evidence
     // about the body or the extent of the declaration.

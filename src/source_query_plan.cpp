@@ -1,4 +1,5 @@
 #include "source_query_plan.h"
+#include "source_discovery.h"
 #include "context_internal.h"
 #include "source_relations.h"
 #include "source_terminology.h"
@@ -61,7 +62,7 @@ std::optional<DependencyQuestion> dependency_question(std::string_view question,
         re2::RE2 pattern;
         Clause(Intent kind, std::string_view before, std::string_view after = {})
             : direction(kind), pattern(std::string(R"((?i)^\s*(?:please\s+)?)") + std::string(before) +
-                R"(\s+(?:the\s+)?(?:code\s+for\s+)?([a-z_$][\w$]*(?:\s+[a-z][a-z0-9]*){0,5}?|\x60[a-z_$][\w$]*\x60)(?:\(\))?)" +
+                R"(\s+(?:the\s+)?(?:code\s+for\s+)?([a-z_$][\w$]*(?:\.[a-z_$][\w$]*|(?:\s+[a-z][a-z0-9]*){0,5}?)|\x60[a-z_$][\w$]*(?:\.[a-z_$][\w$]*)?\x60)(?:\(\))?)" +
                 std::string(after) + R"(\s*[?.]?\s*$)") {}
     };
     static const Clause clauses[] = {
@@ -168,6 +169,11 @@ std::vector<DeclarationTarget> named_source_targets(const SourceGraph& graph, st
 std::vector<DeclarationTarget> incoming_sites(const SourceGraph& graph, std::string_view name,
                                               UsageKind usage, const std::string& file) {
     if (name.empty()) return {};
+    std::string_view owner;
+    if (const auto dot = name.find('.'); dot != name.npos) {
+        owner = name.substr(0, dot);
+        name.remove_prefix(dot + 1);
+    }
     std::vector<DeclarationTarget> owners;
     // An explicit path also reduces work to the target's adjacency list.
     auto it = file.empty() ? graph.incoming.begin() : graph.incoming.find(file);
@@ -180,7 +186,8 @@ std::vector<DeclarationTarget> incoming_sites(const SourceGraph& graph, std::str
         int previous_line = 0;
         for (auto i : incoming) {
             const auto& edge = graph.links[i];
-            if (edge.target != name || !edge.target_start_line) continue;
+            if (edge.target != name || !edge.target_start_line ||
+                (!owner.empty() && edge.target_class != owner)) continue;
             if (usage == UsageKind::function_value ? !function_reference_kind(edge.kind) : edge.kind != "source-call")
                 continue;
             if (edge.status != "resolved" || edge.target_range_origin != "syntax-declaration" ||
@@ -282,6 +289,10 @@ QuestionIntent bind_relation(sqlite3* db, const DependencyQuestion& request,
 }
 
 } // namespace
+
+std::string source_query_file_constraint(std::string_view query) {
+    return ScopedQuestion(query).file;
+}
 
 SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQuery parsed,
                                  const SourceTerminology& terminology, const Graph& current_graph,

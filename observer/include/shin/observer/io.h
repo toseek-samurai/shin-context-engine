@@ -68,6 +68,9 @@ public:
     ~StateStore();
     StateStore(const StateStore&) = delete;
     StateStore& operator=(const StateStore&) = delete;
+    // One synchronous read against an already approved directory identity.
+    // No descriptor, file bytes or access decision survive this call.
+    static std::optional<Json> read_bound(const fs::path& directory, const std::string& expected_identity);
     std::optional<Json> load() const;
     void save(const Json& state);
     void recover_pending();

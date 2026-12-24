@@ -8,5 +8,8 @@ struct SourceViewProjection {
     std::string text;
     Json receipt;
 };
-SourceViewProjection project_source_view(const Json& result, std::size_t maximum_bytes = 8192);
+// CLI envelopes own the native result. Local delivery already has it in
+// memory and can lend it for the duration of this projection.
+SourceViewProjection project_source_view(const Json& result, std::size_t maximum_bytes = 8192,
+                                         const Json* native_source = nullptr);
 } // namespace shin::observer

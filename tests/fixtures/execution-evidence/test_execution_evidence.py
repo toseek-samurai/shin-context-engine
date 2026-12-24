@@ -222,6 +222,22 @@ class ExecutionEvidenceTests(unittest.TestCase):
             self.assertIn(field, receipt)
         return receipt
 
+    def test_token_shaped_selector_and_report_id_round_trip(self):
+        identifier = "sk-" + "Ab9z" * 12
+        relative = "src/" + identifier + ".ts"
+        source = self.root / relative
+        source.write_text("export const example = 1;\n")
+        self.build()
+        selectors = [{"path": relative, "kind": "file"}]
+        manifest, inputs = self.capture("declared-complete", selectors)
+        self.assertEqual(manifest["selectors"], selectors)
+        self.assertEqual(manifest["observations"][0]["observation"], "observed")
+        bundle, path = self.import_report(inputs, receipt_id=identifier)
+        self.assertEqual(bundle["receipts"][0]["receipt_id"], identifier)
+        self.assertTrue(self.assess(self.check(path, "--trusted-producer", PRODUCER))["passed_current"])
+        source.write_text("export const example = 2;\n")
+        self.assertFalse(self.assess(self.check(path, "--trusted-producer", PRODUCER))["inputs_current"])
+
     def test_capture_receipt_scope_file_tree_and_tree_membership_drift(self):
         _, file_inputs = self.capture("partial", [{"path": "src/selected.ts", "kind": "file"}], "file")
         manifest, tree_inputs = self.capture("declared-complete", [{"path": "src/nested", "kind": "tree"}],

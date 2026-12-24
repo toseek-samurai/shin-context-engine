@@ -424,11 +424,9 @@ the explicit snapshot, path and byte range. An upstream omission has
 no number of its own. A shared path in two lists can refer to different
 ranges or to a separate request for the entire dependency.
 
-In source fragments from `shin_query` and `shin_read`, `REDACTED L58` marks a
-hidden original line and `REDACTED L58-L61` marks an inclusive range. Each
-marker lists the scanner rules that triggered on the range in `rules`.
-`copied_rules` identifies exact copies of values flagged elsewhere in the file.
-Treat marked lines as unavailable when interpreting the code.
+Treat returned source as potentially sensitive. Starting with dev.171,
+Shin preserves included text, including credential-like strings. Exclude private files before setup.
+Leave credentials out of checkpoints, reports and shared conversations.
 
 ## Getting useful context
 
@@ -492,6 +490,17 @@ inspection steps as for JSX, using the declaration file and exact name.
 `sites_found` counts distinct lines, even when several belong to one file.
 `sites_shown` counts the explicit examples that reached the agent. Use the
 same snapshot to read any missing range.
+
+Starting with dev.171, ask “Who calls Queue.flush in src/queue.ts?”
+for a JS/TS method. When `shin_inspect` advertises `view`, use
+`view=context`, `path=src/queue.ts` and `symbol=Queue.flush` with the same
+snapshot. The class name selects the declaration even if its callers use
+an alias. Check `target_class` and the declaration range. An optional
+`call_resolution` explains a call through an inherited method, `super`
+or a factory result. A proven `assigned-function` call appears under
+the replacement function and has no `target_class`.
+The `member-dispatch-not-exhaustive` advisory means that other runtime
+implementations or unobserved callers may exist.
 
 Ask “Where is loadItems passed as a callback?” to check
 `context_result.function_value_usage`. For a known declaration use
@@ -637,16 +646,14 @@ rendered behavior.
 
 Query responses describe their search scope in `source_scope`. Check the
 selection mode, limits and omissions when interpreting an empty result. Binary
-files, excluded paths and hidden lines are outside the available evidence.
-Source fragments use `REDACTED` markers to give the original line range and
-scanner rules. The rest of the verified fragment stays readable.
+files and excluded paths are outside the available evidence.
 The managed reader's `project_files` reports counts for excluded entries,
 oversized files and binary content. Directory exclusions count the directory
 once. A skipped binary extension may also fall under the built-in exclusions.
 See [project text and exclusions](local-kit.md#project-text-and-exclusions) for
 project `.gitignore` files and the optional root `.shinignore`.
 
-The current generator is `shin-generator-v30-block-lexical`. Each new kit
+The current generator is `shin-generator-v31-block-lexical`. Each new kit
 [rebuilds managed indexes](local-kit.md#core-transitions-and-index-rebuilds)
 from approved project sources. Project settings, permissions, histories and
 recovery notes remain intact. Standalone Core users run `build` explicitly.

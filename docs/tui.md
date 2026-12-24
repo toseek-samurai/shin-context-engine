@@ -9,7 +9,8 @@ on Linux/WSL2.
 Homebrew also includes the complete TUI. Native Windows does not implement
 `shin-ce stats`; WSL2 uses the Linux build.
 
-These screenshots show the multilingual FTXUI interface in the dev.164 preview build.
+These screenshots show the multilingual FTXUI interface built from the
+[dev.171 source](releases/v2.0.5-dev.171.md).
 Projects, paths, activity, timings and update offers are synthetic. Your
 terminal controls the font and available colors.
 
@@ -61,10 +62,10 @@ Use arrows or `j`/`k` to select a row, then Enter to see the reason.
 
 ## Project details
 
-Details show the cause, next step and reported source restrictions. This example
-shows hidden lines in one synthetic file. Surrounding lines remain searchable.
+Details show the cause, next step and reported source restrictions. In this
+example, the reader can still serve verified files while the selection changes.
 
-![Partial-coverage detail with hidden lines, a reason and the next step](images/tui-project.svg)
+![Project details with partial coverage and the next step](images/tui-project.svg)
 
 ## Activity: response time
 

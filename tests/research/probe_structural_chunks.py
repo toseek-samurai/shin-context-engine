@@ -17,7 +17,7 @@ def require(value):
 def probe(exporter, root, index, on_chunk=None):
     start = time.monotonic()
     summary = {"schema_version": "shin.structural-chunk-probe.v1", "scope": "representation-not-agent-quality",
-               "files": 0, "chunks": 0, "source_bytes": 0, "redacted_files": 0,
+               "files": 0, "chunks": 0, "source_bytes": 0,
                "syntax_complete_files": 0, "unsupported_files": 0, "fallback_chunks": 0,
                "incomplete_files": 0, "omitted_bytes": 0, "max_chunk_bytes": 0,
                "disclosed_source_bytes": 0, "elapsed_scope": "export-and-independent-validation"}
@@ -54,9 +54,7 @@ def probe(exporter, root, index, on_chunk=None):
                 require(row["omitted_bytes"] == len(raw) - row["covered_bytes"])
                 summary["files"] += 1
                 summary["source_bytes"] += len(raw)
-                summary["redacted_files"] += row["redacted"]
-                if not row["redacted"]:
-                    summary["disclosed_source_bytes"] += row["covered_bytes"]
+                summary["disclosed_source_bytes"] += row["covered_bytes"]
                 summary["syntax_complete_files"] += row["syntax_complete"]
                 summary["unsupported_files"] += not row["supported"]
                 summary["incomplete_files"] += not row["coverage_complete"]
@@ -68,8 +66,7 @@ def probe(exporter, root, index, on_chunk=None):
                 part = raw[position:row["byte_end"]]
                 require(len(part) <= binding["chunk_policy"]["max_bytes"])
                 require(publication_fingerprint(part) == row["span_hash"])
-                require(row["redacted"] == file["redacted"])
-                require(row["text"] == ("[REDACTED:source-file]" if row["redacted"] else part.decode("utf-8")))
+                require(row["text"] == part.decode("utf-8"))
                 require(row["start_line"] == raw[:position].count(b"\n") + 1)
                 require(row["end_line"] == raw[:row["byte_end"] - 1].count(b"\n") + 1)
                 require(row["range_origin"] in ("syntax-partition", "bounded-text-fallback"))

@@ -114,8 +114,8 @@ class LocalServiceTests(unittest.TestCase):
         workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
         manifest = workspace / 'index/docs/kb/generated/manifest.json'
         original = manifest.read_text()
-        self.assertIn('shin-generator-v30-block-lexical', original)
-        prior = original.replace('shin-generator-v30-block-lexical', previous_generator)
+        self.assertIn('shin-generator-v31-block-lexical', original)
+        prior = original.replace('shin-generator-v31-block-lexical', previous_generator)
         if previous_kit:
             # Only raw integrity is relevant to replacing the private index.
             # The old vocabulary must never be decoded as current data.
@@ -140,7 +140,7 @@ class LocalServiceTests(unittest.TestCase):
         self.assertTrue(response['ok'], response)
         self.assertIn('return 7;', response['result']['source_context'])
         current = json.loads(manifest.read_text())
-        self.assertEqual(current['generator_version'], 'shin-generator-v30-block-lexical')
+        self.assertEqual(current['generator_version'], 'shin-generator-v31-block-lexical')
         self.assertEqual(current['term_index_format'], 'shin.lexical.v2')
         final_binding = json.loads(binding_path.read_text())
         self.assertEqual(final_binding['generator_version'], current['generator_version'])
@@ -819,7 +819,19 @@ class LocalServiceTests(unittest.TestCase):
         self.assertNotEqual(answer['result']['snapshot_id'], previous['snapshot_id'])
         old = self.raw('read', path='limits.js', snapshot=previous['snapshot_id'])
         self.assertEqual(old['error']['code'], 'source-snapshot-mismatch')
-        recent = self.raw('service-status')['result']['telemetry']['request_metrics']['recent']
+        state = self.raw('service-status')['result']
+        self.assertEqual(state['waiting_requests'], 0)
+        self.assertEqual(len(state['resident_projects']), 1)
+        prepared = state['resident_projects'][0]['preparation']
+        self.assertEqual(prepared['snapshot_id'], answer['result']['snapshot_id'])
+        self.assertEqual(prepared['snapshot_id'], state['qualified_projects'][0]['snapshot_id'])
+        stages = prepared['reader_preparation']['phase_ms']
+        self.assertIn('final-verification', stages)
+        if prepared.get('publication_preloaded'):
+            self.assertTrue(prepared['live_checks_reused'])
+            self.assertIn('preload-sources', stages)
+            self.assertIn('publication-wait', stages)
+        recent = state['telemetry']['request_metrics']['recent']
         matches = [row for row in recent if row['request_id'] == hashlib.sha256(request.encode()).hexdigest()]
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]['error_code'], '')
@@ -831,6 +843,7 @@ class LocalServiceTests(unittest.TestCase):
         self.start()
         initial = self.raw('query', query='vintageOak')['result']
         snapshot = initial['snapshot_id']
+        original = self.raw('service-status')['result']['resident_projects'][0]
         with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             (self.root / 'limits.js').write_text('export function readLimit() { return 73; }\n')
@@ -861,6 +874,17 @@ class LocalServiceTests(unittest.TestCase):
             self.check_notification_timings(read['result'])
             self.assertIn('return 98761;', read['result']['source_context'])
             self.assertEqual(read['result']['freshness_contract']['mode'], 'refresh-selected-sources')
+            # Reopening SQLite pages does not require a new process or grant
+            # a full read from the stale head. A second selection still works.
+            again = self.raw('query', query='vintageOak')['result']
+            self.assertEqual(again['snapshot_id'], snapshot)
+            self.assertEqual(again['source_context'], selected['source_context'])
+            self.assertEqual(again['state'], 'refreshing')
+            self.assertTrue(again['freshness_contract']['selected_sources_verified'])
+            retained = self.raw('service-status')['result']['resident_projects'][0]
+            self.assertEqual(retained['pid'], original['pid'])
+            self.assertEqual(retained['preparation'], original['preparation'])
+            self.assertFalse(retained['ready'])
             self.assertEqual(self.raw('query', query='vintageOak', refresh_selection=True)['error']['code'],
                              'service-request-invalid')
             self.assertEqual(self.raw('query', query='vintageOak', selection_inventory='a'*64)['error']['code'],
@@ -1211,6 +1235,8 @@ class LocalServiceTests(unittest.TestCase):
 
     def check_notification_timings(self, result):
         waits = result['notification_wait_ms']
+        fallback = result.get('notification_fallback', {})
+        self.assertEqual(set(fallback), {k for k, v in waits.items() if 'bounded_wait' in v})
         self.assertEqual(set(waits), {'admission', 'final'})
         for phase, limit in [('admission', result['phase_ms']['admission']),
                              ('final', result['verification_phases_ms']['notifications'])]:
@@ -1219,7 +1245,10 @@ class LocalServiceTests(unittest.TestCase):
             if os.uname().sysname == 'Darwin':
                 expected.update({'serialization', 'native', 'callbacks'})
                 if 'bounded_wait' in elapsed:
+                    self.assertIn(fallback[phase], ('already-pending', 'wait-expired'))
                     detail = 'inventory' if 'inventory' in elapsed else 'interrupted_inventory'
+                    if fallback[phase] == 'already-pending':
+                        self.assertEqual(detail, 'inventory')
                     expected.update({'bounded_wait', detail})
                     self.assertGreater(elapsed[detail], 0)
                     self.assertEqual(elapsed['native'], 0)
@@ -1240,10 +1269,12 @@ class LocalServiceTests(unittest.TestCase):
         plain = self.raw('query', query='readLimit')['result']
         self.assertNotIn('verification_phases_ms', plain)
         self.assertNotIn('notification_wait_ms', plain)
+        self.assertNotIn('notification_fallback', plain)
         self.assertEqual(probe['source_context'], plain['source_context'])
         self.assertEqual(probe['snapshot_id'], plain['snapshot_id'])
         self.assertNotIn('verification_phases_ms', json.dumps(self.raw('service-status')['result']))
         self.assertNotIn('notification_wait_ms', json.dumps(self.raw('service-status')['result']))
+        self.assertNotIn('notification_fallback', json.dumps(self.raw('service-status')['result']))
 
     def test_waiting_projects_do_not_block_a_ready_project(self):
         self.check_waiting_isolation(2)
@@ -1630,6 +1661,54 @@ class LocalServiceTests(unittest.TestCase):
                 and p.get('active_refresh_stage') == 'publication'
                 for p in s['telemetry']['project_states']), timeout=10)
             yield head, state['resident_projects'][0]['pid']
+
+    def test_disconnected_selection_drains_without_replacing_the_reader(self):
+        with self.held_publication() as (head, pid):
+            with (self.workspace() / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                os.kill(pid, signal.SIGSTOP)
+                try:
+                    with self.connect() as peer:
+                        read = self.frame('read', request_id='cancelled', path='stable.js', snapshot=head)
+                        peer.sendall((json.dumps(read) + '\n').encode())
+                        self.wait_service_state(lambda s: s['query_workers'] == s['waiting_requests'] == 1)
+                    state = self.wait_service_state(lambda s: s['waiting_requests'] == 0)
+                    self.assertEqual(state['query_workers'], 1)
+                    self.assertEqual(state['resident_projects'][0]['pid'], pid)
+                finally:
+                    try:
+                        os.kill(pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                self.wait_service_state(lambda s: s['query_workers'] == 0)
+            resumed = self.raw('read', path='stable.js', snapshot=head)
+            self.assertTrue(resumed['ok'], resumed)
+            self.assertIn('return 98761;', resumed['result']['source_context'])
+            self.assertEqual(resumed['result']['state'], 'refreshing')
+            self.assertEqual(self.raw('service-status')['result']['resident_projects'][0]['pid'], pid)
+
+    def test_disconnected_selection_cannot_pin_an_unresponsive_reader(self):
+        with self.held_publication() as (head, pid):
+            os.kill(pid, signal.SIGSTOP)
+            try:
+                with self.connect() as peer:
+                    read = self.frame('read', path='stable.js', snapshot=head)
+                    peer.sendall((json.dumps(read) + '\n').encode())
+                    self.wait_service_state(lambda s: s['query_workers'] == s['waiting_requests'] == 1)
+                # The original request has a five-second readiness allowance.
+                # A cancelled selection must release its slot much sooner.
+                state = self.wait_service_state(lambda s: s['waiting_requests'] == s['query_workers'] == 0,
+                                                timeout=3)
+                self.assertNotIn(pid, [r['pid'] for r in state['resident_projects']])
+            finally:
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+        updated = self.raw('query', query='readLimit', readiness_wait_ms=20000)
+        self.assertTrue(updated['ok'], updated)
+        self.assertNotEqual(updated['result']['snapshot_id'], head)
+        self.assertIn('return 73;', updated['result']['source_context'])
 
     def test_queued_selection_keeps_original_preparation_wait(self):
         with self.held_publication() as (head, pid), self.connect() as first:

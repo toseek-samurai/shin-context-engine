@@ -8,10 +8,10 @@
 
 ## Current preview
 
-[Download preview dev.169](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.169)
-or read the [release notes](releases/v2.0.5-dev.169.md).
-The packages use Core **2.0.5-dev.53** and Observer, CLI and MCP **2.0.5-dev.169**.
-The desktop packages also include Monitor **2.0.5-dev.169**.
+[Download preview dev.170](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.170)
+or read the [release notes](releases/v2.0.5-dev.170.md).
+The packages use Core **2.0.5-dev.54** and Observer, CLI and MCP **2.0.5-dev.170**.
+The desktop packages also include Monitor **2.0.5-dev.170**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -20,7 +20,24 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-### What's new in dev.169
+### Changes in dev.171
+
+[Preview dev.171](releases/v2.0.5-dev.171.md) introduces three
+[inspection views](cli.md#inspect-exports-a-symbol-or-a-change), more precise
+source excerpts and [method calls](architecture.md#javascript-and-typescript-method-calls)
+that can follow inheritance and simple factories. The download links above
+track a preview with verified packages for every platform.
+
+**Before upgrading**, review the [project text and exclusions](local-kit.md#project-text-and-exclusions).
+Starting with dev.171, Shin no longer masks credentials in included text or
+checks values in task notes and execution reports.
+
+### Changes in dev.170
+
+Local schema references and Markdown operation links in OpenAPI descriptions
+remain readable in more cases. See the [dev.170 notes](releases/v2.0.5-dev.170.md).
+
+### Search and refresh
 
 - [Search during a handoff](cli.md#save-and-resume-a-task). A checkpoint
   or resume can run alongside a search for the same project. If a note needs
@@ -72,6 +89,8 @@ A ready project can load its reader on demand.
 - [Find JSX usages](native-client-setup.md#find-jsx-usages) by declaration name.
   The query counts direct usage lines separately from the examples it shows.
   [Page through the locations in the CLI](cli.md#list-jsx-usages) or use MCP.
+- [Inspect exports, a definition or changed lines](cli.md#inspect-exports-a-symbol-or-a-change)
+  starting with dev.171. These optional views reuse the current query snapshot.
 - [Incremental indexing](architecture.md#incremental-indexing) reuses verified
   work from unchanged files within the same kit. A new kit rebuilds derived
   indexes. During refresh, [partial results](architecture.md#source-access-during-an-automatic-refresh)
@@ -89,9 +108,10 @@ The same reviewed setup is available from the CLI on all three platforms.
 Shin checks previously approved [Codex and Claude Code skills](native-client-setup.md#managed-instruction-updates)
 on supported installs.
 
-The native packages use RE2-based secret scanning. A ready project can have
-[partial coverage](cli.md#project-readiness-and-coverage). Shin reports the
-triggering rules at each hidden line range and keeps surrounding text available.
+Starting with dev.171, Shin indexes the text of eligible files without
+credential detection or line masking. Review [project exclusions](local-kit.md#project-text-and-exclusions)
+before connecting a project or rebuilding an existing one. See
+[partial coverage](cli.md#project-readiness-and-coverage) for availability during refresh.
 
 The Homebrew tap has an independent qualified version, which can lag these
 binary downloads. After installing, check the version selected by the tap with

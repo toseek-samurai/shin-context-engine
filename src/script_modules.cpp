@@ -70,6 +70,28 @@ struct Config {
     Json paths;
 };
 
+template<class Files>
+void probe_files(const Files& files, const std::string& stem, Matches& hits, bool index_only = false) {
+    if (stem.empty()) return;
+    auto take = [&](const std::string& path) {
+        if (files.contains(path) && std::find(hits.begin(), hits.end(), path) == hits.end())
+            hits.push_back(path);
+    };
+    if (!index_only) take(stem);
+    auto ext = fs::path(stem).extension().generic_string();
+    if (ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs") {
+        const auto base = stem.substr(0, stem.size() - ext.size());
+        if (ext == ".js" || ext == ".jsx") { take(base + ".ts"); take(base + ".tsx"); }
+        else take(base + (ext == ".mjs" ? ".mts" : ".cts"));
+    }
+    if (ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" ||
+        ext == ".mjs" || ext == ".cjs" || ext == ".cts" || ext == ".mts") return;
+    for (const auto suffix : {".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"}) {
+        take(stem + suffix);
+        if (!index_only) take(stem + "/index" + suffix);
+    }
+}
+
 struct Modules {
     std::unordered_set<std::string_view> files;
     std::map<std::string, Json> metadata;
@@ -122,24 +144,7 @@ struct Modules {
     }
 
     void probe(const std::string& stem, Matches& hits, bool index_only = false) const {
-        if (stem.empty()) return;
-        auto take = [&](const std::string& path) {
-            if (files.contains(path) && std::find(hits.begin(), hits.end(), path) == hits.end())
-                hits.push_back(path);
-        };
-        if (!index_only) take(stem);
-        auto ext = fs::path(stem).extension().generic_string();
-        if (ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs") {
-            const auto base = stem.substr(0, stem.size() - ext.size());
-            if (ext == ".js" || ext == ".jsx") { take(base + ".ts"); take(base + ".tsx"); }
-            else take(base + (ext == ".mjs" ? ".mts" : ".cts"));
-        }
-        if (ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" ||
-            ext == ".mjs" || ext == ".cjs" || ext == ".cts" || ext == ".mts") return;
-        for (const auto suffix : {".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"}) {
-            take(stem + suffix);
-            if (!index_only) take(stem + "/index" + suffix);
-        }
+        probe_files(files, stem, hits, index_only);
     }
 
     // Only explicit dependencies on a local workspace package or a listed
@@ -245,7 +250,7 @@ struct Modules {
 struct Exports {
     explicit Exports(const std::set<std::string>& incomplete) : partial(incomplete) {}
     const std::set<std::string>& partial;
-    std::set<Key> direct;
+    std::map<Key, const SourceBinding*> direct;
     std::map<Key, std::vector<Key>> forwards;
     std::map<std::string_view, std::uint64_t> names;
 
@@ -258,7 +263,7 @@ struct Exports {
     }
 
     void prepare() {
-        for (const auto& key : direct) names[key.first] |= bit(key.second);
+        for (const auto& [key, _] : direct) names[key.first] |= bit(key.second);
         for (const auto& [key, edges] : forwards)
             names[key.first] |= key.second == "*" ? ~std::uint64_t{0} : bit(key.second);
         for (const auto& path : partial) names[path] = ~std::uint64_t{0};
@@ -305,7 +310,148 @@ struct Exports {
         return found;
     }
 };
+
+// Generation-local join. All keys are canonical (declaration path, local
+// spelling) pairs. No factory, class parent or write is reused as an edge
+// from the previous generation.
+struct Dispatch {
+    Modules& modules;
+    const Exports& exports;
+    std::map<Key, Key> parents, factories;
+    std::set<std::pair<std::string_view, std::string_view>> methods;
+    std::map<std::string, std::set<std::string>> blocked;
+    std::map<Key, std::set<std::string>> instance_slots;
+    static constexpr unsigned max_depth = 8;
+
+    Dispatch(Modules& loader, const Exports& symbols) : modules(loader), exports(symbols) {}
+
+    std::optional<Key> local(const std::string& path, const ScriptUse& use) {
+        if (use.module.empty()) return Key{path, use.name};
+        const auto& hits = modules.resolve(fs::path(path).parent_path().generic_string(), use.module);
+        if (hits.size() != 1) return {};
+        // Static factories use the exported class followed by the method.
+        const auto dot = use.name.find('.');
+        Exports::Traversal walk;
+        const auto result = exports.chase({hits.front(), use.name.substr(0, dot)}, 0, walk);
+        if (!result) return {};
+        const auto* binding = exports.direct.at(*result);
+        if (!binding || binding->declared_name.empty()) return {};
+        auto name = binding->declared_name;
+        if (dot != use.name.npos) name += use.name.substr(dot);
+        return Key{result->first, std::move(name)};
+    }
+
+    static bool metadata(const ScriptUse& use) {
+        return use.kind == "extends" || use.kind == "factory" ||
+               use.kind == "block-static" || use.kind == "block-instance" || use.kind == "block-own";
+    }
+
+    void collect(const std::string& path, const SourceRelationInputs& input) {
+        for (const auto& b : input.bindings)
+            if (b.scope.starts_with("member:ts-")) methods.emplace(b.scope, b.symbol);
+        for (const auto& use : input.script) {
+            if (!metadata(use)) continue;
+            auto target = local(path, use);
+            if (!target) continue;
+            if (use.kind == "extends" || use.kind == "factory") {
+                auto& table = use.kind == "extends" ? parents : factories;
+                auto [it, unique] = table.emplace(Key{path, use.selector}, std::move(*target));
+                if (!unique) it->second = {};
+            } else if (use.kind == "block-own") {
+                instance_slots[*target].insert(use.selector);
+            } else {
+                const auto scope = script_method_scope(target->first, target->second, use.kind == "block-static");
+                blocked[scope].insert(use.selector);
+            }
+        }
+    }
+
+    bool veto(const std::string& scope, const std::string& name) const {
+        const auto found = blocked.find(scope);
+        return found != blocked.end() && (found->second.contains("*") || found->second.contains(name));
+    }
+
+    void bind(const std::string& path, ScriptUse& use, SourceRelationInputs& input) {
+        // First prove that the original member really is a method,
+        // not a setter, unknown import or dynamically patched prototype.
+        std::string replacement;
+        if (use.kind == "assigned-call") {
+            const auto dot = use.selector.find('.');
+            if (dot == std::string::npos || !dot || dot + 1 == use.selector.size()) return;
+            replacement = use.selector.substr(dot + 1);
+            use.selector.resize(dot);
+        }
+        const bool factory = use.kind == "factory-call";
+        const bool base = use.kind == "super-call" || use.kind == "super-static";
+        const bool is_static = use.kind == "static-call" || use.kind == "super-static";
+        if (factory && factories.empty()) return;
+        auto identity = local(path, use);
+        if (!identity) return;
+        if (factory) {
+            const auto found = factories.find(*identity);
+            if (found == factories.end() || found->second.first.empty()) return;
+            const auto dot = identity->second.find('.');
+            if (dot != std::string::npos) {
+                const auto scope = script_method_scope(identity->first, identity->second.substr(0, dot), true);
+                if (veto(scope, identity->second.substr(dot + 1))) return;
+            }
+            identity = found->second;
+        }
+        // Validate the bounded chain before accepting a hit. A cyclic
+        // heritage cannot establish even the first matching implementation.
+        std::array<const Key*, max_depth + 1> chain{&*identity};
+        unsigned count = 1;
+        for (;;) {
+            const auto it = parents.find(*chain[count - 1]);
+            if (it == parents.end()) break;
+            if (count == chain.size() || it->second.first.empty()) return;
+            for (unsigned i = 0; i < count; ++i)
+                if (*chain[i] == it->second) return;
+            chain[count++] = &it->second;
+        }
+        // Instance properties take precedence over every prototype,
+        // even a child method. A super lookup bypasses instance fields
+        // but still requires the original parent link to be intact.
+        if (base && veto(script_method_scope(identity->first, identity->second, is_static), "*")) return;
+        if (!base && !is_static && !instance_slots.empty()) {
+            for (unsigned i = 0; i < count; ++i) {
+                const auto it = instance_slots.find(*chain[i]);
+                if (it != instance_slots.end() &&
+                    (it->second.contains("*") || it->second.contains(use.selector))) return;
+            }
+        }
+        for (unsigned i = base ? 1 : 0; i < count; ++i) {
+            const auto& [file, cls] = *chain[i];
+            auto scope = script_method_scope(file, cls, is_static);
+            if (veto(scope, use.selector)) return;
+            if (!methods.contains({scope, use.selector})) {
+                if (exports.partial.contains(file)) return;
+                continue;
+            }
+            if (!replacement.empty()) {
+                input.references.push_back({std::string(kScriptLocalScope) + path, path, std::move(replacement),
+                    use.line, "source-call", std::move(use.source_symbol), use.source_start_line, {}, CallResolution::assigned});
+                return;
+            }
+            auto route = i ? CallResolution::inherited : CallResolution::direct;
+            if (base) route = CallResolution::super_call;
+            if (factory) route = i ? CallResolution::factory_inherited : CallResolution::factory;
+            input.references.push_back({std::move(scope), path, use.selector, use.line, "source-call",
+                std::move(use.source_symbol), use.source_start_line, cls, route});
+            return;
+        }
+    }
+};
 } // namespace
+
+std::vector<std::string> relative_script_modules(const std::map<std::string, const Json*>& files,
+                                                 const std::string& path, const std::string& module) {
+    Matches hits;
+    const auto dir = fs::path(path).parent_path().generic_string();
+    if (module == "." || module == "..") probe_files(files, join(dir, module + "/index"), hits, true);
+    else if (module.starts_with("./") || module.starts_with("../")) probe_files(files, join(dir, module), hits);
+    return hits;
+}
 
 bool module_configuration(std::string_view path) {
     const auto name = path.substr(path.find_last_of('/') + 1);
@@ -334,22 +480,36 @@ void bind_script_modules(const std::vector<std::string>& paths, const std::set<s
             }
         }
         for (const auto& b : inputs[i].bindings)
-            if (b.scope.starts_with(kScriptExportScope)) exports.direct.emplace(paths[i], b.symbol);
+            if (b.scope.starts_with(kScriptExportScope)) {
+                auto [it, unique] = exports.direct.emplace(Key{paths[i], b.symbol}, &b);
+                if (!unique) it->second = nullptr;
+            }
     }
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         for (const auto& use : inputs[i].script) {
             if (use.kind != "forward") continue;
             const auto& hits = modules.resolve(fs::path(paths[i]).parent_path().generic_string(), use.module);
-            exports.forwards[{paths[i], use.exported}].emplace_back(hits.size() == 1 ? hits.front() : "", use.name);
+            exports.forwards[{paths[i], use.selector}].emplace_back(hits.size() == 1 ? hits.front() : "", use.name);
         }
     }
     exports.prepare();
+    Dispatch dispatch(modules, exports);
+    for (std::size_t i = 0; i < inputs.size(); ++i) dispatch.collect(paths[i], inputs[i]);
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         auto& input = inputs[i];
         if (input.script.empty()) continue;
         const auto dir = fs::path(paths[i]).parent_path().generic_string();
         for (auto& use : input.script) {
-            if (use.kind == "forward") continue;
+            if (use.kind == "forward" || Dispatch::metadata(use)) continue;
+            if (!use.kind.starts_with("source-")) {
+                dispatch.bind(paths[i], use, input);
+                continue;
+            }
+            if (use.kind == "source-call" && !use.selector.empty() && !dispatch.factories.empty()) {
+                auto chained = use;
+                chained.kind = "factory-call";
+                dispatch.bind(paths[i], chained, input);
+            }
             if (use.module.empty()) {
                 input.references.push_back({std::string(kScriptLocalScope) + paths[i], paths[i], use.name,
                     use.line, use.kind, std::move(use.source_symbol), use.source_start_line});

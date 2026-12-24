@@ -155,31 +155,24 @@ class Producer:
                       route["profile_sha256"] == self.route["profile_sha256"] and route["core_sha256"] == self.route["core_sha256"])
         return artifact if compatible else None
 
-    def redact_inputs(self, stage, units, texts, manifest):
-        source, output = stage / "model-input.jsonl", stage / "model-input-redacted.jsonl"
+    def verify_inputs(self, stage, units, manifest):
+        source, output = stage / "model-input.jsonl", stage / "model-input-verified.jsonl"
         hashes = {row["path"]: row["content_hash"] for row in [*manifest["sources"], *manifest["source_fact_sources"]]
                   if row.get("content_hash")}
-        data = b"".join(encode({"index": i, "text": text, "path": units[i]["path"],
+        data = b"".join(encode({"index": i, "path": units[i]["path"],
             "start_line": units[i]["start_line"], "end_line": units[i]["end_line"],
-            "source_content_hash": hashes[units[i]["path"]]}) + b"\n" for i, text in enumerate(texts))
+            "source_content_hash": hashes[units[i]["path"]]}) + b"\n" for i in range(len(units)))
         require(len(data) <= MAX_BYTES, "model-input-budget")
         save(source, data)
         save(output, b"")
         with output.open("wb") as stream:
-            capture_command([str(self.exporter), "--redact-model-input", self.route["root"], str(source)], stream, MAX_BYTES, 120)
+            capture_command([str(self.exporter), "--verify-model-input", self.route["root"], str(source)], stream, MAX_BYTES, 120)
         rows = [decode(line) for line in read(output, MAX_BYTES, private=True).split(b"\n") if line]
-        require(len(rows) == len(texts) + 1 and rows[-1] == {"type": "complete", "records": len(texts)}, "incomplete-redaction")
-        count = 0
-        for i, row in enumerate(rows[:-1]):
-            require(set(row) == {"index", "text", "redacted"} and row["index"] == i
-                    and isinstance(row["text"], str) and type(row["redacted"]) is bool, "invalid-redaction")
-            require(row["text"] == texts[i] or row["redacted"], "redaction-altered-safe-input")
-            texts[i] = row["text"]
-            units[i]["text_sha256"] = sha(row["text"].encode())
-            count += row["redacted"]
+        require(len(rows) == len(units) + 1 and rows[-1] == {"type": "complete", "records": len(units)},
+                "incomplete-model-input-check")
+        require(all(row == {"index": i} for i, row in enumerate(rows[:-1])), "invalid-model-input-check")
         source.unlink()
         output.unlink()
-        return count
 
     def build(self, reuse_route=None):
         started = time.monotonic()
@@ -207,7 +200,7 @@ class Producer:
                     capture_command([str(self.exporter), self.route["root"], self.route["out_dir"]], stream, MAX_BYTES, 120)
                 units, texts, counts = project_units(self.route, publication, files, read(export, MAX_BYTES, private=True))
                 export.unlink()
-                counts["fully_redacted_units"] = self.redact_inputs(stage, units, texts, manifest)
+                self.verify_inputs(stage, units, manifest)
                 self.budget(started)
                 import numpy as np
                 vectors = np.empty((len(units), 384), dtype=np.float32)
@@ -248,7 +241,7 @@ class Producer:
                 binding.update(snapshot_id=publication_id(publication), publication_sha256=sha(publication),
                                profile_config_hash=manifest["profile_config_hash"], generator=manifest["generator_version"])
                 descriptor = {"schema_version": "shin.semantic-artifact.v1", "binding": binding, "model": model.MODEL,
-                    "projection": "core-bound-range-redacted-v2", "selection": "code-anchor-source-resolution-v1", "units": len(units),
+                    "projection": "core-bound-range-v3", "selection": "code-anchor-source-resolution-v1", "units": len(units),
                     "files": {name: {"bytes": (stage / name).stat().st_size, "sha256": sha(read(stage / name, MAX_BYTES, private=True))}
                               for name in ("units.jsonl", "publication.json", "links.jsonl", "vectors.npy")}}
                 data = encode(descriptor) + b"\n"

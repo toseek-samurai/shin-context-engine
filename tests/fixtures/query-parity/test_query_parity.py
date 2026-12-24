@@ -256,7 +256,7 @@ class QueryParityTests(unittest.TestCase):
         result = self.assert_query_parity("BeyondPublicationCap")
         self.assertEqual(result["sections"], [])
 
-    def test_markdown_indexed_text_redacts_before_clipping(self):
+    def test_markdown_indexed_text_respects_clipping(self):
         secret = "sk-" + "Q7x9" * 16
         body = "ordinary " * 1819 + secret + " OmittedSecretTail"
         (self.root / "docs" / "sensitive.md").write_text("# Sensitive fixture\n" + body + "\n")
@@ -299,7 +299,7 @@ class QueryParityTests(unittest.TestCase):
         self.assertEqual(evidence["record"], changed["evidence"][0]["record"])
         self.assertNotEqual(evidence["evidence_id"], changed["evidence"][0]["evidence_id"])
 
-    def test_late_credential_assignment_is_redacted_before_line_joining(self):
+    def test_late_assignment_is_preserved_before_line_joining(self):
         secret = "K7z9-" * 8
         (self.root / "docs" / "assigned.md").write_text(
             "# Assignment fixture\n" + "ordinary filler " * 100 +
@@ -309,11 +309,9 @@ class QueryParityTests(unittest.TestCase):
         self.assertTrue(any("SafeFollowingNeedle" in row["indexed_text"] for row in rows))
         result = self.assert_query_parity("SafeFollowingNeedle")
         self.assertTrue(any(row["path"] == "docs/assigned.md" for row in result["sections"]))
-        for path in (self.out / "docs/kb/generated").iterdir():
-            if path.is_file():
-                self.assertNotIn(secret.encode(), path.read_bytes(), path.name)
+        self.assertTrue(any(secret in row["indexed_text"] for row in rows))
 
-    def test_preview_redacts_keys_before_summary_section_and_chunk_cutoffs(self):
+    def test_preview_preserves_text_before_summary_section_and_chunk_cutoffs(self):
         secret = "sk-" + "Q7x9" * 16
         for limit in (280, 420, 900):
             with self.subTest(limit=limit):
@@ -326,11 +324,7 @@ class QueryParityTests(unittest.TestCase):
                 profile_path.write_text(json.dumps(profile))
                 self.invoke("build")
                 rows = self.published_sections("docs/preview-key.md")
-                self.assertTrue(all("p" * 40 not in row["indexed_text"] for row in rows))
-                for path in (self.out / "docs/kb/generated").iterdir():
-                    if path.is_file():
-                        self.assertFalse(secret[:8].encode() in path.read_bytes(), path.name)
-
+                self.assertTrue(any(body in row["indexed_text"] for row in rows))
 
     def test_preview_preserves_credential_line_boundary(self):
         secret = "K7z9-" * 8
@@ -342,11 +336,9 @@ class QueryParityTests(unittest.TestCase):
         self.assertTrue(any("SafeFollowingNeedle" in row["indexed_text"] for row in rows))
         sections = self.assert_query_parity("SafeFollowingNeedle")["sections"]
         self.assertTrue(any(row["path"] == "docs/preview-assignment.md" for row in sections))
-        for path in (self.out / "docs/kb/generated").iterdir():
-            if path.is_file():
-                self.assertFalse(secret.encode() in path.read_bytes(), path.name)
+        self.assertTrue(any(secret in row["indexed_text"] for row in rows))
 
-    def test_json_and_jsonl_summaries_redact_before_clipping(self):
+    def test_json_and_jsonl_summaries_preserve_literal_prefixes(self):
         secret = "sk-" + "Q7x9" * 16
         profile_path = self.profiles / "query-parity.json"
         profile = json.loads(profile_path.read_text())
@@ -364,16 +356,18 @@ class QueryParityTests(unittest.TestCase):
         facts = [json.loads(line) for line in
                  (self.out / "docs/kb/generated/facts.jsonl").read_text().splitlines()]
         selected = [row for row in facts if row["path"] == "docs/summary-key.jsonl"]
-        self.assertEqual([row["summary"] for row in selected], ["Calendar reminders use local time."])
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(selected[0]["summary"], "Calendar reminders use local time.")
+        for row in selected[1:]:
+            self.assertIn(secret[:8], row["summary"])
+            self.assertLessEqual(len(row["summary"]), 420)
         documents = [json.loads(line) for line in
                      (self.out / "docs/kb/generated/documents.jsonl").read_text().splitlines()]
         summary = next(row["summary"] for row in documents if row["path"] == "docs/summary-key.json")
-        self.assertEqual(summary, "Sensitive source lines are hidden.")
-        for path in (self.out / "docs/kb/generated").iterdir():
-            if path.is_file():
-                self.assertFalse(secret[:8].encode() in path.read_bytes(), path.name)
+        self.assertIn(secret[:8], summary)
+        self.assertLessEqual(len(summary), 280)
 
-    def test_source_declaration_summary_redacts_before_clipping(self):
+    def test_source_declaration_summary_retains_the_literal_prefix(self):
         secret = "sk-" + "Q7x9" * 16
         prefix = 'export function PreviewKey(value = "'
         declaration = prefix + "p" * (404 - len(prefix)) + " " + secret + '") { return value; }'
@@ -382,10 +376,9 @@ class QueryParityTests(unittest.TestCase):
         facts = [json.loads(line) for line in
                  (self.out / "docs/kb/generated/facts.jsonl").read_text().splitlines()]
         selected = [row for row in facts if row["path"] == "src/PreviewKey.ts"]
-        self.assertEqual(selected, [], "declaration on a protected line is hidden")
-        for path in (self.out / "docs/kb/generated").iterdir():
-            if path.is_file():
-                self.assertFalse(secret[:8].encode() in path.read_bytes(), path.name)
+        self.assertTrue(selected)
+        self.assertTrue(any(secret[:8] in row["summary"] for row in selected))
+        self.assertTrue(all(len(row["summary"]) <= 420 for row in selected))
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ bool managed_control_path(const std::string& path) {
 }
 
 bool sensitive_filename(const std::string& lower) {
-    // Recognized project configuration still goes through the text and secret checks.
+    // Recognized project configuration still goes through the text checks.
     if (lower == ".gitlab-ci.yml" || lower == ".gitlab-ci.yaml" || lower == ".yamllint") return false;
     return lower.starts_with('.') || lower.starts_with("id_rsa") || lower.starts_with("id_ed25519") ||
         lower.starts_with("id_ecdsa") || lower == "credentials" || lower == "credentials.json" ||
@@ -313,8 +313,7 @@ bool automatic_project_event_relevant(const fs::path& root, const std::string& r
 ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, const TextVisitor& visit,
                                 const std::function<void()>& checkpoint, Scan mode) {
     if (profile.source_fact_roots != std::vector<std::string>{"."} ||
-        !profile.document_include_prefixes.empty() || !profile.document_exclude_prefixes.empty() ||
-        !profile.secret_scan_exclude_prefixes.empty())
+        !profile.document_include_prefixes.empty() || !profile.document_exclude_prefixes.empty())
         throw CliError("conflicting-project-selection", "configuration", "Automatic selection requires the project root and its exclusion rules.",
                        1, false, "Use the bundled policy and place any additional excluded paths in .shinignore.");
     if (profile.source_fact_max_file_bytes <= 0 || profile.source_fact_max_files <= 0)

@@ -33,13 +33,12 @@ Window range(const Json& row) {
     return {row.at("byte_start").get<std::size_t>(), row.at("byte_end").get<std::size_t>()};
 }
 
-// All views borrow one already verified and masked source. The glossary is
+// All views borrow one already verified source. The glossary is
 // only a locator. Every emitted byte has a new, contiguous source binding.
 struct Excerpts {
     const SourcePassageQuery& query;
     const Json& bodies;
     std::string_view text;
-    const SourceRedaction& redaction;
     const std::vector<std::size_t>& offsets;
     const Json& lead;
     bool focused, secondary;
@@ -58,7 +57,7 @@ struct Excerpts {
     std::optional<Json> excerpt(std::string_view name, std::size_t first, std::size_t last) const {
         if (!first || last < first || last > offsets.size()) return {};
         const auto start = offsets[first - 1], end = stop(last);
-        if (end - start > 1024 || occupied({start, end}) || redaction.intersects(start, end)) return {};
+        if (end - start > 1024 || occupied({start, end})) return {};
         const auto bytes = text.substr(start, end - start);
         if (bytes.find_first_not_of(" \t\r\n") == bytes.npos) return {};
         return Json{{"path", path}, {"source_content_hash", lead.at("source_content_hash")},
@@ -268,7 +267,7 @@ std::optional<LocalFunction> LocalFunction::find(const SourceGraph& graph, const
 }
 
 std::optional<Json> LocalFunction::complement(const RuntimeOptions& options, const Json& body,
-        const std::string& masked, const SourceRedaction& redaction, const std::vector<std::size_t>& offsets) const {
+        const std::string& masked, const std::vector<std::size_t>& offsets) const {
     const auto& edge = *call;
     const auto probe = probe_generated_path(options, edge.path, 64);
     if (!probe.complete) return {};
@@ -284,7 +283,7 @@ std::optional<Json> LocalFunction::complement(const RuntimeOptions& options, con
     const auto stop = [&](std::size_t n) { return n < offsets.size() ? offsets[n] : masked.size(); };
     const auto selected_span = range(body);
     const Window declaration{offsets[function->start_line - 1], stop(function->end_line)};
-    if (declaration.end - declaration.begin > 1024 || redaction.intersects(declaration.begin, declaration.end)) return {};
+    if (declaration.end - declaration.begin > 1024) return {};
     const auto code = source_physical_view(masked, offsets, function->start_line, function->end_line);
     if (fnv1a64(code) != function->span_hash)
         throw_index_error("source-read-span-mismatch", "Selected declaration does not match its source bytes.", false);
@@ -298,15 +297,13 @@ std::optional<Json> LocalFunction::complement(const RuntimeOptions& options, con
         // Include the assignment before the call and its multiline arguments.
         first = last = site;
         while (first > 1 && site - first < 3 && stop(last) - offsets[first - 2] <= detail_bytes / 2 &&
-               !selected_span.intersects({offsets[first - 2], stop(last)}) &&
-               !redaction.intersects(offsets[first - 2], offsets[first - 1])) --first;
+               !selected_span.intersects({offsets[first - 2], stop(last)})) --first;
         while (last < offsets.size() && offsets[last] < masked.size() && last - first + 1 < detail_lines &&
                stop(last + 1) - offsets[first - 1] <= detail_bytes &&
-               !selected_span.intersects({offsets[first - 1], stop(last + 1)}) &&
-               !redaction.intersects(stop(last), stop(last + 1))) ++last;
+               !selected_span.intersects({offsets[first - 1], stop(last + 1)})) ++last;
     } else if (offsets[site - 1] < selected_span.begin || stop(site) > selected_span.end) return {};
     const auto begin = offsets[first - 1], end = stop(last);
-    if (selected_span.intersects({begin, end}) || redaction.intersects(begin, end)) return {};
+    if (selected_span.intersects({begin, end})) return {};
     return Json{{"path", edge.path}, {"source_content_hash", body.at("source_content_hash")},
         {"span_hash", fnv1a64(std::string_view(masked).substr(begin, end - begin))},
         {"byte_start", begin}, {"byte_end", end}, {"start_line", first}, {"end_line", last},
@@ -330,11 +327,11 @@ ImplementationSearch::ImplementationSearch(const SourcePreference& plan, const J
 }
 
 ImplementationDetails ImplementationSearch::inspect(const RuntimeOptions& options, std::size_t index,
-        std::string_view masked, const SourceRedaction& redaction, const std::vector<std::size_t>& offsets) {
+        std::string_view masked, const std::vector<std::size_t>& offsets) {
     const auto& lead = bodies.at(index);
     if (!preference.passages || !preference.owner_index || lead.at("state") != "complete" ||
         (index && focus != index)) return {};
-    const Excerpts file{*preference.passages, bodies, masked, redaction, offsets, lead, focus == index, index != 0};
+    const Excerpts file{*preference.passages, bodies, masked, offsets, lead, focus == index, index != 0};
     const auto& query = file.query;
     const bool python = file.path.ends_with(".py");
     if (python) {
@@ -363,7 +360,6 @@ ImplementationDetails ImplementationSearch::inspect(const RuntimeOptions& option
             span.end - span.begin > (python ? 4 * prefix_bytes : prefix_bytes)) continue;
         if (!remaining_owners) return {};
         --remaining_owners;
-        if (redaction.intersects(span.begin, span.end)) continue;
         const auto text = masked.substr(span.begin, span.end - span.begin);
         if (fnv1a64(text) != fact.span_hash)
             throw_index_error("source-read-span-mismatch", "Selected declaration does not match its source bytes.", false);

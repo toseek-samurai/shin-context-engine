@@ -14,6 +14,7 @@ Json run(const std::shared_ptr<const GeneratedSnapshot>& snapshot, const std::st
     // inside Brief separately without charging the opening check twice.
     experiment::samples = {};
     experiment::candidate_strategies = {};
+    experiment::source_facts = {};
     experiment::vocabulary = {};
 #endif
     const auto searching = SteadyClock::now();
@@ -34,14 +35,26 @@ Json run(const std::shared_ptr<const GeneratedSnapshot>& snapshot, const std::st
     }
     result["other_ms"] = remaining;
     result["plan"] = std::move(experiment::plan_summary);
+    const auto& facts = experiment::source_facts;
+    result["source_fact_choices"] = {{"considered", facts.considered},
+        {"admitted", facts.admitted}, {"retained", facts.retained}};
     const auto& [empty, single, probe, dense, sparse] = experiment::candidate_strategies;
     result["candidate_strategies"] = {{"empty", empty}, {"single", single}, {"probe", probe},
                                       {"dense", dense}, {"sparse", sparse}};
     const auto& work = experiment::vocabulary;
     result["vocabulary"] = {{"projected_fields", work.projected_fields},
                             {"full_fields", work.full_fields}, {"retained_keys", work.retained_keys}};
-    result["field_work"] = {{"eligible_pairs", work.field_group_pairs},
-                            {"byte_mask_rejections", work.byte_mask_rejections}};
+    result["field_work"] = {{"input_fields", work.input_fields}, {"pruned_fields", work.pruned_fields},
+                            {"eligible_pairs", work.field_group_pairs},
+                            {"byte_mask_rejections", work.byte_mask_rejections},
+                            {"shared_probe_misses", work.shared_probe_misses},
+                            {"skipped_terms", work.skipped_terms}};
+    result["spelling_work"] = {{"compact_positions", work.compact_positions},
+                               {"compact_skipped", work.compact_skipped},
+                               {"compact_false_blocks", work.compact_false_blocks},
+                               {"word_positions", work.word_positions},
+                               {"word_visited", work.word_visited},
+                               {"word_comparisons", work.word_comparisons}};
     result["key_work"] = {{"length_matches", work.length_matches}, {"exact_probes", work.exact_probes},
                           {"phrase_normalizations", work.phrase_normalizations}};
 #endif

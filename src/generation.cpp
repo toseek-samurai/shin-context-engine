@@ -77,8 +77,8 @@ static void append_markdown_authority_rows(const std::vector<SourceDoc>& docs,
             continue;
         }
         const SourceDoc& doc = *doc_it->second;
-        const std::string title = redact_sensitive_text(section.heading);
-        const std::string summary = redact_sensitive_text(section.preview.empty() ? doc.summary : section.preview);
+        const std::string title = section.heading;
+        const std::string summary = section.preview.empty() ? doc.summary : section.preview;
         const std::string status = section.status;
         const std::string authority_level =
             infer_authority_level(doc.doc_type, record_type, doc.path, status);
@@ -210,10 +210,9 @@ static std::string documents_jsonl(const std::vector<SourceDoc>& docs) {
             << ",\"status\":" << json_string(doc.status)
             << ",\"evidence_kind\":" << json_string(doc.evidence_kind)
             << ",\"verification_level\":" << json_string(doc.verification_level)
-            << ",\"title\":" << json_string(redact_sensitive_text(doc.title))
-            << ",\"summary\":" << json_string(redact_sensitive_text(doc.summary))
+            << ",\"title\":" << json_string(doc.title)
+            << ",\"summary\":" << json_string(doc.summary)
             << ",\"content_hash\":" << json_string(doc.content_hash)
-            << (doc.redaction_reason.empty() ? "" : ",\"redaction_reason\":" + json_string(doc.redaction_reason))
             << ",\"bytes\":" << doc.byte_count
             << ",\"line_count\":" << doc.line_count
             << ",\"heading_count\":" << doc.heading_count
@@ -234,9 +233,9 @@ static std::string decisions_jsonl(const std::vector<DecisionRow>& rows) {
             << ",\"end_line\":" << row.line
             << ",\"status\":" << json_string(row.status)
             << ",\"area\":" << json_string(row.area)
-            << ",\"title\":" << json_string(redact_sensitive_text(row.title))
-            << ",\"summary\":" << json_string(redact_sensitive_text(row.summary))
-            << ",\"decision\":" << json_string(redact_sensitive_text(row.decision))
+            << ",\"title\":" << json_string(row.title)
+            << ",\"summary\":" << json_string(row.summary)
+            << ",\"decision\":" << json_string(row.decision)
             << ",\"authority_level\":" << json_string(row.authority_level)
             << ",\"evidence_kind\":" << json_string(row.evidence_kind)
             << ",\"verification_level\":" << json_string(row.verification_level)
@@ -259,8 +258,8 @@ static std::string typed_references_jsonl(const std::vector<TypedReferenceRow>& 
             << ",\"end_line\":" << row.line
             << ",\"status\":" << json_string(row.status)
             << ",\"area\":" << json_string(row.area)
-            << ",\"title\":" << json_string(redact_sensitive_text(row.title))
-            << ",\"summary\":" << json_string(redact_sensitive_text(row.summary))
+            << ",\"title\":" << json_string(row.title)
+            << ",\"summary\":" << json_string(row.summary)
             << ",\"authority_level\":" << json_string(row.authority_level)
             << ",\"evidence_kind\":" << json_string(row.evidence_kind)
             << ",\"verification_level\":" << json_string(row.verification_level)
@@ -301,9 +300,9 @@ static std::string facts_jsonl(std::vector<FactRow> rows, const IncrementalSourc
             << ",\"end_line\":" << row.end_line
             << ",\"status\":" << json_string(row.status)
             << ",\"area\":" << json_string(row.area)
-            << ",\"title\":" << json_string(redact_sensitive_text(row.title))
-            << ",\"summary\":" << json_string(redact_sensitive_text(row.summary))
-            << ",\"source\":" << json_string(redact_sensitive_text(row.source))
+            << ",\"title\":" << json_string(row.title)
+            << ",\"summary\":" << json_string(row.summary)
+            << ",\"source\":" << json_string(row.source)
             << ",\"authority_level\":" << json_string(row.authority_level)
             << ",\"evidence_kind\":" << json_string(row.evidence_kind)
             << ",\"verification_level\":" << json_string(row.verification_level)
@@ -373,9 +372,9 @@ static std::string sections_jsonl(const std::vector<SectionRow>& rows) {
             << ",\"level\":" << row.level
             << ",\"row_type\":" << json_string(row.row_type)
             << ",\"chunk_index\":" << row.chunk_index
-            << ",\"heading\":" << json_string(redact_sensitive_text(row.heading))
+            << ",\"heading\":" << json_string(row.heading)
             << ",\"anchor\":" << json_string(row.anchor)
-            << ",\"preview\":" << json_string(redact_sensitive_text(row.preview))
+            << ",\"preview\":" << json_string(row.preview)
             << ",\"indexed_text\":" << json_string(row.indexed_text)
             << ",\"indexed_text_omitted_bytes\":" << row.indexed_text_omitted_bytes
             << ",\"topics\":" << json_string_array(row.topics)
@@ -387,7 +386,7 @@ static std::string sections_jsonl(const std::vector<SectionRow>& rows) {
 static std::string links_jsonl(const std::vector<LinkRow>& rows) {
     auto out = row_stream(rows, [](const LinkRow& row) {
         return 192 + row.text.size() + row.path.size() + row.target.size() +
-               row.resolved_path.size() + row.source_symbol.size();
+               row.resolved_path.size() + row.source_symbol.size() + row.target_class.size();
     });
     for (const LinkRow& row : rows) {
         out << "{"
@@ -398,6 +397,9 @@ static std::string links_jsonl(const std::vector<LinkRow>& rows) {
             << ",\"target\":" << json_string(row.target)
             << ",\"status\":" << json_string(row.status)
             << ",\"resolved_path\":" << json_string(row.resolved_path);
+        if (row.call_resolution != CallResolution::direct)
+            out << ",\"call_resolution\":" << json_string(std::string(call_resolution_name(row.call_resolution)));
+        if (!row.target_class.empty()) out << ",\"target_class\":" << json_string(row.target_class);
         if (!row.source_symbol.empty())
             out << ",\"source_symbol\":" << json_string(row.source_symbol)
                 << ",\"source_start_line\":" << row.source_start_line;
@@ -593,8 +595,6 @@ static std::string manifest_json(const Profile& profile,
                           int broken_local_link_count,
                           const Json& document_lifecycle, const Json& project_files) {
     const auto glossary = generated_files.find(std::string(kSourceGlossaryFile));
-    const auto redacted_count = std::count_if(source_facts.sources.begin(), source_facts.sources.end(),
-        [](const auto& source) { return !source.redaction_reason.empty(); });
     std::ostringstream out;
     out << "{\n"
         << "  \"schema_version\": \"shin.context.kb-enterprise.v1\",\n"
@@ -642,7 +642,6 @@ static std::string manifest_json(const Profile& profile,
         << "  \"source_fact_counts\": {\"candidate_files\":" << source_facts.candidate_file_count
         << ",\"scanned_files\":" << source_facts.scanned_file_count
         << ",\"skipped_large_files\":" << source_facts.skipped_large_file_count
-        << (redacted_count ? ",\"redacted_files\":" + std::to_string(redacted_count) : "")
         << ",\"capped_files\":" << source_facts.capped_file_count << "},\n"
         << "  \"source_fact_sources\": [\n";
     for (std::size_t i = 0; i < source_facts.sources.size(); ++i) {
@@ -650,7 +649,6 @@ static std::string manifest_json(const Profile& profile,
         out << "    {\"path\":" << json_string(source.path)
             << ",\"status\":" << json_string(source.status)
             << ",\"content_hash\":" << json_string(source.content_hash)
-            << (source.redaction_reason.empty() ? "" : ",\"redaction_reason\":" + json_string(source.redaction_reason))
             << ",\"bytes\":" << source.byte_count << "}";
         if (i + 1 < source_facts.sources.size()) {
             out << ",";
@@ -728,7 +726,6 @@ static std::string manifest_json(const Profile& profile,
             << ",\"area\":" << json_string(doc.area)
             << ",\"status\":" << json_string(doc.status)
             << ",\"content_hash\":" << json_string(doc.content_hash)
-            << (doc.redaction_reason.empty() ? "" : ",\"redaction_reason\":" + json_string(doc.redaction_reason))
             << ",\"bytes\":" << doc.byte_count
             << ",\"line_count\":" << doc.line_count
             << "}";
@@ -902,8 +899,10 @@ static void sort_generated_rows(GeneratedRows& rows) {
         if (a.text != b.text) {
             return a.text < b.text;
         }
-        return std::tie(a.status, a.resolved_path, a.source_symbol, a.source_start_line, a.resolution_reason) <
-               std::tie(b.status, b.resolved_path, b.source_symbol, b.source_start_line, b.resolution_reason);
+        return std::tie(a.status, a.resolved_path, a.source_symbol, a.source_start_line, a.resolution_reason,
+                        a.target_class, a.target_start_line, a.target_end_line, a.call_resolution) <
+               std::tie(b.status, b.resolved_path, b.source_symbol, b.source_start_line, b.resolution_reason,
+                        b.target_class, b.target_start_line, b.target_end_line, b.call_resolution);
     });
     std::sort(rows.facts.begin(), rows.facts.end(), [](const FactRow& a, const FactRow& b) {
         if (a.path != b.path) {
@@ -1369,15 +1368,6 @@ static GeneratedDrift inspect_generated_output_drift(const RuntimeOptions& optio
         }
     }
     return drift;
-}
-
-bool published_projection_matches(const RuntimeOptions& options) {
-    if (options.generation_admission) {
-        options.generation_admission->verify_content(options);
-        return true;
-    }
-    const auto expected = validation_generated_output(options);
-    return inspect_generated_output_drift(options, *expected).current(true);
 }
 
 static void emit_build_result(const RuntimeOptions& options, const GeneratedOutput& generated, bool published) {

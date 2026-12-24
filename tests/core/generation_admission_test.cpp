@@ -158,9 +158,7 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
     expect(observed.source_facts == expected.source_facts && observed.documents == expected.documents &&
            observed.exclusions.revision == expected.exclusions.revision &&
            observed.exclusions.directories == expected.exclusions.directories &&
-           audit.scanned_files == 3 && audit.findings.size() == 1 &&
-           audit.findings.front().path == "a-first.js" &&
-           audit.findings.front().content_hash == observed.source_facts.at("a-first.js").content_hash,
+           audit.scanned_files == 3 && observed.source_facts.contains("a-first.js"),
            "shared text observation keeps the exact inventory and audited source binding");
 
     // Interleaved, overlapping and trailing entries stay in path order.
@@ -195,7 +193,7 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
     audit = {};
     const auto capped_audit = observe_worktree(options, &audit);
     expect(capped_audit.source_fact_capped_files == 1 && capped_audit.source_facts == capped.source_facts &&
-           audit.scanned_files == 2 && audit.findings.size() == 1 && audit.findings.front().path == "a-first.js",
+           audit.scanned_files == 2 && capped_audit.source_facts.contains("a-first.js"),
            "a cap audits the same sorted selection regardless of discovery order");
 
     // Cross both batch bounds, with a binary file and a large individual
@@ -228,16 +226,11 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
         const auto batched = observe_worktree(options, &audit);
         const auto ordinary = observe_worktree(options);
         expect(batched.source_facts == ordinary.source_facts && batched.documents == ordinary.documents &&
-               batched.source_facts.size() == 285 && audit.scanned_files == 285 &&
-               audit.findings.size() == flagged.size(),
-               "batched observation lost a file, included binary data or bypassed the audit");
-        for (std::size_t i = 0; i < flagged.size(); ++i) {
-            const auto& finding = audit.findings[i];
-            expect(finding.path == flagged[i] && !finding.rule.empty() &&
-                   finding.rule == audit.findings.front().rule &&
-                   finding.content_hash == ordinary.source_facts.at(flagged[i]).content_hash,
-                   "batched audit changed the order, rule or source binding of a finding");
-        }
+               batched.source_facts.size() == 285 && audit.scanned_files == 285,
+               "batched observation lost a file or included binary data");
+        for (const auto& path : flagged)
+            expect(batched.source_facts.at(path).content_hash == fnv1a64(read_file(options.root / path)),
+                   "batched observation lost an original source binding");
     }
 }
 
@@ -485,8 +478,90 @@ void check_metadata_batches(RuntimeOptions options, const fs::path& directory) {
         stale.source_facts.at(last).has_metadata = false;
         refuses([&] { require_worktree_metadata_stable(options, stale); });
     }
+    // Exercise the large automatic transfer with both a serial worker and
+    // the normal budget. Both ends must still enumerate the whole project.
+    options.out_root = directory.parent_path() / "metadata-index";
+    const auto generated = generate_outputs(options.profile, directory);
+    shin::generated_io::publish_snapshot(options.out_root, kGeneratedDir, generated.files);
+    const auto lock = lock_index_for_read(options.out_root);
+    const auto proof = GenerationAdmission::reuse(options, generation_fingerprint(options));
+    expect(bool(proof), "large automatic inventory could not be admitted");
+    for (unsigned cap : {1u, kMaxVerificationReaders}) {
+        ScopedWorkerLimit workers(cap);
+        AdmissionTimings timing;
+        const auto count = proof->verify_content_together(options, *proof, options, nullptr, &timing);
+        expect(count == files.source_facts.size() + expected_generated_relative_files(options).size() &&
+               timing.membership_walks == 2, "joint verification lost a file or a complete inventory walk");
+    }
+    const auto stamp = fs::last_write_time(directory / last);
+    write(directory / last, "new");
+    fs::last_write_time(directory / last, stamp);
+    refuses([&] { proof->verify_content_together(options, *proof, options); });
     write(directory / last, "changed");
     refuses([&] { require_worktree_metadata_stable(options, files); });
+}
+
+// Independent, materialized JSON oracle for both the observer's worktree
+// identity and the receipt that embeds it. This path is deliberately not fast.
+Json reference_inventory(const RuntimeOptions& options, const WorktreeInventory& inventory) {
+    Json rows = Json::array();
+    const auto add = [&](const auto& sources, const char* scope) {
+        for (const auto& [path, state] : sources)
+            rows.push_back({{"scope", scope}, {"path", path}, {"status", state.status},
+                {"content_hash", state.content_hash.empty() ? Json(nullptr) : Json(state.content_hash)},
+                {"bytes", state.byte_count}});
+    };
+    add(inventory.documents, "document");
+    add(inventory.source_facts, "source-fact");
+    Json identity{{"profile", options.profile.id}, {"profile_config_hash", profile_config_hash(options.profile)},
+        {"source_fact_candidate_files", inventory.source_fact_candidate_files},
+        {"source_fact_capped_files", inventory.source_fact_capped_files}, {"sources", std::move(rows)}};
+    if (!inventory.exclusions.revision.empty()) identity["project_exclusions"] = inventory.exclusions.revision;
+    expect(worktree_id(options, inventory) == fnv1a64(identity.dump()), "worktree identity changed");
+    return identity;
+}
+
+void check_identities(const RuntimeOptions& options, const std::string& certificate) {
+    WorktreeInventory edge;
+    reference_inventory(options, edge);
+    edge.source_fact_candidate_files = 3;
+    edge.source_fact_capped_files = 1;
+    edge.documents["line\n\"quoted\".md"].byte_count = std::numeric_limits<std::uintmax_t>::max();
+    edge.source_facts["line\n\"quoted\".md"].status = "skipped-large";
+    edge.source_facts["a\\b/\xc3\xa9"].content_hash = "hash\tvalue";
+    edge.exclusions.revision = "test";
+    reference_inventory(options, edge);
+    edge.source_facts["invalid-\xff"];
+    try {
+        (void)worktree_id(options, edge);
+        throw std::runtime_error("invalid UTF-8 accepted in worktree identity");
+    } catch (const Json::type_error&) {}
+
+    Json outputs = Json::array();
+    for (const auto& path : expected_generated_relative_files(options)) {
+        const auto bytes = read_file(options.out_root / path);
+        outputs.push_back({{"path", path}, {"bytes", bytes.size()}, {"hash", fnv1a64(bytes)}});
+    }
+    Json expected{{"policy", "generation-inputs-and-output-v1"},
+        {"root", options.root.generic_string()}, {"out_root", options.out_root.generic_string()},
+        {"generator", kGeneratorVersion}, {"inputs", reference_inventory(options, observe_worktree(options))},
+        {"outputs", std::move(outputs)}, {"links", {{"target.bin", true}}}, {"retool", nullptr}};
+    expect(fnv1a64(expected.dump()) == certificate, "generation receipt identity changed");
+
+    // Even a matching certificate must not merge conflicting expectations
+    // for a file that serves as both a document and a source of facts.
+    auto conflict = std::make_unique<AuditedWorktree>();
+    conflict->inventory = observe_worktree(options, &conflict->audit);
+    auto& document = conflict->inventory.documents.at("README.md");
+    expect(document.content_hash == conflict->inventory.source_facts.at("README.md").content_hash,
+           "missing dual-role fixture");
+    document.content_hash = fnv1a64("conflicting document");
+    expected["inputs"] = reference_inventory(options, conflict->inventory);
+    const auto snapshot = load_verified_snapshot(options.out_root);
+    const auto inconsistent = GenerationAdmission::reuse(options, fnv1a64(expected.dump()), &snapshot,
+                                                         {}, true, std::move(conflict));
+    expect(bool(inconsistent), "conflict fixture did not reach byte verification");
+    refuses([&] { inconsistent->verify_content(options); });
 }
 
 void test(const fs::path& base, const fs::path& registry) {
@@ -514,6 +589,7 @@ void test(const fs::path& base, const fs::path& registry) {
     shin::generated_io::publish_snapshot(options.out_root, kGeneratedDir, output.files);
     const auto lock = lock_index_for_read(options.out_root);
     const auto certificate = generation_fingerprint(options);
+    check_identities(options, certificate);
     expect(assess_index_freshness(options, true).current, "qualification must be exact");
     options.generation_admission = GenerationAdmission::reuse(options, certificate);
     expect(bool(options.generation_admission), "matching generation was not admitted");

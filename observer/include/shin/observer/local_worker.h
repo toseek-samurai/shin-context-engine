@@ -25,7 +25,15 @@ private:
     std::map<std::string, Entry> sessions_;
     std::uint64_t sequence_ = 0;
 };
-Json local_worker_metric(const Json& response, double duration_ms);
+Json local_worker_metric(const Json& response, double duration_ms, std::size_t response_bytes);
+
+// The transport owns the line terminator. The metric counts the nested RPC
+// response including its terminator, not the enclosing worker message.
+struct LocalResidentFrame {
+    std::string payload;
+    bool reusable = false;
+    static LocalResidentFrame reply(Json response, bool reusable, std::chrono::steady_clock::time_point started);
+};
 // One serial reader; transport and process lifetime remain platform-owned.
 class LocalResidentWorker {
 public:
@@ -35,7 +43,7 @@ public:
     // One private invalidation notice. Only the service can request retention.
     std::optional<Json> idle_notification();
     Json ready() const;
-    Json execute(const std::string& frame, std::chrono::steady_clock::time_point started);
+    LocalResidentFrame execute(const std::string& frame, std::chrono::steady_clock::time_point started);
 private:
     LocalProjectRequest request_;
     std::shared_ptr<LocalQuerySession> session_;

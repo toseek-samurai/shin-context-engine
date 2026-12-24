@@ -71,11 +71,11 @@ RequestScoring::RequestScoring(const PreparedTermGroups& groups, std::size_t bud
 
 template<class Row>
 MatchScore RequestScoring::score(const Row& row, const PreparedTermGroups& groups,
-                               int required, std::vector<FieldMatchInput>* fields) {
+                                 int required, std::vector<FieldMatchInput>* fields, Retention retention) {
     ++calls_;
     const auto compute = [&](int threshold, const FieldKeyPlan* plan) {
         ++computed_;
-        return score_uncached(row, groups, threshold, fields, plan);
+        return score_uncached(row, groups, threshold, fields, plan, plan ? field_scores_.get() : nullptr);
     };
     if (fields || !groups_admitted_ || groups != groups_) {
         ++bypassed_;
@@ -89,10 +89,17 @@ MatchScore RequestScoring::score(const Row& row, const PreparedTermGroups& group
         ++reused_;
         return require_groups(found->second, required, groups.size());
     }
+    // A one-row request needs no table. Charge its complete fixed footprint
+    // before allocating it, even when the row cache is already at capacity.
+    if (!field_scores_ && computed_ > bypassed_ && key_plan_.enabled() &&
+        groups.size() <= kMaxQueryGroups && sizeof(FieldScoreCache) <= budget_ - retained_bytes_) {
+        field_scores_.reset(new FieldScoreCache(groups_, key_plan_));
+        retained_bytes_ += sizeof(FieldScoreCache);
+    }
     // Compute complete group evidence once. The caller's required threshold is
     // applied afterwards, including zero-score/group-provenance behavior.
     auto result = compute(1, key_plan_.enabled() ? &key_plan_ : nullptr);
-    if (sections_.size() + facts_.size() < entry_limit_) {
+    if (retention == Retention::remember && sections_.size() + facts_.size() < entry_limit_) {
         const auto available = budget_ - retained_bytes_;
         Charge charge(available);
         charge.add(sizeof(Row) + sizeof(MatchScore) + 256);
@@ -116,9 +123,14 @@ MatchScore RequestScoring::fact(const FactRow& row, const PreparedTermGroups& gr
                                 int required, std::vector<FieldMatchInput>* fields) {
     return score(row, groups, required, fields);
 }
+MatchScore RequestScoring::coverage_fact(const FactRow& row, const PreparedTermGroups& groups) {
+    return score(row, groups, 1, nullptr, Retention::lookup_only);
+}
 Json RequestScoring::metrics() const {
     return {{"scope", "single-query"}, {"score_calls", calls_}, {"score_computations", computed_},
         {"score_reuses", reused_}, {"uncacheable_calls", bypassed_},
+        {"field_score_probes", field_scores_ ? field_scores_->probes() : 0},
+        {"field_score_reuses", field_scores_ ? field_scores_->hits() : 0},
         {"retained_entries", sections_.size() + facts_.size()}, {"entry_limit", entry_limit_},
         {"retained_payload_bytes_estimate", retained_bytes_}, {"payload_budget_bytes", budget_}};
 }

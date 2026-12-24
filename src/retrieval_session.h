@@ -38,7 +38,8 @@ public:
     const Json& manifest() const;
     void verify_project_exclusions() const;
 
-    Json inspect(const std::string& path, const std::string& symbol = {}, const std::string& cursor = {}) const;
+    Json inspect(const std::string& path, const std::string& symbol = {}, const std::string& cursor = {},
+                 const Json& analysis = nullptr) const;
     Json read(std::string_view request) const;
     // Immutable publication only; verifies selected files, not corpus freshness.
     Json read_selected(std::string_view request) const;

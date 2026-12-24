@@ -302,7 +302,7 @@ class McpTests(unittest.TestCase):
         self.start(ready=False)
         self.wait_service_state(lambda s: len(s['qualified_projects']) == len(self.roots), timeout=10)
         initial = self.raw('query', query='readLimit')['result']
-        self.assertEqual(initial['source_coverage']['redacted_files'], 1)
+        self.assertNotIn('source_coverage', initial)
         for root in others:
             self.assertTrue(self.raw('query', query='readLimit', root=root)['ok'])
         state = self.raw('service-status')['result']
@@ -311,13 +311,13 @@ class McpTests(unittest.TestCase):
         def project_row(state):
             return next((p for p in state['telemetry']['project_states'] if p['root'] == str(self.root)), {})
 
-        # A new generation must still report redaction without a resident reader.
+        # A new generation must keep source text out of status without a resident reader.
         excluded.write_text(excluded.read_text() + '// New generation\n')
         state = self.wait_service_state(lambda s: any(
             p['root'] == str(self.root) and p['snapshot_id'] != initial['snapshot_id']
             for p in s['qualified_projects']) and project_row(s).get('query_phase') == 'standby', timeout=12)
         coverage = project_row(state).get('source_coverage')
-        self.assertEqual(coverage, initial['source_coverage'])
+        self.assertIsNone(coverage)
         self.assertNotIn(secret, json.dumps(state))
         workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
         child = self.adapter()
@@ -342,7 +342,7 @@ class McpTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertTrue(result['local_ready'])
         self.assertIn('return 7;', json.dumps(result))
-        self.assertEqual(result['source_coverage'], coverage)
+        self.assertNotIn('source_coverage', result)
 
         excluded.write_text('export const exampleCount = 3;\n')
         state = self.wait_service_state(lambda s: any(
@@ -790,6 +790,128 @@ class McpTests(unittest.TestCase):
                 self.assertEqual(locations, {(f'page{n}.tsx', 2) for n in range(5)})
                 self.assertTrue(any(edge['direction'] == 'outgoing' for edge in inventory['relations']))
 
+    def test_method_calls_follow_the_receiver_and_declaration_path(self):
+        (self.root / 'service.ts').write_text(
+            'export class Store {\n  save() { return 1 }\n  flush() { return this.save() }\n}\n')
+        (self.root / 'public.ts').write_text("export {Store as Buffer} from './service'\n")
+        (self.root / 'use.test.ts').write_text(
+            "import {Buffer} from './public';\nlet record: Buffer;\n"
+            "beforeEach(() => { record = new Buffer() });\n"
+            "test('persist', () => record.save());\n"
+            "function unrelated(record: unknown) { record.save() }\n")
+        (self.root / 'other.ts').write_text(
+            "export class Store { save() { return false } }\nnew Store().save();\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+        for question in ('Who calls Store.save?', 'Who calls Other.save in service.ts?'):
+            answer = self.tool(child, 'shin_query', {'query': question})
+            self.assertTrue(answer['ok'], answer)
+            self.assertFalse(answer['context_result'].get('call_usage'))
+        answer = self.tool(child, 'shin_query', {'query': 'Who calls Store.save in service.ts?'})
+        self.assertEqual(answer['context_result']['call_usage'][0]['sites_found'], 2)
+        args = {'snapshot': answer['snapshot_id'], 'path': 'service.ts'}
+        for options in ({'view': 'context', 'symbol': 'save'}, {'view': 'context', 'symbol': 'Store.save'},
+                        {'view': 'impact', 'changes': [{'start_line': 2, 'end_line': 2}]}):
+            result = self.tool(child, 'shin_inspect', {**args, **options})
+            self.assertTrue(result['ok'], result)
+            report = result['source_inventory']['analysis']
+            self.assertEqual(report['direct_sites'], 2)
+            self.assertEqual(report['test_or_example_sites'], 1)
+            self.assertIn('member-dispatch-not-exhaustive', report['gaps'])
+            self.assertEqual({(r['source_path'], r['source_line'], r['target_class'], r['target_start_line'])
+                              for r in report['items'] if 'source_line' in r},
+                             {('service.ts', 3, 'Store', 2), ('use.test.ts', 4, 'Store', 2)})
+
+    def test_dispatch_provenance_survives_query_context_and_impact(self):
+        (self.root / 'base.ts').write_text(
+            'export class Base {\n  send() { return 1 }\n}\n')
+        (self.root / 'consumer.ts').write_text(
+            "import { Base } from './base'\n"
+            "class Child extends Base { forward() { return super.send() } }\n"
+            "function make() { return new Child() }\n"
+            "new Child().send()\n"
+            "make().send()\n"
+            "function substitute() { return 2 }\n"
+            "const c = new Child()\nc.send = substitute\nc.send()\n"
+            "const d = new Child()\nif (flag) d.send = substitute\nd.send()\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+        answer = self.tool(child, 'shin_query', {'query': 'Who calls Base.send in base.ts?'})
+        self.assertTrue(answer['ok'], answer)
+        self.assertEqual(answer['context_result']['call_usage'][0]['sites_found'], 3)
+        snapshot = answer['snapshot_id']
+        for options in ({'view': 'context', 'symbol': 'Base.send'},
+                        {'view': 'impact', 'changes': [{'start_line': 2, 'end_line': 2}]}):
+            result = self.tool(child, 'shin_inspect', {'snapshot': snapshot, 'path': 'base.ts', **options})
+            self.assertTrue(result['ok'], result)
+            analysis = result['source_inventory']['analysis']
+            self.assertIn('member-dispatch-not-exhaustive', analysis['gaps'])
+            self.assertEqual({(r['source_line'], r['target_class'], r['call_resolution'])
+                              for r in analysis['items'] if 'source_line' in r},
+                             {(2, 'Base', 'super'), (4, 'Base', 'inherited'), (5, 'Base', 'factory-inherited')})
+        result = self.tool(child, 'shin_inspect', {'snapshot': snapshot, 'path': 'consumer.ts',
+                                                  'view': 'context', 'symbol': 'substitute'})
+        self.assertTrue(result['ok'], result)
+        self.assertEqual([(r['source_line'], r['call_resolution'])
+                          for r in result['source_inventory']['analysis']['items'] if 'source_line' in r],
+                         [(9, 'assigned-function')])
+
+    def test_inspect_surface_context_and_changed_lines(self):
+        (self.root / 'ops.ts').write_text(
+            'export type Count = number;\n'
+            'export function next(n: Count) {\n  return n + 1\n}\n'
+            'export function apply(n: Count) { return next(n) }\n')
+        (self.root / 'index.ts').write_text(
+            "export { next as increment, type Count } from './ops.js';\n")
+        (self.root / 'ops.spec.ts').write_text(
+            "import { next } from './ops';\nexport function verify() { next(1) }\n")
+        (self.root / 'consumer.ts').write_text(
+            "import { apply } from './ops';\nexport function run() { apply(1) }\n")
+        self.init()
+        self.start()
+        child = self.adapter()
+        query = self.tool(child, 'shin_query', {'query': 'Where is next defined in ops.ts?'})
+        args = {'snapshot': query['snapshot_id'], 'path': 'ops.ts'}
+
+        def inspect(view, **options):
+            result = self.tool(child, 'shin_inspect', {**args, 'view': view, **options})
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['snapshot_id'], args['snapshot'])
+            inventory = result['source_inventory']
+            self.assertTrue(inventory['live_source_verified'])
+            self.assertFalse(inventory['answer_complete'])
+            self.assertLessEqual(len(json.dumps(inventory, separators=(',', ':'), ensure_ascii=False).encode()), 8192)
+            return inventory['analysis']
+
+        surface = inspect('surface', path='index.ts')
+        entries = {i['name']: i for i in surface['items']}
+        self.assertEqual(entries['Count']['export_kind'], 'type')
+        self.assertEqual(entries['increment']['declared_name'], 'next')
+        self.assertEqual(entries['increment']['path'], 'ops.ts')
+        ctx = inspect('context', symbol='next')
+        self.assertEqual(ctx['items'][0]['role'], 'target')
+        self.assertIn('return n + 1', ctx['items'][0]['text'])
+        self.assertEqual(ctx['test_or_example_sites'], 1)
+        self.assertEqual(ctx['direct_sites'], 2)
+        self.assertEqual(inspect('context', symbol='apply')['outgoing_sites'], 1)
+        impact = inspect('impact', changes=[{'start_line': 3, 'end_line': 3}, {'deleted': True}])
+        self.assertIn('deleted-source', impact['gaps'])
+        self.assertEqual(impact['items'][0]['name'], 'next')
+        self.assertEqual(impact['direct_sites'], 2)
+        self.assertFalse(impact['runtime_coverage_proven'])
+        self.assertEqual(next(i for i in impact['items'] if i['role'] == 'indirect')
+                         ['chains']['examples'][0][1]['path'], 'consumer.ts')
+        for invalid in ({'view': 'context'}, {'view': 'surface', 'symbol': 'next'},
+                        {'view': 'impact', 'changes': []}, {'view': 'other'},
+                        {'line': 1}, {'view': 'impact', 'changes': [{'start_line': 1, 'end_line': 0}]}):
+            rejected = self.tool(child, 'shin_inspect', {**args, **invalid})
+            self.assertFalse(rejected['ok'], rejected)
+        old = self.tool(child, 'shin_inspect', {**args, 'view': 'surface', 'snapshot': 'fnv1a64:' + '0' * 16})
+        self.assertFalse(old['ok'])
+        self.assertIn('relation_page', self.tool(child, 'shin_inspect', args)['source_inventory'])
+
     def test_inspect_pages_follow_symbol_and_delivered_rows(self):
         # Wide module, many declarations, one very frequent component, one
         # rare component and two uses of the same alias on each source line.
@@ -966,57 +1088,38 @@ class McpTests(unittest.TestCase):
         self.assertEqual(stale['error']['code'], 'source-snapshot-mismatch')
         self.assertTrue(self.tool(child, 'shin_read', {**args, 'range': by_byte})['read_complete'])
 
-    def test_file_with_hidden_lines_keeps_mcp_search_and_read_available(self):
-        secret = 'sk-' + 'Q7x9' * 16
-        (self.root / 'unsafe.js').write_text('export function cedarWitness() { return 31; }\n'
-                                           'export const token = "' + secret + '"; // gitleaks:allow\n'
-                                           'export function orchidWitness() { return 27; }\n')
+    def test_source_literals_are_exact_across_mcp_views(self):
+        literal = 'sk-' + 'Q7x9' * 16
+        (self.root / 'sample.js').write_text('export function cedarWitness() { return 31; }\n'
+                                             'export const token = "' + literal + '";\n'
+                                             'export function orchidWitness() { return 27; }\n')
         self.run_ce('watch', '--samples', '3')
         self.start()
         child = self.adapter()
-        query = self.tool(child, 'shin_query', {'query': 'readLimit'})
-        self.assertTrue(query['ok'])
-        self.assertEqual(query['source_coverage']['state'], 'partial')
-        self.assertEqual(query['source_coverage']['redacted_files'], 1)
-        self.assertIn('return 7;', query['source_context'])
-        self.assertNotIn(secret, json.dumps(query))
-        same_file = self.tool(child, 'shin_query', {'query': 'cedarWitness', 'session_id': 'masked-selection'})
-        self.assertTrue(same_file['ok'])
-        self.assertIn('return 31;', same_file['source_context'])
-        self.assertNotIn(secret, json.dumps(same_file))
-        self.assertEqual(query['source_coverage']['files'][0]['reason'], 'openai-api-key')
-        redacted = self.tool(child, 'shin_read', {'path': 'unsafe.js', 'snapshot': query['snapshot_id']})
-        self.assertTrue(redacted['ok'])
-        by_number = self.tool(child, 'shin_read', {
-            'source_numbers': same_file['context_result']['redacted_sources'], 'session_id': 'masked-selection',
-            'parent_request_id': same_file['request_trace']['request_id']})
-        self.assertTrue(by_number['ok'], by_number)
-        self.assertFalse(by_number['read_complete'])
-        self.assertNotIn(secret, json.dumps(by_number))
-        for reply in (same_file, redacted, by_number):
-            marker = next(line for line in reply['source_context'].splitlines() if line.startswith('REDACTED L2 '))
-            self.assertEqual(json.loads(marker.split(' ', 2)[2]),
-                             {'rules': ['openai-api-key', 'credential-assignment'], 'copied_rules': []})
-        self.assertIn('return 31;', redacted['source_context'])
-        self.assertIn('return 27;', redacted['source_context'])
-        self.assertNotIn(secret, json.dumps(redacted))
-        bounded = self.tool(child, 'shin_read', {'path': 'unsafe.js', 'snapshot': query['snapshot_id'],
-            'range': {'start_line': 1, 'end_line': 2}})
-        self.assertTrue(bounded['ok'])
-        self.assertFalse(bounded['read_complete'])
-        self.assertIn('REDACTED L2 ', bounded['source_context'])
-        self.assertIn('return 31;', bounded['source_context'])
+        query = self.tool(child, 'shin_query', {'query': 'cedarWitness', 'session_id': 'literal-selection'})
+        self.assertTrue(query['ok'], query)
+        self.assertIn('return 31;', query['source_context'])
+        self.assertIn(literal, query['source_context'])
+        self.assertNotIn('source_coverage', query)
+        read = {'path': 'sample.js', 'snapshot': query['snapshot_id']}
+        whole = self.tool(child, 'shin_read', read)
+        numbered = self.tool(child, 'shin_read', {'source_numbers': [1], 'session_id': 'literal-selection',
+            'parent_request_id': query['request_trace']['request_id']})
+        bounded = self.tool(child, 'shin_read', {**read, 'range': {'start_line': 1, 'end_line': 2}})
+        for reply in (whole, numbered, bounded):
+            self.assertTrue(reply['ok'], reply)
+            self.assertTrue(reply['read_complete'])
+            self.assertIn(literal, reply['source_context'])
+            self.assertNotIn('REDACTED', reply['source_context'])
+        self.assertIn('return 27;', whole['source_context'])
         self.assertNotIn('return 27;', bounded['source_context'])
-        self.assertNotIn(secret, json.dumps(bounded))
-        visible = self.tool(child, 'shin_read', {'path': 'unsafe.js', 'snapshot': query['snapshot_id'],
-            'range': {'start_line': 3, 'end_line': 3}})
-        self.assertTrue(visible['read_complete'])
-        self.assertIn('return 27;', visible['source_context'])
-        status = self.tool(child, 'shin_status', {})
-        self.assertEqual(status['source_coverage']['redacted_files'], 1)
-        service_status = self.raw('service-status')['result']
-        project = next(p for p in service_status['telemetry']['project_states'] if p['root'] == str(self.root))
-        self.assertEqual(project['source_coverage']['redacted_files'], 1)
+        single = self.tool(child, 'shin_read', {**read, 'range': {'start_line': 3, 'end_line': 3}})
+        self.assertTrue(single['read_complete'])
+        self.assertNotIn(literal, single['source_context'])
+        self.assertIn('return 27;', single['source_context'])
+        for status in (self.tool(child, 'shin_status', {}), self.raw('service-status')['result']):
+            self.assertNotIn(literal, json.dumps(status))
+            self.assertNotIn('redacted_files', json.dumps(status))
 
     def test_managed_gitignore_and_shinignore_control_live_search_and_snapshot_reads(self):
         root = self.base / 'git-project'
@@ -1421,9 +1524,11 @@ class McpTests(unittest.TestCase):
         self.assertFalse(drifted['ready_without_review'])
         self.assertTrue(drifted['session']['review_required'])
         self.assertIn('return 8;',json.dumps(drifted['session']))
-        rejected = self.tool(child, 'shin_checkpoint', {**draft, 'progress': 'sk-'+'Q7x9'*16,
+        literal = 'sk-' + 'Q7x9' * 16
+        updated = self.tool(child, 'shin_checkpoint', {**draft, 'progress': literal,
                                                      'expected_revision': updated['revision']})
-        self.assertFalse(rejected['ok']); self.assertEqual(rejected['error']['code'], 'secret-like-session-content')
+        self.assertTrue(updated['ok'], updated)
+        self.assertIn(literal, json.dumps(self.tool(child, 'shin_resume', args)['session']))
         oversized = self.tool(child, 'shin_checkpoint', {**draft, 'progress': 'x'*1025})
         self.assertFalse(oversized['ok'])
         self.assertEqual(self.tool(child, 'shin_resume', args)['revision'], updated['revision'])
@@ -1431,7 +1536,7 @@ class McpTests(unittest.TestCase):
         damaged = json.loads(slots[0].read_text()); damaged['revision'] = '0'*64
         slots[0].write_text(json.dumps(damaged))
         invalid = self.tool(child, 'shin_resume', args)
-        self.assertFalse(invalid['ok']); self.assertNotIn('new private progress', json.dumps(invalid))
+        self.assertFalse(invalid['ok']); self.assertNotIn(literal, json.dumps(invalid))
         self.assertTrue(self.tool(child, 'shin_query', {'query':'readLimit'})['ok'])
         self.finish_adapter(child)
         rows = self.activity_rows()
@@ -1440,7 +1545,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(len({r['task_id'] for r in rows if r['task_id']}), 3)
         slots = list((self.home/'sessions').glob('*/state.json'))
         self.assertEqual(len(slots), 1)
-        self.assertIn('new private progress', slots[0].read_text())
+        self.assertIn(literal, slots[0].read_text())
         self.assertFalse((self.root/'.shin/sessions').exists())
 
     def test_checkpoint_scope_does_not_cross_projects(self):
@@ -1495,7 +1600,7 @@ class McpTests(unittest.TestCase):
             self.assertIn('exact identifiers', query_hint)
             for text in (instructions, catalog['shin_query']['description']):
                 for field in ('question in English', 'quoted literals', 'retrieval_ready', 'local_ready=true', 'selected folder', '.shinignore',
-                              'source_scope', 'redaction', 'MCP cannot approve changes to access'):
+                              'source_scope', 'MCP cannot approve changes to access'):
                     self.assertIn(field, text)
             for name in ('shin_checkpoint','shin_resume'):
                 required=set(catalog[name]['inputSchema']['required'])
@@ -1910,6 +2015,18 @@ class McpTests(unittest.TestCase):
         self.assertFalse(summary['answer_assessed'])
         self.assertIn('TEXT', summary['guidance'])
         from source_query_test import decode_source_view
+        path = self.tool(child, 'shin_query', {'query': 'How does Panel reach saveEntry?'})
+        trace = path['context_result']['call_path']
+        self.assertEqual(trace['status'], 'observed')
+        self.assertFalse(trace['runtime_reachability_proven'])
+        self.assertTrue(trace['all_fragments_shown'])
+        self.assertEqual([(s['caller'], s['callee']) for s in trace['steps']],
+                         [('Panel', 'apply'), ('apply', 'saveEntry')])
+        _, _, lines, _ = decode_source_view(path['source_context'].encode())
+        self.assertIn(b'apply()', lines[trace['steps'][0]['source']])
+        self.assertIn(b'saveEntry()', lines[trace['steps'][1]['source']])
+        self.assertIn(b'const saveEntry', lines[trace['target_source']])
+        self.assertEqual(path['context_result']['source_basis'], 'static-reference-examples')
         for question in ('What does apply call?', 'Which functions are invoked by apply?'):
             callees = self.tool(child, 'shin_query', {'query': question})
             self.assertNotIn('call_usage', callees['context_result'])
@@ -1956,6 +2073,11 @@ class McpTests(unittest.TestCase):
         self.assertEqual((usage['sites_found'], usage['consumer_files'], usage['sites_shown']), (2, 1, 1))
         args = {'project': a, 'snapshot': left['mcp_snapshot'], 'path': 'client.ts'}
         page = self.tool(child, 'shin_inspect', dict(args, symbol='loadItems'))['source_inventory']['relation_page']
+        analysis = self.tool(child, 'shin_inspect', dict(args, view='context', symbol='loadItems'))
+        self.assertEqual(analysis['source_inventory']['analysis']['direct_sites'], 2)
+        self.assertEqual(analysis['mcp_snapshot'], left['mcp_snapshot'])
+        wrong = self.tool(child, 'shin_inspect', dict(args, view='surface', snapshot=right['mcp_snapshot']))
+        self.assertFalse(wrong['ok'])
         self.assertEqual((page['total'], page['impact']['call_sites']), (2, 2))
         self.assertFalse(page['impact']['exhaustive'])
         peer = {'project': b, 'snapshot': right['mcp_snapshot'], 'path': 'Api.java'}
@@ -2268,7 +2390,7 @@ class McpTests(unittest.TestCase):
         self.assertIsNone(client.poll())
         self.assertNotEqual(ready['snapshot_id'], partial['snapshot_id'])
 
-    def test_managed_refresh_keeps_scoped_reads_and_redaction(self):
+    def test_managed_refresh_keeps_scoped_reads_and_literals(self):
         secret = 'sk-' + 'F3s7' * 16
         (self.root / 'unchanged.js').write_text('export const irisAnchor = 4731;\n'
                                                'const token = "' + secret + '";\n')
@@ -2294,7 +2416,7 @@ class McpTests(unittest.TestCase):
             self.assertFalse(result['local_ready'])
             self.assertEqual(result['context_result']['availability'], 'refreshing')
             self.assertIn('4731', result['source_context'])
-            self.assertNotIn(secret, json.dumps(result))
+            self.assertIn(secret, result['source_context'])
             status = self.tool(client, 'shin_status', {'project': project}, timeout=2)
             self.assertTrue(status['verified_source_selection'])
             self.assertTrue(status['query_available'])
@@ -2308,9 +2430,9 @@ class McpTests(unittest.TestCase):
             read = self.tool(client, 'shin_read', follow)
             self.assertTrue(read['ok'], read)
             self.assertIn('4731', read['source_context'])
-            self.assertIn('REDACTED L2 ', read['source_context'])
-            self.assertNotIn(secret, json.dumps(read))
-            self.assertFalse(read['read_complete'])
+            self.assertNotIn('REDACTED', read['source_context'])
+            self.assertIn(secret, read['source_context'])
+            self.assertTrue(read['read_complete'])
             self.assertFalse(read['answer_complete'])
             # The proof is still path- and project-bound, even during a build.
             for wrong in ({**follow, 'snapshot': result['snapshot_id']}, {**follow, 'project': sibling}):
@@ -2351,6 +2473,35 @@ class McpTests(unittest.TestCase):
             self.assertIn('4301', result['source_context'])
             self.assertNotIn('return 7;', json.dumps(result))
             self.assertEqual(self.raw('service-status')['result']['waiting_requests'], 0)
+
+    def test_active_edits_new_file_waits_for_its_first_snapshot(self):
+        # No sleep between the write and the first query. A neighbouring
+        # declaration is deliberately plausible, but cannot answer for a new file.
+        folder = self.root / 'src'
+        folder.mkdir()
+        (folder / 'other.ts').write_text('export function calculateParcelRoute() { return 1 }\n')
+        (self.root / '.shinignore').write_text('src/*.scratch\n')
+        self.init()
+        self.start()
+        child = self.adapter()
+
+        def locate(symbol, path):
+            result = self.tool(child, 'shin_query', {'query': f'Where is {symbol} defined in {path}?'}, timeout=30)
+            self.assertTrue(result['ok'], result)
+            self.assertIn('function ' + symbol + '(', result['source_context'])
+            self.assertIn(path, result['source_context'])
+            return result['snapshot_id']
+
+        snapshot = locate('calculateParcelRoute', 'src/other.ts')
+        (folder / 'ignored.scratch').write_text('This is outside the index.\n')
+        self.assertEqual(snapshot, locate('calculateParcelRoute', 'src/other.ts'))
+        for leaf, symbol in [('mail.ts', 'calculateParcelMailbox'), ('more/rail.ts', 'calculateParcelRailway')]:
+            source = folder / leaf
+            source.parent.mkdir(exist_ok=True)
+            source.write_text('export function ' + symbol + '() { return 2 }\n')
+            replacement = locate(symbol, 'src/' + leaf)
+            self.assertNotEqual(snapshot, replacement)
+            snapshot = replacement
 
     def test_active_edits_retry_and_recover_in_same_mcp_session(self):
         fixture = self.permanent_route(managed=True)

@@ -51,7 +51,7 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 
 inline const fs::path kGeneratedDir = fs::path("docs") / "kb" / "generated";
-inline const std::string kGeneratorVersion = "shin-generator-v30-block-lexical";
+inline const std::string kGeneratorVersion = "shin-generator-v31-block-lexical";
 inline constexpr std::size_t kMaxSectionIndexedTextBytes = 16384;
 inline constexpr std::size_t kMaxDocumentIndexedTextBytes = 131072;
 inline const std::string kMatchingMode = "field-aware-v1";
@@ -200,7 +200,6 @@ struct Profile {
     std::vector<std::string> document_include_prefixes;
     std::vector<std::string> document_exclude_prefixes;
     std::vector<std::string> json_key_include_prefixes;
-    std::vector<std::string> secret_scan_exclude_prefixes;
     std::vector<std::string> agent_start_paths;
     std::vector<TopicRule> topic_rules;
     std::vector<AliasRule> aliases;
@@ -273,11 +272,6 @@ struct FileFingerprint {
     std::string content_hash;
 };
 
-struct SecretScanHit {
-    bool found = false;
-    std::string kind;
-};
-
 struct SourceDoc {
     std::string id;
     std::string path;
@@ -296,7 +290,6 @@ struct SourceDoc {
     int heading_count = 0;
     std::string evidence_kind{};
     std::string verification_level{};
-    std::string redaction_reason{};
 };
 
 struct SectionRow {
@@ -321,6 +314,15 @@ struct SectionRow {
     auto operator<=>(const SectionRow&) const = default;
 };
 
+// Optional provenance for a statically resolved call. Keep the default
+// implicit for existing direct calls, including non-script languages.
+enum class CallResolution : std::uint8_t { direct, inherited, super_call, factory, factory_inherited, assigned };
+inline constexpr std::array<std::string_view, 6> call_resolution_names{
+    "", "inherited", "super", "factory", "factory-inherited", "assigned-function"};
+inline std::string_view call_resolution_name(CallResolution resolution) {
+    return call_resolution_names.at(static_cast<std::size_t>(resolution));
+}
+
 // Generated rows own all strings. Decoded edges borrow paths, display
 // text, source symbols and classification labels from the graph.
 template<class BoundString>
@@ -340,6 +342,8 @@ struct LinkFields {
     BoundString source_symbol{};
     int source_start_line = 0;
     BoundString resolution_reason{};
+    BoundString target_class{};
+    CallResolution call_resolution = CallResolution::direct;
 };
 
 using LinkRow = LinkFields<std::string>;
@@ -415,10 +419,9 @@ struct SourceFactSource {
     std::string status;
     FileMetadata metadata;
     bool has_metadata = false;
-    std::string redaction_reason{};
     std::string routing_terms{};
     std::vector<SourceDescription> descriptions{};
-    // Derived from masked bytes on every scan, including extraction reuse.
+    // Derived from source bytes on every scan, including extraction reuse.
     std::vector<std::pair<int, std::uint64_t>> behaviors{};
 };
 
@@ -811,16 +814,12 @@ struct DoctorCounts {
     int json_key_candidate_sections = 0;
     int json_key_indexed_sections = 0;
     int json_key_capped_sections = 0;
-    int secret_scan_excluded_files = 0;
-    int secret_findings = 0;
-    int redacted_files = 0;
     int errors = 0;
     int warnings = 0;
     int infos = 0;
 };
 
 struct DoctorResult {
-    double projection_ms = 0;
     bool strict = false;
     DoctorCounts counts;
     std::vector<DoctorIssue> issues;
@@ -837,7 +836,6 @@ struct ProfileCheckCounts {
     int document_include_prefixes = 0;
     int document_exclude_prefixes = 0;
     int json_key_include_prefixes = 0;
-    int secret_scan_exclude_prefixes = 0;
     int agent_start_paths = 0;
     int topic_rules = 0;
     int aliases = 0;

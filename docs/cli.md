@@ -60,8 +60,7 @@ large service status response shortens its history.
 
 In the [Projects tab](tui.md#projects), `ready` covers warm and on-demand readers.
 A `!` marks a search or documentation warning. Partial source coverage has
-its own column. Press Enter to see the cause, the next step and any paths
-with hidden lines.
+its own column. Press Enter to see the cause and the next step.
 
 Project details also explain nonblocking documentation warnings.
 The managed service keeps serving verified context when local links are
@@ -69,11 +68,7 @@ broken; `documentation_warnings` counts these warnings in readiness and service
 project rows. Strict Core audits still report the documentation defect.
 
 Monitor and TUI separate available projects, blocked projects and
-coverage and documentation notices. A secret-scanner match hides the affected
-lines. Other lines in the same file stay searchable and readable. Project
-details list the affected paths and rules without exposing matched values.
-A read spanning a hidden line returns the remaining text and reports partial
-coverage. Test directories follow the same rules.
+coverage and documentation notices. Use project details to review the cause.
 
 | Key | Action |
 | --- | --- |
@@ -195,12 +190,11 @@ and `readiness_scope=automatic-project-files` identifies the selected folder.
 Use `retrieval_ready`, or a successful `local_ready=true` where returned, to
 determine availability. No project-authored quality suite is needed.
 
-Coverage is separate from readiness. When `source_coverage.state=partial`
-includes `redacted_files`, the count refers to files with hidden lines.
-Other lines remain available. The diagnostic lists up to eight filenames,
-subject to its byte limit. Here `omitted_files` counts additional names
-left out of that list. Check the rule beside each hidden range before
-drawing conclusions about the surrounding code.
+Coverage is separate from readiness. During a refresh, an unchanged
+file may still be available while other files await verification.
+A partial response cannot establish that missing code does not exist.
+Included files can expose any of their original lines. Exclude sensitive
+paths with `.shinignore` before indexing.
 
 ### Standalone Core quality checks
 
@@ -347,7 +341,7 @@ into `range` for exact bytes. The start is
 zero-based and the end is exclusive. Alternatively, use inclusive, one-based
 `start_line` and `end_line` for complete physical lines. A larger range can be
 split into smaller reads. `read_complete` describes the delivered source span,
-including the effect of the response budget and hidden lines.
+including the effect of the response budget.
 
 ### Verify a search result
 
@@ -358,7 +352,7 @@ the relation kind and the actual site. A reference cannot prove execution.
 If a relevant statement is missing, use a narrow read at the query snapshot.
 Respect hidden ranges. If the evidence stays inconclusive, report that gap.
 
-`omitted_sources` and `redacted_sources` refer to one-based `SOURCE` numbers.
+`omitted_sources` lists the one-based `SOURCE` numbers omitted from the view.
 `upstream_omissions` counts earlier collection omissions. The `END` receipt
 records which blocks were actually shown. A missing block cannot prove that
 code is absent.
@@ -393,6 +387,51 @@ shin-ce inspect src/grid.tsx --snapshot SNAPSHOT_ID --symbol ItemGrid --cursor N
 Stop when `next_cursor` is null. If the snapshot changes, query again and
 start from the first page.
 
+### Inspect exports, a symbol or a change
+
+These views require dev.171 or later. Check that the connected
+`shin_inspect` advertises `view` before using them. Start with a query and
+reuse its project and snapshot. The CLI accepts the native snapshot ID.
+Multi-project MCP uses the corresponding `mcp_snapshot`.
+
+```sh
+shin-ce inspect src/index.ts --snapshot SNAPSHOT_ID --view surface
+shin-ce inspect src/orders.ts --snapshot SNAPSHOT_ID --view context --symbol saveEntry
+shin-ce inspect src/orders.ts --snapshot SNAPSHOT_ID --view impact \
+  --changes '[{"start_line":42,"end_line":47},{"deleted":true}]'
+```
+
+| View | What to look for |
+| --- | --- |
+| `surface` | Public names at a JS/TS entry file. Follow `via` to the declaration. Look for a separate `type_line` when a name denotes both a type and a value. Only relative re-exports inside the scanned snapshot can be followed. Check `gaps` for unresolved packages, cycles or unsupported syntax. |
+| `context` | The exact definition first, then available outgoing links, direct references and test or example sites. For multiple candidates, repeat with the declaration name's `--line N`. Use `shin_read` on the reported file and inclusive lines if `text_status` indicates a prefix or missing text. |
+| `impact` | Supply 1–16 current inclusive ranges for one file. Inspect changed declarations, direct sites and possible indirect callers separately. A deleted-only hunk has no current lines. Mark it with `{"deleted":true}` and review the previous revision separately. Shin does not run Git or recover deleted code. |
+
+Read `source_inventory.analysis` in MCP and `shin-ce`, or `analysis` in
+Core CLI output. Use `next_cursor` as `--cursor` with **all** original
+arguments to continue. Review `gaps` on every page. The 8 KiB inventory
+limit still applies. `observed` counts output items across pages, while
+`direct_sites` includes the subset counted by `test_or_example_sites`.
+Static sites do not prove test execution. Zero indexed sites cannot rule out
+dynamic calls, method dispatch or references in unobserved code.
+
+For a JS/TS method, qualify the declaration with its class name. Use
+the declaring file to disambiguate classes in different packages.
+
+```sh
+shin-ce query "Who calls Queue.flush in src/queue.ts?"
+shin-ce inspect src/queue.ts --snapshot SNAPSHOT_ID --view context --symbol Queue.flush
+```
+
+Use the declaration spelling even when a caller imports an alias.
+A method call and a constructor site are different relationships.
+Check the `target_class` and declaration line before counting callers.
+For an inherited method, inspect its declaring class. For example, when
+`Worker extends Queue` and only `Queue` declares `flush`, inspect
+`Queue.flush`. The optional `call_resolution` distinguishes inherited
+and `super` calls, factory results and named replacements. Calls bound
+to replacements appear under the function that was assigned.
+
 ### Trace calls and callbacks
 
 Use a declaration path to distinguish functions that share a name.
@@ -416,6 +455,32 @@ Check the recorded lines before changing code. The separate
 `indirect_examples` field suggests files for review. JSX counts exclude `.test` and `.spec` TSX/JSX files. Omit
 `--symbol` to page through the file's other links, including tests and imports.
 See [the MCP equivalent](native-client-setup.md#find-jsx-usages).
+
+### Follow a path between two functions
+
+Use two exact, unqualified identifiers in a single question.
+
+```sh
+shin-ce query "How does checkout reach reserveStock?"
+shin-ce query "Trace checkout to reserveStock"
+```
+
+In MCP, use the same question with `shin_query`. Look at
+`context_result.call_path` when present. An `observed` path describes one
+shortest chain of indexed direct calls. Each step's `source` is the SOURCE
+number of the call site. `target_source` identifies the final declaration.
+Check `all_fragments_shown` before relying on the text. Use a snapshot-bound
+read for any missing lines. Static evidence cannot establish runtime execution.
+
+| Status | What to do |
+|---|---|
+| `ambiguous` | Review the example locations and inspect the intended declaration by path and symbol. |
+| `limited` | Split the request at an intermediate function. Traversal reached four hops or its edge budget. |
+| `evidence-unavailable` | Review the lexical results. A complete set of short, visible lines could not be returned. |
+| `not-observed` | Check the source directly. The observed graph could not establish a path in that direction. |
+
+Queries restricted to selected spans during refresh cannot trace the older graph.
+Callback arguments, dynamic dispatch and JSX tags do not establish direct calls.
 
 ## Usage and service history
 
@@ -512,9 +577,11 @@ checked or `reader-preparing` once it has qualified. In both cases
 worker exceeded its own deadline. Follow the recovery guidance and continue
 useful work with direct sources.
 No polling or manual index rebuild is needed. CLI project status keeps its
-existing waiting behavior. Query/inspect/read tools accept `diagnostic: true`
-for explicit probes. A resident
-reader also returns `verification_phases_ms` for these probes.
+existing waiting behavior. Use `shin_status` for background watch progress.
+Ordinary query, inspect and read responses from a fully qualified resident
+reader omit the optional `watch` report. These tools accept `diagnostic: true`
+for explicit probes. The resident reader includes available watch details
+and `verification_phases_ms` for these probes.
 `notifications` measures the final filesystem event fence, `source_bytes`
 measures selected file verification, and `projection` measures response
 assembly. These intervals are part of `phase_ms.final_verification`.
@@ -522,14 +589,20 @@ assembly. These intervals are part of `phase_ms.final_verification`.
 Each of `admission` and `final` includes a `total`. On macOS, `serialization`
 measures waiting for the stream lock, `native` measures the synchronous
 FSEvents call and `callbacks` measures draining the dispatch queue after
-that call. When delivery is delayed on an automatic project, `bounded_wait`
-shows the time spent waiting for the drain and `inventory` shows the
-independent worktree verification. If this check's own drain completes
-during enumeration, `interrupted_inventory` measures the discarded work
-instead. The drain can finish after the wait, so its internal times are
-zero on either path. The total can exceed the
-20 ms wait because it includes checking the live inventory. All intervals
-are included in the corresponding phase totals.
+that call. If an automatic project needs an independent worktree check,
+`notification_fallback` reports the reason for each affected phase.
+
+- `already-pending` means a previous drain is in flight. The reader starts
+  independent verification immediately and must finish it.
+- `wait-expired` means this check's own drain exceeded the 10 ms wait
+  budget. If that drain completes during enumeration, the reader can
+  discard the partial walk and use the completed drain.
+
+In `notification_wait_ms`, `bounded_wait` measures the initial attempt
+including scheduling and root checks. `inventory` measures a completed walk
+and `interrupted_inventory` measures a discarded walk. Internal drain times
+are zero on fallback because the drain can finish later. The wait budget
+does not cap verification time. Each phase total includes its own checks.
 The journal retains only the aggregate request timings.
 
 Two project failures have different recovery steps.

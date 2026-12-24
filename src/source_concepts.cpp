@@ -1,9 +1,12 @@
 #include "source_concepts.h"
+#include "source_postings.h"
 #include "context_internal.h"
 #include "source_routing.h"
 #include "source_query_terms.h"
+#include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <queue>
 #include <tuple>
 
@@ -12,9 +15,118 @@ namespace {
 constexpr unsigned char direct = 0x80;
 constexpr int max_phrases = SourceConcepts::max_phrases;
 
+std::uint32_t initial_bit(std::string_view stem) {
+    return 1U << (stem.empty() ? 0 : (static_cast<unsigned char>(stem.front()) & 31U));
+}
+
 void checked(bool ok) {
     if (!ok) throw CliError("source-discovery-sql", "source-discovery", "Could not rank the source vocabulary.",
                             1, false, "Retry the source query.");
+}
+
+constexpr char counts_type[] = "shin.chunk-token-counts";
+
+// Only immutable row lengths survive the MATCH cursor. The two score
+// arrays and document frequencies belong to this expression alone.
+int score_terms(const Fts5ExtensionApi* api, Fts5Context* fts, int count, double*& terms) noexcept {
+    terms = static_cast<double*>(api->xGetAuxdata(fts, 0));
+    if (terms) return SQLITE_OK;
+    sqlite3_int64 rows = 0, tokens = 0;
+    int rc = api->xRowCount(fts, &rows);
+    if (rc == SQLITE_OK) rc = api->xColumnTotalSize(fts, -1, &tokens);
+    if (rc != SQLITE_OK) return rc;
+    if (rows <= 0 || tokens <= 0) return SQLITE_CORRUPT;
+    terms = static_cast<double*>(sqlite3_malloc64((2ULL * count + 1) * sizeof(double)));
+    if (!terms) return SQLITE_NOMEM;
+    terms[0] = static_cast<double>(tokens) / static_cast<double>(rows);
+    for (int i = 0; i < count; ++i) {
+        sqlite3_int64 hits = 0;
+        rc = api->xQueryPhrase(fts, i, &hits, [](const Fts5ExtensionApi*, Fts5Context*, void* data) {
+            ++*static_cast<sqlite3_int64*>(data);
+            return SQLITE_OK;
+        });
+        if (rc != SQLITE_OK) { sqlite3_free(terms); return rc; }
+        terms[i + 1] = source_inverse_frequency(rows, hits);
+    }
+    return api->xSetAuxdata(fts, terms, sqlite3_free);
+}
+
+int chunk_length(const Fts5ExtensionApi* api, Fts5Context* fts, SourceTokenCounts& cache,
+                 std::size_t& ordinal, int& length) noexcept {
+    const auto id = api->xRowid(fts);
+    if (id <= 0) return SQLITE_CORRUPT;
+    auto index = static_cast<std::uint64_t>(id - 1);
+    if (!cache.ids.empty()) {
+        const auto at = std::lower_bound(cache.ids.begin(), cache.ids.end(), id);
+        if (at == cache.ids.end() || *at != id) return SQLITE_CORRUPT;
+        index = static_cast<std::size_t>(at - cache.ids.begin());
+    }
+    if (index >= cache.lengths.size()) return SQLITE_CORRUPT;
+    auto& stored = cache.lengths[index];
+    length = stored;
+    if (!length) {
+        const int rc = api->xColumnSize(fts, -1, &length);
+        if (rc != SQLITE_OK) return rc;
+        if (length <= 0) return SQLITE_CORRUPT;
+        if (length <= std::numeric_limits<std::uint16_t>::max()) stored = static_cast<std::uint16_t>(length);
+    }
+    ordinal = static_cast<std::size_t>(index);
+    return SQLITE_OK;
+}
+
+int phrase_frequency(const Fts5ExtensionApi* api, Fts5Context* fts, int phrase, int& hits) noexcept {
+    Fts5PhraseIter positions{};
+    int column, offset;
+    const int rc = api->xPhraseFirst(fts, phrase, &positions, &column, &offset);
+    if (rc != SQLITE_OK) return rc;
+    hits = 0;
+    while (column >= 0) {
+        if (column != 0) return SQLITE_CORRUPT;
+        ++hits;
+        api->xPhraseNext(fts, &positions, &column, &offset);
+    }
+    return SQLITE_OK;
+}
+
+// Both SQL functions use positions from the same single indexed column.
+// A posting carries a checked dense ordinal and its full term frequency.
+template<bool posting>
+void chunk_value(const Fts5ExtensionApi* api, Fts5Context* fts, sqlite3_context* result,
+                 int argc, sqlite3_value** args) noexcept {
+    auto* cache = argc == 1 ? static_cast<SourceTokenCounts*>(sqlite3_value_pointer(args[0], counts_type)) : nullptr;
+    const int n = api->xPhraseCount(fts);
+    if (!cache || n <= 0 || (posting && n != 1)) return sqlite3_result_error_code(result, SQLITE_MISMATCH);
+    std::size_t ordinal;
+    int length;
+    int rc = chunk_length(api, fts, *cache, ordinal, length);
+    if (rc != SQLITE_OK) return sqlite3_result_error_code(result, rc);
+    if constexpr (posting) {
+        if (!cache->average) {
+            sqlite3_int64 rows = 0, tokens = 0;
+            rc = api->xRowCount(fts, &rows);
+            if (rc == SQLITE_OK) rc = api->xColumnTotalSize(fts, -1, &tokens);
+            if (rc != SQLITE_OK) return sqlite3_result_error_code(result, rc);
+            if (rows != static_cast<sqlite3_int64>(cache->lengths.size()) || tokens <= 0)
+                return sqlite3_result_error_code(result, SQLITE_CORRUPT);
+            cache->average = static_cast<double>(tokens) / static_cast<double>(rows);
+        }
+        int hits;
+        rc = phrase_frequency(api, fts, 0, hits);
+        if (rc != SQLITE_OK) return sqlite3_result_error_code(result, rc);
+        if (hits <= 0 || ordinal >= kSourceIndexRows) return sqlite3_result_error_code(result, SQLITE_CORRUPT);
+        return sqlite3_result_int64(result, (static_cast<sqlite3_int64>(ordinal) << 32) | hits);
+    }
+    double* terms = nullptr;
+    rc = score_terms(api, fts, n, terms);
+    if (rc != SQLITE_OK) return sqlite3_result_error_code(result, rc);
+    auto* frequencies = terms + 1 + n;
+    for (int i = 0; i < n; ++i) {
+        int hits;
+        rc = phrase_frequency(api, fts, i, hits);
+        if (rc != SQLITE_OK) return sqlite3_result_error_code(result, rc);
+        frequencies[i] = hits;
+    }
+    sqlite3_result_double(result, source_bm25(terms + 1, frequencies, n, length, terms[0]));
 }
 
 // FTS supplies one posting list for each quoted alternative in the query.
@@ -79,6 +191,22 @@ void pair_count(const Fts5ExtensionApi* api, Fts5Context* fts, sqlite3_context* 
 }
 }
 
+double source_inverse_frequency(sqlite3_int64 rows, sqlite3_int64 hits) noexcept {
+    const double weight = std::log((rows - hits + 0.5) / (hits + 0.5));
+    return weight <= 0.0 ? 1e-6 : weight;
+}
+
+double source_bm25(const double* weights, const double* frequencies, int n,
+                   int length, double average) noexcept {
+    constexpr double k1 = 1.2, b = 0.75;
+    double score = 0;
+    for (int i = 0; i < n; ++i) {
+        score += weights[i] * ((frequencies[i] * (k1 + 1)) /
+            (frequencies[i] + k1 * (1 - b + b * length / average)));
+    }
+    return -score;
+}
+
 fts5_api* source_fts_api(sqlite3* db) {
     sqlite3_stmt* raw = nullptr;
     const auto rc = sqlite3_prepare_v2(db, "SELECT fts5(?)", -1, &raw, nullptr);
@@ -91,8 +219,14 @@ fts5_api* source_fts_api(sqlite3* db) {
 
 void register_source_concepts(sqlite3* db) {
     auto* api = source_fts_api(db);
+    checked(api->xCreateFunction(api, "shin_chunk_score", nullptr, chunk_value<false>, nullptr) == SQLITE_OK);
+    checked(api->xCreateFunction(api, "shin_posting", nullptr, chunk_value<true>, nullptr) == SQLITE_OK);
     checked(api->xCreateFunction(api, "shin_coverage", nullptr, coverage, nullptr) == SQLITE_OK);
     checked(api->xCreateFunction(api, "shin_pairs", nullptr, pair_count, nullptr) == SQLITE_OK);
+}
+
+void bind_source_token_counts(sqlite3_stmt* statement, int parameter, SourceTokenCounts& counts) {
+    checked(sqlite3_bind_pointer(statement, parameter, &counts, counts_type, nullptr) == SQLITE_OK);
 }
 
 void SourceConcepts::Support::include(unsigned char label) {
@@ -120,16 +254,20 @@ void SourceConcepts::prepare(const std::vector<Word>& words, const Families& voc
     if (words.size() < 3 || words.size() > max_groups) return;
     std::map<std::string, std::string> spellings;
     std::size_t groups = 0;
+    const auto add_label = [&](const std::string& stem, unsigned char group) {
+        initials_by_length[stem.size() % initials_by_length.size()] |= initial_bit(stem);
+        labels.emplace(stem, group);
+    };
     for (const auto& word : words) {
         if (word.spelling.size() > 48 || word.spelling.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") != word.spelling.npos) return;
         if (!labels.contains(word.stem)) {
             const auto family = vocabulary.find(word.stem);
             const auto group = static_cast<unsigned char>(groups++);
             if (family != vocabulary.end()) for (const auto& alias : family->second) {
-                labels.emplace(alias.stem, group);
+                add_label(alias.stem, group);
                 spellings.emplace(alias.stem, alias.spelling);
             }
-            labels.emplace(word.stem, group);
+            add_label(word.stem, group);
         }
         labels.at(word.stem) |= direct;
         spellings[word.stem] = word.spelling;
@@ -144,6 +282,7 @@ void SourceConcepts::prepare(const std::vector<Word>& words, const Families& voc
 }
 
 void SourceConcepts::count(std::string_view stem, Support& support) const {
+    if (!(initials_by_length[stem.size() % initials_by_length.size()] & initial_bit(stem))) return;
     if (const auto found = labels.find(stem); found != labels.end()) support.include(found->second);
 }
 

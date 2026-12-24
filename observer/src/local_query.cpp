@@ -12,46 +12,13 @@
 #include "source_read.h"
 #include "source_relations.h"
 #include "local_context_delivery.h"
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace shin::observer {
-namespace {
-Json redaction_coverage(const std::map<std::string, std::string>& paths) {
-    if (paths.empty()) return nullptr;
-    Json files = Json::array();
-    for (const auto& [path, reason] : paths) {
-        if (files.size() == 8) break;
-        files.push_back({{"path", path}, {"reason", shin::context::source_redaction_rule(reason)}});
-        if (files.dump().size() > 4096) files.erase(files.size() - 1);
-    }
-    const auto omitted = paths.size() - files.size();
-    return {{"state", "partial"}, {"redacted_files", paths.size()}, {"files", std::move(files)},
-        {"omitted_files", omitted},
-        {"notice", "Sensitive lines are hidden in the listed files. Other lines remain available to search and read."}};
-}
-} // namespace
-
-Json source_coverage_summary(const Json& manifest) {
-    std::map<std::string, std::string> paths;
-    for (const auto* scope : {"source_fact_sources", "sources"}) {
-        const auto* sources = shin::context::find_json_field(manifest, scope);
-        if (!sources) continue;
-        for (const auto& source : *sources) {
-            auto reason = source.value("redaction_reason", std::string{});
-            if (!reason.empty()) paths.insert_or_assign(source.at("path").get<std::string>(), std::move(reason));
-        }
-    }
-    return redaction_coverage(paths);
-}
-
-Json source_coverage_from_doctor(const Json& doctor) {
-    if (doctor.at("counts").at("redacted_files") == 0) return nullptr;
-    std::map<std::string, std::string> paths;
-    for (const auto& issue : doctor.at("issues"))
-        if (issue.at("id") == "source-redacted")
-            paths.emplace(issue.at("path").get<std::string>(), issue.value("reason", std::string{}));
-    return redaction_coverage(paths);
-}
-
 namespace {
 namespace core = shin::context;
 constexpr std::uintmax_t selected_bytes_limit = 16U * 1024U * 1024U;
@@ -77,7 +44,7 @@ Json notification_wait_ms(const LocalChanges::FlushTiming& t) {
     result["serialization"] = t.serialized_ms;
     result["native"] = t.native_ms;
     result["callbacks"] = t.callbacks_ms;
-    if (t.inventory_ms > 0 || t.interrupted_ms > 0) {
+    if (t.delivery == LocalChanges::Membership::pending || t.delivery == LocalChanges::Membership::timed_out) {
         result["bounded_wait"] = t.bounded_wait_ms;
         if (t.inventory_ms > 0) result["inventory"] = t.inventory_ms;
         else result["interrupted_inventory"] = t.interrupted_ms;
@@ -85,6 +52,45 @@ Json notification_wait_ms(const LocalChanges::FlushTiming& t) {
 #endif
     return result;
 }
+
+#ifdef __APPLE__
+// A completed FSEvents flush can precede the notification for a file
+// just created by another process. A directory stamp is only a veto:
+// an observed change requires a complete comparison with the qualified
+// inventory. An ignored file can change a stamp without changing membership.
+struct DirectoryStamp {
+    dev_t device;
+    ino_t inode;
+    timespec modification, change;
+    bool operator==(const DirectoryStamp& other) const {
+        return device == other.device && inode == other.inode &&
+               modification.tv_sec == other.modification.tv_sec &&
+               modification.tv_nsec == other.modification.tv_nsec &&
+               change.tv_sec == other.change.tv_sec && change.tv_nsec == other.change.tv_nsec;
+    }
+};
+
+using DirectoryStamps = std::vector<DirectoryStamp>;
+
+bool observe_directories(const fs::path& root, const std::vector<std::string>& dirs,
+                         const DirectoryStamps* expected, DirectoryStamps* capture) {
+    struct Root {
+        int fd;
+        ~Root() { if (fd >= 0) ::close(fd); }
+    } base{::open(root.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)};
+    if (base.fd < 0 || (expected && expected->size() != dirs.size() + 1)) return false;
+    if (capture) capture->reserve(dirs.size() + 1);
+    for (std::size_t i = 0; i <= dirs.size(); ++i) {
+        struct stat st{};
+        if ((i ? ::fstatat(base.fd, dirs[i - 1].c_str(), &st, AT_SYMLINK_NOFOLLOW)
+               : ::fstat(base.fd, &st)) != 0 || !S_ISDIR(st.st_mode)) return false;
+        const DirectoryStamp stamp{st.st_dev, st.st_ino, st.st_mtimespec, st.st_ctimespec};
+        if (expected && (*expected)[i] != stamp) return false;
+        if (capture) capture->push_back(stamp);
+    }
+    return true;
+}
+#endif
 
 // A partial read uses the publisher's observation of the changed tree,
 // never the qualification of the old snapshot held by the reader.
@@ -118,6 +124,7 @@ struct LocalQuerySession::Impl {
     std::unique_ptr<LocalChanges> changes;
     std::shared_ptr<const core::GeneratedSnapshot> snapshot;
     std::unique_ptr<core::SourceDiscoveryIndex> discovery;
+    bool selection_trimmed = false;
     std::map<std::string, core::FileMetadata> artifacts;
     std::map<fs::path, core::FileMetadata> cache_files;
     // Rows belong to the immutable snapshot, which outlives this lookup table.
@@ -128,6 +135,7 @@ struct LocalQuerySession::Impl {
     std::uint64_t epoch = 0;
 #ifdef __APPLE__
     std::string qualified_inventory;
+    DirectoryStamps directories;
 #endif
     double prepared_ms = 0;
     std::uint64_t requests = 0;
@@ -164,8 +172,6 @@ struct LocalQuerySession::Impl {
                 if (key != "git_ignore_directories") status["project_files"][key] = value;
         }
         status["source_scope"] = core::source_discovery_scope(options.profile);
-        const auto coverage = source_coverage_summary(snapshot->manifest());
-        if (!coverage.is_null() && !partial) status["source_coverage"] = coverage;
         stage("reader-bindings");
         for (const auto* key : {"sources", "source_fact_sources"}) {
             for (const auto& row : snapshot->manifest().at(key)) {
@@ -208,6 +214,9 @@ struct LocalQuerySession::Impl {
             if (qualification.admission && options.profile.automatic_project_files && options.profile.bootstrap_only &&
                 config.profile == "generic-source" && status.value("readiness_scope", "") == "automatic-project-files")
                 qualified_inventory = qualification.admission->source_metadata_digest(digest);
+            if (!qualified_inventory.empty() &&
+                !observe_directories(config.root, exclusions.directories, nullptr, &directories))
+                throw Error("project-updating", "The project directory set changed during reader preparation.");
 #endif
         } else if (!partial) {
             // Only the single-use session worker owns this admission beyond
@@ -240,7 +249,10 @@ struct LocalQuerySession::Impl {
         if (read && !qualified_inventory.empty() && (!read->selected_only || !read->selection_inventory.empty())) {
             const auto start = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
             std::function<bool()> delivered;
-            if (changes->flush_for_query(delivered, wait)) return true;
+            const bool quiet = changes->flush_for_query(delivered, wait);
+            const bool changed = !read->selected_only &&
+                !observe_directories(config.root, exclusions.directories, &directories, nullptr);
+            if (quiet && !changed) return true;
 
             // A timeout or an earlier drain in flight grants nothing.
             // Re-enumerate every eligible path, document
@@ -249,14 +261,20 @@ struct LocalQuerySession::Impl {
             if (read->selected_only && !read->epoch) read->epoch = before;
             if (before != read->epoch.value_or(epoch)) return false;
             const auto checking = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
+            DirectoryStamps candidate;
+            if (changed && !observe_directories(config.root, exclusions.directories, nullptr, &candidate)) return false;
             struct Delivered {};
             bool interrupted = false;
             try {
-                const auto observed = core::observe_worktree_metadata(options, [&] {
-                    if (delivered && delivered()) throw Delivered{};
-                });
+                // Only our own drain can interrupt the walk. An empty
+                // checkpoint lets a pending peer use normal reconciliation.
+                std::function<void()> checkpoint;
+                if (!changed && delivered) checkpoint = [&] { if (delivered()) throw Delivered{}; };
+                const auto observed = core::observe_worktree_metadata(options, checkpoint);
                 const auto expected = read->selected_only ? read->selection_inventory : std::string_view(qualified_inventory);
                 if (observed.payload.empty() || digest(observed.payload) != expected) return false;
+                if (changed && !observe_directories(config.root, exclusions.directories, &candidate, nullptr))
+                    return false;
             } catch (const Delivered&) {
                 // This request's own synchronous drain and callback queue
                 // have both finished. Discard the partial scan in full.
@@ -271,6 +289,7 @@ struct LocalQuerySession::Impl {
             if (!changes->healthy() || changes->sequence() != before) return false;
             verify_authority();
             if (!exclusions.revision.empty() && verified_ignore_files() != ignore_file_digests) return false;
+            if (changed) directories = std::move(candidate);
             return true;
         }
 #else
@@ -348,6 +367,12 @@ bool LocalQuerySession::idle_change_pending() {
     return !observed_unchanged();
 }
 
+void LocalQuerySession::release_for_selection() noexcept {
+    if (!impl_->discovery || impl_->selection_trimmed) return;
+    impl_->selection_trimmed = true;
+    impl_->discovery->release_cached_pages();
+}
+
 bool LocalQuerySession::can_retain_sources() const {
     return !impl_->partial && impl_->discovery && impl_->changes->healthy() &&
         impl_->options.profile.automatic_project_files && impl_->options.profile.bootstrap_only &&
@@ -413,7 +438,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         {"whole_project_checked_during_request", false}, {"selected_sources_verified", true},
         {"observation_epoch", state.epoch}, {"prepared_at_ms", state.prepared_at_ms}};
     // Qualification is historical evidence, not a fresh audit result.
-    result["background_readiness"] = result.at("readiness");
+    result["background_readiness"] = std::move(result.at("readiness"));
     result.erase("readiness");
     result["readiness_assessed"] = false;
     if (selected_only) {
@@ -430,6 +455,11 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         result["freshness_contract"]["observation_epoch"] = *window.epoch;
         result["source_coverage"] = {{"state", "partial"}, {"reason", "project-updating"},
             {"notice", "Indexing changes. Only verified unchanged source text is included. New or changed files, document conclusions and relationships may be missing. Do not infer absence."}};
+    } else if (!state.partial && request.command != "status" && !request.diagnostic) {
+        // The watch journal describes scheduler activity. Do not read it on
+        // the evidence path or forward a stale copy from reader preparation.
+        // Both live guards and the final source checks still run.
+        result.erase("watch");
     } else if (fs::exists(state.workspace / "watch")) {
         result["watch"] = local_watch_status(state.workspace / "watch");
     }
@@ -507,7 +537,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         if (state.partial && (!omitted.empty() || (!request.source_range.is_array() && !verified_file(request.path)))) {
             source = Json{{"complete", false}, {"records", Json::array()}};
         } else if (request.command == "inspect")
-            source = session.inspect(request.path, request.inspect_symbol, request.inspect_cursor);
+            source = session.inspect(request.path, request.inspect_symbol, request.inspect_cursor, request.inspect_analysis);
         else {
             const bool file = request.record.empty();
             if (file) {
@@ -531,16 +561,28 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
     auto* timing = request.diagnostic ? &verification : nullptr;
     if (selected_only && (paths.empty() || (request.command == "read" && !paths.contains(request.path))))
         return nullptr;
+    // A selection is allowed to serve unchanged neighbours, but cannot
+    // answer a request for a particular file by silently losing that file.
+    if (selected_only && request.command == "query") {
+        const auto file = core::source_query_file_constraint(request.query);
+        if (!file.empty() && !paths.contains(file)) {
+            if (state.sources.contains(file) || file.find('/') != file.npos) return nullptr;
+            const auto suffix = "/" + file;
+            if (std::none_of(paths.begin(), paths.end(),
+                             [&](const auto& path) { return path.ends_with(suffix); })) return nullptr;
+        }
+    }
     if (paths.size() > selected_files_limit) throw Error("selected-source-budget", "Selected source verification exceeds its file budget.");
     std::uintmax_t bytes = 0;
     std::map<std::string, core::FileMetadata> observed;
+    core::BoundSourceReader closing_files(state.config.root);
     for (const auto& path : paths) {
         const auto& binding = *state.sources.at(path);
         const auto size = binding.at("bytes").get<std::uintmax_t>();
         if (size > selected_bytes_limit - bytes) throw Error("selected-source-budget", "Selected source verification exceeds its byte budget.");
         bytes += size;
         const auto before = core::file_metadata(state.config.root / path);
-        (void)core::read_bound_source(state.config.root, path, binding.at("content_hash"), selected_bytes_limit);
+        (void)closing_files.read(path, binding.at("content_hash"), selected_bytes_limit);
         observed.emplace(path, before);
     }
     if (timing) timing->mark("source_bytes");
@@ -603,6 +645,16 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         result["verification_phases_ms"] = std::move(timing->stages);
         result["notification_wait_ms"] = {{"admission", notification_wait_ms(admission_wait)},
                                            {"final", notification_wait_ms(final_wait)}};
+#ifdef __APPLE__
+        const auto fallback = [&](const char* phase, LocalChanges::Membership delivery) {
+            if (delivery == LocalChanges::Membership::pending)
+                result["notification_fallback"][phase] = "already-pending";
+            else if (delivery == LocalChanges::Membership::timed_out)
+                result["notification_fallback"][phase] = "wait-expired";
+        };
+        fallback("admission", admission_wait.delivery);
+        fallback("final", final_wait.delivery);
+#endif
     }
     result["phase_ms"] = {{"admission", admission_ms}, {"retrieval", retrieval_ms},
         {"documents", document_ms}, {"source", source_ms}, {"source_collection", collection_ms},

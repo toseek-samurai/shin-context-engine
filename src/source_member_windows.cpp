@@ -160,7 +160,7 @@ MemberQuestion MemberQuestion::parse(std::string_view question, const std::strin
 
 void MemberQuestion::refine(const RuntimeOptions& options, std::string_view question,
                             const SourcePassageQuery& words, const std::string& masked,
-                            const SourceRedaction& redaction, Json& ranked) const {
+                            Json& ranked) const {
     const auto path = ranked.front().at("path").get<std::string>();
     const auto probe = probe_generated_path(options, path, max_records);
     if (!probe.complete) return;
@@ -202,7 +202,7 @@ void MemberQuestion::refine(const RuntimeOptions& options, std::string_view ques
         if (fact.start_line < 1 || fact.end_line < fact.start_line || fact.end_line - fact.start_line >= max_member_lines ||
             static_cast<std::size_t>(fact.end_line) >= offsets.size()) return false;
         const auto begin = offsets[fact.start_line - 1], end = offsets[fact.end_line];
-        if (end - begin > max_member_bytes || redaction.intersects(begin, end)) return false;
+        if (end - begin > max_member_bytes) return false;
         const auto span = std::string_view(masked).substr(begin, end - begin);
         if (fnv1a64(span) != fact.span_hash)
             throw_index_error("source-read-span-mismatch", "Selected declaration does not match its source bytes.", false);

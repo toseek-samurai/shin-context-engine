@@ -28,7 +28,6 @@ public:
         // Search projection in the private FTS image, ordered by path then span.
         std::int64_t first = 0;
         std::size_t count = 0, bytes = 0, indexed = 0, fallback = 0;
-        bool redacted = false;
         // Invocation-local only. Never loaded from or written to the image.
         bool document_owner = false;
         std::string projection;

@@ -3,6 +3,7 @@
 #include "shin/observer/local_project.h"
 #include "local_sessions.h"
 #include "source_read.h"
+#include "inspection_analysis.h"
 #include <algorithm>
 
 namespace shin::observer::local_rpc {
@@ -19,7 +20,7 @@ Json failure(const std::string& id, const std::string& code, const std::string& 
 }
 
 namespace {
-Json response_for_version(const Json& response, const std::string& id, const std::string& observer_version,
+Json response_for_version(Json& response, const std::string& id, const std::string& observer_version,
                           const std::string& core_version, bool diagnose_mismatch = false) {
     if (!response.is_object() || response.value("schema_version", Json()) != "shin.local-rpc.v1" ||
         response.value("request_id", Json()) != id || validation_identifier(response.value("observer_version", Json())).empty() ||
@@ -42,20 +43,20 @@ Json response_for_version(const Json& response, const std::string& id, const std
         if (!valid_error) throw Error("service-response-invalid", "Local error response is invalid.");
         throw Error(error.at("code"), error.at("message"), error.value("diagnostic", Json()));
     }
-    auto result = response.value("result", Json());
-    if (!result.is_object() || !result.contains("ok") || result.at("ok") != response.at("ok"))
+    const auto result = response.find("result");
+    if (result == response.end() || !result->is_object() || !result->contains("ok") || result->at("ok") != response.at("ok"))
         throw Error("service-response-invalid", "Local response success is inconsistent.");
-    return result;
+    return std::move(*result);
 }
 
 } // namespace
-Json project_response(const Json& response, const std::string& id) {
+Json project_response(Json response, const std::string& id) {
     return response_for_version(response, id, SHIN_OBSERVER_VERSION, SHIN_VERSION, true);
 }
-Json mcp_response(const Json& response, const std::string& id, const VerifiedMcpRuntime& runtime) {
+Json mcp_response(Json response, const std::string& id, const VerifiedMcpRuntime& runtime) {
     return response_for_version(response,id,runtime.observer_version(),runtime.core_version(),true);
 }
-Json control_response(const Json& response, const std::string& id, const std::string& observer_version, const std::string& core_version) {
+Json control_response(Json response, const std::string& id, const std::string& observer_version, const std::string& core_version) {
     if (validation_identifier(observer_version).empty() || validation_identifier(core_version).empty())
         throw Error("service-version-mismatch", "A verified kit version is required for installation control.");
     return response_for_version(response, id, observer_version, core_version);
@@ -74,7 +75,7 @@ void validate_request(const Json& value) {
     const std::set<std::string> allowed{"schema_version", "request_id", "observer_version", "core_version",
                                         "command", "root", "query", "path", "record", "snapshot"};
     const std::set<std::string> optional{"diagnostic", "session_id", "parent_request_id", "model_id", "wait_for_ready",
-        "readiness_wait_ms", "session", "mcp_runtime", "status_projection", "range", "symbol", "cursor"};
+        "readiness_wait_ms", "session", "mcp_runtime", "status_projection", "range", "symbol", "cursor", "analysis"};
     if (!value.is_object())
         throw Error("service-request-invalid", "Unexpected local request fields.");
     for (const auto& key : allowed)
@@ -98,12 +99,16 @@ void validate_request(const Json& value) {
     if (string_field(value, "request_id", 96).empty())
         throw Error("service-request-invalid", "A request identity is required.");
     const auto command = string_field(value, "command", 32);
-    if (value.contains("symbol") || value.contains("cursor")) {
+    if (value.contains("symbol") || value.contains("cursor") || value.contains("analysis")) {
         if (command != "inspect" || string_field(value, "path", 4096).empty() ||
             !string_field(value, "record", 1024).empty() ||
             (value.contains("symbol") && string_field(value, "symbol", 128).empty()) ||
             (value.contains("cursor") && string_field(value, "cursor", 64).empty()))
             throw Error("service-request-invalid", "Symbol and cursor require a file inspection and nonempty values.");
+        if (value.contains("analysis")) {
+            try { shin::context::validate_inspection(value.at("analysis"), value.value("symbol", "")); }
+            catch (const shin::context::CliError& e) { throw Error(e.code(), e.what()); }
+        }
     }
     if (value.contains("range")) {
         if (command != "read" || !string_field(value, "record", 1024).empty() || string_field(value, "path", 4096).empty())

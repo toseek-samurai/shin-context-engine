@@ -22,6 +22,7 @@ struct CallableMatch {
 // A block opener after a parenthesized name is not sufficient to identify
 // a definition. In a control statement the name is still a lexical clue.
 std::optional<CallableMatch> next_callable(std::string_view& remaining) {
+    if (remaining.find('(') == remaining.npos) return {};
     static const re2::RE2 header(
         R"((?m)/\*(?s:.*?)\*/|^[ \t]*((?:[a-zA-Z_$][\w$:<>,*&?.\[\]]*[ \t]+)*)([a-zA-Z_$][\w$]*(?:::[a-zA-Z_$][\w$]*)*)[ \t]*\([^;{}()]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:\{|:|=>))");
     static constexpr auto keywords = std::to_array<std::string_view>({
@@ -54,40 +55,48 @@ bool asks_for_dependency(std::string_view phrase) {
 // Preserve identifier adjacency in both the question and a qualified name.
 std::string SourcePassageQuery::split_case(std::string_view text) {
     std::string result;
-    result.reserve(text.size());
-    for (std::size_t i = 0; i < text.size(); ++i) {
+    std::size_t start = 0;
+    for (std::size_t i = 1; i < text.size(); ++i) {
+        if (!is_ascii_upper(text[i])) continue;
         // A plural suffix on an acronym is not another word (IDs, URLs).
-        const bool plural = i && i + 1 < text.size() && is_ascii_upper(text[i-1]) && text[i+1] == 's' &&
+        const bool plural = i + 1 < text.size() && is_ascii_upper(text[i-1]) && text[i+1] == 's' &&
             (i + 2 == text.size() || !is_ascii_lower(text[i+2]));
-        if (!plural && identifier_word_boundary(text, i)) result.push_back(' ');
-        result.push_back(text[i]);
+        if (plural || !identifier_word_boundary(text, i)) continue;
+        if (!start) result.reserve(text.size() + 1);
+        result.append(text.substr(start, i - start));
+        result.push_back(' ');
+        start = i;
     }
+    result.append(text.substr(start));
     return result;
+}
+
+SourceTokenizer::SourceTokenizer(sqlite3* db, Mode mode) {
+    const bool stem = mode == Mode::porter;
+    const char* args[] = {"unicode61"};
+    void* context = nullptr;
+    Fts5Tokenizer* created = nullptr;
+    auto* fts = source_fts_api(db);
+    checked(fts->xFindTokenizer_v2(fts, stem ? "porter" : "unicode61", &context, &api) == SQLITE_OK &&
+            api->xCreate(context, args, stem ? 1 : 0, &created) == SQLITE_OK);
+    instance = {created, api->xDelete};
+}
+
+void SourceTokenizer::scan(std::string_view text, void* visitor, Callback callback) const {
+    checked(api->xTokenize(instance.get(), visitor, FTS5_TOKENIZE_DOCUMENT, text.data(), static_cast<int>(text.size()),
+                           nullptr, 0, callback) == SQLITE_OK);
 }
 
 std::vector<SourcePassageQuery::Token> SourcePassageQuery::tokenize(std::string_view text) const {
     std::vector<Token> tokens;
-    const auto append = [](void* context, int, const char* stem, int size, int begin, int end) noexcept {
-        try {
-            static_cast<std::vector<Token>*>(context)->push_back({std::string(stem, static_cast<std::size_t>(size)),
-                static_cast<std::size_t>(begin), static_cast<std::size_t>(end)});
-            return SQLITE_OK;
-        } catch (...) { return SQLITE_NOMEM; }
-    };
-    checked(tokenizer->xTokenize(instance.get(), &tokens, FTS5_TOKENIZE_DOCUMENT, text.data(), static_cast<int>(text.size()),
-                                 nullptr, 0, append) == SQLITE_OK);
+    tokenizer.each(text, [&](std::string_view stem, std::size_t begin, std::size_t end) {
+        tokens.push_back({std::string(stem), begin, end});
+    });
     return tokens;
 }
 
-SourcePassageQuery::SourcePassageQuery(sqlite3* db, std::string_view query, bool descriptive, bool conditional) {
-    // Use the same built-in tokenizer as the reader, including for verb forms.
-    auto* api = source_fts_api(db);
-    void* context = nullptr;
-    const char* args[] = {"unicode61"};
-    Fts5Tokenizer* created = nullptr;
-    checked(api->xFindTokenizer_v2(api, "porter", &context, &tokenizer) == SQLITE_OK &&
-            tokenizer->xCreate(context, args, 1, &created) == SQLITE_OK);
-    instance = {created, tokenizer->xDelete};
+SourcePassageQuery::SourcePassageQuery(sqlite3* db, std::string_view query, bool descriptive, bool conditional)
+    : tokenizer(db, SourceTokenizer::Mode::porter) {
     const auto expanded = split_case(query);
     std::vector<SourceConcepts::Word> vocabulary;
     std::optional<std::size_t> previous;
@@ -207,6 +216,7 @@ SourcePassageQuery::SourcePassageQuery(sqlite3* db, std::string_view query, bool
     }
     plan.prepare(vocabulary, families);
     if (plan.active()) {
+        prepare_statement(query, vocabulary);
         prepare_operations(vocabulary, query);
         behavior = requested_behavior(query);
     }
@@ -265,7 +275,7 @@ unsigned SourcePassageQuery::constraint_support(std::string_view title) const {
 
 SourceConcepts::Support SourcePassageQuery::terms(std::string_view text) const {
     SourceConcepts::Support found;
-    for (const auto& token : tokenize(split_case(text))) plan.count(token.stem, found);
+    tokenizer.each(split_case(text), [&](std::string_view stem, auto, auto) { plan.count(stem, found); });
     return found;
 }
 
@@ -278,10 +288,10 @@ bool SourcePassageQuery::multi_operation(std::string_view question) const {
 
 std::uint64_t SourcePassageQuery::word_bits(std::string_view text) const {
     std::uint64_t result = 0;
-    for (const auto& token : tokenize(split_case(text))) {
-        const auto it = words.find(token.stem);
+    tokenizer.each(split_case(text), [&](std::string_view stem, auto, auto) {
+        const auto it = words.find(stem);
         if (it != words.end()) result |= std::uint64_t{1} << it->second;
-    }
+    });
     return result;
 }
 
@@ -466,41 +476,59 @@ SourcePassageQuery::Evidence SourcePassageQuery::support(
     // Offsets must refer to the original source projection, before splitting
     // identifiers or skipping string literals.
     const auto masked = source_code_only(text);
-    auto rest = std::string_view(masked);
-    while (const auto match = next_callable(rest)) {
-        const auto candidate = terms(match->name);
-        if (!candidate.anchored() || ranking.score(candidate) <= named) continue;
-        named = ranking.score(candidate);
-        if (match->statement) { header.reset(); continue; }
-        const auto line = text.rfind('\n', static_cast<std::size_t>(match->name.data() - masked.data()));
-        header = line == text.npos ? 0 : line + 1;
-    }
+    const auto score_names = [&] {
+        auto rest = std::string_view(masked);
+        while (const auto match = next_callable(rest)) {
+            const auto candidate = terms(match->name);
+            if (!candidate.anchored()) continue;
+            const int score = ranking.score(candidate);
+            if (score <= named) continue;
+            named = score;
+            if (match->statement) { header.reset(); continue; }
+            const auto line = text.rfind('\n', static_cast<std::size_t>(match->name.data() - masked.data()));
+            header = line == text.npos ? 0 : line + 1;
+        }
+    };
+    // A required name can reject a fragment early. Otherwise defer the
+    // declaration scan until the masked code independently qualifies.
+    if (require_name) score_names();
     // An observed name can keep a statement in the lexical results. Only
     // a declaration can move the window to the beginning of a header.
     if (require_name && !named && !aliases) return {};
     // A path or an adjacent posting may help a fragment reach the shortlist.
     // It cannot substitute for an original query stem in the masked code.
-    auto body = terms(text);
-    if (!body.exact || (!body.anchored() && !aliases)) return {};
+    // When removing prose left the bytes unchanged, a single tokenizer pass
+    // supplies both fields. Keep their separate weights and eligibility.
+    const bool identical = masked == text;
+    Support body;
+    if (!identical) {
+        body = terms(text);
+        if (!body.exact || (!body.anchored() && !aliases)) return {};
+    }
     const auto identifiers = split_case(masked);
     Support code, statement;
     int close = 0;
     std::size_t last = 0;
-    for (const auto& token : tokenize(identifiers)) {
-        if (std::string_view(identifiers).substr(last, token.begin - last).find_first_of(";{}\n") != text.npos)
+    tokenizer.each(identifiers, [&](std::string_view stem, std::size_t begin, std::size_t end) {
+        if (statement.groups && std::string_view(identifiers).substr(last, begin - last).find_first_of(";{}\n") != text.npos)
             statement = {};
-        last = token.end;
-        plan.count(token.stem, code);
-        plan.count(token.stem, statement);
+        last = end;
+        const auto prior = statement;
+        plan.count(stem, statement);
+        if (prior.groups == statement.groups && prior.exact == statement.exact) return;
+        code.groups |= statement.groups;
+        code.exact |= statement.exact;
         if (statement.anchored()) close = std::max(close, ranking.score(statement));
-    }
+    });
     if (!code.exact) return {};
+    if (identical) body = code;
     const auto indirect = aliases ? alias_groups(*aliases, masked, code) : 0U;
     if (require_name && !named && !indirect) return {};
     body.groups |= indirect;
     code.groups |= indirect;
     if (!code.anchored()) return {};
 
+    if (!require_name) score_names();
     const auto owner = terms(path.substr(path.rfind('/') + 1));
     return {ranking.score(body) + ranking.score(code) + ranking.score(owner) + 2 * named + close, header};
 }
@@ -562,6 +590,8 @@ SourcePassageQuery::Detail SourcePassageQuery::detail(
 }
 
 SourcePassageMatch SourcePassageQuery::match(std::string_view text) const {
+    // Both identifier and diagnostic evidence require an adjacent pair.
+    if (phrases.empty()) return {};
     // A compound name by a block opener can help locate the code. A
     // control statement keeps its lexical window and supplies no header.
     SourcePassageMatch best;
@@ -571,19 +601,20 @@ SourcePassageMatch SourcePassageQuery::match(std::string_view text) const {
         std::size_t previous = words.size(), end = 0;
         std::uint64_t seen = 0;
         bool adjacent = false;
-        const auto tokens = tokenize(part);
-        for (const auto& token : tokens) {
-            const auto hit = words.find(token.stem);
-            if (hit == words.end()) { previous = words.size(); continue; }
+        std::size_t count = 0;
+        tokenizer.each(part, [&](std::string_view stem, std::size_t begin, std::size_t finish) {
+            ++count;
+            const auto hit = words.find(stem);
+            if (hit == words.end()) { previous = words.size(); return; }
             const auto index = hit->second;
             seen |= std::uint64_t{1} << index;
-            if (previous != words.size() && (identifier || part.substr(end, token.begin - end).find_first_not_of(" \t") == part.npos)) {
+            if (previous != words.size() && (identifier || part.substr(end, begin - end).find_first_not_of(" \t") == part.npos)) {
                 if (adjacent_words(previous, index) || (identifier && adjacent_words(index, previous))) adjacent = true;
             }
             previous = index;
-            end = token.end;
-        }
-        return std::pair{adjacent ? seen : std::uint64_t{}, tokens.size()};
+            end = finish;
+        });
+        return std::pair{adjacent ? seen : std::uint64_t{}, count};
     };
     const auto consider = [&](std::string_view name, std::string_view source, bool supplemental, bool statement) {
         if (name.empty()) return;
@@ -612,11 +643,16 @@ SourcePassageMatch SourcePassageQuery::match(std::string_view text) const {
     if (best.strength || words.size() < 3 || text.find('"') == text.npos) return best;
     // A diagnostic may explain the surrounding check. Require a word in
     // common with the code, otherwise UI strings alone would outrank it.
-    static const re2::RE2 literal(R"rx(//[^\n]*|/\*(?s:.*?)\*/|"([^"\n]*)")rx");
+    static const re2::RE2 literal(R"rx(//[^\n]*|/\*(?s:.*?)\*/|"[^"\n]*")rx");
     rest = re2::StringPiece(text.data(), text.size());
-    re2::StringPiece value;
+    re2::StringPiece part;
     std::uint64_t diagnostic = 0;
-    while (re2::RE2::FindAndConsume(&rest, literal, &value)) {
+    // Consume comments as a whole, including any quotes they contain.
+    // Only a quoted match contributes its interior to the length budget.
+    while (literal.Match(rest, 0, rest.size(), re2::RE2::UNANCHORED, &part, 1)) {
+        rest = text.substr(static_cast<std::size_t>(part.data() - text.data()) + part.size());
+        if (part.front() != '"') continue;
+        const auto value = part.substr(1, part.size() - 2);
         if (value.size() < 7 || value.size() > 192) continue;
         const auto seen = evidence(value, false).first;
         if (std::popcount(seen) >= 3) diagnostic |= seen;

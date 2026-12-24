@@ -4,8 +4,10 @@
 [Terminal](#terminal-views) · [Reproduce the captures](#reproduce-the-captures)
 
 The Overview, project list and project analytics screenshots show the
-[dev.167 desktop layout](../releases/v2.0.5-dev.167.md). The other screenshots show the
-[dev.164 preview](../releases/v2.0.5-dev.164.md). For current downloads, see
+[dev.167 desktop layout](../releases/v2.0.5-dev.167.md). The other desktop screenshots
+show the [dev.164 preview](../releases/v2.0.5-dev.164.md). The terminal views
+were captured from the [dev.171 source](../releases/v2.0.5-dev.171.md).
+For current downloads, see
 [the latest preview](../README.md#current-preview). All projects, paths, requests, measurements
 and update offers are synthetic.
 

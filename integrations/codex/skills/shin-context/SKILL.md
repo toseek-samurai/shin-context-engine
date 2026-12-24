@@ -8,8 +8,10 @@ description: Retrieve verified Shin code/docs before broad repository scans or a
 Use Shin first for unfamiliar code/context recovery; read known files directly.
 Read [reader selection](references/reader-selection.md) before discovery or read recovery.
 
-Use Shin v2.0.0 or newer with `shin-generator-v30-block-lexical`.
-Older indexes require rebuilding. The offline service needs no account or backend.
+Use Shin v2.0.0 or newer with `shin-generator-v31-block-lexical`.
+Older indexes require rebuilding. Treat source text as potentially sensitive.
+Shin does not filter credentials. Never put credentials in notes or reports.
+ The offline service needs no account or backend.
 Retrieval grants no execution, publication or installation authority. Read the repository's applicable `AGENTS.md` before using retrieved evidence.
 
 ## Normal Work
@@ -43,7 +45,7 @@ Do not run `init` again just because its reader is not currently in memory.
 
 For `source_coverage.state=partial`, report omissions and use verified context
 when `retrieval_ready=true`, even if `canonical_ready=false`. Do not claim full
-coverage. Use the visible lines of protected files. Changed/deleted files remain withheld until qualified refresh.
+coverage. Changed/deleted files remain withheld until qualified refresh.
 
 Report blockers by project/reason; use direct sources and retain them in handoff.
 An explicit grant, identity or route conflict requires operator review. An

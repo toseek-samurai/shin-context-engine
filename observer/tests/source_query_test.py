@@ -391,7 +391,7 @@ class SourceQueryTests(unittest.TestCase):
         self.assertTrue(result["complete"])
         self.assertTrue(any("lateImplementationNeedle" in b["text"] for b in result["evidence"]["bodies"]))
 
-    def test_followup_whole_file_redaction_and_oversize_are_explicit(self):
+    def test_followup_whole_file_preserves_text_and_oversize_is_explicit(self):
         path = self.fixture.root / "src/cache.sql"
         hidden = "-- pass" "word = 'privateSyntheticPassword12345'"
         path.write_text("SELECT persistentBoundary;\n" + hidden + "\n")
@@ -399,13 +399,10 @@ class SourceQueryTests(unittest.TestCase):
         self.sample()
         snapshot = self.query()["source_candidates"]["snapshot_id"]
         result = self.read(snapshot)["source_read"]
-        self.assertFalse(result["complete"])
+        self.assertTrue(result["complete"])
         body = result["evidence"]["bodies"][0]
-        self.assertEqual(body["state"], "redacted")
-        self.assertEqual(body["text"], "SELECT persistentBoundary;\n" + " " * len(hidden) + "\n")
-        self.assertEqual(body["redacted_line_ranges"], [
-            {"start_line": 2, "end_line": 2, "rules": ["credential-assignment"], "copied_rules": []}])
-        self.assertNotIn("privateSyntheticPassword12345", json.dumps(result))
+        self.assertEqual(body["state"], "complete")
+        self.assertEqual(body["text"], path.read_text())
         path.write_text("-- " + "benign " * 5000 + "\nSELECT persistentBoundary;\n")
         self.build()
         snapshot = self.query()["source_candidates"]["snapshot_id"]

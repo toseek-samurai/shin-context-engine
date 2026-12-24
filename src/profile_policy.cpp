@@ -24,7 +24,6 @@ std::vector<PolicyField> policy_fields(const Profile& p) {
         {"documentIncludePrefixes", "document_include_prefixes", p.document_include_prefixes},
         {"documentExcludePrefixes", "document_exclude_prefixes", p.document_exclude_prefixes},
         {"jsonKeyIncludePrefixes", "json_key_include_prefixes", p.json_key_include_prefixes},
-        {"secretScanExcludePrefixes", "secret_scan_exclude_prefixes", p.secret_scan_exclude_prefixes},
         {"agentStartPaths", "agent_start_paths", p.agent_start_paths},
         {"compoundQueryPreferredStems", "compound_query_preferred_stems", p.compound_query_preferred_stems},
         {"compoundQueryPreferredStemSuffixes", "compound_query_preferred_stem_suffixes", p.compound_query_preferred_stem_suffixes},

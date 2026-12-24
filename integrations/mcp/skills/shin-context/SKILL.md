@@ -12,7 +12,7 @@ contract discovery, before broad filesystem or other semantic searches. Known pa
 Do not duplicate successful searches. Give narrow delegates paths and evidence;
 request fresh discovery only when needed. No per-read calls or usage quotas.
 
-Use the installed local Shin service (`shin-generator-v30-block-lexical`),
+Use the installed local Shin service (`shin-generator-v31-block-lexical`),
 not an archived source checkout or an older project helper that builds indexes.
 
 1. If `shin_projects` is available, choose the exact host-allowed workspace
@@ -26,6 +26,17 @@ not an archived source checkout or an older project helper that builds indexes.
    in multi-project mode, or `snapshot_id` in single-root mode.
 
 ## Follow-up reads
+
+When `shin_inspect` advertises `view`, keep the same project, snapshot and
+path. Use `surface` for JS/TS entry exports, `context` with `symbol` for a
+definition and nearby sites, or `impact` with `changes` for 1–16 inclusive
+`start_line`/`end_line` ranges in that file. Mark a deletion with
+`{"deleted":true}` and check the earlier revision separately. For ambiguous
+context, add the declaration name's `line`. For JS/TS methods, ask “Who calls
+Queue.flush in src/queue.ts?” and use `symbol=Queue.flush` with `view=context`.
+Review `target_class`, optional `call_resolution` and `source_inventory.analysis.gaps`
+on every page. Continue with its `next_cursor` and unchanged selectors.
+Use `shin_read` for clipped bodies. Static links do not prove execution.
 
 SOURCE follow-ups require the same project and query snapshot. Document paths in
 `document_context` are not SOURCE bindings: use authorized ordinary readers for docs
@@ -57,8 +68,7 @@ connection require the exact returned snapshot. Check `context_result.source_bas
 and `guidance` when available. `found` only confirms evidence delivery.
 For `search-candidates`, verify the relevant statement in shown TEXT. A static
 reference cannot prove execution. If a statement is missing, use a narrow
-snapshot-bound read or an authorized source. Respect hidden ranges and report
-unresolved gaps. Engine misses do not require restructuring project documentation.
+snapshot-bound read or an authorized source. Report unresolved gaps. Engine misses do not require restructuring project documentation.
 
 For a JSX refactor, compare `sites_shown` and `sites_found` in
 `context_result.jsx_usage`. To list direct sites, pass the entry's `symbol`
@@ -128,7 +138,7 @@ its enrollment. Shin verifies selected sources and may check the live
 inventory again when filesystem events are delayed.
 For `source_coverage.state=partial`, report omissions and use verified context
 when `retrieval_ready=true`, even if `canonical_ready=false`. Do not claim full
-coverage. Use the visible lines of protected files. Changed/deleted files remain withheld until qualified refresh.
+coverage. Changed/deleted files remain withheld until qualified refresh.
 
 ## Optional handoff
 

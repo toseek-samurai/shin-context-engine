@@ -332,8 +332,7 @@ int gate_safety_findings(const ValidationGate& gate) {
     for (const Json& issue : *issues) {
         const std::string severity = json_string_value(issue, "severity");
         const std::string id = json_string_value(issue, "id");
-        if (severity != "info" &&
-            (starts_with(id, "unsafe-") || starts_with(id, "secret-like-"))) {
+        if (severity != "info" && starts_with(id, "unsafe-")) {
             ++findings;
         }
     }

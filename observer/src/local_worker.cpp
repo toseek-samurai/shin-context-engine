@@ -87,6 +87,7 @@ Json request_local_worker(const LocalProjectRequest& request, const fs::path& ex
         if (!request.source_range.is_null()) payload["range"] = request.source_range;
         if (!request.inspect_symbol.empty()) payload["symbol"] = request.inspect_symbol;
         if (!request.inspect_cursor.empty()) payload["cursor"] = request.inspect_cursor;
+        if (!request.inspect_analysis.is_null()) payload["analysis"] = request.inspect_analysis;
     }
     if (refresh) payload["diagnostics"] = true;
     const auto reaping = service_reaping();
@@ -114,7 +115,7 @@ Json request_local_worker(const LocalProjectRequest& request, const fs::path& ex
         throw;
     }
     child.stop();
-    if (!refresh) return local_rpc::project_response(response, id);
+    if (!refresh) return local_rpc::project_response(std::move(response), id);
     if (!response.is_object() || !response.contains("ok") || !response.at("ok").is_boolean())
         throw Error("refresh-worker-failed", "Invalid refresh worker response.");
     if (response.contains("error"))
@@ -152,6 +153,7 @@ Json execute_local_worker_read(const Json& payload) {
         request.source_range = input.value("range", Json());
         request.inspect_symbol = input.value("symbol", "");
         request.inspect_cursor = input.value("cursor", "");
+        request.inspect_analysis = input.value("analysis", Json());
         local_session_fields(input, request);
         const auto command = request.command;
         std::shared_ptr<LocalQuerySession> prepared;
@@ -290,7 +292,8 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
             auto& estimate = hit ? entry.idle_ms : entry.full_ms;
             estimate = estimate == 0 ? elapsed : 0.75 * estimate + 0.25 * elapsed;
         }
-        if (!local_refresh_descriptor_headroom(kRefreshActiveDescriptorReserve)) dropped = "descriptor-budget";
+        const bool descriptor_pressure = !local_refresh_descriptor_headroom(kRefreshActiveDescriptorReserve);
+        if (descriptor_pressure) dropped = "descriptor-budget";
         else if (weight > kRefreshCheckpointBytes) dropped = "metadata-budget";
         else if (weight != 0 && !hit) {
             std::size_t retained = weight;
@@ -320,7 +323,8 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
                 } else dropped = "metadata-budget";
             }
         }
-        if (dropped) entry.session.reset();
+        if (descriptor_pressure) entry.session->release_for_descriptor_pressure();
+        else if (dropped) entry.session.reset();
     }
     while (sessions_.size() > kLocalServiceProjectLimit) evict_oldest();
     // Optional diagnostics leave room inside the existing bounded refresh view.
@@ -335,12 +339,34 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
     }
     return result;
 }
-Json local_worker_metric(const Json& response, double duration_ms) {
+Json local_worker_metric(const Json& response, double duration_ms, std::size_t response_bytes) {
     const auto code = response.contains("error") ? response.at("error").value("code", "request-failed") :
         response.at("ok") == true ? "" : "result-not-ok";
     return {{"schema_version", "shin.worker-metric.v1"}, {"ok", response.at("ok")},
-        {"duration_ms", duration_ms}, {"response_bytes", response.dump().size() + 1}, {"error_code", code}};
+        {"duration_ms", duration_ms}, {"response_bytes", response_bytes}, {"error_code", code}};
 }
+
+LocalResidentFrame LocalResidentFrame::reply(Json response, bool reusable, Clock::time_point started) {
+    auto encoded = response.dump();
+    if (encoded.size() + 1 > response_limit) {
+        response = local_rpc::failure(response.at("request_id"), "service-frame-too-large",
+                                      "Resident response exceeds its byte limit.");
+        encoded = response.dump();
+    }
+    const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    auto metric = local_worker_metric(response, elapsed, encoded.size() + 1);
+    if (response.contains("result") && response.at("result").contains("phase_ms"))
+        metric["phase_ms"] = response.at("result").at("phase_ms");
+    // Only splice complete values serialized here. The measured bytes are
+    // exactly the bytes embedded in the frame, including any JSON escapes.
+    std::string frame = R"({"kind":"response","metric":)";
+    frame += metric.dump();
+    frame += R"(,"response":)";
+    frame += encoded;
+    frame += reusable ? R"(,"reusable":true})" : R"(,"reusable":false})";
+    return {std::move(frame), reusable};
+}
+
 LocalResidentWorker::LocalResidentWorker(const Json& payload, const Continuation& continuation) {
     PreparationMeasurements preparation;
     request_.maintenance_progress = [&](const std::string& stage) { preparation.stage(stage); };
@@ -426,6 +452,7 @@ std::optional<Json> LocalResidentWorker::idle_notification() {
     if (!allow_selection_ || !session_->can_retain_sources())
         return Json{{"kind", "invalidated"}, {"code", "project-updating"}};
     if (std::exchange(notified_, true)) return {};
+    session_->release_for_selection();
     return Json{{"kind", "sources-changed"}};
 }
 Json LocalResidentWorker::ready() const {
@@ -433,12 +460,12 @@ Json LocalResidentWorker::ready() const {
     if (!startup_proof_.empty()) frame["startup_proof"] = startup_proof_;
     return frame;
 }
-Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point started) {
+LocalResidentFrame LocalResidentWorker::execute(const std::string& frame, Clock::time_point started) {
     std::string id;
     Json response;
     bool reusable = true, selection = false;
-    const auto pending = [&] {
-        return Json{{"kind", "selection-pending"}, {"request_id", id}, {"reusable", true}};
+    const auto notice = [&](const char* kind) -> LocalResidentFrame {
+        return {Json{{"kind", kind}, {"request_id", id}, {"reusable", true}}.dump(), true};
     };
     try {
         auto payload = parse_json(frame);
@@ -469,23 +496,27 @@ Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point st
         request_.source_range = payload.value("range", Json());
         request_.inspect_symbol = payload.value("symbol", "");
         request_.inspect_cursor = payload.value("cursor", "");
+        request_.inspect_analysis = payload.value("analysis", Json());
         local_session_fields(payload,request_);
         using Mode = LocalQuerySession::ReadMode;
         const bool notify = allow_selection_ && (request_.command == "query" || request_.command == "read");
         const auto mode = selection ? Mode::selected_only : notify ? Mode::notify_on_edit : Mode::current;
+        // A service-side stale observation can beat the local notification.
+        if (selection) session_->release_for_selection();
         response = local_rpc::reply(id);
         response["result"] = session_->execute(request_, mode, selection_inventory);
         if (response.at("result").is_null()) {
-            if (selection) return pending();
+            if (selection) return notice("selection-pending");
             // An edit raced the first dispatch. No retrieval has run.
             notified_ = true;
-            return {{"kind", "sources-changed"}, {"request_id", id}, {"reusable", true}};
+            session_->release_for_selection();
+            return notice("sources-changed");
         }
         response["ok"] = response.at("result").at("ok");
     } catch (const Error& error) {
         if (selection && error.code == "selection-publication-busy")
-            return Json{{"kind", "selection-busy"}, {"request_id", id}, {"reusable", true}};
-        if (selection && error.code == "project-updating") return pending();
+            return notice("selection-busy");
+        if (selection && error.code == "project-updating") return notice("selection-pending");
         response = local_rpc::failure(id, error.code, error.what(), error.diagnostic);
         reusable = error.code == "source-snapshot-mismatch" || error.code == "service-method-denied" ||
             error.code.starts_with("session-") || error.code == "invalid-session-identity" ||
@@ -494,7 +525,7 @@ Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point st
     } catch (const shin::context::CliError& error) {
         if (selection && (error.code() == "source-read-hash-mismatch" ||
             error.code() == "unsafe-execution-file" || error.code() == "file-changed-during-verification"))
-            return pending();
+            return notice("selection-pending");
         response = local_rpc::failure(id, error.code(), error.what(), error.diagnostic());
         // A rejected empty/whitespace query changes no reader or publication state.
         reusable = error.code() == "missing-query" ||
@@ -506,11 +537,6 @@ Json LocalResidentWorker::execute(const std::string& frame, Clock::time_point st
         response = local_rpc::failure(id, "service-request-failed", "Resident project request failed.");
         reusable = false;
     }
-    if (response.dump().size() + 1 > response_limit)
-        response = local_rpc::failure(id, "service-frame-too-large", "Resident response exceeds its byte limit.");
-    auto metric = local_worker_metric(response, std::chrono::duration<double, std::milli>(Clock::now() - started).count());
-    if (response.contains("result") && response.at("result").contains("phase_ms"))
-        metric["phase_ms"] = response.at("result").at("phase_ms");
-    return {{"kind", "response"}, {"response", response}, {"metric", metric}, {"reusable", reusable}};
+    return LocalResidentFrame::reply(std::move(response), reusable, started);
 }
 }

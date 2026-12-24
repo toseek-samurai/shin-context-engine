@@ -28,7 +28,11 @@ struct SyntaxImport {
 // Import spelling and exported name are file-local facts. The target
 // depends on other files and must be bound again on every generation.
 struct ScriptUse {
-    std::string module, name, exported, kind;
+    // selector carries the public alias on a forward, the declaring
+    // name on an extends/factory fact, or the member on a call/write.
+    // A direct call may share its slot with a same-line chained member.
+    // An assigned call uses member.function (two plain identifiers).
+    std::string module, name, selector, kind;
     int line;
     std::string source_symbol{};
     int source_start_line = 0;
@@ -37,7 +41,7 @@ struct ScriptUse {
 enum class SyntaxRelationDomain {
     workflow, kubernetes_config, helm_template, helm_value, terraform,
     python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage, script_export,
-    typed_member, native_header, native_function, trigger_argument
+    script_method, typed_member, native_header, native_function, trigger_argument
 };
 
 struct SyntaxRelation {
@@ -48,6 +52,14 @@ struct SyntaxRelation {
     bool definition;
     std::string qualifier{};
     std::string kind = "source-reference";
+};
+
+// Only names and locations from the syntax tree. File membership
+// and visible headers are resolved again after incremental extraction.
+struct CppSite {
+    std::string scope, name, kind, owner;
+    int line, end, owner_line;
+    std::string parameters{};
 };
 
 struct SyntaxFacts {
@@ -64,6 +76,10 @@ struct SyntaxFacts {
     std::vector<SyntaxImport> imports;
     std::vector<SyntaxRelation> relations;
     std::vector<ScriptUse> script;
+    // Receiver observations share the structural budget with declarations
+    // and relations. They must not displace existing script sites.
+    std::vector<ScriptUse> method_calls;
+    std::vector<CppSite> cpp;
 };
 
 // Use the project-relative path when a name or directory selects the grammar.
@@ -74,7 +90,7 @@ bool source_program_path(std::string_view path);
 bool source_script_path(std::string_view path);
 bool source_native_path(std::string_view path);
 
-// Relative byte offsets into a bounded, masked prefix at a known Python
+// Relative byte offsets into a bounded source prefix at a known Python
 // declaration. The docstring and the first statement are separate evidence.
 struct PythonLead {
     std::size_t header = 0, name_end = 0;
@@ -94,11 +110,14 @@ struct SyntaxChunking {
     bool supported = false;
     bool syntax_complete = false;
     bool coverage_complete = false;
+    // A finished parse reported syntax errors and the text windows cover
+    // the entire input. Missing, interrupted or truncated parses retry.
+    bool reusable_text_fallback = false;
     std::size_t visited_nodes = 0;
     std::vector<SyntaxChunk> chunks;
 };
 
-// A file-first index needs both views of the same masked input. Only the
+// A file-first index needs both views of the same source input. Only the
 // parse is shared. Traversal budgets and completion flags remain independent.
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path,
                                   SyntaxChunking* routing = nullptr);

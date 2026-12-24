@@ -1,0 +1,140 @@
+#include "inspection_analysis.h"
+#include "inspection_inputs.h"
+#include "context_internal.h"
+#include "project_files.h"
+#include "session_contract.h"
+
+namespace shin::context {
+namespace {
+
+[[noreturn]] void invalid_options() {
+    throw_usage_error("invalid-inspect-view", "Use surface alone, context with symbol and optional declaration line, "
+                      "or impact with 1-16 current line ranges or deletion markers.");
+}
+
+bool valid_line(const Json& line) {
+    return line.is_number_integer() && line.get<std::uint64_t>() > 0 && line.get<std::uint64_t>() <= 1024 * 1024;
+}
+
+std::string page_cursor(const std::string& binding, std::size_t offset) {
+    const auto index = std::to_string(offset);
+    return "a1." + index + "." + fnv1a64(binding + ":" + index);
+}
+
+std::size_t page_offset(const std::string& binding, const std::string& cursor) {
+    if (cursor.empty()) return 0;
+    if (cursor.size() <= 64 && cursor.starts_with("a1.")) {
+        std::size_t offset = 0;
+        const auto* end = cursor.data() + cursor.size();
+        auto [next, ec] = std::from_chars(cursor.data() + 3, end, offset);
+        if (ec == std::errc{} && next < end && offset && page_cursor(binding, offset) == cursor) return offset;
+    }
+    throw_usage_error("invalid-inspect-cursor", "Repeat the same inspection, including its view and snapshot.");
+}
+
+} // namespace
+
+void validate_inspection(const Json& analysis, const std::string& symbol) {
+    if (!analysis.is_object() || !analysis.contains("view")) invalid_options();
+    const auto& view = analysis.at("view");
+    if (view == "context" && !symbol.empty() &&
+        (analysis.size() == 1 || (analysis.size() == 2 && analysis.contains("line") &&
+                                  valid_line(analysis.at("line"))))) return;
+    if (!symbol.empty()) invalid_options();
+    if (view == "surface" && analysis.size() == 1) return;
+    if (view != "impact" || analysis.size() != 2 || !analysis.contains("changes")) invalid_options();
+    const auto& ranges = analysis.at("changes");
+    if (!ranges.is_array() || ranges.empty() || ranges.size() > 16) invalid_options();
+    for (const auto& range : ranges) {
+        if (range.is_object() && range.size() == 1 && range.contains("deleted") && range.at("deleted") == true)
+            continue;
+        if (!range.is_object() || range.size() != 2 || !range.contains("start_line") ||
+            !range.contains("end_line") || !valid_line(range.at("start_line")) ||
+            !valid_line(range.at("end_line")) || range.at("start_line") > range.at("end_line")) invalid_options();
+    }
+}
+
+void inspection_option(Json& analysis, std::string_view option, std::string_view value) {
+    const std::string key(option.substr(2));
+    if (analysis.contains(key) || value.empty() || value.size() > 2048) invalid_options();
+    if (key == "view") analysis[key] = std::string(value);
+    else if (key == "line") {
+        int line = 0;
+        const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), line);
+        if (ec != std::errc{} || end != value.data() + value.size()) invalid_options();
+        analysis[key] = line;
+    } else if (key == "changes") {
+        try { analysis[key] = parse_session_document(value); }
+        catch (const CliError&) { invalid_options(); }
+    } else invalid_options();
+}
+
+InspectionInputs::InspectionInputs(const fs::path& folder, const Json& manifest) : root(folder), reader(root) {
+    for (const auto& source : manifest.at("source_fact_sources")) {
+        if (source.at("status") == "scanned" && !bindings.emplace(source.at("path").get<std::string>(), &source).second)
+            throw_index_error("source-read-invalid-binding", "Ambiguous source binding.", false);
+    }
+}
+
+bool InspectionInputs::available(const std::string& path) const {
+    const auto it = bindings.find(path);
+    if (it == bindings.end() || opened.size() >= 16) return false;
+    const auto size = it->second->at("bytes").get<std::uintmax_t>();
+    return size <= 1024 * 1024 && size <= remaining;
+}
+
+std::string InspectionInputs::read(const std::string& path) {
+    if (!available(path)) throw_usage_error("inspect-page-budget", "Source exceeds the bounded inspection window.");
+    const auto& source = *bindings.at(path);
+    const auto before = file_metadata(root / path);
+    auto content = reader.read(path, source.at("content_hash"), 1024 * 1024);
+    if (before != file_metadata(root / path) || content.size() != source.at("bytes").get<std::uintmax_t>())
+        throw_file_changed_during_verification(root / path);
+    opened.try_emplace(path, before);
+    remaining -= content.size();
+    return content;
+}
+
+void InspectionRows::add(Json item) {
+    if (total++ < offset || items.size() >= page_limit) return;
+    items.push_back(std::move(item));
+}
+
+Json inspect_analysis(const RuntimeOptions& options, const Json& manifest, const std::string& snapshot,
+                      const std::string& path, const std::string& symbol, const std::string& cursor,
+                      const Json& analysis) {
+    const auto root = options.root.generic_string();
+    const auto binding = Json::array({root, snapshot, path, symbol, analysis}).dump();
+    InspectionRows rows;
+    rows.offset = page_offset(binding, cursor);
+    InspectionInputs files(options.root, manifest);
+    if (!files.bindings.contains(path))
+        throw_usage_error("source-read-unknown-file", "Inspection requires a scanned file from the current snapshot.");
+    if (analysis.at("view") == "surface") inspect_script_surface(files, path, rows);
+    else inspect_symbols(options, files, path, symbol, analysis, rows);
+    if (rows.offset && rows.offset >= rows.total)
+        throw_usage_error("invalid-inspect-cursor", "This page is outside the inspection.");
+    Json result = make_result_document("shin.file-inspection.v1", "inspect", true);
+    result.update({{"root", root}, {"path", path}, {"snapshot_id", snapshot},
+                   {"verification_paths", Json::array()}, {"analysis", std::move(rows.summary)}});
+    for (const auto& [file, before] : files.opened) {
+        if (profile_path_contains_symlink(options.root, file) || file_metadata(options.root / file) != before)
+            throw_file_changed_during_verification(options.root / file);
+        result["verification_paths"].push_back({{"path", file}});
+    }
+    auto& out = result["analysis"];
+    out.update({{"view", analysis.at("view")}, {"exhaustive", false}, {"gaps", rows.gaps},
+                {"offset", rows.offset}, {"observed", rows.total}, {"items", std::move(rows.items)}});
+    auto& items = out["items"];
+    for (;;) {
+        const auto next = rows.offset + items.size();
+        out["remaining"] = rows.total - next;
+        out["next_cursor"] = next < rows.total ? Json(page_cursor(binding, next)) : Json(nullptr);
+        // Leave room for the client's snapshot and workspace envelope.
+        if (out.dump(0).size() <= 6144 && result.dump(2).size() + 1 <= 64 * 1024) return result;
+        if (items.size() <= 1) throw_usage_error("inspect-page-budget", "A single analysis item exceeds the inspection budget.");
+        items.erase(items.size() - 1);
+    }
+}
+
+} // namespace shin::context

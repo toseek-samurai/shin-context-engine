@@ -2,9 +2,11 @@
 """Read-only installed-kit proof; no inference, enrollment or source-body report."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import select
+import statistics
 import subprocess
 import threading
 import time
@@ -23,6 +25,33 @@ def locator(value):
     raise RuntimeError('query-returned-no-source-or-document-locator')
 
 
+def measure_mcp(rpc, query, snapshot, count):
+    """Sample the same connection after warmup. Retain no query or body."""
+    samples = []
+    for _ in range(count):
+        start = time.monotonic_ns()
+        reply = rpc('tools/call', {'name': 'shin_query', 'arguments': {'query': query, 'diagnostic': True}})
+        if reply.get('isError'):
+            raise RuntimeError('mcp-sample-refused')
+        value = json.loads(reply['content'][0]['text'])
+        elapsed = (time.monotonic_ns() - start) / 1e6
+        if not (snapshot and value.get('ok') and value.get('local_ready') and value.get('snapshot_id') == snapshot):
+            raise RuntimeError('mcp-warm-snapshot-unavailable')
+        transport = value['transport_duration_ms']
+        phases = value['phase_ms']
+        row = {'wall': elapsed, 'transport': transport, 'outside_transport': elapsed - transport,
+               'admission': phases['admission'], 'retrieval': phases['retrieval'],
+               'final_verification': phases['final_verification']}
+        if any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in row.values()):
+            raise RuntimeError('mcp-sample-invalid-timing')
+        samples.append(row)
+    def distribution(values):
+        return {'p50': round(statistics.median(values), 3),
+                'p95': round(sorted(values)[math.ceil(0.95 * count) - 1], 3)}
+    return {'samples': count, 'project_index': 0,
+            'ms': {key: distribution([row[key] for row in samples]) for key in samples[0]}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ce', type=Path, required=True)
@@ -31,11 +60,15 @@ def main():
     parser.add_argument('--project', nargs=2, action='append', metavar=('ROOT', 'QUERY'), required=True)
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--repeats', type=int, default=1)
+    parser.add_argument('--mcp-samples', type=int, default=0,
+                        help='Additional warm diagnostic queries for the first project on one MCP connection (0..100)')
     args = parser.parse_args()
     ce = str(args.ce.resolve())
     home = str(args.home.resolve())
     if not 1 <= args.repeats <= 100:
         parser.error('--repeats must be in 1..100')
+    if not 0 <= args.mcp_samples <= 100:
+        parser.error('--mcp-samples must be in 0..100')
     done = threading.Event()
     samples, sample_errors, cases = [], [], []
 
@@ -133,7 +166,10 @@ def main():
         for name, arguments in [('shin_status', {}), ('shin_query', {'query': query})]:
             result = rpc('tools/call', {'name': name, 'arguments': arguments})
             assert not result.get('isError')
-            assert json.loads(result['content'][0]['text'])['ok']
+            value = json.loads(result['content'][0]['text'])
+            assert value['ok']
+        if args.mcp_samples:
+            timings = measure_mcp(rpc, query, value.get('snapshot_id'), args.mcp_samples)
         adapter.stdin.close()
         adapter.stdin = None
         adapter.wait(timeout=10)
@@ -150,6 +186,8 @@ def main():
         'sample_interval_ms': 200, 'samples': len(samples), 'sampling_errors': len(sample_errors),
         'sampled_peak_rss_bytes': max((row['rss_bytes'] for row in samples), default=None),
         'max_sampled_processes': max((row['processes'] for row in samples), default=None)}
+    if args.mcp_samples:
+        report['warm_mcp'] = timings
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with args.report.open('x') as output:
         json.dump(report, output, indent=2)

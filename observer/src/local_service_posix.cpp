@@ -434,18 +434,17 @@ int local_resident_worker() {
         }
         ::alarm(30);
         const auto started = Clock::now();
-        Json result;
+        LocalResidentFrame result;
         try {
             const auto frame = read_frame(STDIN_FILENO, request_limit, Clock::now() + std::chrono::seconds(2));
             result = resident->execute(frame, started);
         } catch (const Error& error) {
-            const auto response = failure("", error.code, error.what());
-            result = {{"kind", "response"}, {"response", response}, {"reusable", false},
-                {"metric", local_worker_metric(response, std::chrono::duration<double, std::milli>(Clock::now() - started).count())}};
+            result = LocalResidentFrame::reply(failure("", error.code, error.what()), false, started);
         }
-        write_frame(STDOUT_FILENO, result.dump() + '\n', Clock::now() + std::chrono::seconds(2));
+        result.payload += '\n';
+        write_frame(STDOUT_FILENO, result.payload, Clock::now() + std::chrono::seconds(2));
         ::alarm(0);
-        if (!result.at("reusable").get<bool>()) return 0;
+        if (!result.reusable) return 0;
     }
 }
 

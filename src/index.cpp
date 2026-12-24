@@ -66,7 +66,7 @@ bool compact_lexical_index(const RuntimeOptions& options) {
     return compact_lexical_manifest(read_lexical_manifest(options, path));
 }
 
-static std::vector<std::string> publication_paths(const Json& manifest) {
+std::vector<std::string> publication_paths(const Json& manifest) {
     (void)compact_lexical_manifest(manifest);
     auto paths = expected_generated_relative_files();
     if (manifest.contains("source_glossary")) {
@@ -1023,7 +1023,7 @@ static void for_each_snapshot_line(const RuntimeOptions& options, const fs::path
     }
 }
 
-SectionRow parse_section_row(const std::string& line) {
+SectionRow parse_section_row(std::string_view line) {
     SHIN_BRIEF_PHASE(decode);
     return decode_generated_section_row(line);
 }
@@ -1036,17 +1036,17 @@ LinkRow parse_link_row(const std::string& line) {
     return decode_generated_link_row(line);
 }
 
-FactRow parse_generated_fact_row(const std::string& line) {
+FactRow parse_generated_fact_row(std::string_view line) {
     SHIN_BRIEF_PHASE(decode);
     return decode_generated_fact_row(line);
 }
 
-FactRow parse_decision_as_fact_row(const std::string& line) {
+FactRow parse_decision_as_fact_row(std::string_view line) {
     SHIN_BRIEF_PHASE(decode);
     return decode_generated_decision_row(line);
 }
 
-FactRow parse_typed_reference_as_fact_row(const std::string& line) {
+FactRow parse_typed_reference_as_fact_row(std::string_view line) {
     SHIN_BRIEF_PHASE(decode);
     return decode_generated_typed_reference_row(line);
 }
@@ -1595,7 +1595,7 @@ static std::vector<RowOffset> load_wanted_row_offsets(const RuntimeOptions& opti
 static void for_each_candidate_jsonl_line_indexed(const RuntimeOptions& options, const fs::path& data_path,
                                    const fs::path& offsets_path,
                                    const std::set<int>& row_ids,
-                                   const std::function<void(int, const std::string&)>& handle) {
+                                   const std::function<void(int, std::string_view)>& handle) {
     if (row_ids.empty()) {
         return;
     }
@@ -1607,6 +1607,21 @@ static void for_each_candidate_jsonl_line_indexed(const RuntimeOptions& options,
         std::count_if(row_ids.begin(), row_ids.end(), [](int row) { return row >= 0; }));
     if (offsets.size() != wanted_rows) {
         throw_index_error("index-corrupt", "Generated row index does not cover every candidate row.");
+    }
+    const auto visit = [&](int row, std::string_view line) {
+        while (!line.empty() && is_ascii_space(static_cast<unsigned char>(line.front()))) line.remove_prefix(1);
+        while (!line.empty() && is_ascii_space(static_cast<unsigned char>(line.back()))) line.remove_suffix(1);
+        if (line.empty()) throw_index_error("index-corrupt", "Generated row index points to an empty row.");
+        handle(row, line);
+    };
+    if (options.generated_snapshot) {
+        const auto data = options.generated_snapshot->file(data_path);
+        for (const auto& offset : offsets) {
+            require_valid_data_range(offset.offset, offset.bytes, static_cast<long long>(data.size()),
+                                     "Generated row offset index");
+            visit(offset.row, data.substr(offset.offset, offset.bytes));
+        }
+        return;
     }
     GeneratedInput input(options, data_path);
     if (!input) {
@@ -1623,20 +1638,8 @@ static void for_each_candidate_jsonl_line_indexed(const RuntimeOptions& options,
         if (input.gcount() != static_cast<std::streamsize>(line.size())) {
             throw_index_error("index-corrupt", "Generated row index points outside its data file.");
         }
-        line.resize(static_cast<std::size_t>(input.gcount()));
-        line = trim(line);
-        if (line.empty()) {
-            throw_index_error("index-corrupt", "Generated row index points to an empty row.");
-        }
-        handle(offset.row, line);
+        visit(offset.row, line);
     }
-}
-
-static void for_each_candidate_jsonl_line(const RuntimeOptions& options, const fs::path& data_path,
-                                          const fs::path& offsets_path, const std::set<int>& row_ids,
-                                          const std::function<void(const std::string&)>& handle) {
-    for_each_candidate_jsonl_line_indexed(options, data_path, offsets_path, row_ids,
-        [&](int, const std::string& line) { handle(line); });
 }
 
 static std::string indexed_jsonl_line_at(std::istream& input,
@@ -1811,7 +1814,7 @@ void for_each_generated_section_candidate(const RuntimeOptions& options,
     if (candidates.from_terms_index) {
         for_each_candidate_jsonl_line_indexed(options, generated_root / "sections.jsonl", generated_root / "sections.index.tsv",
                                       candidates.sections,
-                                      [&](int row, const std::string& line) {
+                                      [&](int row, std::string_view line) {
             SectionRow section = parse_section_row(line);
             if (!section.path.empty()) {
                 handle(row, section);
@@ -1827,67 +1830,54 @@ void for_each_generated_section_candidate(const RuntimeOptions& options,
     });
 }
 
+// IDs select buckets, never decide equality. On the first collision
+// materialize the original row once with its own store's decoder. All
+// subsequent comparisons for this ID use the complete FactRow, including
+// provenance. File scans always retain owned rows.
+bool MatchedFacts::insert(const FactRow& fact, SnapshotFactRef ref) {
+    if (ref.decode) {
+        const auto [it, inserted] = first_.try_emplace(fact.id, ref);
+        if (inserted) return true;
+        auto& first = it->second;
+        if (first.decode) {
+            rows_.insert(first.decode(first.bytes));
+            first = {};
+        }
+    }
+    return rows_.insert(fact).second;
+}
+
+void for_each_generated_fact_candidate(
+    const RuntimeOptions& options, const CandidateRows& candidates,
+    const std::function<void(const FactRow&, SnapshotFactRef)>& handle) {
+    const fs::path generated_root = options.out_root / kGeneratedDir;
+    const bool stable = options.generated_snapshot && candidates.from_terms_index;
+    const auto visit = [&](const char* data, const char* index, const std::set<int>& rows,
+                           FactRow (*parse)(std::string_view)) {
+        const auto consume = [&](std::string_view line) {
+            const auto fact = parse(line);
+            if (!fact.id.empty()) handle(fact, stable ? SnapshotFactRef{line, parse} : SnapshotFactRef{});
+        };
+        if (candidates.from_terms_index) {
+            for_each_candidate_jsonl_line_indexed(options, generated_root / data, generated_root / index,
+                rows, [&](int, std::string_view line) { consume(line); });
+        } else {
+            for_each_snapshot_line(options, generated_root / data, consume);
+        }
+    };
+    visit("facts.jsonl", "facts.index.tsv", candidates.facts, parse_generated_fact_row);
+    visit("decisions.jsonl", "decisions.index.tsv", candidates.decisions, parse_decision_as_fact_row);
+    visit("contracts.jsonl", "contracts.index.tsv", candidates.contracts, parse_typed_reference_as_fact_row);
+    visit("runbooks.jsonl", "runbooks.index.tsv", candidates.runbooks, parse_typed_reference_as_fact_row);
+}
+
 void for_each_generated_fact_matching_terms(const RuntimeOptions& options,
                                             const CandidateRows& candidates,
                                             const PreparedTermGroups&,
                                             int,
                                             const std::function<void(const FactRow&)>& handle) {
-    const fs::path generated_root = options.out_root / kGeneratedDir;
-    if (candidates.from_terms_index) {
-        for_each_candidate_jsonl_line(options, generated_root / "facts.jsonl", generated_root / "facts.index.tsv",
-                                      candidates.facts,
-                                      [&](const std::string& line) {
-            FactRow fact = parse_generated_fact_row(line);
-            if (!fact.id.empty()) {
-                handle(fact);
-            }
-        });
-        for_each_candidate_jsonl_line(options, generated_root / "decisions.jsonl", generated_root / "decisions.index.tsv",
-                                      candidates.decisions,
-                                      [&](const std::string& line) {
-            FactRow fact = parse_decision_as_fact_row(line);
-            if (!fact.id.empty()) {
-                handle(fact);
-            }
-        });
-        for_each_candidate_jsonl_line(options, generated_root / "contracts.jsonl", generated_root / "contracts.index.tsv",
-                                      candidates.contracts,
-                                      [&](const std::string& line) {
-            FactRow fact = parse_typed_reference_as_fact_row(line);
-            if (!fact.id.empty()) {
-                handle(fact);
-            }
-        });
-        for_each_candidate_jsonl_line(options, generated_root / "runbooks.jsonl", generated_root / "runbooks.index.tsv",
-                                      candidates.runbooks,
-                                      [&](const std::string& line) {
-            FactRow fact = parse_typed_reference_as_fact_row(line);
-            if (!fact.id.empty()) {
-                handle(fact);
-            }
-        });
-        return;
-    }
-    for_each_snapshot_line(options, generated_root / "facts.jsonl", [&](const std::string& line) {
-        FactRow fact = parse_generated_fact_row(line);
-        if (!fact.id.empty()) {
-            handle(fact);
-        }
-    });
-    for_each_snapshot_line(options, generated_root / "decisions.jsonl", [&](const std::string& line) {
-        FactRow fact = parse_decision_as_fact_row(line);
-        if (!fact.id.empty()) {
-            handle(fact);
-        }
-    });
-    for (const char* file : {"contracts.jsonl", "runbooks.jsonl"}) {
-        for_each_snapshot_line(options, generated_root / file, [&](const std::string& line) {
-            FactRow fact = parse_typed_reference_as_fact_row(line);
-            if (!fact.id.empty()) {
-                handle(fact);
-            }
-        });
-    }
+    for_each_generated_fact_candidate(options, candidates,
+        [&](const FactRow& fact, SnapshotFactRef) { handle(fact); });
 }
 
 } // namespace shin::context

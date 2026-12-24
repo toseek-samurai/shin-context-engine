@@ -39,6 +39,8 @@ struct RefreshRun {
     LocalSuspendObservation suspension;
     Json work = Json::object(), phases = Json::object(), rss_peaks = Json::object();
     std::string stage;
+    // Scheduling only. A replaced reader's slot is free for other projects.
+    std::optional<Clock::time_point> retired_reader_last_used;
     bool constrained = false;
     std::uint64_t peak = 0;
     double elapsed_ms = 0.0;

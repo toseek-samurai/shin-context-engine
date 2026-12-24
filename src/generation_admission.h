@@ -107,7 +107,7 @@ public:
     std::string source_metadata_digest(IdleGenerationCheckpoint::Digest digest) const;
     const DoctorSourceAudit* doctor_source_audit(const RuntimeOptions& options) const;
     // Equality of two independently observed automatic generations, including
-    // file identities and the live secret audit. Empty means not comparable.
+    // file identities and the verified source inventory. Empty means not comparable.
     std::string audit_identity(IdleGenerationCheckpoint::Digest digest) const;
     std::uintmax_t reused_output_bytes() const noexcept { return reused_output_bytes_; }
     std::size_t reused_output_files() const noexcept { return reused_output_files_; }

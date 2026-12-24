@@ -39,8 +39,28 @@ std::string omission_rows(const Json& items, bool compact, std::size_t& saved) {
     return result;
 }
 
-std::string inventory_view(const Json& result, std::size_t maximum_bytes) {
-    const auto& native = result.at("source_inspection");
+void check_inventory_view(const std::string& output, std::size_t maximum_bytes) {
+    require_view(output.size() <= maximum_bytes);
+    std::size_t begin = 0;
+    while (begin < output.size()) {
+        const auto end = output.find('\n', begin);
+        require_view(end != std::string::npos && end - begin <= 1900);
+        begin = end + 1;
+    }
+}
+
+std::string inventory_view(const Json& result, const Json& native, std::size_t maximum_bytes) {
+    if (native.contains("analysis")) {
+        require_view(native.at("ok") == true && native.at("analysis").at("items").is_array());
+        Json view = {{"schema_version", "shin.source-analysis-view.v1"}, {"project", result.at("project_id")},
+            {"workspace", result.at("workspace_id")}, {"binding", result.at("binding_key")},
+            {"snapshot_id", native.at("snapshot_id")}, {"path", native.at("path")},
+            {"live_source_verified", true}, {"answer_complete", false}, {"max_bytes", maximum_bytes},
+            {"analysis", native.at("analysis")}};
+        const auto output = view.dump(0) + "\n";
+        check_inventory_view(output, maximum_bytes);
+        return output;
+    }
     require_view(native.at("ok") == true && native.at("records").is_array());
     Json view = {{"schema_version", "shin.source-inventory-view.v1"},
         {"project", result.at("project_id")}, {"workspace", result.at("workspace_id")},
@@ -98,48 +118,33 @@ std::string inventory_view(const Json& result, std::size_t maximum_bytes) {
     trim("relations", 1);
     if (output.size() > maximum_bytes && !edges.empty())
         throw Error("inspect-page-budget", "The next relation exceeds the inspection view limit.");
-    require_view(output.size() <= maximum_bytes);
-    std::size_t begin = 0;
-    while (begin < output.size()) {
-        const auto end = output.find('\n', begin);
-        require_view(end != std::string::npos && end - begin <= 1900);
-        begin = end + 1;
-    }
+    check_inventory_view(output, maximum_bytes);
     return output;
+}
+
+// A plain source line needs just the surrounding quotes and an optional
+// escaped LF. Keep UTF-8 validation and every other escape in the JSON library.
+void append_segment(std::string& out, std::string_view segment) {
+    const bool newline = segment.ends_with('\n');
+    const auto plain = segment.substr(0, segment.size() - newline);
+    if (std::all_of(plain.begin(), plain.end(), [](unsigned char c) {
+            return c >= 0x20 && c < 0x7f && c != '"' && c != '\\';
+        })) {
+        out.push_back('"');
+        out.append(plain);
+        if (newline) out += "\\n";
+        out.push_back('"');
+    } else {
+        out += Json(segment).dump();
+    }
 }
 
 std::string lines(const Json& body, bool group_lines = false) {
     const auto& text = body.at("text").get_ref<const std::string&>();
-    const auto hidden = body.value("redacted_line_ranges", Json::array());
-    require_view(hidden.is_array() && (body.at("state") == "redacted") == !hidden.empty());
-    struct Marker {
-        std::size_t first, last;
-        std::string rules;
-    };
-    std::vector<Marker> markers;
-    const auto valid_rules = [](const Json& rules) {
-        return rules.is_array() && std::all_of(rules.begin(), rules.end(), [](const Json& value) {
-            if (!value.is_string()) return false;
-            const auto& code = value.get_ref<const std::string&>();
-            return shin::context::source_redaction_rule(code) == code;
-        });
-    };
+    require_view(body.at("state") == "complete");
     std::string result;
+    result.reserve(text.size());
     std::size_t begin = 0, line = body.at("start_line").get<std::size_t>();
-    std::size_t previous_end = 0;
-    for (const auto& item : hidden) {
-        const auto first = item.at("start_line").get<std::size_t>();
-        const auto last = item.at("end_line").get<std::size_t>();
-        const auto& rules = item.at("rules");
-        const auto& copied = item.at("copied_rules");
-        require_view(first >= line && first > previous_end && first <= last &&
-                     last <= body.at("end_line").get<std::size_t>() &&
-                     valid_rules(rules) && valid_rules(copied) && (!rules.empty() || !copied.empty()));
-        markers.push_back({first, last, Json{{"rules", rules}, {"copied_rules", copied}}.dump()});
-        previous_end = last;
-    }
-    require_view(!group_lines || markers.empty());
-    auto range = markers.begin();
     bool first_segment = true;
     while (begin < text.size()) {
         auto newline = text.find('\n', begin);
@@ -162,36 +167,34 @@ std::string lines(const Json& body, bool group_lines = false) {
         // original line endings, tabs and byte offsets without terminal controls.
         while (end < line_end && (static_cast<unsigned char>(text[end]) & 0xc0U) == 0x80U) --end;
         require_view(end > begin);
-        if (range != markers.end() && line >= range->first) {
-            const auto& [first, last, rules] = *range;
-            require_view(line <= last &&
-                std::string_view(text).substr(begin, end - begin).find_first_not_of(" \r\n") == std::string_view::npos);
-            if (first_segment && line == first) {
-                result += "REDACTED L" + std::to_string(first);
-                if (last != first) result += "-L" + std::to_string(last);
-                result += " " + rules + "\n";
-            }
-            if (end == line_end && line == last) ++range;
-        }
-        result += "L" + std::to_string(line) + "+" + std::to_string(begin) + " " +
-                  Json(text.substr(begin, end - begin)).dump() + "\n";
+        result.push_back('L');
+        result += std::to_string(line);
+        result.push_back('+');
+        result += std::to_string(begin);
+        result.push_back(' ');
+        append_segment(result, std::string_view(text).substr(begin, end - begin));
+        result.push_back('\n');
         begin = end;
         first_segment = begin == line_end;
         if (begin == line_end && newline != std::string::npos) line += advance;
     }
-    require_view(range == markers.end());
     return result;
 }
 }
 
-SourceViewProjection project_source_view(const Json& result, std::size_t maximum_bytes) {
+SourceViewProjection project_source_view(const Json& result, std::size_t maximum_bytes, const Json* native_source) {
     require_view(maximum_bytes >= 2048 && maximum_bytes <= 32768 &&
                  result.at("live_source_verified") == true);
     const auto schema = result.at("schema_version").get<std::string>();
-    if (schema == "shin.observer-source-inspection.v1") return {inventory_view(result, maximum_bytes), nullptr};
+    const auto source = [&](const char* key) -> const Json& {
+        require_view(!native_source || !result.contains(key));
+        return native_source ? *native_source : result.at(key);
+    };
+    if (schema == "shin.observer-source-inspection.v1")
+        return {inventory_view(result, source("source_inspection"), maximum_bytes), nullptr};
     const bool context = schema == "shin.observer-source-context.v1";
     require_view(context || schema == "shin.observer-source-read.v1");
-    const auto& native = result.at(context ? "source_context" : "source_read");
+    const auto& native = source(context ? "source_context" : "source_read");
     const auto& evidence = native.at(context ? "context" : "evidence");
     const auto& bodies = evidence.at("bodies");
     require_view(bodies.is_array() && bodies.size() <= 12 && native.at("ok") == true);
@@ -241,11 +244,8 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     const auto guide_at = output.size();
     if (context) output += short_guide;
     else { output += paths; output += coordinates; }
-    Json redacted = Json::array();
-    for (std::size_t i = 0; i < bodies.size(); ++i)
-        if (bodies[i].at("state") != "complete" || !bodies[i].at("text").is_string()) redacted.push_back(i + 1);
-    if (!redacted.empty())
-        output += "REDACTED gives exact hidden lines and scanner rules. copied_rules identifies exact copies of values flagged elsewhere in the file. Treat marked lines as unavailable when interpreting the fragment.\n";
+    for (const auto& body : bodies)
+        require_view(body.at("state") == "complete" && body.at("text").is_string());
     output += "Not execution/answer proof. For omitted target_symbol, query that symbol; otherwise inspect/read the returned path.\n";
     for (std::size_t i = 0; i < bodies.size(); ++i) {
         const auto& body = bodies[i];
@@ -263,7 +263,7 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     Json all_numbers = Json::array();
     for (std::size_t i = 0; i < bodies.size(); ++i) all_numbers.push_back(i + 1);
     const Json largest_receipt = {{"sha256", std::string(64, '0')}, {"payload_bytes", maximum_bytes},
-        {"shown", all_numbers}, {"omitted_for_view_budget", Json::array()}, {"redacted", redacted},
+        {"shown", all_numbers}, {"omitted_for_view_budget", Json::array()},
         {"all_native_bodies_shown", false}, {"answer_complete", false}};
     const auto receipt_reserve = largest_receipt.dump().size() + 5;
     require_view(output.size() + receipt_reserve <= maximum_bytes);
@@ -280,7 +280,7 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
                    (origin == "local-call-window" || origin == "local-function-definition");
         });
         // Only change TEXT delivery order. Preserve SOURCE numbering, whole
-        // bodies, hidden-line markers and the exact receipt for every omission.
+        // bodies and the exact receipt for every omission.
         const auto rank = [&](std::size_t i) {
             const auto& body = bodies[i];
             const auto origin = body.value("range_origin", "");
@@ -289,6 +289,7 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
                 if (incoming)
                     return origin == "declared-reference-site" ? 0 : 5;
                 if (origin == "query-matched-declaration") return 0;
+                if (origin == "compound-name-window") return 2;
                 if (origin == "local-function-definition" || origin == "local-call-window") return 1;
                 if (origin == "whole-related-file") return 5;
                 return body.at("state") == "complete" ? 3 : 5;
@@ -311,7 +312,6 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     std::vector<bool> include(bodies.size());
     for (const auto i : order) {
         const auto& body = bodies[i];
-        if (!body.at("text").is_string() || (body.at("state") != "complete" && body.at("state") != "redacted")) continue;
         auto block = "TEXT " + std::to_string(i + 1) + "\n" + lines(body);
         if (block.size() <= available) {
             include[i] = true;
@@ -374,8 +374,8 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     std::sort(shown.begin(), shown.end());
     std::sort(omitted.begin(), omitted.end());
     const Json receipt = {{"sha256", digest(output)}, {"payload_bytes", output.size()}, {"shown", shown},
-        {"omitted_for_view_budget", omitted}, {"redacted", redacted},
-        {"all_native_bodies_shown", omitted.empty() && redacted.empty() && upstream == 0},
+        {"omitted_for_view_budget", omitted},
+        {"all_native_bodies_shown", omitted.empty() && upstream == 0},
         {"answer_complete", false}};
     output += "END " + receipt.dump() + "\n";
     require_view(output.size() <= maximum_bytes);

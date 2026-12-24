@@ -7,6 +7,7 @@
 namespace shin::context {
 namespace {
 
+constexpr std::size_t kMaxFactIdentifiers = 256;
 constexpr std::size_t kMaximumRetainedParserCapacity = 4U * 1024U * 1024U;
 
 class GeneratedRowDocument {
@@ -54,7 +55,26 @@ std::optional<simdjson::dom::element> row_field(const simdjson::dom::object& obj
     return value;
 }
 
-std::string row_string(const simdjson::dom::object& object, std::string_view key) {
+// Read the writer's unique keys in order. Never skip past an unexpected
+// member: on an omitted, reordered, extra or duplicate key, the original
+// lookup from the beginning remains authoritative for the rest of the row.
+struct FactCursor {
+    const simdjson::dom::object& object;
+    simdjson::dom::object::iterator next = object.begin();
+    simdjson::dom::object::iterator end = object.end();
+};
+
+std::optional<simdjson::dom::element> row_field(FactCursor& cursor, std::string_view key) {
+    if (cursor.next != cursor.end && cursor.next.key() == key) {
+        const auto value = cursor.next.value();
+        ++cursor.next;
+        return value;
+    }
+    cursor.next = cursor.end;
+    return row_field(cursor.object, key);
+}
+
+std::string row_string(auto& object, std::string_view key) {
     const std::optional<simdjson::dom::element> value = row_field(object, key);
     std::string_view text;
     if (!value.has_value() || value->get(text)) {
@@ -63,7 +83,7 @@ std::string row_string(const simdjson::dom::object& object, std::string_view key
     return std::string(text);
 }
 
-std::string optional_source_string(const simdjson::dom::object& object, std::string_view key) {
+std::string optional_source_string(auto& object, std::string_view key) {
     const auto value = row_field(object, key);
     if (!value) return {};
     std::string_view text;
@@ -74,7 +94,7 @@ std::string optional_source_string(const simdjson::dom::object& object, std::str
 }
 
 template <typename Validator>
-std::string required_enum_string(const simdjson::dom::object& object,
+std::string required_enum_string(auto& object,
                                  std::string_view key,
                                  std::string_view store,
                                  Validator&& validator) {
@@ -89,18 +109,18 @@ std::string required_enum_string(const simdjson::dom::object& object,
     return std::string(text);
 }
 
-std::string required_evidence_kind(const simdjson::dom::object& object,
+std::string required_evidence_kind(auto& object,
                                    std::string_view store) {
     return required_enum_string(object, "evidence_kind", store, evidence_kind_valid);
 }
 
-std::string required_verification_level(const simdjson::dom::object& object,
+std::string required_verification_level(auto& object,
                                         std::string_view store) {
     return required_enum_string(object, "verification_level", store,
                                 verification_level_valid);
 }
 
-int row_integer(const simdjson::dom::object& object,
+int row_integer(auto& object,
                 std::string_view key,
                 int fallback) {
     const std::optional<simdjson::dom::element> value = row_field(object, key);
@@ -123,7 +143,7 @@ int row_integer(const simdjson::dom::object& object,
     return fallback;
 }
 
-std::vector<std::string> row_string_array(const simdjson::dom::object& object,
+std::vector<std::string> row_string_array(auto& object,
                                           std::string_view key) {
     const std::optional<simdjson::dom::element> value = row_field(object, key);
     simdjson::dom::array array;
@@ -131,6 +151,7 @@ std::vector<std::string> row_string_array(const simdjson::dom::object& object,
         return {};
     }
     std::vector<std::string> strings;
+    strings.reserve(std::min<std::size_t>(array.size(), 256));
     for (simdjson::dom::element item : array) {
         std::string_view text;
         if (!item.get(text)) {
@@ -140,7 +161,7 @@ std::vector<std::string> row_string_array(const simdjson::dom::object& object,
     return strings;
 }
 
-std::vector<std::string> required_string_array(const simdjson::dom::object& object,
+std::vector<std::string> required_string_array(auto& object,
                                                std::string_view key,
                                                std::string_view store) {
     const std::optional<simdjson::dom::element> value = row_field(object, key);
@@ -164,21 +185,50 @@ std::vector<std::string> required_string_array(const simdjson::dom::object& obje
     return strings;
 }
 
-FactRow decode_common_fact(const simdjson::dom::object& object, std::string_view store) {
+void validate_identifiers(const std::vector<std::string>& terms, std::string_view store) {
+    if (terms.size() > kMaxFactIdentifiers) {
+        throw_index_error("index-corrupt",
+                          "Generated " + std::string(store) +
+                              " row exceeds the identifier term limit.");
+    }
+    // Store one-based positions into the already owned array. The validated
+    // bound keeps at least half the slots empty, even on hash collisions.
+    std::array<std::uint16_t, 2 * kMaxFactIdentifiers> seen{};
+    const auto insert = [&](std::size_t i) {
+        const auto& term = terms[i];
+        auto slot = std::hash<std::string_view>{}(term) % seen.size();
+        while (seen[slot] && terms[seen[slot] - 1] != term)
+            slot = (slot + 1) % seen.size();
+        if (seen[slot]) return false;
+        seen[slot] = static_cast<std::uint16_t>(i + 1);
+        return true;
+    };
+    for (std::size_t i = 0; i < terms.size(); ++i) {
+        if (terms[i].empty() || terms[i].size() > 128 || !insert(i))
+            throw_index_error("index-corrupt",
+                              "Generated " + std::string(store) +
+                                  " row has an invalid or duplicate identifier term.");
+    }
+}
+
+FactRow decode_common_fact(const simdjson::dom::object& fields, std::string_view store) {
+    FactCursor object{fields};
+    const bool fact = store == "facts.jsonl";
     FactRow row;
     row.id = row_string(object, "id");
+    if (fact) row.record_type = row_string(object, "record_type");
     row.path = row_string(object, "path");
+    row.line = row_integer(object, "line", 1);
+    row.start_line = row_integer(object, "start_line", row.line);
+    row.end_line = row_integer(object, "end_line", row.start_line);
     row.status = row_string(object, "status");
     row.area = row_string(object, "area");
     row.title = row_string(object, "title");
     row.summary = row_string(object, "summary");
+    if (fact) row.source = row_string(object, "source");
     row.authority_level = row_string(object, "authority_level");
     row.evidence_kind = required_evidence_kind(object, store);
     row.verification_level = required_verification_level(object, store);
-    row.topics = row_string_array(object, "topics");
-    row.line = row_integer(object, "line", 1);
-    row.start_line = row_integer(object, "start_line", row.line);
-    row.end_line = row_integer(object, "end_line", row.start_line);
     if (row.line < 1 || row.start_line < 1 || row.end_line < row.start_line ||
         row.line < row.start_line || row.line > row.end_line) {
         throw_index_error("index-corrupt",
@@ -188,6 +238,7 @@ FactRow decode_common_fact(const simdjson::dom::object& object, std::string_view
     row.symbol_name = optional_source_string(object, "symbol_name");
     row.span_hash = optional_source_string(object, "span_hash");
     row.range_origin = optional_source_string(object, "range_origin");
+    row.topics = row_string_array(object, "topics");
     if ((!row.span_hash.empty() &&
          (row.span_hash.size() != 24 || !row.span_hash.starts_with("fnv1a64:") ||
           !std::all_of(row.span_hash.begin() + 8, row.span_hash.end(), [](unsigned char c) {
@@ -197,23 +248,7 @@ FactRow decode_common_fact(const simdjson::dom::object& object, std::string_view
          row.range_origin != "lexical" && row.range_origin != "lexical-window" && row.range_origin != "payload-file")) {
         throw_index_error("index-corrupt", "Generated source span provenance is invalid.");
     }
-    if (row.identifier_terms.size() > 256) {
-        throw_index_error("index-corrupt",
-                          "Generated " + std::string(store) +
-                              " row exceeds the identifier term limit.");
-    }
-    // Most facts have only a handful of terms. Validate those inline without
-    // allocating a tree node per term. Longer lists borrow the stable strings.
-    std::set<std::string_view> unique_identifiers;
-    const auto& terms = row.identifier_terms;
-    for (auto it = terms.begin(); it != terms.end(); ++it) {
-        if (it->empty() || it->size() > 128 ||
-            (terms.size() <= 8 ? std::find(terms.begin(), it, *it) != it : !unique_identifiers.insert(*it).second)) {
-            throw_index_error("index-corrupt",
-                              "Generated " + std::string(store) +
-                                  " row has an invalid or duplicate identifier term.");
-        }
-    }
+    validate_identifiers(row.identifier_terms, store);
     return row;
 }
 
@@ -296,6 +331,24 @@ LinkRow decode_generated_link_row(std::string_view line) {
             throw_index_error("index-corrupt", "Generated source relation has an invalid target range.");
         }
     }
+    if (row_field(object, "target_class")) {
+        row.target_class = row_string(object, "target_class");
+        if (row.kind != "source-call" || row.target_range_origin != "syntax-declaration" ||
+            row.target_class.empty() || row.target_class.size() > 128 ||
+            std::any_of(row.target_class.begin(), row.target_class.end(), [](unsigned char c) {
+                return c < 128 && !is_ascii_alnum(c) && c != '_' && c != '$';
+            }))
+            throw_index_error("index-corrupt", "Generated source relation has an invalid target class.");
+    }
+    if (row_field(object, "call_resolution")) {
+        const auto name = row_string(object, "call_resolution");
+        const auto it = std::find(call_resolution_names.begin() + 1, call_resolution_names.end(), name);
+        if (it == call_resolution_names.end() || row.kind != "source-call" ||
+            row.target_range_origin != "syntax-declaration" ||
+            ((name == "assigned-function") != row.target_class.empty()))
+            throw_index_error("index-corrupt", "Generated source relation has invalid call provenance.");
+        row.call_resolution = static_cast<CallResolution>(it - call_resolution_names.begin());
+    }
     if (row_field(object, "source_symbol") || row_field(object, "source_start_line")) {
         row.source_symbol = row_string(object, "source_symbol");
         row.source_start_line = row_integer(object, "source_start_line", 0);
@@ -319,11 +372,7 @@ LinkRow decode_generated_link_row(std::string_view line) {
 
 FactRow decode_generated_fact_row(std::string_view line) {
     const GeneratedRowDocument document(line, "facts.jsonl");
-    const simdjson::dom::object& object = document.object();
-    FactRow row = decode_common_fact(object, "facts.jsonl");
-    row.record_type = row_string(object, "record_type");
-    row.source = row_string(object, "source");
-    return row;
+    return decode_common_fact(document.object(), "facts.jsonl");
 }
 
 FactRow decode_generated_decision_row(std::string_view line) {

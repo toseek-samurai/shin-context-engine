@@ -14,15 +14,18 @@ bool mentions_identifier(std::string_view text, std::string_view name) {
 }
 
 static std::string mask_prose(std::string_view text, bool classify) {
-    static const re2::RE2 prose_capture(R"rx((//[^\n]*|/\*(?s:.*?)\*/|"([^"\\\n]|\\.)*"|'([^'\\\n]|\\.)*'|`(?:[^`\\]|\\(?s:.))*`|(?m:^[ \t]*#[^\n]*)))rx");
+    static const re2::RE2 prose(R"rx(//[^\n]*|/\*(?s:.*?)\*/|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\(?s:.))*`|(?m:^[ \t]*#[^\n]*))rx");
     std::string masked(text);
     // Preserve line starts for passage selection, including block comments.
     if (classify) {
         for (auto& c : masked) if (static_cast<unsigned char>(c) <= 5) c = ' ';
     }
     re2::StringPiece input(text), match;
-    while (re2::RE2::FindAndConsume(&input, prose_capture, &match)) {
+    // Request just the complete match. Advance the slice as FindAndConsume
+    // does so line anchors still see the start of the unconsumed input.
+    while (prose.Match(input, 0, input.size(), re2::RE2::UNANCHORED, &match, 1)) {
         const auto begin = static_cast<std::size_t>(match.data() - text.data());
+        input = text.substr(begin + match.size());
         for (auto i = begin; i != begin + match.size(); ++i) if (masked[i] != '\n') masked[i] = ' ';
         if (!classify) continue;
         // Mark only the class of a single character in a comparison or

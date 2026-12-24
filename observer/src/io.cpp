@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #ifdef __APPLE__
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <sys/attr.h>
@@ -162,7 +163,8 @@ std::string persistent_identity(int descriptor) {
 }
 
 fs::path normalized_absolute(const fs::path& path, const char* code, const char* message) {
-    if (!path.is_absolute() || path.lexically_normal() != path) fail(code, message);
+    if (!path.is_absolute() || path.native().find('\0') != std::string::npos || path.lexically_normal() != path)
+        fail(code, message);
     return path;
 }
 
@@ -178,6 +180,24 @@ std::vector<std::string> path_components(const fs::path& absolute, const char* c
 
 Descriptor open_directory(const fs::path& path, const char* code, const char* message) {
     const fs::path absolute = normalized_absolute(path, code, message);
+#if defined(__APPLE__) && defined(O_NOFOLLOW_ANY) && defined(AT_SYMLINK_NOFOLLOW_ANY)
+    // Re-resolve every component on every check. Darwin can reject symlinks
+    // throughout the path in one open. Keep the original read requirement
+    // for ancestors too, even if a directory only permits traversal.
+    // Longer paths still need the descriptor-relative walk. Never retry a
+    // refusal on the fast path with different flags.
+    if (absolute.native().size() < PATH_MAX) {
+        if (!absolute.has_filename() && absolute != absolute.root_path()) fail(code, message);
+        for (auto parent = absolute.parent_path(); parent != absolute; parent = parent.parent_path()) {
+            if (::faccessat(AT_FDCWD, parent.c_str(), R_OK | X_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW_ANY) != 0)
+                fail_system(code, message, errno);
+            if (parent == parent.root_path()) break;
+        }
+        Descriptor held(::open(absolute.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY));
+        if (held.get() < 0) fail_system(code, message, errno);
+        return held;
+    }
+#endif
     Descriptor directory(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (directory.get() < 0) fail(code, message);
     for (const std::string& component : path_components(absolute, code, message)) {
@@ -195,17 +215,9 @@ struct ParentDirectory {
 
 ParentDirectory open_parent(const fs::path& path, const char* code, const char* message) {
     const fs::path absolute = normalized_absolute(path, code, message);
-    const std::vector<std::string> components = path_components(absolute, code, message);
-    if (components.empty()) fail(code, message);
-    Descriptor directory(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    if (directory.get() < 0) fail(code, message);
-    for (std::size_t index = 0; index + 1 < components.size(); ++index) {
-        const int child = ::openat(directory.get(), components[index].c_str(),
-                                   O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (child < 0) fail_system(code, message, errno);
-        directory = Descriptor(child);
-    }
-    return {std::move(directory), components.back()};
+    const auto name = absolute.filename();
+    if (name.empty() || name == "." || name == "..") fail(code, message);
+    return {open_directory(absolute.parent_path(), code, message), name.string()};
 }
 
 FileStamp named_stamp(int directory, const char* name, const char* code, const char* message) {
@@ -580,6 +592,8 @@ public:
         }
     }
 
+    std::optional<Json> load(bool just_opened) const;
+
     void recover_pending() {
         stable();
         struct stat pending {};
@@ -625,13 +639,28 @@ StateStore::StateStore(fs::path directory, bool writer, const std::string& expec
 StateStore::~StateStore() = default;
 
 std::optional<Json> StateStore::load() const {
+    return impl_->load(false);
+}
+
+std::optional<Json> StateStore::read_bound(const fs::path& path, const std::string& expected_identity) {
+    if (expected_identity.empty()) fail("directory-changed", "State directory identity is required.");
+    const Impl reader(path, false, expected_identity, false);
+    return reader.load(true);
+}
+
+std::optional<Json> StateStore::Impl::load(bool just_opened) const {
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
-        impl_->stable();
-        if (missing_name(impl_->directory.get(), kStateName)) return std::nullopt;
+        // Only read_bound enters directly from a fresh, identity-checked
+        // open. A reused store and every retry must re-resolve the path.
+        if (!just_opened || attempt != 0) stable();
+        if (missing_name(directory.get(), kStateName)) {
+            stable();
+            return std::nullopt;
+        }
         try {
-            const std::string content = read_named_file(impl_->directory.get(), kStateName, kMaxStateBytes, true,
+            const std::string content = read_named_file(directory.get(), kStateName, kMaxStateBytes, true,
                                                         "state-unsafe", "state-too-large", "state-changed");
-            impl_->stable();
+            stable();
             return parse_json(content);
         } catch (const Error& error) {
             if (error.code != "file-changed" && error.code != "state-changed") throw;

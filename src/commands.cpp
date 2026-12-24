@@ -448,9 +448,8 @@ static BriefResult collect_brief_from_candidates(const RuntimeOptions& options,
         MatchScore match = score_section_match(section, request.prepared_term_groups, required_group_matches, nullptr, request.scoring.get());
         push_brief_section_match(result, section, match, request.per_doc_limit);
     });
-    for_each_generated_fact_matching_terms(options, candidates, request.prepared_term_groups,
-                                           required_group_matches,
-                                           [&](const FactRow& fact) {
+    MatchedFacts seen;
+    for_each_generated_fact_candidate(options, candidates, [&](const FactRow& fact, SnapshotFactRef ref) {
         MatchScore match = score_fact_match(fact, request.prepared_term_groups, required_group_matches, nullptr, request.scoring.get());
         if (!identifier_key.empty()) {
             bool confirmed = false;
@@ -466,7 +465,7 @@ static BriefResult collect_brief_from_candidates(const RuntimeOptions& options,
             ++result.candidate_rows;
             result.identifier_scope_used = true;
         }
-        push_brief_fact_match(result, fact, match, request.limit, request.per_doc_limit);
+        push_indexed_brief_fact_match(result, seen, fact, ref, match, request.limit, request.per_doc_limit);
     });
     return result;
 }
@@ -682,7 +681,7 @@ BriefResult collect_brief_from_index_with_fallback(const RuntimeOptions& options
     BriefResult owner_scoped =
         SHIN_PROBE_ROUTE(owner, collect_brief_from_index_document_owner_scope(options, request, manifest));
     if (brief_returned_count(owner_scoped, request) > 0) {
-        SHIN_STAGE_RETURN plan.finish(owner_scoped);
+        SHIN_STAGE_RETURN plan.finish(std::move(owner_scoped));
     }
     const bool explicit_directory_scope =
         !request.terms.empty() &&
@@ -695,12 +694,12 @@ BriefResult collect_brief_from_index_with_fallback(const RuntimeOptions& options
     if (scoped_policy) {
         BriefResult scoped = SHIN_PROBE_ROUTE(directory, collect_brief_from_index_first_term_scope(options, request, manifest));
         if (scoped.directory_owner_scope_used || brief_returned_count(scoped, request) > 0) {
-            SHIN_STAGE_RETURN plan.finish(scoped);
+            SHIN_STAGE_RETURN plan.finish(std::move(scoped));
         }
     }
 
     BriefResult identifier = SHIN_PROBE_ROUTE(identifier, collect_confirmed_identifier(options, request));
-    if (identifier.identifier_scope_used && brief_returned_count(identifier, request) > 0) SHIN_STAGE_RETURN plan.finish(identifier);
+    if (identifier.identifier_scope_used && brief_returned_count(identifier, request) > 0) SHIN_STAGE_RETURN plan.finish(std::move(identifier));
     const auto identifier_probe_rows = identifier.identifier_probe_rows;
     std::optional<std::vector<CandidateRows>> prepared_groups;
     if (strict_required_group_matches(request) >= kCompoundQueryCoverageThreshold) {
@@ -742,7 +741,7 @@ BriefResult collect_brief_from_index_with_fallback(const RuntimeOptions& options
             auto expanded = SHIN_STAGE_AWAIT SHIN_STAGE_COLLECT(options, request, candidates, required, true);
             plan.record("supplement", expanded);
             expanded.identifier_probe_rows = identifier_probe_rows;
-            if (indexed_body_only) SHIN_STAGE_RETURN plan.finish(expanded);
+            if (indexed_body_only) SHIN_STAGE_RETURN plan.finish(std::move(expanded));
             const auto before = select_brief_evidence(result, 1, 1, request.allowed_evidence_types);
             const auto after = select_brief_evidence(expanded, 1, 1, request.allowed_evidence_types);
             // Incidental primary words justify replacing a missed leading owner,
@@ -750,7 +749,7 @@ BriefResult collect_brief_from_index_with_fallback(const RuntimeOptions& options
             if (!before.ordered.empty() && !after.ordered.empty() &&
                 brief_evidence_path(before, before.ordered.front()) !=
                     brief_evidence_path(after, after.ordered.front())) {
-                SHIN_STAGE_RETURN plan.finish(expanded);
+                SHIN_STAGE_RETURN plan.finish(std::move(expanded));
             }
         }
     }
@@ -779,7 +778,7 @@ BriefResult collect_brief_from_index_with_fallback(const RuntimeOptions& options
                 !execution.retrieval.planner_rejection_reason.empty() ?
                     execution.retrieval.planner_rejection_reason : "insufficient-document-coverage");
         }
-        SHIN_STAGE_RETURN plan.finish(result);
+        SHIN_STAGE_RETURN plan.finish(std::move(result));
     }
     const int relaxed_required = relaxed_required_group_matches(request);
     const int narrowed_required = (groups + relaxed_required + 1) / 2;
@@ -928,9 +927,9 @@ BriefResult collect_brief_from_index_with_fallback(const RuntimeOptions& options
             (planned_has_results ? "insufficient-document-coverage" : "no-returned-evidence"));
     }
     if (relaxed_has_results) {
-        SHIN_STAGE_RETURN plan.finish(relaxed);
+        SHIN_STAGE_RETURN plan.finish(std::move(relaxed));
     }
-    SHIN_STAGE_RETURN plan.finish(has_results ? result : relaxed);
+    SHIN_STAGE_RETURN plan.finish(std::move(has_results ? result : relaxed));
 }
 
 #undef SHIN_PROBE_ROUTE

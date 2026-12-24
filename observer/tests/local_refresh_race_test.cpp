@@ -300,6 +300,30 @@ Json failed_observation(const std::string& code, const std::string& status = "er
     return observation;
 }
 
+void interrupted_first_observation(const fs::path& profiles) {
+    Fixture fixture(profiles);
+    unsigned calls = 0;
+    std::vector<unsigned> delays;
+    const auto refresh = [&](const LocalProjectRequest& request) -> Json {
+        if (++calls == 1) return local_project(request);
+        if (calls == 2 || calls == 4)
+            throw Error("file-changed-during-verification", "fixture edit during observation");
+        check(request.maintenance_worktree.empty(), "interrupted observation retained a worktree");
+        return {{"ok", true}, {"phase", "coalescing"}, {"rebuilt", false},
+                {"refresh_authority", "private-bootstrap"}, {"workspace_identity", request.maintenance_workspace_identity},
+                {"observation", {{"status", "stale"}, {"worktree_id", std::to_string(calls)}}}};
+    };
+    bool healthy = false;
+    const auto report = [&](const fs::path&, const Json& state) {
+        if (state.at("phase") != "coalescing") return;
+        if (calls == 3) healthy = state.at("change_monitor_healthy").get<bool>();
+        delays.push_back(state.at("retry_after_ms").get<unsigned>());
+    };
+    watch_local_projects(fixture.request, {fixture.root}, 4, [] { return false; }, {}, {}, report, refresh);
+    check(delays == std::vector<unsigned>{1000, healthy ? 100u : 1000u, 1000, 1000},
+          "an interrupted observation consumed or renewed the short confirmation");
+}
+
 void returned_observation_race_recovers(const fs::path& profiles) {
     Fixture fixture(profiles);
     const auto previous = core::read_file(fixture.manifest);
@@ -333,9 +357,13 @@ void returned_observation_race_recovers(const fs::path& profiles) {
     const auto report = [&](const fs::path& root, const Json& state) {
         telemetry.record(root, state);
         if (state.at("phase") == "checking") return;
+        if (calls == 2 && state.at("change_monitor_healthy") == true &&
+            state.at("last_result").value("ok", false))
+            check(state.at("retry_after_ms") == 100, "first stable observation used idle backoff");
         if (!state.at("last_result").is_object() ||
             state.at("last_result").value("retry_reason", "") != "file-changed-during-verification") return;
         saw_error = true;
+        check(state.at("retry_after_ms") == 1000, "superseded observation triggered a rapid retry");
         check(state.at("phase") == "coalescing" && state.at("failures") == 0 &&
               state.at("superseded_refreshes") == 1, "returned source observation did not coalesce");
         check(state.at("last_result").at("diagnostic") ==
@@ -638,6 +666,7 @@ int main(int argc, char** argv) {
             progress("source races");
         }
         if (group == "all" || group == "races" || group == "observations") {
+            interrupted_first_observation(profiles);
             returned_observation_race_recovers(profiles);
             returned_observation_remains_blocked(profiles, "source-observation-failed", true);
             returned_observation_remains_blocked(profiles, "access-denied", false);

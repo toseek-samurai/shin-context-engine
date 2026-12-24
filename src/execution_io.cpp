@@ -119,39 +119,48 @@ std::string read_regular_file(const fs::path& root, const std::string& relative_
 
 struct SourceReadBatch::Directory {
     fs::path root;
+    Purpose purpose;
 #ifndef _WIN32
     Descriptor pin;
     struct stat identity {};
 
-    explicit Directory(const fs::path& path)
-        : root(path), pin(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) {
-        if (pin.get() < 0 || ::fstat(pin.get(), &identity) != 0)
+    Directory(const fs::path& path, Purpose mode)
+        : root(path), purpose(mode), pin(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) {
+        if (pin.get() < 0 || ::fstat(pin.get(), &identity) != 0) {
+            if (purpose == Purpose::execution) unavailable();
             throw_source_observation_error("read-source-content", {errno, std::generic_category()});
+        }
     }
     void verify() const {
         struct stat current {};
-        if (::lstat(root.c_str(), &current) != 0)
+        if (::lstat(root.c_str(), &current) != 0) {
+            if (purpose == Purpose::execution) unavailable();
             throw_source_observation_error("read-source-metadata", {errno, std::generic_category()});
+        }
         if (!S_ISDIR(current.st_mode) || current.st_dev != identity.st_dev || current.st_ino != identity.st_ino)
             throw_source_changed_during_verification("verify-source-metadata");
     }
 #else
-    explicit Directory(const fs::path& path) : root(path) {}
+    Directory(const fs::path& path, Purpose mode) : root(path), purpose(mode) {}
 #endif
 };
 
-SourceReadBatch::SourceReadBatch(const fs::path& root) : directory_(std::make_unique<Directory>(root)) {}
+SourceReadBatch::SourceReadBatch(const fs::path& root, Purpose purpose)
+    : directory_(std::make_unique<Directory>(root, purpose)) {}
 SourceReadBatch::~SourceReadBatch() = default;
 
 std::string SourceReadBatch::read(const std::string& path, std::size_t maximum_bytes) const {
+    const bool observation = directory_->purpose == Purpose::observation;
 #ifdef _WIN32
-    return read_bounded_source_file(directory_->root, path, maximum_bytes);
+    return read_regular_file(directory_->root, path, maximum_bytes, observation);
 #else
     directory_->verify();
     // A pinned directory does not grant continued permission to read it.
-    if (::faccessat(directory_->pin.get(), ".", R_OK | X_OK, AT_EACCESS) != 0)
+    if (::faccessat(directory_->pin.get(), ".", R_OK | X_OK, AT_EACCESS) != 0) {
+        if (!observation) unavailable();
         throw_source_observation_error("read-source-content", {errno, std::generic_category()});
-    auto content = read_regular_file(directory_->root, path, maximum_bytes, true, directory_->pin.get());
+    }
+    auto content = read_regular_file(directory_->root, path, maximum_bytes, observation, directory_->pin.get());
     directory_->verify();
     return content;
 #endif

@@ -59,10 +59,12 @@ struct Interleaving {
     mode_t replacement_mode = 0600;
     unsigned attempts = 0;
     unsigned replacements = 0;
+    std::function<void()> change_directory{};
 
     void after_open(int directory, const char* name, int descriptor) {
         ++attempts;
         check(attempts <= 3, "state load exceeded three attempts");
+        if (change_directory) change_directory();
         if (replacements == replacement_limit) return;
         ++replacements;
         writer.save(Json{{"generation", replacements}, {"payload", "replacement"}});
@@ -83,6 +85,7 @@ struct NamedInterleaving {
     bool inside_writer = false;
 };
 NamedInterleaving* named_interleaving = nullptr;
+std::function<void()> replace_after_missing;
 class ScopedNamedInterleaving {
 public:
     explicit ScopedNamedInterleaving(NamedInterleaving& value) { named_interleaving = &value; }
@@ -161,6 +164,61 @@ void repeated_replacement_stops_after_three_attempts() {
           "repeated replacement must exhaust exactly three attempts");
 }
 
+void bound_read_rechecks_directory_after_open() {
+    for (const bool replace : {false, true}) {
+        Fixture fixture;
+        const auto directory = fixture.root / "config";
+        ensure_private_directory(directory);
+        const auto identity = directory_identity(directory, true);
+        StateStore writer(directory, true);
+        writer.save(Json{{"generation", 0}});
+        Interleaving interleaving{writer, 0};
+        interleaving.change_directory = [&] {
+            if (replace) {
+                fs::rename(directory, fixture.root / "original");
+                ensure_private_directory(directory);
+            } else {
+                check(::chmod(directory.c_str(), 0755) == 0, "cannot change the open directory");
+            }
+        };
+        const ScopedInterleaving scope(interleaving);
+        rejects("directory-changed", [&] { (void)StateStore::read_bound(directory, identity); });
+        check(interleaving.attempts == 1, "a directory change must not retry file contents");
+    }
+}
+
+void bound_read_retries_only_file_replacements() {
+    for (const unsigned limit : {1U, 3U}) {
+        Fixture fixture;
+        const auto identity = directory_identity(fixture.root, true);
+        StateStore writer(fixture.root, true);
+        writer.save(Json{{"generation", 0}});
+        Interleaving interleaving{writer, limit};
+        const ScopedInterleaving scope(interleaving);
+        const auto read = [&] { return StateStore::read_bound(fixture.root, identity); };
+        if (limit == 1) {
+            check(read() == Json{{"generation", 1}, {"payload", "replacement"}},
+                  "bound read accepted bytes from a replaced file");
+        } else {
+            rejects("state-changed", read);
+        }
+        check(interleaving.attempts == (limit == 1 ? 2U : 3U), "wrong bound read retry count");
+    }
+}
+
+void missing_state_still_checks_directory() {
+    Fixture fixture;
+    const auto directory = fixture.root / "config";
+    ensure_private_directory(directory);
+    const auto identity = directory_identity(directory, true);
+    replace_after_missing = [directory, moved = fixture.root / "moved"] {
+        fs::rename(directory, moved);
+        ensure_private_directory(directory);
+    };
+    rejects("directory-changed", [&] { (void)StateStore::read_bound(directory, identity); });
+    check(!replace_after_missing, "missing state race was not exercised");
+}
+
 constexpr mode_t kUnsafeModes[] = {0400, 0644, 0660, 0666, 01600};
 
 void unsafe_replacement_is_not_bypassed() {
@@ -202,6 +260,10 @@ void initial_unsafe_modes_are_not_retried() {
 
 extern "C" int shin_observer_test_fstatat(int directory, const char* name, struct stat* status, int flags) {
     const int result = ::fstatat(directory, name, status, flags);
+    if (result != 0 && errno == ENOENT && replace_after_missing && std::strcmp(name, "state.json") == 0) {
+        std::exchange(replace_after_missing, {})();
+        errno = ENOENT;
+    }
     auto* interleaving = named_interleaving;
     if (result != 0 || !interleaving || interleaving->inside_writer || std::strcmp(name, "state.json") != 0) return result;
     // Each attempt first checks existence, then captures the named file's stamp.
@@ -467,6 +529,9 @@ int main() {
         {"initial_stat_race_does_not_accept_unsafe_replacement", initial_stat_race_does_not_accept_unsafe_replacement},
         {"one_replacement_returns_new_json", one_replacement_returns_new_json},
         {"repeated_replacement_stops_after_three_attempts", repeated_replacement_stops_after_three_attempts},
+        {"bound_read_rechecks_directory_after_open", bound_read_rechecks_directory_after_open},
+        {"bound_read_retries_only_file_replacements", bound_read_retries_only_file_replacements},
+        {"missing_state_still_checks_directory", missing_state_still_checks_directory},
         {"unsafe_replacement_is_not_bypassed", unsafe_replacement_is_not_bypassed},
         {"initial_unsafe_modes_are_not_retried", initial_unsafe_modes_are_not_retried},
 #ifdef SHIN_TEST_LOCAL_CONTROLLER

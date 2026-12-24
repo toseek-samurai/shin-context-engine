@@ -13,6 +13,7 @@
 #include "source_implementation.h"
 #include "source_query_plan.h"
 #include "source_passage.h"
+#include "source_postings.h"
 #include "source_evidence.h"
 #include "source_vocabulary.h"
 #include "source_terminology.h"
@@ -61,6 +62,8 @@ namespace {
 constexpr std::size_t kFileBytes = 1024 * 1024;
 constexpr std::size_t kSourceBytes = kSourceIndexBytes;
 constexpr std::size_t kRows = kSourceIndexRows;
+constexpr std::size_t kSearchCacheKiB = 4096;
+constexpr std::size_t kRoutePartitionBytes = 64 * 1024;
 constexpr std::size_t kFileWindow = 16;
 constexpr std::size_t kQueryTokens = 64;
 constexpr std::size_t kExpandedTerms = 256;
@@ -77,9 +80,6 @@ std::size_t source_file_budget(const RuntimeOptions& options) {
         static_cast<std::size_t>(options.profile.source_fact_max_file_bytes) : kFileBytes;
     return std::min<std::size_t>(reviewed, 2U * 1024U * 1024U);
 }
-constexpr const char* kQueryVocabulary =
-    "CREATE VIRTUAL TABLE temp.query_text USING fts5(body, tokenize='unicode61');"
-    "CREATE VIRTUAL TABLE temp.query_vocab USING fts5vocab(query_text, 'instance');";
 using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 
@@ -110,6 +110,16 @@ void execute(sqlite3* database, const char* sql) {
     require(rc == SQLITE_OK, "source-discovery-sql");
 }
 
+// Pay for the reader's search structures out of the existing page-cache target.
+// A page is 4 KiB in the private image. This is a target, not an RSS cap.
+void set_search_cache(sqlite3* db, std::size_t rows, std::size_t extra_bytes = 0) {
+    constexpr std::size_t page = 4096;
+    constexpr std::size_t per_page = page / sizeof(std::uint16_t);
+    static_assert(kRows * sizeof(std::uint16_t) + SourcePostings::budget + kRoutePartitionBytes < kSearchCacheKiB * 1024);
+    const auto reserved = (rows + per_page - 1) / per_page * (page / 1024) + extra_bytes / 1024;
+    execute(db, ("PRAGMA main.cache_size=-" + std::to_string(kSearchCacheKiB - reserved)).c_str());
+}
+
 void bind_text(Statement& statement, int column, const std::string& value) {
     require(sqlite3_bind_text(statement.get(), column, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) == SQLITE_OK,
             "source-discovery-sql");
@@ -121,7 +131,7 @@ std::string column_text(sqlite3_stmt* statement, int column) {
 }
 
 // The projection contains the path and derived search tokens as well as source
-// bytes. Only the original masked range may contribute passage evidence.
+// bytes. Only the original source range may contribute passage evidence.
 std::optional<std::string_view> projected_row(Statement& statement, sqlite3_int64 id) {
     require(sqlite3_reset(statement.get()) == SQLITE_OK &&
             sqlite3_bind_int64(statement.get(), 1, id) == SQLITE_OK, "source-discovery-row-binding");
@@ -152,7 +162,7 @@ struct PassageHit {
 };
 
 // A large function's signature can be the final lines of a partition. Slide
-// within the already masked index, never across files or noncontiguous rows.
+// within the verified index, never across files or noncontiguous rows.
 // Returned spans still pass normal source verification and readback.
 enum class PassageKind { declaration, detail };
 bool align_passage(PassageHit& hit, Statement& projection, const auto& locate,
@@ -248,6 +258,61 @@ struct InspectedPassage {
     std::size_t begin;
 };
 using InspectedPassages = std::map<sqlite3_int64, InspectedPassage>;
+
+// Reserve at most one position for an executable statement that the
+// lexical pass already inspected. Keep the primary result and the existing
+// per-file ceiling. A match never establishes a symbol or a graph edge.
+void include_statement(const SourcePassageQuery& query, const InspectedPassages& inspected,
+                       const auto& locate, Json& ranked) {
+    if (!query.seeks_statement() || ranked.empty()) return;
+    unsigned best = 0;
+    auto choice = inspected.end();
+    // Zero tests and limit assignments are common across unrelated
+    // implementations. Only refine the independently selected file.
+    const bool local = query.local_condition();
+    const auto& first = ranked.front().at("path").get_ref<const std::string&>();
+    bool tied = false;
+    for (auto it = inspected.begin(); it != inspected.end(); ++it) {
+        const auto& part = it->second;
+        if (local && part.path != first) continue;
+        std::string_view preceding;
+        if (local && it != inspected.begin()) {
+            const auto& prev = std::prev(it)->second;
+            if (prev.path == part.path && prev.begin + prev.text.size() == part.begin)
+                preceding = prev.text;
+        }
+        const auto score = query.statement_score(part.text, part.path, preceding);
+        if (score > best) {
+            best = score;
+            choice = it;
+            tied = false;
+        } else if (score && score == best && part.path != choice->second.path) {
+            tied = true;
+        }
+    }
+    if (choice == inspected.end() || tied) return;
+    const auto& part = choice->second;
+    std::size_t count = 0, last = 0;
+    for (std::size_t i = 0; i < ranked.size(); ++i) {
+        auto& row = ranked[i];
+        if (row.at("path") != part.path) continue;
+        if (row.at("byte_start") < part.begin + part.text.size() && part.begin < row.at("byte_end")) {
+            // An existing full lexical match also deserves delivery priority.
+            // Preserve the candidate order, range and any more specific origin.
+            if (i && row.at("byte_start") == part.begin && row.at("byte_end") == part.begin + part.text.size() &&
+                (row.at("range_origin") == "syntax-partition" || row.at("range_origin") == "bounded-text-fallback"))
+                row["range_origin"] = "implementation-detail";
+            return;
+        }
+        ++count;
+        last = i;
+    }
+    auto row = locate(choice->first);
+    row["range_origin"] = "implementation-detail";
+    if (count >= 2) ranked.erase(ranked.begin() + last);
+    ranked.insert(ranked.begin() + 1, std::move(row));
+    if (ranked.size() > kSourceCandidates) ranked.erase(ranked.end() - 1);
+}
 
 // Prefer a matching entry to generic code consuming the table. The file
 // must already lead on independent evidence. Keep the original as context.
@@ -376,7 +441,7 @@ struct DescriptionWindow {
 };
 
 // A typed binding or a destructured parameter may have no simple header.
-// Reparse only the exact, complete declaration in the masked window. An
+// Reparse only the exact, complete declaration in the verified window. An
 // identifier use, a forward export or a partial tree cannot prove ownership.
 std::optional<std::size_t> script_binding(std::string_view text, int first,
                                           const SourceVocabulary::Target& target) {
@@ -406,7 +471,7 @@ std::optional<std::size_t> script_binding(std::string_view text, int first,
 }
 
 // A resolved call restricts the search to an admitted file and declaration
-// line. The graph is only a locator. Verify the actual masked header even
+// line. The graph is only a locator. Verify the actual declaration header even
 // when the same spelling occurs in another module or a restored cache.
 std::optional<PassageHit> bound_implementation(sqlite3* db, const std::string& table,
         const SourcePreference& preference, const SourceVocabulary& vocabulary,
@@ -1098,13 +1163,30 @@ struct DocumentedBoundary {
     }
 };
 
+std::optional<SourcePostings::Window> resident_prefix(
+        sqlite3* db, SourceTokenCounts counts, SourcePostings& postings, std::span<const SourcePostings::Term> terms,
+        std::size_t limit, SteadyClock::time_point deadline, std::size_t reserved_bytes = 0) {
+    if (postings.allocated()) return postings.first_page(db, counts, terms, limit, deadline);
+    // A timeout during the initial scan or cache adjustment must not
+    // leave a resident allocation outside the page-cache budget.
+    SourcePostings pending;
+    auto result = pending.first_page(db, counts, terms, limit, deadline);
+    if (pending.allocated()) {
+        set_search_cache(db, counts.lengths.size(), SourcePostings::budget + reserved_bytes);
+        postings = std::move(pending);
+    }
+    return result;
+}
+
 Json rank_source_fragments(sqlite3* db, const std::string& table, const std::string& expression,
                            bool distinct_paths_first, const auto& locate, bool workspace_configuration,
                            const SourceOperationQuery* operation, const SourcePreference& preference, Json ranked,
-                           std::span<const SourceConcepts::File> partitions, DescriptionWindow descriptions = {}) {
-    const auto sql = "SELECT rowid,bm25(" + table + ") AS score FROM " + table +
-        " WHERE " + table + " MATCH ? ORDER BY " + (workspace_configuration ? "configuration_rank," : "") + "score,rowid";
-    auto search = prepare(db, sql.c_str());
+                           std::span<const SourceConcepts::File> partitions, DescriptionWindow descriptions = {},
+                           SourceTokenCounts counts = {}, SourcePostings* postings = nullptr,
+                           std::span<const SourcePostings::Term> terms = {}, SteadyClock::time_point deadline = {}) {
+    // Temporary route fragments are replaced on each query and must never
+    // share lengths with chunks, even when their row IDs happen to match.
+    Statement search(nullptr, sqlite3_finalize);
     const auto* passages = preference.passages;
     const bool broaden = passages && passages->concepts().active();
     const bool constrained = passages && passages->has_constraint();
@@ -1117,11 +1199,10 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
     std::vector<PassageHit> hits;
     const auto window = passages ? kPassageWindow : kOperationWindow;
     // Access bodies by row ID so sorting FTS hits never buffers source text.
-    // Reuse masked lexical projections if the two shortlists overlap.
+    // Reuse verified lexical projections if the two shortlists overlap.
     auto projection = operation || passages
         ? prepare(db, ("SELECT body FROM " + table + " WHERE rowid=?").c_str())
         : Statement(nullptr, sqlite3_finalize);
-    bind_text(search, 1, expression);
     std::map<std::string, std::size_t> per_path;
     std::map<std::string, Json> operation_fragments;
     // A verified declaration replaces lexical excerpts from the same owner.
@@ -1131,13 +1212,46 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
     const auto shortlist = preference.prefers_files() ? kSourceCandidates * 4 : kSourceCandidates;
     std::vector<Json> deferred;
     std::size_t inspected = 0;
-    int rc;
-    while ((rc = sqlite3_step(search.get())) == SQLITE_ROW) {
-        if (inspected >= window && ranked.size() >= kSourceCandidates) break;
-        const auto id = sqlite3_column_int64(search.get(), 0);
+    // The resident window replaces only the ordered SQL prefix. If it
+    // lacks distinct files, resume at exactly the same offset in FTS5.
+    const int prefix = static_cast<int>(passages || operation ? window : 4 * kSourceCandidates);
+    const bool reuse = table == "chunks" && !counts.lengths.empty();
+    auto resident = reuse && postings && !workspace_configuration
+        ? resident_prefix(db, counts, *postings, terms, prefix, deadline) : std::nullopt;
+    const auto page = [&](int limit, int skip) {
+        if (!search) {
+            const auto score = reuse ? "shin_chunk_score(chunks,?4)" : "bm25(" + table + ")";
+            const auto sql = "SELECT rowid," + score + " AS score FROM " + table +
+                " WHERE " + table + " MATCH ?1 ORDER BY " + (workspace_configuration ? "configuration_rank," : "") +
+                "score,rowid LIMIT ?2 OFFSET ?3";
+            search = prepare(db, sql.c_str());
+            if (reuse) bind_source_token_counts(search.get(), 4, counts);
+            bind_text(search, 1, expression);
+        } else require(sqlite3_reset(search.get()) == SQLITE_OK, "source-discovery-sql");
+        require(sqlite3_bind_int(search.get(), 2, limit) == SQLITE_OK &&
+                sqlite3_bind_int(search.get(), 3, skip) == SQLITE_OK, "source-discovery-sql");
+    };
+    if (!resident) page(prefix, 0);
+    bool continued = false;
+    while (inspected < window || ranked.size() < kSourceCandidates) {
+        SourcePostings::Hit hit;
+        if (resident && inspected < resident->size()) hit = (*resident)[inspected];
+        else {
+            const auto rc = resident ? SQLITE_DONE : sqlite3_step(search.get());
+            if (rc == SQLITE_DONE) {
+                if (continued || inspected < static_cast<std::size_t>(prefix) || ranked.size() >= shortlist) break;
+                resident.reset();
+                page(-1, prefix);
+                continued = true;
+                continue;
+            }
+            require(rc == SQLITE_ROW, "source-discovery-sql");
+            hit = {sqlite3_column_double(search.get(), 1), sqlite3_column_int64(search.get(), 0)};
+        }
+        const auto id = hit.second;
         Json candidate = locate(id);
         const auto& path = candidate.at("path").get_ref<const std::string&>();
-        candidate["bm25"] = sqlite3_column_double(search.get(), 1);
+        candidate["bm25"] = hit.first;
         ++inspected;
         const bool selecting_paths = ranked.size() < shortlist;
         const bool check_operation = operation && (selecting_paths || per_path.contains(path)) && !operation_fragments.contains(path);
@@ -1181,7 +1295,6 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
         else ranked.push_back(std::move(candidate));
         if (!operation && !passages && ranked.size() == shortlist) break;
     }
-    require(rc == SQLITE_DONE || rc == SQLITE_ROW, "source-discovery-sql");
     for (auto& candidate : deferred) {
         if (ranked.size() >= kSourceCandidates) break;
         ranked.push_back(std::move(candidate));
@@ -1233,7 +1346,7 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
         }
         if (!reference && !hint && preference.graph && vocabulary.clues().empty() && !vocabulary.has_site() &&
             probes < kReferenceWindow) {
-            // Use only masked fragments already read during lexical ranking.
+            // Use only verified fragments already read during lexical ranking.
             // An unbound native call never outranks an independent clue.
             const auto frontier = std::span(ranking.rows).first(std::min(kSourceCandidates, ranking.rows.size()));
             for (const auto& [id, part] : inspected_rows) {
@@ -1275,7 +1388,10 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
             add_operation(*hint, ranked, locate);
     }
     if (boundary) boundary->join(ranked, projection, locate);
-    if (broaden && !operation) focus_entry(*passages, inspected_rows, projection, locate, ranked);
+    if (broaden && !operation) {
+        focus_entry(*passages, inspected_rows, projection, locate, ranked);
+        include_statement(*passages, inspected_rows, locate, ranked);
+    }
     if (operation_fragments.empty()) return ranked;
     // Keep the lexical file shortlist. Give each file's matching operation
     // the first opportunity to fit in the source-response budget.
@@ -1307,6 +1423,50 @@ struct FileRefinementWork {
     std::map<std::string, FileMetadata> observed;
 };
 
+// A key is the stable address in this reader's immutable source inventory.
+// Always read and verify the file before looking up its partition.
+// Only lengths and fallback flags survive the query, never source bytes.
+class RoutePartitions {
+    struct Entry {
+        const std::string* path;
+        std::size_t first, count;
+    };
+    static constexpr std::size_t slots = 512;
+    static constexpr std::size_t capacity = (kRoutePartitionBytes - slots * sizeof(Entry) -
+                                             2 * sizeof(std::size_t)) / sizeof(std::uint16_t);
+    static_assert(SyntaxChunking::default_bytes <= 0x7fff && SyntaxChunking::default_chunks <= capacity);
+    std::array<Entry, slots> files;
+    std::array<std::uint16_t, capacity> lengths;
+    std::size_t entries = 0, used = 0;
+public:
+    std::vector<SyntaxChunk> partition(const std::string& path, std::string_view masked) {
+        for (std::size_t i = 0; i < entries; ++i) {
+            const auto& file = files[i];
+            if (file.path != &path) continue;
+            std::vector<SyntaxChunk> chunks;
+            chunks.reserve(file.count);
+            std::size_t begin = 0;
+            for (auto code : std::span(lengths).subspan(file.first, file.count)) {
+                const auto end = begin + (code >> 1);
+                chunks.push_back({begin, end, (code & 1) != 0});
+                begin = end;
+            }
+            require(begin == masked.size(), "source-discovery-incomplete-source");
+            return chunks;
+        }
+        auto plan = chunk_source_syntax(masked, path);
+        require(plan.coverage_complete, "source-discovery-incomplete-source");
+        if (!plan.chunks.empty() && (plan.syntax_complete || !plan.supported || plan.reusable_text_fallback)) {
+            if (entries == slots || plan.chunks.size() > capacity - used) entries = used = 0;
+            files[entries++] = {&path, used, plan.chunks.size()};
+            for (const auto& chunk : plan.chunks)
+                lengths[used++] = static_cast<std::uint16_t>((chunk.end - chunk.begin) * 2 + chunk.fallback);
+        }
+        return std::move(plan.chunks);
+    }
+};
+static_assert(sizeof(RoutePartitions) <= kRoutePartitionBytes);
+
 struct IndexedFragment {
     const std::string* path;
     SyntaxChunk chunk;
@@ -1329,7 +1489,7 @@ IndexedFragment index_fragment(const std::string& path, SyntaxChunk chunk,
 }
 
 // Start at the declaration rather than a partition that may end at
-// its signature. Only whole lines of the verified, masked projection
+// its signature. Only whole lines of the verified projection
 // participate. Fall back to ordinary search for an oversized signature.
 void append_declaration(Json& rows, const DeclarationTarget& target, const std::string& content,
                         const std::vector<std::size_t>& offsets, const std::string& hash,
@@ -1435,28 +1595,24 @@ class FragmentTransaction {
 public:
     explicit FragmentTransaction(sqlite3* db) : db_(db) { execute(db_, "BEGIN"); }
     ~FragmentTransaction() { if (db_) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
-    void commit() { execute(db_, "COMMIT"); db_ = nullptr; }
+    void discard() { execute(db_, "ROLLBACK"); db_ = nullptr; }
 private:
     sqlite3* db_;
 };
 
 SourceQuery prepare_source_query(sqlite3* db, const std::string& query) {
-    execute(db, "DELETE FROM query_text;");
-    auto input = prepare(db, "INSERT INTO query_text(body) VALUES (?)");
-    bind_text(input, 1, query);
-    require(sqlite3_step(input.get()) == SQLITE_DONE, "source-discovery-sql");
-    auto vocabulary = prepare(db, "SELECT term FROM query_vocab ORDER BY offset");
+    SourceTokenizer literal(db, SourceTokenizer::Mode::literal);
     std::set<std::string> unique;
     std::vector<std::string> tokens;
-    int rc;
-    while ((rc = sqlite3_step(vocabulary.get())) == SQLITE_ROW) {
-        tokens.push_back(column_text(vocabulary.get(), 0));
-        if (unique.insert(tokens.back()).second && unique.size() > kQueryTokens)
-            throw CliError("source-discovery-token-limit", "source-discovery",
-                           "Query exceeds " + std::to_string(kQueryTokens) + " distinct search terms.",
-                           1, false, "Split the question or keep the most relevant names and identifiers.");
-    }
-    require(rc == SQLITE_DONE, "source-discovery-sql");
+    literal.each(query, [&](std::string_view term, auto, auto) {
+        if (unique.size() > kQueryTokens) return;
+        tokens.emplace_back(term);
+        unique.insert(tokens.back());
+    });
+    if (unique.size() > kQueryTokens)
+        throw CliError("source-discovery-token-limit", "source-discovery",
+                       "Query exceeds " + std::to_string(kQueryTokens) + " distinct search terms.",
+                       1, false, "Split the question or keep the most relevant names and identifiers.");
     const std::vector<std::string> distinct(unique.begin(), unique.end());
     auto terms = source_query_terms(distinct, tokens);
     if (terms.size() > kExpandedTerms)
@@ -1487,8 +1643,6 @@ void validate_source_discovery_query_budget(const std::string& query) {
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr);
     Database db(raw, sqlite3_close);
     require(opened == SQLITE_OK, "source-discovery-sql");
-    execute(db.get(), "PRAGMA temp_store=MEMORY;");
-    execute(db.get(), kQueryVocabulary);
     (void)prepare_source_query(db.get(), query);
 }
 
@@ -1522,6 +1676,8 @@ struct SourceDiscoveryIndex::Impl {
     bool retain_file(IncrementalSources::File* file, const std::string& path);
     bool incremental = false, partitioned = false;
     std::vector<std::int64_t> row_ids;
+    std::vector<std::uint16_t> token_counts;
+    SourcePostings postings;
     std::vector<SourceConcepts::File> partitions;
     bool known_row(std::int64_t id) const {
         return id > 0 && (partitioned ? std::binary_search(row_ids.begin(), row_ids.end(), id)
@@ -1530,7 +1686,8 @@ struct SourceDiscoveryIndex::Impl {
     std::size_t reused_files = 0, reused_chunks = 0;
     Json refine_file_routes(sqlite3* raw, const std::string& expression, const std::string& fragment_expression,
                             bool distinct_paths_first, bool workspace_configuration, const SourceOperationQuery* operation,
-                            const SourcePreference& preference, FileRefinementWork& work, Json& coverage);
+                            const SourcePreference& preference, FileRefinementWork& work, Json& coverage,
+                            std::span<const SourcePostings::Term> terms);
     bool restore(const SourceCache& cache, const Json& binding, const Json& schema,
                  const std::map<std::string, std::string>& sources, const Opening& opening);
     void persist(SourceCache& cache, const Json& binding);
@@ -1561,7 +1718,6 @@ struct SourceDiscoveryIndex::Impl {
     std::string profile_hash;
     ProjectIgnoreBinding exclusions;
     bool file_routing = false;
-    std::size_t manifest_redacted_files = 0;
     std::uintmax_t selected_source_bytes = 0;
     std::string snapshot_id;
     mutable std::mutex mutex;
@@ -1573,9 +1729,10 @@ struct SourceDiscoveryIndex::Impl {
     // source map is immutable for this reader and owns all path strings.
     struct RouteSize { const std::string* path; std::size_t bytes; };
     std::vector<RouteSize> routed_sizes;
+    std::unique_ptr<RoutePartitions> route_partitions;
     SourceTerminology terminology;
     bool has_jsx = false;
-    std::size_t files = 0, total_bytes = 0, redacted_files = 0, fallback_chunks = 0;
+    std::size_t files = 0, total_bytes = 0, fallback_chunks = 0;
     std::size_t indexed_text_bytes = 0;
     std::size_t successful_queries = 0;
     double preparation_ms = 0, read_scan_ms = 0, chunking_ms = 0, sql_index_ms = 0, persist_ms = 0;
@@ -1681,18 +1838,14 @@ void set_sql_deadline(sqlite3* db, SteadyClock::time_point& deadline) {
 void configure(sqlite3* db, SteadyClock::time_point& deadline) {
     // SQLite owns the temporary file and spills pages instead of retaining the
     // complete FTS image. This is a page-cache target, not a total RSS promise.
-    execute(db, "PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE");
+    set_search_cache(db, 0);
+    execute(db, "PRAGMA mmap_size=0; PRAGMA temp_store=FILE");
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16384);
     sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, 16384);
     require(sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) == SQLITE_OK &&
             sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK, "source-discovery-sql");
     set_sql_deadline(db, deadline);
-    // Query vocabulary must never enter a serialized/published source cache,
-    // including a prepared generation transferred after a validation query.
-    execute(db, kQueryVocabulary);
     register_source_concepts(db);
-    execute(db, "CREATE VIRTUAL TABLE temp.query_stems USING fts5(body, tokenize='porter unicode61');"
-                "CREATE VIRTUAL TABLE temp.stem_vocab USING fts5vocab(query_stems, 'instance');");
 }
 
 Database temporary_database(SteadyClock::time_point& deadline, bool initialize) {
@@ -1815,13 +1968,12 @@ bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& b
                 static_cast<sqlite3_int64>(restored), "source-cache-records");
         const auto saved_files = saved.at("files").get<std::size_t>();
         const auto saved_bytes = saved.at("source_bytes").get<std::size_t>();
-        const auto saved_redacted = saved.at("redacted_files").get<std::size_t>();
         const auto saved_fallback = saved.at("fallback_chunks").get<std::size_t>();
         const auto saved_indexed = saved.at("indexed_text_bytes").get<std::size_t>();
-        require(saved_files == admitted_sources.size() && saved_bytes <= kSourceBytes && saved_redacted <= saved_files &&
+        require(saved_files == admitted_sources.size() && saved_bytes <= kSourceBytes &&
                 saved_fallback <= restored && saved_indexed <= SourceCache::maximum_bytes, "source-cache-records");
         execute(raw, "PRAGMA max_page_count=65536");
-        files = saved_files; total_bytes = saved_bytes; redacted_files = saved_redacted; fallback_chunks = saved_fallback;
+        files = saved_files; total_bytes = saved_bytes; fallback_chunks = saved_fallback;
         indexed_text_bytes = saved_indexed;
         chunks = restored;
         partitioned = ranged;
@@ -1849,7 +2001,6 @@ bool SourceDiscoveryIndex::Impl::retain_file(IncrementalSources::File* file, con
     chunks += file->count;
     indexed_text_bytes += file->indexed;
     fallback_chunks += file->fallback;
-    redacted_files += file->redacted;
     ++reused_files;
     reused_chunks += file->count;
     return true;
@@ -1908,16 +2059,16 @@ void SourceDiscoveryIndex::Impl::build_source_chunks(sqlite3* raw) {
         }
         total_bytes += content.size();
         require(total_bytes <= kSourceBytes, "source-discovery-byte-limit");
-        if (!redact_source(content, path).reason.empty()) ++redacted_files;
         read_scan_ms += elapsed_ms_since(read_started);
         const auto chunk_started = SteadyClock::now();
         const auto plan = chunk_source_syntax(content, path);
         require(plan.coverage_complete, "source-discovery-incomplete-source");
         const auto offsets = source_line_offsets(content);
         chunking_ms += elapsed_ms_since(chunk_started);
+        SourceFragmentProjection projection(path);
         for (const auto& chunk : plan.chunks) {
             require(chunks < kRows, "source-discovery-row-limit");
-            const auto text = content.substr(chunk.begin, chunk.end - chunk.begin);
+            const auto text = std::string_view(content).substr(chunk.begin, chunk.end - chunk.begin);
             const Json metadata = index_fragment(path, chunk, offsets, text).locator(hash);
             ++chunks;
             const auto id = file ? file->first + static_cast<std::int64_t>(file->count++) :
@@ -1933,7 +2084,7 @@ void SourceDiscoveryIndex::Impl::build_source_chunks(sqlite3* raw) {
             if (file) file->fallback += chunk.fallback;
             require(sqlite3_bind_int64(insert.get(), 1, id) == SQLITE_OK,
                     "source-discovery-sql");
-            const auto projected = source_search_projection(path + "\n" + text);
+            const auto& projected = projection.project(text);
             indexed_text_bytes += projected.size();
             if (file) file->indexed += projected.size();
             require(indexed_text_bytes <= SourceCache::maximum_bytes, "source-discovery-byte-limit");
@@ -1987,12 +2138,11 @@ void SourceDiscoveryIndex::Impl::build_file_routes(sqlite3* raw) {
         ++source;
     }
     require(input.eof() && !input.bad() && source == sources.end(), "source-discovery-incomplete-source");
-    redacted_files = manifest_redacted_files;
 }
 
 namespace {
 // Only consult the vocabulary of admitted files. The chosen file still
-// goes through the ordinary live binding, redaction and chunking checks.
+// goes through the ordinary live binding and chunking checks.
 void refine_reference_route(sqlite3* raw, const std::string& fragment_expression, const SourcePreference& preference,
                             const std::vector<IndexedFragment>& ranges, const std::map<std::string, std::string>& sources,
                             const auto& path_for, DescriptionWindow& descriptions,
@@ -2058,9 +2208,8 @@ void refine_reference_route(sqlite3* raw, const std::string& fragment_expression
 
 Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::string& expression,
         const std::string& fragment_expression, bool distinct_paths_first, bool workspace_configuration,
-        const SourceOperationQuery* operation, const SourcePreference& preference, FileRefinementWork& work, Json& coverage) {
-    auto search = prepare(raw, "SELECT rowid FROM chunks WHERE chunks MATCH ? ORDER BY bm25(chunks),rowid");
-    bind_text(search, 1, expression);
+        const SourceOperationQuery* operation, const SourcePreference& preference, FileRefinementWork& work, Json& coverage,
+        std::span<const SourcePostings::Term> terms) {
     auto record = prepare(raw, "SELECT payload FROM cache_meta WHERE id=?");
     std::set<std::string> seen;
     std::vector<std::string> selected;
@@ -2093,13 +2242,34 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         require(sqlite3_reset(record.get()) == SQLITE_OK && sources.contains(path), "source-discovery-row-binding");
         return path;
     };
-    while ((rc = sqlite3_step(search.get())) == SQLITE_ROW) {
-        auto path = path_for(sqlite3_column_int64(search.get(), 0));
-        if (!seen.insert(path).second) continue;
-        if (selected.size() == route_shortlist) { more_files = true; break; }
-        selected.push_back(std::move(path));
+    // A file can span many vocabulary rows. Count distinct paths, including
+    // one beyond the shortlist, before deciding whether coverage is complete.
+    const auto admit = [&](sqlite3_int64 id) {
+        auto path = path_for(id);
+        if (!seen.insert(path).second) return;
+        if (selected.size() == route_shortlist) more_files = true;
+        else selected.push_back(std::move(path));
+    };
+    constexpr auto prefix = 4 * kFileWindow + 1;
+    const auto hits = resident_prefix(raw, {row_ids, token_counts}, postings, terms, prefix, deadline, kRoutePartitionBytes);
+    if (hits) {
+        for (const auto& hit : *hits) {
+            admit(hit.second);
+            if (more_files) break;
+        }
     }
-    require(rc == SQLITE_DONE || rc == SQLITE_ROW, "source-discovery-sql");
+    if (!more_files && (!hits || hits->size() == prefix)) {
+        auto search = prepare(raw, "SELECT rowid FROM chunks WHERE chunks MATCH ?1 "
+                                   "ORDER BY bm25(chunks),rowid LIMIT -1 OFFSET ?2");
+        bind_text(search, 1, expression);
+        require(sqlite3_bind_int(search.get(), 2, hits ? static_cast<int>(prefix) : 0) == SQLITE_OK, "source-discovery-sql");
+        while ((rc = sqlite3_step(search.get())) == SQLITE_ROW) {
+            admit(sqlite3_column_int64(search.get(), 0));
+            if (more_files) break;
+        }
+        if (rc == SQLITE_INTERRUPT) discovery_timeout("file routing");
+        require(rc == SQLITE_DONE || rc == SQLITE_ROW, "source-discovery-sql");
+    }
     if (selected.size() > kFileWindow) {
         std::stable_partition(selected.begin(), selected.end(), [&](const auto& path) { return preference.prefers_path(path); });
         selected.resize(kFileWindow);
@@ -2189,7 +2359,7 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         } else selected.push_back(preference.terminology->path);
     }
     // A routed index only contains sorted vocabulary. Learn references
-    // from verified, masked text once the leading routes have been opened.
+    // from verified text once the leading routes have been opened.
     // Leave one file slot for the strongest matching implementation.
     DescriptionWindow descriptions;
     const auto pivot = std::min(selected.size(), leading_files + (added_description ? 1U : 0U));
@@ -2205,14 +2375,17 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
          (preference.graph && !preference.passages->caller_expression().empty()));
     selected.reserve(kFileWindow); // the fragment locators borrow paths
     Json declarations = Json::array();
-    execute(raw, "CREATE VIRTUAL TABLE IF NOT EXISTS temp.route_fragments USING fts5(body, configuration_rank UNINDEXED, tokenize='porter unicode61');"
-                 "DELETE FROM temp.route_fragments;");
+    if (!route_partitions) route_partitions = std::make_unique_for_overwrite<RoutePartitions>();
+    // Only the empty schema survives a query. Rolling back the temporary
+    // inserts avoids tokenizing the previous window again during DELETE.
+    execute(raw, "CREATE VIRTUAL TABLE IF NOT EXISTS temp.route_fragments USING fts5(body, configuration_rank UNINDEXED, tokenize='porter unicode61')");
     FragmentTransaction transaction(raw);
     auto fragment = prepare(raw, "INSERT INTO temp.route_fragments(rowid,body,configuration_rank) VALUES (?,?,?)");
     std::vector<IndexedFragment> ranges;
     std::vector<SourceConcepts::File> parts;
     std::size_t verified_files = 0;
     bool work_limited = false;
+    BoundSourceReader routed_files(options.root);
     for (std::size_t route = 0; route < selected.size(); ++route) {
         const auto& path = selected[route];
         check_time();
@@ -2222,31 +2395,30 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         const auto bytes = size->bytes;
         if (bytes > kSourceBytes - work.bytes) { work_limited = true; break; }
         const auto before = source_file_metadata(options.root / path, "read-source-metadata");
-        auto content = read_bound_source(options.root, path, sources.at(path), source_file_budget(options));
+        auto content = routed_files.read(path, sources.at(path), source_file_budget(options));
         const auto [observation, inserted] = work.observed.emplace(path, before);
         if ((!inserted && observation->second != before) ||
             source_file_metadata(options.root / path, "verify-source-metadata") != before)
             throw_source_changed_during_verification("verify-source-metadata");
         require(content.size() == bytes, "source-cache-source-mismatch");
-        (void)redact_source(content, path);
         work.bytes += bytes;
-        const auto plan = chunk_source_syntax(content, path);
-        require(plan.coverage_complete, "source-discovery-incomplete-source");
-        if (plan.chunks.size() > kRows - work.chunks) { work_limited = true; break; }
-        work.chunks += plan.chunks.size();
+        const auto pieces = route_partitions->partition(*size->path, content);
+        if (pieces.size() > kRows - work.chunks) { work_limited = true; break; }
+        work.chunks += pieces.size();
         const auto offsets = source_line_offsets(content);
         for (const auto& owner : preference.declarations)
             if (owner.path == path) append_declaration(declarations, owner, content, offsets,
                                                        sources.at(path), preference.anchors);
-        if (!plan.chunks.empty()) parts.push_back({static_cast<sqlite3_int64>(ranges.size() + 1), &path});
-        for (const auto& part : plan.chunks) {
-            const auto text = content.substr(part.begin, part.end - part.begin);
+        if (!pieces.empty()) parts.push_back({static_cast<sqlite3_int64>(ranges.size() + 1), &path});
+        SourceFragmentProjection projection(path);
+        for (const auto& part : pieces) {
+            const auto text = std::string_view(content).substr(part.begin, part.end - part.begin);
             ranges.push_back(index_fragment(path, part, offsets, text));
             require(sqlite3_bind_int64(fragment.get(), 1, static_cast<sqlite3_int64>(ranges.size())) == SQLITE_OK,
                     "source-discovery-sql");
             require(sqlite3_bind_int(fragment.get(), 3, verified_files < configuration_files ? 0 : 1) == SQLITE_OK,
                     "source-discovery-sql");
-            const auto projected = source_search_projection(path + "\n" + text);
+            const auto& projected = projection.project(text);
             require(projected.size() <= SourceCache::maximum_bytes - work.projected, "source-discovery-byte-limit");
             work.projected += projected.size();
             bind_text(fragment, 2, projected);
@@ -2258,17 +2430,18 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         refine_reference_route(raw, fragment_expression, preference, ranges, sources,
                                path_for, descriptions, selected, more_files);
     }
-    transaction.commit();
     coverage = {{"policy", "file-vocabulary-then-verified-fragments-v1"}, {"file_window", kFileWindow},
                 {"verified_files", verified_files}, {"more_matching_files", more_files},
                 {"query_work_limited", work_limited}, {"matching_files_complete", !more_files && !work_limited}};
     const auto match = configuration_files ? fragment_expression + " OR \"workspace\" OR \"package\" OR \"build\"" : fragment_expression;
     if (configuration_files) coverage["workspace_configuration_files"] = std::min(verified_files, configuration_files);
-    return rank_source_fragments(raw, "route_fragments", match, distinct_paths_first, [&](auto id) {
+    auto ranked = rank_source_fragments(raw, "route_fragments", match, distinct_paths_first, [&](auto id) {
         require(id > 0 && static_cast<std::size_t>(id) <= ranges.size(), "source-discovery-row-binding");
         const auto& range = ranges[static_cast<std::size_t>(id - 1)];
         return range.locator(sources.at(*range.path));
     }, configuration_files != 0, operation, preference, std::move(declarations), parts, std::move(descriptions));
+    transaction.discard();
+    return ranked;
 }
 
 void SourceDiscoveryIndex::Impl::persist(SourceCache& cache, const Json& binding) {
@@ -2276,7 +2449,7 @@ void SourceDiscoveryIndex::Impl::persist(SourceCache& cache, const Json& binding
     auto insert = prepare(database.get(), "INSERT INTO cache_meta(id,payload) VALUES (?,?)");
     const Json header = {{"binding", binding}, {"files", files}, {"source_bytes", total_bytes},
                          {"indexed_text_bytes", indexed_text_bytes},
-                         {"redacted_files", redacted_files}, {"fallback_chunks", fallback_chunks}, {"chunks", chunks}};
+                         {"fallback_chunks", fallback_chunks}, {"chunks", chunks}};
     execute(database.get(), "BEGIN");
     require(sqlite3_bind_int64(insert.get(), 1, 0) == SQLITE_OK, "source-discovery-sql");
     bind_text(insert, 2, header.dump());
@@ -2341,7 +2514,6 @@ SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_dir
             const auto bytes = source.at("bytes").get<std::size_t>();
             selected_source_bytes += bytes;
             routed_sizes.push_back({&pos->first, bytes});
-            if (!json_string_value(source, "redaction_reason").empty()) ++manifest_redacted_files;
         }
         const auto by_path = [](const RouteSize& a, const RouteSize& b) { return *a.path < *b.path; };
         if (!std::is_sorted(routed_sizes.begin(), routed_sizes.end(), by_path))
@@ -2397,7 +2569,7 @@ SourceDiscoveryIndex::Impl::Impl(RuntimeOptions value, const fs::path& cache_dir
         check_time("index preparation");
         partitioned = false;
         row_ids.clear();
-        chunks = total_bytes = redacted_files = fallback_chunks = indexed_text_bytes = 0;
+        chunks = total_bytes = fallback_chunks = indexed_text_bytes = 0;
         reused_files = reused_chunks = 0;
         build_index(fresh_database(), false);
     }
@@ -2629,29 +2801,26 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         // Several spellings may stem to one word (cancelled / cancelling).
         // FTS counts repeated OR phrases repeatedly; keep one representative
         // per stem so inflections cannot multiply that concept's BM25 weight.
-        execute(raw, "DELETE FROM query_stems;");
-        auto stem_input = prepare(raw, "INSERT INTO query_stems(rowid,body) VALUES (?,?)");
-        for (std::size_t i = 0; i < terms.size(); ++i) {
-            require(sqlite3_bind_int64(stem_input.get(), 1, static_cast<sqlite3_int64>(i) + 1) == SQLITE_OK,
-                    "source-discovery-sql");
-            bind_text(stem_input, 2, terms[i]);
-            require(sqlite3_step(stem_input.get()) == SQLITE_DONE && sqlite3_reset(stem_input.get()) == SQLITE_OK,
-                    "source-discovery-sql");
+        // Match the previous vocabulary's binary stem order and first
+        // spelling, including when an expanded term has multiple tokens.
+        SourceTokenizer porter(raw, SourceTokenizer::Mode::porter);
+        std::map<std::string, std::string_view> first;
+        for (const auto& term : terms) {
+            porter.each(term, [&](std::string_view stem, auto, auto) { first.try_emplace(std::string(stem), term); });
         }
-        int rc;
-        auto stems = prepare(raw, "SELECT min(doc) FROM stem_vocab GROUP BY term ORDER BY term");
+        std::array<SourcePostings::Term, SourcePostings::max_terms> lookup;
+        std::size_t lookup_size = 0;
+        bool eligible = first.size() <= lookup.size();
         std::string expression;
         bool route_documentation = false;
-        while ((rc = sqlite3_step(stems.get())) == SQLITE_ROW) {
-            const auto index = sqlite3_column_int64(stems.get(), 0);
-            require(index > 0 && static_cast<std::size_t>(index) <= terms.size(), "source-discovery-sql");
-            const auto& term = terms[static_cast<std::size_t>(index) - 1];
+        for (const auto& [stem, term] : first) {
             // Keep the file-routing hint, but rank fragments on the subject.
             // Porter also matches "documentation" to unrelated "document".
             if (focus == SourceFocus::documentation && terms.size() >= 3 && term == "documentation") {
                 route_documentation = true;
                 continue;
             }
+            if (eligible) lookup[lookup_size++] = {stem, term};
             if (!expression.empty()) expression += " OR ";
             expression += '"';
             for (const auto c : term) {
@@ -2660,28 +2829,36 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
             }
             expression += '"';
         }
-        require(rc == SQLITE_DONE, "source-discovery-sql");
         // File routing has a sorted vocabulary rather than source word order.
         // Apply phrase evidence only to actual source fragments.
         auto fragment_expression = expression;
-        if (file_routing && route_documentation && !expression.empty()) expression += " OR \"documentation\"";
+        if (file_routing && route_documentation && !expression.empty()) {
+            expression += " OR \"documentation\"";
+            eligible = false; // The file expression includes an extra routing hint.
+        }
         if (distinct_paths_first) {
             const auto identifiers = source_query_compound_identifiers(query);
             if (identifiers.size() > 1) {
                 preference.passages = nullptr;
+                eligible = false;
                 for (const auto& identifier : identifiers) fragment_expression += " OR \"" + identifier + "\"";
             }
         }
+        BoundSourceReader candidates(options.root);
         Json file_coverage;
         Json ranked = Json::array();
+        if (!expression.empty() && token_counts.empty()) {
+            set_search_cache(raw, chunks, file_routing ? kRoutePartitionBytes : 0);
+            token_counts.resize(chunks);
+        }
         if (file_routing && !expression.empty()) {
             ranked = refine_file_routes(raw, expression, fragment_expression, distinct_paths_first,
-                workspace_configuration, operation ? &*operation : nullptr, preference, work, file_coverage);
+                workspace_configuration, operation ? &*operation : nullptr, preference, work, file_coverage,
+                std::span(lookup).first(eligible ? lookup_size : 0));
         } else if (!expression.empty()) {
             for (const auto& owner : preference.declarations) {
                 if (!sources.contains(owner.path)) continue;
-                auto content = read_bound_source(options.root, owner.path, sources.at(owner.path), source_file_budget(options));
-                (void)redact_source(content, owner.path);
+                auto content = candidates.read(owner.path, sources.at(owner.path), source_file_budget(options));
                 append_declaration(ranked, owner, content, source_line_offsets(content),
                                    sources.at(owner.path), preference.anchors);
             }
@@ -2692,7 +2869,8 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
                 auto candidate = Json::parse(column_text(record.get(), 0));
                 require(sqlite3_reset(record.get()) == SQLITE_OK, "source-discovery-sql");
                 return candidate;
-            }, false, operation ? &*operation : nullptr, preference, std::move(ranked), partitions);
+            }, false, operation ? &*operation : nullptr, preference, std::move(ranked), partitions, {},
+               {row_ids, token_counts}, eligible ? &postings : nullptr, std::span(lookup).first(lookup_size), deadline);
         }
         // Refine the leading file during its existing bound read, before
         // rank numbers, relation selection or the delivery budget are fixed.
@@ -2703,17 +2881,13 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
                 preference.declarations.empty() && !preference.prefers_files())
                 member = MemberQuestion::parse(query, path, intent);
             if (!member.owner.empty() || (!file_routing && (at_snapshot || cache_status == "restored"))) {
-                auto content = read_bound_source(options.root, path, ranked[i].at("source_content_hash"),
-                                                 source_file_budget(options));
+                auto content = candidates.read(path, ranked[i].at("source_content_hash"), source_file_budget(options));
                 if (!member.owner.empty()) {
-                    const auto redaction = redact_source(content, path);
                     std::optional<SourcePassageQuery> literal;
                     if (!preference.passages) literal.emplace(raw, query, false, false);
-                    member.refine(options, query, literal ? *literal : *preference.passages, content, redaction, ranked);
-                } else if (!materialize) {
-                    (void)redact_source(content, path);
+                    member.refine(options, query, literal ? *literal : *preference.passages, content, ranked);
                 }
-                // Materialization independently verifies the final masked
+                // Materialization independently verifies the final source
                 // bytes, even for excerpts omitted by the delivery budget.
                 if (!materialize) {
                     const auto& candidate = ranked[i];
@@ -2773,7 +2947,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         {"sqlite_version", sqlite3_libversion()}, {"model_runs", 0}, {"default_brief_changed", false},
         {"files", files}, {"chunks", chunks}, {"source_bytes", total_bytes},
         {"indexed_text_bytes", indexed_text_bytes},
-        {"redacted_files", redacted_files}, {"fallback_chunks", fallback_chunks},
+        {"fallback_chunks", fallback_chunks},
         {"limits", {{"max_source_bytes", kSourceBytes}, {"max_file_bytes", source_file_budget(options)},
                     {"max_chunks", kRows}, {"records_per_query", 8}, {"records_per_file", 2}}},
         {"preparation_ms", successful_queries == 0 ? preparation_ms : 0.0},
@@ -2814,6 +2988,12 @@ SourceDiscoveryIndex::SourceDiscoveryIndex(RuntimeOptions options, const fs::pat
     : impl_(std::make_unique<Impl>(std::move(options), cache_directory,
                                    Impl::Opening{preparation_admission, candidate_membership, preloaded, committed_seal})) {}
 SourceDiscoveryIndex::~SourceDiscoveryIndex() = default;
+void SourceDiscoveryIndex::release_cached_pages() noexcept {
+    std::unique_lock lock(impl_->mutex, std::try_to_lock);
+    if (!lock || !impl_->options.generated_snapshot || !impl_->database || impl_->invalidated) return;
+    auto* db = impl_->database.get();
+    if (sqlite3_get_autocommit(db)) (void)sqlite3_db_release_memory(db);
+}
 Json SourceDiscoveryIndex::query(const RuntimeOptions& binding, const std::vector<std::string>& queries) {
     return impl_->query(binding, queries);
 }

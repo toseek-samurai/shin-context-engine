@@ -108,7 +108,7 @@ def candidate(unit, score):
         "status": "navigation-candidate-not-an-answer", "current_source_verified": False,
     }
     if unit.get("unit_kind") == "semantic-subrange":
-        for key in ("unit_kind", "span_hash", "parent_ranges", "truncated", "redacted"):
+        for key in ("unit_kind", "span_hash", "parent_ranges", "truncated"):
             result[key] = unit[key]
     return result
 

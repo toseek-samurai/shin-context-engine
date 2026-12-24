@@ -64,9 +64,6 @@ static void emit_doctor_counts_json(std::ostream& out, const DoctorCounts& count
         << ",\"jsonl_candidate_rows\":" << counts.jsonl_candidate_rows
         << ",\"jsonl_indexed_rows\":" << counts.jsonl_indexed_rows
         << ",\"jsonl_capped_rows\":" << counts.jsonl_capped_rows
-        << ",\"secret_scan_excluded_files\":" << counts.secret_scan_excluded_files
-        << ",\"secret_findings\":" << counts.secret_findings
-        << ",\"redacted_files\":" << counts.redacted_files
         << ",\"errors\":" << counts.errors
         << ",\"warnings\":" << counts.warnings
         << ",\"infos\":" << counts.infos
@@ -153,7 +150,6 @@ static void emit_profile_check_counts_json(std::ostream& out, const ProfileCheck
         << ",\"document_include_prefixes\":" << counts.document_include_prefixes
         << ",\"document_exclude_prefixes\":" << counts.document_exclude_prefixes
         << ",\"json_key_include_prefixes\":" << counts.json_key_include_prefixes
-        << ",\"secret_scan_exclude_prefixes\":" << counts.secret_scan_exclude_prefixes
         << ",\"agent_start_paths\":" << counts.agent_start_paths
         << ",\"topic_rules\":" << counts.topic_rules
         << ",\"aliases\":" << counts.aliases
@@ -191,7 +187,6 @@ static ProfileCheckCounts count_profile_entries(const Profile& profile) {
     counts.document_include_prefixes = static_cast<int>(profile.document_include_prefixes.size());
     counts.document_exclude_prefixes = static_cast<int>(profile.document_exclude_prefixes.size());
     counts.json_key_include_prefixes = static_cast<int>(profile.json_key_include_prefixes.size());
-    counts.secret_scan_exclude_prefixes = static_cast<int>(profile.secret_scan_exclude_prefixes.size());
     counts.agent_start_paths = static_cast<int>(profile.agent_start_paths.size());
     counts.topic_rules = static_cast<int>(profile.topic_rules.size());
     counts.aliases = static_cast<int>(profile.aliases.size());
@@ -227,7 +222,6 @@ static void validate_profile_document_policy(const Profile& profile,
     validate_profile_prefix_list(profile.document_include_prefixes, "documentIncludePrefixes", counts, issues);
     validate_profile_prefix_list(profile.document_exclude_prefixes, "documentExcludePrefixes", counts, issues);
     validate_profile_prefix_list(profile.json_key_include_prefixes, "jsonKeyIncludePrefixes", counts, issues);
-    validate_profile_prefix_list(profile.secret_scan_exclude_prefixes, "secretScanExcludePrefixes", counts, issues);
     for (const std::string& included : profile.document_include_prefixes) {
         if (std::find(profile.document_exclude_prefixes.begin(), profile.document_exclude_prefixes.end(),
                       included) != profile.document_exclude_prefixes.end()) {
@@ -898,15 +892,17 @@ int run_profile_check(const RuntimeOptions& options, const std::vector<std::stri
 }
 
 static void validate_doctor_generated_files(const RuntimeOptions& options,
-                                     DoctorResult& result,
-                                     const fs::path&,
-                                     const fs::path& manifest_path) {
-    if (!fs::exists(manifest_path)) {
+                                            DoctorResult& result, const fs::path& manifest_path,
+                                            const Json* manifest) {
+    if (!manifest) {
         add_doctor_issue(result.issues, result.counts, "error", "missing-generated-manifest",
                          manifest_path.generic_string(), 0,
                          "Generated KB manifest is missing. Run build before doctor.");
     }
-    for (const auto& file : expected_generated_relative_files(options)) {
+    const auto paths = manifest ? publication_paths(*manifest) : expected_generated_relative_files();
+    if (manifest && options.generated_snapshot && paths != publication_paths(options.generated_snapshot->manifest()))
+        throw_index_error("stale-index", "Publication layout changed during verification.");
+    for (const auto& file : paths) {
         if (!generated_file_exists(options, options.out_root / file)) {
             add_doctor_issue(result.issues, result.counts, "error", "missing-generated-file",
                              (options.out_root / file).generic_string(), 0,
@@ -915,12 +911,8 @@ static void validate_doctor_generated_files(const RuntimeOptions& options,
     }
 }
 
-static ProjectIgnoreBinding read_doctor_manifest_counts(DoctorResult& result, const fs::path& manifest_path,
-                                               const RuntimeOptions& options) {
-    if (!fs::exists(manifest_path)) {
-        return {};
-    }
-    const Json manifest_json = parse_json_text(read_file(manifest_path), manifest_path.string());
+static ProjectIgnoreBinding read_doctor_manifest_counts(DoctorResult& result, const Json& manifest_json,
+                                                        const RuntimeOptions& options) {
     const auto exclusions = published_project_exclusions(options.profile, manifest_json);
     require_project_exclusions(options.root, exclusions);
     result.counts.manifest_source_count = json_int_value(manifest_json, "source_count", 0);
@@ -1088,7 +1080,7 @@ static void record_doctor_fact_id(DoctorResult& result,
 
 static void scan_doctor_fact_rows(DoctorResult& result, const fs::path& generated_root) {
     // Duplicate IDs are local to one store. Discard each set before reading
-    // the next store, and release all IDs before the source projection audit.
+    // the next store, and release all IDs before the consistency checks.
     std::set<std::string> fact_ids;
     for_each_jsonl_line_if_exists(generated_root / "decisions.jsonl", [&](const std::string& line) {
         ++result.counts.decisions;
@@ -1115,133 +1107,34 @@ static void scan_doctor_fact_rows(DoctorResult& result, const fs::path& generate
     });
 }
 
-static std::vector<std::string> doctor_secret_scan_paths(const Profile& profile,
-                                                  const fs::path& root,
-                                                  int& excluded_files) {
-    auto paths = enumerate_source_fact_paths(profile, root).paths;
-    if (!profile.automatic_project_files) {
-        const auto documents = enumerate_source_paths(profile, root);
-        paths.insert(paths.end(), documents.begin(), documents.end());
-        std::sort(paths.begin(), paths.end());
-        paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-    }
-    paths.erase(std::remove_if(paths.begin(), paths.end(), [&](const std::string& path) {
-                    const bool excluded =
-                        path_matches_any_profile_prefix(path, profile.secret_scan_exclude_prefixes);
-                    excluded_files += excluded ? 1 : 0;
-                    return excluded;
-                }),
-                paths.end());
-    return paths;
-}
+// Retain only the bytes and the fields needed by later doctor stages. Never
+// share the parsed tree with another invocation or keep it during the fact scan.
+struct DoctorManifest {
+    std::string bytes;
+    Json lexical;
+    ProjectIgnoreBinding exclusions;
 
-static void scan_doctor_source_secrets(const RuntimeOptions& options, DoctorResult& result) {
-    constexpr int kMaxSecretFindingsPerFile = 20;
-    using Binding = std::pair<std::string, std::string>;
-    std::map<std::string, Binding> redacted;
-    const auto manifest_path = options.out_root / kGeneratedDir / "manifest.json";
-    if (fs::exists(manifest_path)) {
-        const auto manifest = parse_json_text(read_file(manifest_path), manifest_path.string());
-        for (const auto* key : {"source_fact_sources", "sources"}) {
-            const auto* sources = find_json_field(manifest, key);
-            if (!sources || !sources->is_array()) continue;
-            for (const auto& source : *sources) {
-                const auto path = json_string_value(source, "path");
-                const auto reason = json_string_value(source, "redaction_reason");
-                if (reason.empty()) redacted.erase(path);
-                else redacted[path] = {json_string_value(source, "content_hash"), reason};
-            }
-        }
-    }
-    std::optional<bool> projection_matches;
-    const auto record_hit = [&](const std::string& path, const std::string& kind, const std::string& content_hash) {
-        ++result.counts.secret_findings;
-        const auto binding = redacted.find(path);
-        if (binding != redacted.end() && binding->second.first == content_hash && binding->second.second == kind) {
-            // A manifest label alone cannot establish that the searchable
-            // artifacts contain only the safe projection.
-            if (!projection_matches) {
-                const auto started = SteadyClock::now();
-                projection_matches = published_projection_matches(options);
-                result.projection_ms = elapsed_ms_since(started);
-            }
-            if (*projection_matches) {
-                ++result.counts.redacted_files;
-                add_doctor_issue(result.issues, result.counts, "info", "source-redacted", path, 0,
-                    "Sensitive source lines are hidden. Other lines remain available to retrieval.", kind);
-                return;
-            }
-        }
-        add_doctor_issue(result.issues, result.counts, "error", "secret-like-source-content", path, 0,
-            "The current publication has no verified redaction for this finding. Value redacted.", kind);
-    };
-    if (options.profile.automatic_project_files) {
-        const auto* audit = options.generation_admission ? options.generation_admission->doctor_source_audit(options) :
-            options.validation_generation ? options.validation_generation->refresh_audit(options) : nullptr;
-        if (audit) {
-            result.counts.secret_scan_excluded_files += audit->excluded_files;
-            for (const auto& finding : audit->findings)
-                record_hit(finding.path, finding.rule, finding.content_hash);
+    DoctorManifest(const RuntimeOptions& options, const fs::path& path, DoctorResult& result) {
+        if (!fs::exists(path)) {
+            validate_doctor_generated_files(options, result, path, nullptr);
             return;
         }
+        verify_snapshot_manifest_file(options.out_root);
+        bytes = read_file(path);
+        auto manifest = parse_json_text(bytes, path.string());
+        validate_doctor_generated_files(options, result, path, &manifest);
+        verify(options);
+        exclusions = read_doctor_manifest_counts(result, manifest, options);
+        if (auto rows = manifest.find("row_counts"); rows != manifest.end())
+            lexical["row_counts"] = std::move(*rows);
     }
-    for (const std::string& path :
-         doctor_secret_scan_paths(options.profile, options.root, result.counts.secret_scan_excluded_files)) {
-        const fs::path full_path = options.root / path;
-        const auto binding = redacted.find(path);
-        const bool automatic = options.profile.automatic_project_files;
-        std::string content;
-        if (automatic) {
-            content = read_project_text(options.root, path, static_cast<std::size_t>(options.profile.source_fact_max_file_bytes));
-        } else {
-            if (!fs::is_regular_file(full_path)) continue;
-            if (binding != redacted.end()) content = read_file(full_path);
-        }
-        const auto hit = source_range_secret(content, path);
-        if (hit.found) {
-            record_hit(path, hit.kind, binding != redacted.end() ? fnv1a64(content) : std::string{});
-            continue;
-        }
-        if (automatic || binding != redacted.end()) continue;
-        // Declared profiles can include files outside the published projection.
-        // Keep the bounded, streaming audit for those files.
-        std::ifstream input(full_path, std::ios::binary);
-        if (!input) continue;
-        std::string line;
-        int line_number = 0;
-        int findings_in_file = 0;
-        while (std::getline(input, line)) {
-            ++line_number;
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            const SecretScanHit line_hit = detect_secret_like_text(line);
-            if (!line_hit.found) {
-                continue;
-            }
-            ++result.counts.secret_findings;
-            ++findings_in_file;
-            add_doctor_issue(result.issues,
-                             result.counts,
-                             "error",
-                             "secret-like-source-content",
-                             path,
-                             line_number,
-                             "Potential secret-like source content detected by built-in scanner: " +
-                                 line_hit.kind + ". Value redacted.");
-            if (findings_in_file >= kMaxSecretFindingsPerFile) {
-                add_doctor_issue(result.issues,
-                                 result.counts,
-                                 "warning",
-                                 "secret-scan-file-cap-hit",
-                                 path,
-                                 line_number,
-                                 "Secret scanner stopped after the per-file finding cap.");
-                break;
-            }
-        }
+
+    void verify(const RuntimeOptions& options) const {
+        if (bytes.empty()) return; // Missing manifest already reported.
+        verify_snapshot_manifest_file(options.out_root);
+        verify_manifest_bytes(options.out_root, bytes);
     }
-}
+};
 
 static void validate_doctor_consistency(const RuntimeOptions& options,
                                  DoctorResult& result,
@@ -1315,11 +1208,6 @@ static void validate_doctor_consistency(const RuntimeOptions& options,
                          manifest_path.generic_string(), 0,
                          "Profile jsonlMaxRowsPerFile intentionally excluded candidate rows.");
     }
-    if (counts.secret_scan_excluded_files > 0) {
-        add_doctor_issue(result.issues, counts, "info", "secret-scan-path-policy-applied",
-                         options.profile.config_source, 0,
-                         "Profile secretScanExcludePrefixes excluded explicitly reviewed source paths.");
-    }
     if (!options.profile.source_fact_roots.empty() && counts.source_fact_candidate_files > 0 &&
         counts.source_fact_scanned_files == 0) {
         add_doctor_issue(result.issues, counts, "warning", "source-facts-configured-but-not-scanned",
@@ -1354,23 +1242,24 @@ DoctorResult inspect_generated_kb_health(const RuntimeOptions& options, bool str
     const fs::path generated_root = options.out_root / kGeneratedDir;
     const fs::path manifest_path = generated_root / "manifest.json";
     const fs::path documents_path = generated_root / "documents.jsonl";
-    validate_doctor_generated_files(options, result, generated_root, manifest_path);
-    const auto exclusions = read_doctor_manifest_counts(result, manifest_path, options);
+    const DoctorManifest manifest(options, manifest_path, result);
 
     std::set<std::string> document_ids;
     scan_doctor_documents(options, result, generated_root, document_ids);
     scan_doctor_sections(result, generated_root, document_ids);
     scan_doctor_links(options.profile, result, generated_root);
     scan_doctor_topics(result, generated_root);
-    (void)compact_lexical_index(options);
+    // publication_paths checked the lexical format. Bind it to the same
+    // bytes again after the document scans and before consuming term rows.
+    manifest.verify(options);
     // Only a locked automatic check can overlap independent streams. Keep
     // the complete term walk and report its errors before any duplicate IDs.
     const auto verify_terms = [&] {
-        const auto manifest = parse_json_text(read_file(manifest_path), manifest_path.string());
+        manifest.verify(options);
         GeneratedInput input(options, generated_root / "terms.lex");
-        CompactTerms terms(input, term_row_counts(manifest));
+        CompactTerms terms(input, term_row_counts(manifest.lexical));
         terms.validate_all();
-        if (terms.size() != compact_term_count(manifest))
+        if (terms.size() != compact_term_count(manifest.lexical))
             throw_index_error("index-corrupt", "Compact lexical term count disagrees with the manifest.");
         return static_cast<int>(terms.size());
     };
@@ -1396,9 +1285,13 @@ DoctorResult inspect_generated_kb_health(const RuntimeOptions& options, bool str
     scan_doctor_row_offsets(result, generated_root, "contracts.jsonl", result.counts.contracts);
     scan_doctor_row_offsets(result, generated_root, "runbooks.jsonl", result.counts.runbooks);
     scan_doctor_row_offsets(result, generated_root, "facts.jsonl", result.counts.facts);
-    scan_doctor_source_secrets(options, result);
+    // Bind the doctor verdict to the live inventory, including during
+    // incremental validation. No source text needs to be classified here.
+    if (options.profile.automatic_project_files && options.validation_generation)
+        (void)options.validation_generation->refresh_audit(options);
     validate_doctor_consistency(options, result, manifest_path, documents_path);
-    require_project_exclusions(options.root, exclusions);
+    require_project_exclusions(options.root, manifest.exclusions);
+    manifest.verify(options);
     return result;
 }
 
@@ -1426,10 +1319,9 @@ static void emit_doctor_result_json(const RuntimeOptions& options, const DoctorR
               << "}\n";
 }
 
-int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args, double* projection_ms) {
+int run_doctor(const RuntimeOptions& options, const std::vector<std::string>& args) {
     const bool strict = parse_strict_only_args(args, "doctor");
     DoctorResult result = inspect_generated_kb_health(options, strict);
-    if (projection_ms) *projection_ms = result.projection_ms;
     emit_doctor_result_json(options, result);
     const bool ok = doctor_result_ok(result);
     return ok ? 0 : 1;

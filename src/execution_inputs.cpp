@@ -10,7 +10,6 @@ bool beneath(const std::string& path, const std::string& parent) {
 }
 
 void require_input_path(const std::string& path) {
-    require_session_safe_text(path);
     if (path.size() > 1024 || !profile_relative_path_valid(path) || fs::path(path).generic_string() != path ||
         std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
         throw_usage_error("invalid-execution-selector", "Execution selectors require canonical repository-relative paths.");

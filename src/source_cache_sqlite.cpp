@@ -14,6 +14,21 @@ struct CacheImage {
     std::size_t size;
     const SourceCache::ReadRange& read;
     std::exception_ptr error;
+    // sqlite3_backup reads consecutive pages through this immutable, pinned
+    // handle. Coalesce small reads within this one copy, never across opens.
+    std::string window{};
+    std::size_t begin = 0;
+
+    void copy(std::size_t offset, std::span<char> out) {
+        constexpr std::size_t block = 64 * 1024;
+        if (out.size() > block) return read(offset, out);
+        if (offset < begin || offset + out.size() > begin + window.size()) {
+            begin = offset;
+            window.resize(std::min(block, size - offset));
+            read(offset, std::span(window));
+        }
+        std::memcpy(out.data(), window.data() + (offset - begin), out.size());
+    }
 };
 
 struct CacheFile {
@@ -34,7 +49,7 @@ const sqlite3_io_methods cache_io = [] {
         const auto copied = std::min(available, length);
         auto* buffer = static_cast<char*>(bytes);
         try {
-            if (copied != 0) image.read(static_cast<std::size_t>(start), {buffer, copied});
+            if (copied != 0) image.copy(static_cast<std::size_t>(start), {buffer, copied});
         } catch (...) {
             image.error = std::current_exception();
             return SQLITE_IOERR_READ;

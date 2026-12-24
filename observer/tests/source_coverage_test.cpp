@@ -36,32 +36,9 @@ struct Fixture {
     }
 };
 }
-namespace {
-int coverage_projection() try {
-    using namespace shin::observer;
-    const auto expect = [](bool value) { if (!value) throw std::runtime_error("source coverage projection"); };
-    expect(source_coverage_summary(Json::object()).is_null());
-    Json manifest{{"sources", Json::array()}, {"source_fact_sources", Json::array()}};
-    for (int i = 0; i < 12; ++i) {
-        const Json source{{"path", "src/" + std::to_string(i) + ".cpp"}, {"redaction_reason", "SENSITIVE_VALUE"}};
-        manifest["sources"].push_back(source);
-        manifest["source_fact_sources"].push_back(source);
-    }
-    auto result = source_coverage_summary(manifest);
-    expect(result.at("redacted_files") == 12 && result.at("files").size() == 8 && result.at("omitted_files") == 4);
-    expect(result.dump().find("SENSITIVE_VALUE") == std::string::npos);
-    for (auto& source : manifest["sources"]) source["path"] = std::string(4000, '\n') + source.at("path").get<std::string>();
-    manifest["source_fact_sources"] = Json::array();
-    result = source_coverage_summary(manifest);
-    expect(result.at("files").empty() && result.at("omitted_files") == 12 && result.dump().size() < 4096);
-    return 0;
-} catch (...) { return 1; }
-
-}
 int main(int argc, char** argv) {
     try {
         check(argc == 2, "profiles required");
-        check(coverage_projection() == 0, "source coverage projection");
         Fixture f(argv[1]);
         const auto initial = f.sample();
         check(initial.at("status") == "unpublished", initial.dump().c_str());

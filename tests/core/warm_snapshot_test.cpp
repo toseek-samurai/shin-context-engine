@@ -6,6 +6,7 @@
 #include "generated_snapshot.h"
 #include "project_files.h"
 #include "project_ignore.h"
+#include "request_scoring.h"
 #include "retrieval_session.h"
 #include "snapshot_verification.h"
 
@@ -220,6 +221,163 @@ Json brief_result_digest(const BriefResult& result) {
         {"runbooks", facts(result.runbooks)},
         {"facts", facts(result.facts)}
     };
+}
+
+void assert_source_fact_choices(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    const auto options = make_fixture_options(temporary.path());
+    write_text(options.root / "README.md", "# Example\n");
+    // Two files win two new terms each. They also contain many equally
+    // strong matches for the last term, ahead of all the fallback paths.
+    for (int file = 0; file < 6; ++file) {
+        std::string code;
+        if (file == 0) code = "int orchid_falcon() { return 1; }\n";
+        if (file == 1) code = "int amber_vineyard() { return 2; }\n";
+        for (const char suffix : std::string("zyx"))
+            code += "int cobalt_" + std::to_string(file) + suffix + "() { return 3; }\n";
+        write_text(options.root / "src" / (std::to_string(file) + ".cpp"), code);
+    }
+    publish_generation(options);
+    RetrievalSession session(GeneratedSnapshot::load(options), false);
+    const auto run = [&](int limit, int per_file, int required, bool preserve) {
+        const auto request = query(options, {"orchid", "falcon", "cobalt", "pebble", "vineyard",
+                                              "harbor", "parcel", "amber", "emerald"}, limit, per_file);
+        return collect_brief_from_index_document_coverage_plan(
+            session.options(), request, preserve, required, false);
+    };
+    // Use the exhaustive ordinary rows to check the exact within-file
+    // tie break, including the opaque record key rather than source order.
+    const auto ordinary = run(3, 1, 1, false);
+    expect(ordinary.facts.size() == 20 && ordinary.matched_facts == 20,
+           "ordinary fact matches must survive a smaller selection limit");
+    for (int per_file : {1, 2}) {
+        const auto plan = run(3, per_file, 5, false);
+        expect(plan.matched_facts == ordinary.matched_facts && plan.candidate_rows == ordinary.candidate_rows &&
+               plan.planner_covered_groups == 5 && plan.facts.size() == 3,
+               "source coverage lost a fallback or changed candidate accounting");
+        const auto path = per_file == 1 ? "src/2.cpp" : "src/0.cpp";
+        const FactHit* expected = nullptr;
+        for (const auto& hit : ordinary.facts) {
+            if (hit.fact.path != path || !hit.fact.symbol_name.starts_with("cobalt_")) continue;
+            if (!expected || hit.score > expected->score ||
+                (hit.score == expected->score && retrieval_unit_key(hit.fact, {}) < retrieval_unit_key(expected->fact, {})))
+                expected = &hit;
+        }
+        expect(expected && std::any_of(plan.facts.begin(), plan.facts.end(), [&](const auto& hit) {
+            return fact_hit_json(hit) == fact_hit_json(*expected);
+        }), "equal-coverage tie order or per-file fallback changed");
+    }
+    const auto single = run(1, 1, 5, false);
+    expect(single.facts.size() == 1 && single.planner_covered_groups == 2, "source choice exceeded the unit limit");
+    const auto preserved = run(3, 1, 1, true);
+    expect(preserved.facts.size() == ordinary.facts.size(), "row-preserving plan lost ordinary facts");
+
+    // A rejected preliminary plan can be followed by another scoring pass.
+    auto request = query(options, {"cobalt"}, 3, 1);
+    request.scoring = std::make_shared<RequestScoring>(request.prepared_term_groups);
+    const auto collect = [&](bool preserve) {
+        return collect_brief_from_index_document_coverage_plan(
+            session.options(), request, preserve, 1, false);
+    };
+    const auto preliminary = collect(true);
+    const auto cached = request.scoring->metrics();
+    expect(preliminary.matched_facts > 0 && cached["retained_entries"] == preliminary.matched_facts,
+           "preliminary coverage discarded reusable facts");
+    (void)collect(false);
+    expect(request.scoring->metrics()["score_computations"] == cached["score_computations"],
+           "coverage recomputed earlier fact scores");
+    request.scoring = std::make_shared<RequestScoring>(request.prepared_term_groups);
+    expect(collect(false).matched_facts == preliminary.matched_facts &&
+           request.scoring->metrics()["retained_entries"] == 0, "terminal pass retained standalone rows");
+}
+
+void assert_fact_identity(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    auto options = make_fixture_options(temporary.path());
+    write_generation_a(options);
+    publish_generation(options);
+    const auto snapshot = GeneratedSnapshot::load(options);
+    RetrievalSession resident(snapshot, false);
+    CandidateRows candidates;
+    candidates.from_terms_index = true;
+    candidates.facts.insert(0);
+    const auto bytes = snapshot->file(options.out_root / kGeneratedDir / "facts.jsonl");
+    SnapshotFactRef first;
+    FactRow original;
+    for_each_generated_fact_candidate(resident.options(), candidates, [&](const FactRow& row, SnapshotFactRef ref) {
+        original = row;
+        first = ref;
+    });
+    expect(first.decode && !original.id.empty() && first.bytes.data() == bytes.data() &&
+           first.decode(first.bytes) == original, "indexed row must borrow verified snapshot bytes");
+    for (const auto* route : {&std::as_const(options), &resident.options()}) {
+        for (bool indexed : {false, true}) {
+            if (indexed && route == &resident.options()) continue;
+            candidates.from_terms_index = indexed;
+            int count = 0;
+            for_each_generated_fact_candidate(*route, candidates, [&](const FactRow&, SnapshotFactRef ref) {
+                expect(!ref.decode && ref.bytes.empty(), "borrowed temporary stream storage");
+                ++count;
+            });
+            expect(count > 0, "empty disk or sequential candidate scan");
+        }
+    }
+
+    // Same identifier and payload, different provenance. A repeated row
+    // can also have different JSON key order or whitespace.
+    auto alternate = Json::parse(first.bytes);
+    alternate["status"] = original.status == "draft" ? "active" : "draft";
+    const auto encoded = alternate.dump();
+    const auto changed = first.decode(encoded);
+    const auto reordered = Json::parse(first.bytes).dump(2);
+    const auto repeated = first.decode(reordered);
+    expect(changed.id == original.id && changed != original && repeated == original,
+           "invalid duplicate fixture");
+    MatchedFacts seen;
+    expect(seen.insert(original, first) && seen.insert(changed, {encoded, first.decode}) &&
+           !seen.insert(repeated, {reordered, first.decode}) && !seen.insert(changed, {encoded, first.decode}),
+           "ID collision or re-encoding changed full-row identity");
+    const auto decision = parse_decision_as_fact_row(first.bytes);
+    MatchedFacts stores;
+    expect(stores.insert(decision, {first.bytes, parse_decision_as_fact_row}) &&
+           stores.insert(original, first) && !stores.insert(decision, {first.bytes, parse_decision_as_fact_row}),
+           "same bytes from different stores lost their original decoder");
+}
+
+void assert_candidate_slice_bounds(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    const auto options = make_fixture_options(temporary.path());
+    write_generation_a(options);
+    auto files = generate_outputs(options.profile, options.root).files;
+    const auto data = (kGeneratedDir / "facts.jsonl").generic_string();
+    const auto index = (kGeneratedDir / "facts.index.tsv").generic_string();
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    const auto size = files.at(data).size();
+    expect(size > 1 && files.at(data).back() == '\n', "missing row boundary");
+    CandidateRows wanted;
+    wanted.from_terms_index = true;
+    wanted.facts.insert(0);
+    const auto read = [&](const RuntimeOptions& route) {
+        for_each_generated_fact_candidate(route, wanted, [](const FactRow&, SnapshotFactRef) {
+            fail("invalid candidate reached scoring");
+        });
+    };
+    for (const auto offset : {size - 1, size}) {
+        // A newline-only slice and a slice beyond EOF. Keep file integrity
+        // valid so the reader must check the actual candidate range.
+        files.at(index) = "0\t" + std::to_string(offset) + "\t1\n";
+        auto description = Json::parse(files.at(manifest));
+        for (auto& entry : description.at("generated_file_integrity").at("files")) {
+            if (entry.at("path") != index) continue;
+            entry["bytes"] = files.at(index).size();
+            entry["content_hash"] = fnv1a64(files.at(index));
+        }
+        files.at(manifest) = description.dump();
+        publish_files(options, files);
+        RetrievalSession session(GeneratedSnapshot::load(options), false);
+        expect_cli_error([&] { read(options); }, "index-corrupt", "disk candidate slice");
+        expect_cli_error([&] { read(session.options()); }, "index-corrupt", "resident candidate slice");
+    }
 }
 
 void assert_live_brief_exclusions(const fs::path& parent) {
@@ -966,11 +1124,10 @@ void assert_section_publication(const fs::path& parent) {
     streamed.update("verification");
     expect(streamed.digest() == fnv1a64("snapshot\nverification"), "streaming hash parity");
     expect(Fnv1a64Hasher().digest() == fnv1a64(""), "empty streaming hash parity");
-    for (const auto& [path, content] : generate_outputs(options.profile, options.root).files) {
-        (void)path;
-        expect(content.find(secret.substr(0, 8)) == std::string::npos,
-               "publication retained a credential prefix");
-    }
+    const auto prepared = generate_outputs(options.profile, options.root);
+    expect(std::any_of(prepared.files.begin(), prepared.files.end(), [&](const auto& file) {
+        return file.second.find(secret.substr(0, 8)) != std::string::npos;
+    }), "bounded preview lost a literal identifier");
 
     const auto request = parse_task_request({
         {"schema_version", "shin.task-request.v1"}, {"request_id", "resident-body"},
@@ -1131,6 +1288,9 @@ int run_warm_snapshot_test(const fs::path& temporary_parent) {
     assert_lexical_word_match_equivalence();
     assert_section_publication(temporary_parent);
     assert_carry_forward_selection(temporary_parent);
+    assert_source_fact_choices(temporary_parent);
+    assert_fact_identity(temporary_parent);
+    assert_candidate_slice_bounds(temporary_parent);
     std::vector<CandidateRows> groups(2);
     for (auto& group : groups) {
         group.from_terms_index = true;

@@ -49,19 +49,6 @@ Json parse_session_json(std::string_view text) {
     }
 }
 
-void reject_session_secrets(const Json& value) {
-    if (value.is_string()) {
-        require_session_safe_text(value.get<std::string>());
-    } else if (value.is_structured()) {
-        for (auto child = value.begin(); child != value.end(); ++child) {
-            if (value.is_object()) {
-                require_session_safe_text(child.key());
-            }
-            reject_session_secrets(child.value());
-        }
-    }
-}
-
 void require_external_file(const fs::path& input, const fs::path& root) {
     std::error_code error;
     const fs::file_status status = fs::symlink_status(input, error);
@@ -93,7 +80,6 @@ std::int64_t parse_session_time(const std::string& value) {
 }
 
 void require_cli_identifier(const std::string& value) {
-    require_session_safe_text(value);
     if (value.empty() || value.size() > 128 ||
         std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 0x21 || c == 0x7f; })) {
         throw_usage_error("invalid-session-identity", "Session identifiers require 1-128 non-space, non-control bytes.");
@@ -201,14 +187,6 @@ std::int64_t session_observed_at(const SessionEvaluationOptions& command) {
     return now;
 }
 
-void require_session_safe_text(const std::string& text) {
-    if (detect_secret_like_text(text, false).found) {
-        throw_usage_error("secret-like-session-content",
-                          "Session input contains potential credential material. Value omitted.",
-                          "Remove credentials and provider payloads before creating a checkpoint.");
-    }
-}
-
 RuntimeOptions canonical_session_options(const RuntimeOptions& options) {
     RuntimeOptions canonical = options;
     std::error_code error;
@@ -257,7 +235,6 @@ Json parse_session_document(std::string_view text) {
         throw_usage_error("session-input-too-large", "Session input exceeds 256 KiB.");
     }
     Json document = parse_session_json(text);
-    reject_session_secrets(document);
     return document;
 }
 

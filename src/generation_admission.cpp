@@ -170,13 +170,26 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
         if (extractor == "retool" && !options.profile.automatic_project_files) retool_ = true;
     }
     if (retool_) retool_environment_ = retool_generation_environment(root_, fact_paths(sources_));
-    Json identity{{"policy", "generation-inputs-and-output-v1"},
-        {"root", root_.generic_string()}, {"out_root", out_root_.generic_string()},
-        {"generator", kGeneratorVersion}, {"inputs", worktree_identity(options, sources_)},
-        {"outputs", output_identity}, {"links", links_}, {"retool", retool_environment_}};
-    fingerprint_ = fnv1a64(identity.dump());
-    identity.erase("out_root");
-    portable_fingerprint_ = fnv1a64(identity.dump());
+    // Both compact JSON identities have the same prefix through "links".
+    // Fork the hash there so the portable copy only omits "out_root".
+    Fnv1a64Hasher common;
+    common.update(R"({"generator":)");
+    common.update(Json(kGeneratorVersion).dump());
+    common.update(R"(,"inputs":)");
+    hash_worktree_identity(common, options, sources_);
+    common.update(R"(,"links":)");
+    common.update(Json(links_).dump());
+    auto local = common;
+    local.update(R"(,"out_root":)");
+    local.update(Json(out_root_.generic_string()).dump());
+    const auto tail = Json{{"outputs", output_identity}, {"policy", "generation-inputs-and-output-v1"},
+                           {"retool", retool_environment_}, {"root", root_.generic_string()}}.dump();
+    for (auto* hash : {&common, &local}) {
+        hash->update(",");
+        hash->update(std::string_view(tail).substr(1));
+    }
+    fingerprint_ = local.digest();
+    portable_fingerprint_ = common.digest();
     // During automatic reader preparation the verified manifest is already
     // owned by the current observation. Share its immutable bytes until the
     // final check, just as a publisher does. No parsed manifest is retained.
@@ -201,7 +214,7 @@ std::shared_ptr<const GenerationAdmission> GenerationAdmission::reuse(
     if (observed->fingerprint_ != qualified_fingerprint || !worktree_observation_complete(observed->sources_))
         return {};
     if (const auto& audit = observed->source_audit_; audit &&
-        audit->scanned_files + static_cast<std::size_t>(audit->excluded_files) != observed->sources_.source_facts.size())
+        audit->scanned_files != observed->sources_.source_facts.size())
         return {};
     return observed;
 }
@@ -228,11 +241,7 @@ std::string GenerationAdmission::audit_identity(IdleGenerationCheckpoint::Digest
         output.push_back({path, entry.content_hash, m.device_id, m.file_id, m.byte_count,
                           m.modified_ticks, m.changed_ticks});
     }
-    Json findings = Json::array();
-    for (const auto& finding : source_audit_->findings)
-        findings.push_back({finding.path, finding.content_hash, finding.rule});
-    return digest(Json::array({fingerprint_, metadata, output, links_, source_audit_->scanned_files,
-                               source_audit_->excluded_files, findings}).dump());
+    return digest(Json::array({fingerprint_, metadata, output, links_, source_audit_->scanned_files}).dump());
 }
 
 void GenerationAdmission::verify_observed_content(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
@@ -438,13 +447,14 @@ std::size_t IdleGenerationCheckpoint::retained_bytes() const noexcept {
 }
 
 void GenerationAdmission::append_source_files(std::map<fs::path, FileFingerprint>& files) const {
-    for (const auto* sources : {&sources_.documents, &sources_.source_facts})
-        for (const auto& [path, state] : *sources) {
-            const FileFingerprint expected{state.metadata, state.content_hash};
-            const auto [entry, inserted] = files.emplace(root_ / path, expected);
-            if (!inserted && (entry->second.metadata != expected.metadata ||
-                              entry->second.content_hash != expected.content_hash)) changed();
-        }
+    // Merge the ordered roles once. Native path order can differ from byte
+    // order, so end() is only a hint and any existing entry must still agree.
+    sources_.for_each_file([&](const auto& source, const WorktreeSourceState* other) {
+        const auto& [path, state] = source;
+        if (other && (other->metadata != state.metadata || other->content_hash != state.content_hash)) changed();
+        const auto entry = files.try_emplace(files.end(), root_ / path, FileFingerprint{state.metadata, state.content_hash});
+        if (entry->second.metadata != state.metadata || entry->second.content_hash != state.content_hash) changed();
+    });
 }
 
 void GenerationAdmission::append_output_files(std::map<fs::path, FileFingerprint>& files) const {
@@ -591,7 +601,14 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
         live->inventory = observe_worktree(options, &live->audit, unchanged_source_membership_);
         if (!same_inventory(sources_, live->inventory) || !worktree_observation_complete(live->inventory)) changed();
     }
-    const auto verified_files = (outputs.valid() ? outputs.get() : verify_files(files)) +
+    auto readers = kMaxVerificationReaders;
+#ifdef __APPLE__
+    // Opening many small files competes with the resident reader preloading
+    // the same tree. Leave room for it during the joint source/output pass.
+    if (!audit_sources && options.profile.automatic_project_files && sources_.source_facts.size() >= 512)
+        readers = 4;
+#endif
+    const auto verified_files = (outputs.valid() ? outputs.get() : verify_files(files, {}, readers)) +
         (live ? live->inventory.source_facts.size() : 0);
     verify_both();
     if (capture) *capture = std::move(live);

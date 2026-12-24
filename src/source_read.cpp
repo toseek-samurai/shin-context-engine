@@ -6,18 +6,32 @@
 
 namespace shin::context {
 
-std::string read_bound_source(const fs::path& root, const std::string& path,
-                              const std::string& expected_hash, std::size_t maximum_bytes) {
+namespace {
+std::string checked_source(const std::string& path, const std::string& expected_hash, const auto& read) {
     if (!profile_relative_path_valid(path) || fs::path(path).lexically_normal().generic_string() != path ||
         expected_hash.empty()) {
         throw_index_error("source-read-invalid-binding", "Source read requires a canonical published binding.", false);
     }
     // The common descriptor reader rejects symlinks, special files and concurrent
     // replacement before the captured bytes can be checked against the snapshot.
-    std::string content = read_execution_file(root, path, maximum_bytes);
+    std::string content = read();
     if (fnv1a64(content) != expected_hash)
         throw_index_error("source-read-hash-mismatch", "Source bytes no longer match their published binding.");
     return content;
+}
+
+} // namespace
+
+std::string read_bound_source(const fs::path& root, const std::string& path,
+                              const std::string& expected_hash, std::size_t maximum_bytes) {
+    return checked_source(path, expected_hash, [&] { return read_execution_file(root, path, maximum_bytes); });
+}
+
+std::string BoundSourceReader::read(const std::string& path, const std::string& expected_hash, std::size_t maximum_bytes) {
+    return checked_source(path, expected_hash, [&] {
+        if (!batch_) batch_.emplace(root_, SourceReadBatch::Purpose::execution);
+        return batch_->read(path, maximum_bytes);
+    });
 }
 
 std::vector<std::size_t> source_line_offsets(const std::string& content) {

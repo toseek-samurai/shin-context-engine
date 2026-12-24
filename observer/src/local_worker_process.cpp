@@ -143,6 +143,7 @@ namespace shin::observer {
 namespace {
 using Clock = LocalWorkerProcess::Clock;
 constexpr char refresh_command[] = "_refresh-worker";
+constexpr char resident_command[] = "_resident-worker";
 constexpr std::size_t output_limit = 128 * 1024 + 4096;
 void active(Clock::time_point deadline, const std::function<bool()>& cancelled) {
     if (cancelled && cancelled()) throw Error("service-request-cancelled", "Local request was cancelled.");
@@ -200,10 +201,9 @@ public:
         std::array<char*, 3> arguments{const_cast<char*>(path.c_str()), const_cast<char*>(role), nullptr};
         std::array<char*, 3> environment{const_cast<char*>("LC_ALL=C"), nullptr, nullptr};
 #ifdef __APPLE__
-        // Most qualification allocations die between refreshes. Ask Darwin
-        // to return free pages promptly. This launch hint is optional and
-        // never changes the allocator policy of readers or their parent.
-        if (std::string_view(role) == refresh_command)
+        // Both long-lived roles release substantial qualification scratch.
+        // Keep this optional hint local to their private child environments.
+        if (std::string_view(role) == refresh_command || std::string_view(role) == resident_command)
             environment[1] = const_cast<char*>("MallocSpaceEfficient=1");
 #endif
         int code = ::posix_spawn_file_actions_adddup2(&actions, channel.fd[1], STDIN_FILENO);
@@ -276,7 +276,7 @@ public:
 LocalWorkerProcess::LocalWorkerProcess(const fs::path& executable, LocalWorkerRole role,
                                        LocalSuspendObservation::Sampler sampler)
     : role_(role), suspend_sampler_(std::move(sampler)), suspension_(suspend_sampler_) {
-    const auto* command = role == LocalWorkerRole::resident ? "_resident-worker" :
+    const auto* command = role == LocalWorkerRole::resident ? resident_command :
         role == LocalWorkerRole::refresh ? refresh_command : "_service-worker";
     try { impl_ = std::make_unique<Impl>(executable, command); }
 #ifdef _WIN32

@@ -117,8 +117,8 @@ int local_resident_worker() {
             throw;
         }
         const auto result = resident->execute(frame, started);
-        output.write_frame(result.dump(), 128 * 1024, deadline(2));
-        if (!result.at("reusable").get<bool>()) {
+        output.write_frame(result.payload, 128 * 1024, deadline(2));
+        if (!result.reusable) {
             output.finish_reply(deadline(2));
             return 0;
         }

@@ -26,7 +26,7 @@ resolved Core contract directory. In this workflow:
   never repairs or publishes it. Observer refreshes managed publications; an
   explicitly unmanaged output requires authorized Core publication and the
   consumer's strict validation route.
-- The current generator is `shin-generator-v30-block-lexical`. Older indexes
+- The current generator is `shin-generator-v31-block-lexical`. Older indexes
   are not readable. A reader never rebuilds a publication. Unsupported formats
   require an authorized rebuild with the
   current binary at the same canonical external index, preserving publisher
@@ -58,6 +58,17 @@ For enrolled projects, use Shin first for unfamiliar code, context recovery or
 contract discovery, before broad filesystem or other semantic searches. Known paths/symbols use direct reads, rg/jq, IDE tools and tests.
 Do not duplicate successful searches. Give narrow delegates paths and evidence;
 request fresh discovery only when needed. No per-read calls or usage quotas.
+
+When `shin_inspect` advertises `view`, keep the same project, snapshot and
+path. Use `surface` for JS/TS entry exports, `context` with `symbol` for a
+definition and nearby sites, or `impact` with `changes` for 1–16 inclusive
+`start_line`/`end_line` ranges in that file. Mark a deletion with
+`{"deleted":true}` and check the earlier revision separately. For ambiguous
+context, add the declaration name's `line`. For JS/TS methods, ask “Who calls
+Queue.flush in src/queue.ts?” and use `symbol=Queue.flush` with `view=context`.
+Review `target_class`, optional `call_resolution` and `source_inventory.analysis.gaps`
+on every page. Continue with its `next_cursor` and unchanged selectors.
+Use `shin_read` for clipped bodies. Static links do not prove execution.
 
 SOURCE follow-ups require the same project and query snapshot. Document paths in
 `document_context` are not SOURCE bindings: use authorized ordinary readers for docs

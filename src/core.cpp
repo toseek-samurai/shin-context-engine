@@ -1177,7 +1177,7 @@ std::string preview_from_lines(const std::vector<std::string>& lines,
                 break;
             }
         }
-        std::string line = redact_sensitive_text(compact_whitespace(lines[i]));
+        std::string line = compact_whitespace(lines[i]);
         if (line.empty()) {
             continue;
         }
@@ -1189,7 +1189,7 @@ std::string preview_from_lines(const std::vector<std::string>& lines,
             break;
         }
     }
-    return truncate_text(redact_sensitive_text(preview), limit);
+    return truncate_text(preview, limit);
 }
 
 std::string preview_from_line_range(const std::vector<std::string>& lines,
@@ -1199,7 +1199,7 @@ std::string preview_from_line_range(const std::vector<std::string>& lines,
     std::string preview;
     const std::size_t capped_end = std::min(end, lines.size());
     for (std::size_t i = start; i < capped_end; ++i) {
-        std::string line = redact_sensitive_text(compact_whitespace(lines[i]));
+        std::string line = compact_whitespace(lines[i]);
         if (line.empty()) {
             continue;
         }
@@ -1211,7 +1211,7 @@ std::string preview_from_line_range(const std::vector<std::string>& lines,
             break;
         }
     }
-    return truncate_text(redact_sensitive_text(preview), limit);
+    return truncate_text(preview, limit);
 }
 
 std::string extract_json_key_line(const std::string& line) {

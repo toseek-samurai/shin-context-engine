@@ -134,6 +134,10 @@ public:
 StateStore::StateStore(fs::path directory, bool writer, const std::string& expected, bool create)
     : impl_(std::make_unique<Impl>(directory, writer, expected, create)) {}
 StateStore::~StateStore() = default;
+std::optional<Json> StateStore::read_bound(const fs::path& path, const std::string& expected_identity) {
+    if (expected_identity.empty()) throw Error("directory-changed", "State directory identity is required.");
+    return StateStore(path, false, expected_identity).load();
+}
 std::optional<Json> StateStore::load() const {
     for (int attempt = 0; attempt < 3; ++attempt) {
         try {

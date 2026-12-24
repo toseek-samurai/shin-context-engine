@@ -27,7 +27,7 @@ def check(root, response_path, rubric_path):
     ranges = []
     for body in response["evidence"]["bodies"]:
         if body["path"] != review["path"] or body["state"] != "complete":
-            raise ValueError("Unexpected or redacted body")
+            raise ValueError("Unexpected or incomplete body")
         first, last = body["start_line"], body["end_line"]
         text = body["text"].encode()
         if first < 1 or last < first or last > len(lines) or text != b"".join(lines[first - 1:last]):

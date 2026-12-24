@@ -435,6 +435,20 @@ class LocalProjectTests(unittest.TestCase):
             self.assertIn("return 7", read["source_context"])
         self.assertEqual(before, self.file_map(self.home))
 
+    def test_inspection_views_match_offline_snapshot_without_writes(self):
+        self.init()
+        snapshot = self.run_ce("query", "readLimit")["snapshot_id"]
+        before = self.file_map(self.home)
+        for mode, extra in (("surface", []), ("context", ["--symbol", "readLimit", "--line", "1"]),
+                            ("impact", ["--changes", '[{"start_line":1,"end_line":1}]'])):
+            response = self.run_ce("inspect", "limits.js", "--snapshot", snapshot, "--view", mode, *extra)
+            self.assertEqual(response["snapshot_id"], snapshot)
+            analysis = response["source_inventory"]["analysis"]
+            self.assertEqual(analysis["view"], mode)
+            self.assertEqual(analysis["items"][0]["name"], "readLimit")
+            self.assertIsNone(analysis["next_cursor"])
+        self.assertEqual(before, self.file_map(self.home))
+
     def test_followup_requires_snapshot_and_one_selector_before_state_creation(self):
         valid = "fnv1a64:0000000000000000"
         cases = [("read", ["limits.js"]), ("inspect", ["limits.js"]),
@@ -989,7 +1003,16 @@ class StorageTests(unittest.TestCase):
         cache = next((self.workspace / 'observer/source-cache').glob('*.sqlite'))
         with sqlite3.connect(cache) as db:
             header = json.loads(db.execute('SELECT payload FROM cache_meta WHERE id=0').fetchone()[0])
-            self.assertEqual(header['binding']['format'], 'shin.source-cache.v4')
+            self.assertEqual(header['binding']['format'], 'shin.source-cache.v5')
+            self.assertNotIn('redacted_files', header)
+            header['binding']['format'] = 'shin.source-cache.v4'
+            db.execute('UPDATE cache_meta SET payload=? WHERE id=0', (json.dumps(header),))
+        self.assertEqual(self.preview()['reclaimable_bytes'], 0, 'v4 cannot own a v5 header')
+        with sqlite3.connect(cache) as db:
+            header['redacted_files'] = 0
+            db.execute('UPDATE cache_meta SET payload=? WHERE id=0', (json.dumps(header),))
+        self.assertGreater(self.preview()['reclaimable_bytes'], 0, 'old owned v4 is reclaimable')
+        with sqlite3.connect(cache) as db:
             header['binding']['format'] = 'shin.source-cache.v3'
             db.execute('UPDATE cache_meta SET payload=? WHERE id=0', (json.dumps(header),))
         self.assertEqual(self.preview()['reclaimable_bytes'], 0, 'v3 cannot own a segmented cache')

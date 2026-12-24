@@ -267,7 +267,6 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
         const auto measured = work.at("source_membership_ms").get<double>() +
             work.at("source_inputs_ms").get<double>() + work.at("source_outputs_ms").get<double>();
         check(measured <= work.at("source_freshness_ms").get<double>() + 0.01 &&
-              work.at("qualification_projection_ms") <= work.at("qualification_doctor_ms") &&
               work.at("qualification_freshness_ms").is_number(),
               "refresh lost or double counted admission and doctor timings");
         if (full) {
@@ -285,11 +284,18 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
         const auto got = cached.query(options, queries), wanted = clean.query(options, queries);
         check(got.at("cache").at("status") == "restored", "unreadable cache hid behind an automatic rebuild");
         for (const auto* key : {"snapshot_id", "files", "source_bytes", "chunks", "fallback_chunks",
-                                "indexed_text_bytes", "redacted_files"})
+                                "indexed_text_bytes"})
             check(got.at(key) == wanted.at(key), "incremental index counters differ from clean build");
         for (std::size_t n = 0; n < queries.size(); ++n)
             check(got.at("results")[n].at("candidates") == wanted.at("results")[n].at("candidates"),
                   "incremental ranking, ranges or scores differ from a clean build");
+        // Reuse postings after the sparse, incrementally updated publication
+        // has served every query once. Compare against a fresh dense build.
+        const std::vector<std::string> reversed(queries.rbegin(), queries.rend());
+        const auto warm = cached.query(options, reversed);
+        for (std::size_t i = 0; i < queries.size(); ++i)
+            check(warm.at("results")[queries.size() - 1 - i].at("candidates") == wanted.at("results")[i].at("candidates"),
+                  "warm source postings crossed queries or retained an obsolete file");
         return work;
     };
     const auto source = request.root / "quota.cpp";
@@ -382,20 +388,19 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
     const auto style = request.root / "colors.css";
     write(style, "/* quotaLimit */\n.removedMarker { color: inherit; }\n");
     compare();
-    write(style, "/* quotaLimit */\n.removedMarker { content: \"" + token + "\"; }\n");
+    write(style, "/* quotaLimit */\n.currentMarker { content: \"" + token + "\"; }\n");
     compare();
     {
         core::SourceDiscoveryIndex cached(options, cache);
-        const auto result = cached.query(options, {"removedMarker"});
-        check(result.at("redacted_files") == 1 && result.at("results")[0].at("candidates").empty(),
-              "stale text from a hidden line survived the update");
+        const auto result = cached.query(options, {"removedMarker", "currentMarker"});
+        check(result.at("results")[0].at("candidates").empty() &&
+              result.at("results")[1].at("candidates").at(0).at("path") == "colors.css",
+              "incremental index did not replace the old CSS line");
     }
     // Change SQLite's user_version without damaging the database. A valid
     // SQLite file with the wrong digest must never supply extraction results.
     for (const auto& file : fs::directory_iterator(cache)) {
         if (file.path().extension() != ".sqlite") continue;
-        check(read_text(file.path(), 1024 * 1024, false).find(token) == std::string::npos,
-              "unredacted text leaked into the incremental cache");
         std::fstream stream(file.path(), std::ios::in | std::ios::out | std::ios::binary);
         stream.seekp(63); stream.put('A'); stream.close();
         check(!stream.fail(), "could not alter cache identity fixture");
@@ -502,6 +507,13 @@ void delayed_reader_events(const fs::path& base, const fs::path& profiles) {
         for (const auto* phase : {"admission", "final"})
             check(query.at("notification_wait_ms").at(phase).at("inventory") > 0,
                   "reader borrowed an unfinished native confirmation");
+        check(query.at("notification_fallback") == Json{{"admission", "wait-expired"}, {"final", "already-pending"}},
+              "a delayed drain and a pending drain were indistinguishable");
+        auto plain = request;
+        plain.diagnostic = false;
+        const auto answer = reader->execute(plain);
+        check(!answer.contains("notification_fallback") && !answer.contains("notification_wait_ms") &&
+              answer.at("source_context") == query.at("source_context"), "diagnostics changed the answer");
         auto read = request;
         read.command = "read"; read.query.clear(); read.path = "quota.cpp"; read.snapshot = head;
         const auto denied = [&](const LocalProjectRequest& call, std::string_view selection = {}) {
@@ -510,7 +522,9 @@ void delayed_reader_events(const fs::path& base, const fs::path& profiles) {
                 return response.is_null();
             } catch (const Error& error) { return error.code == "project-updating"; }
         };
-        check(!reader->execute(read).is_null(), "following read could not independently verify the tree");
+        const auto following = reader->execute(read);
+        check(following.at("notification_fallback") == Json{{"admission", "already-pending"}, {"final", "already-pending"}},
+              "following read could not independently verify the tree");
         write(request.root / "new.cpp", "int extra = 21;\n");
         check(denied(request) && reader->execute(read, Mode::notify_on_edit).is_null(),
               "undelivered membership change left a current reader");
@@ -529,6 +543,19 @@ void delayed_reader_events(const fs::path& base, const fs::path& profiles) {
         fs::last_write_time(request.root / "new.cpp", stamp);
         check(denied(read, selection), "same-size edit with restored timestamp reused a selection");
         fs::remove(request.root / "new.cpp");
+
+        // Prime a leaf while the original drain is still blocked. Even a
+        // rename with no change in entry count must invalidate the selection.
+        const auto leaf = request.root / "nested";
+        ensure_private_directory(leaf, true);
+        write(leaf / "new.cpp", "int extra = 21;\n");
+        const auto nested = digest(shin::context::observe_worktree_metadata(options).payload);
+        check(reader->execute(read, Mode::selected_only, nested).at("retrieval_ready") == true,
+              "unchanged leaf failed independent verification");
+        fs::rename(leaf / "new.cpp", leaf / "other.cpp");
+        check(denied(read, nested), "equal-count rename reused a pending reader's selection");
+        fs::remove(leaf / "other.cpp");
+        fs::remove(leaf);
         for (const auto* rule : {".gitignore", ".shinignore"}) {
             write(request.root / rule, "quota.cpp\n");
             check(denied(read), "changed exclusions disclosed an earlier selection");
@@ -557,6 +584,48 @@ void delayed_reader_events(const fs::path& base, const fs::path& profiles) {
     result.get();
     check(completed == std::future_status::ready, "a read waited for the blocked event callback");
     check(!reader->observed_unchanged(), "delayed events restored the original reader epoch");
+}
+
+void delayed_cold_observation(const fs::path& base, const fs::path& profiles) {
+    using namespace std::chrono_literals;
+    const auto request = project(base, profiles, "delayed-cold", 11);
+    const auto workspace = request.home / "projects" / digest(request.root.string());
+    const auto source = request.root / "quota.cpp";
+    const auto stamp = fs::last_write_time(source);
+    const std::vector<fs::path> roots{request.root, workspace / "index", workspace};
+    std::promise<void> project_entered, session_entered, resume;
+    const auto released = resume.get_future().share();
+    std::atomic<bool> arm_project{false}, arm_session{false};
+    LocalChanges project_queue({request.root}, [&](const auto&, bool) {
+        if (arm_project.exchange(false)) { project_entered.set_value(); released.wait_for(5s); }
+        return false;
+    });
+    LocalChanges session_queue(local_refresh_monitor_roots(roots, true), [&](const auto&, bool) {
+        if (arm_session.exchange(false)) { session_entered.set_value(); released.wait_for(5s); }
+        return false;
+    }, {}, local_refresh_monitor_roots(roots));
+    project_queue.flush();
+    session_queue.flush();
+    arm_project = true;
+    arm_session = true;
+    write(source, "int quotaLimit() { return 12; }\n");
+    fs::last_write_time(source, stamp);
+    check(project_entered.get_future().wait_for(5s) == std::future_status::ready &&
+          session_entered.get_future().wait_for(5s) == std::future_status::ready,
+          "cold observation did not stall both native queues");
+    LocalRefreshWorker worker;
+    auto tick = std::async(std::launch::async, [&] {
+        return worker.execute(payload(request), [] { return false; });
+    });
+    const auto completed = tick.wait_for(2s);
+    resume.set_value();
+    const auto result = tick.get();
+    check(completed == std::future_status::ready, "fresh inventory waited for an optional observation");
+    check(!hit(result) && result.at("phase") == "coalescing" &&
+          result.at("observation").at("status") == "stale" &&
+          result.at("refresh_work").at("idle_checkpoint_miss") == "observation-deferred",
+          "delayed opening hid a same-size edit or supplied checkpoint authority");
+    check(hit(warm(worker, request)), "cold observation did not recover after native delivery");
 }
 
 void delayed_idle_events(const fs::path& base, const fs::path& profiles) {
@@ -612,16 +681,12 @@ void delayed_candidate_events(const fs::path& base, const fs::path& profiles) {
     LocalRefreshWorker worker;
     struct Delay { const char* start; const char* edit; bool both = false; };
     int version = 11;
-    for (const auto delay : {Delay{"candidate-inputs", nullptr}, Delay{"validation-profile-check", nullptr},
-                             Delay{"candidate-inputs", "source-cache"}, Delay{"validation-profile-check", "validation-doctor"},
-                             Delay{"candidate-inputs", nullptr, true}, Delay{"candidate-inputs", "source-cache", true}}) {
+    bool reused = false;
+    const auto exercise = [&](const Delay& delay) {
         const auto original = read_text(head, 1024 * 1024, false);
         const auto prior = read_text(receipt, 256 * 1024, true);
         const auto revision = std::to_string(++version);
         write(request.root / "quota.cpp", "int quotaLimit() { return " + revision + "; }\n");
-        const auto stale = worker.execute(payload(request), [] { return false; });
-        auto frame = payload(request, stale.at("observation").at("worktree_id"));
-        frame["diagnostics"] = true;
         std::promise<void> entered, peer_entered, resume;
         auto released = resume.get_future().share();
         std::atomic<bool> armed{false}, peer_armed{false};
@@ -631,14 +696,15 @@ void delayed_candidate_events(const fs::path& base, const fs::path& profiles) {
             if (armed.exchange(false)) { entered.set_value(); released.wait(); }
             return false;
         });
-        std::unique_ptr<LocalChanges> peer;
-        if (delay.both) {
-            const std::vector<fs::path> roots{request.root, workspace / "index", workspace};
-            peer = std::make_unique<LocalChanges>(local_refresh_monitor_roots(roots, true), [&](const auto&, bool) {
-                if (peer_armed.exchange(false)) { peer_entered.set_value(); released.wait_for(5s); }
-                return false;
-            }, std::function<void()>{}, local_refresh_monitor_roots(roots));
-        }
+        // This test stalls delivery on an existing stream. Pin both native
+        // streams before the first observation so optional startup cannot
+        // race the deliberate stall. In the single-stream case the workspace
+        // subscription stays unblocked as an independent witness.
+        const std::vector<fs::path> roots{request.root, workspace / "index", workspace};
+        LocalChanges peer(local_refresh_monitor_roots(roots, true), [&](const auto&, bool) {
+            if (peer_armed.exchange(false)) { peer_entered.set_value(); released.wait_for(5s); }
+            return false;
+        }, std::function<void()>{}, local_refresh_monitor_roots(roots));
         struct Release {
             std::promise<void>& signal;
             bool done = false;
@@ -646,6 +712,11 @@ void delayed_candidate_events(const fs::path& base, const fs::path& profiles) {
             ~Release() { send(); }
         } release{resume};
         blocker.flush();
+        peer.flush();
+        check(blocker.healthy() && peer.healthy(), "delayed events require both native streams");
+        const auto stale = worker.execute(payload(request), [] { return false; });
+        auto frame = payload(request, stale.at("observation").at("worktree_id"));
+        frame["diagnostics"] = true;
         bool held = false, edited = false;
         const auto result = worker.execute(frame, [] { return false; }, [&](const Json& progress) {
             if (progress.at("stage") == delay.start) {
@@ -671,19 +742,41 @@ void delayed_candidate_events(const fs::path& base, const fs::path& profiles) {
         } else {
             if (!result.contains("refresh_work")) throw std::runtime_error(result.dump());
             const auto& work = result.at("refresh_work");
-            check(result.at("phase") == "current" && work.at("validation_drain_timeouts") >= 1 &&
-                  work.at("validation_drain_pending") >= 1 && work.at("validation_full_passes") >= 1,
-                  "delayed stream did not exercise complete validation");
+            reused |= work.value("validation_watch_reused", false);
+            // Opening a bounded observation can decline even on a pinned
+            // stream. Verify the stronger fallback, then arrange the same
+            // case again. Fallback alone must never pass the delay test.
+            if (work.value("validation_watch_unavailable", 0u) > 0) {
+                check(result.at("phase") == "current" && work.at("validation_full_passes") >= 3 &&
+                      work.at("validation_metadata_only_files") == 0 && !work.contains("validation_peer_checks") &&
+                      !work.contains("source_peer_checks") && work.at("source_membership_walks") >= 1,
+                      "missing stream did not restore independent byte checks");
+                return false;
+            }
+            if (result.at("phase") != "current" || work.value("validation_drain_timeouts", 0u) == 0 ||
+                work.value("validation_drain_pending", 0u) == 0 || work.at("validation_full_passes") < 1)
+                throw std::runtime_error(std::string("incomplete delayed validation at ") + delay.start +
+                                         (delay.both ? " (both streams) " : " ") + work.dump());
             if (delay.both) {
                 check(!work.contains("validation_peer_checks") && !work.contains("source_peer_checks") &&
                       work.at("validation_full_passes") > 1 && work.at("source_membership_walks") >= 1,
                       "two delayed streams did not fall back to independent source walks");
             } else {
-                check(work.value("validation_peer_checks", 0u) >= 1 && work.value("source_peer_checks", 0u) >= 1,
-                      "healthy peer did not independently fence validation and cache construction");
+                if (!work.value("validation_peer_checks", 0u) || !work.value("source_peer_checks", 0u))
+                    throw std::runtime_error(std::string("incomplete peer checks at ") + delay.start + " " + work.dump());
             }
         }
+        return true;
+    };
+    for (const auto delay : {Delay{"candidate-build", nullptr}, Delay{"candidate-build", "validation-doctor"},
+                             Delay{"candidate-inputs", nullptr}, Delay{"validation-profile-check", nullptr},
+                             Delay{"candidate-inputs", "source-cache"}, Delay{"validation-profile-check", "validation-doctor"},
+                             Delay{"candidate-inputs", nullptr, true}, Delay{"candidate-inputs", "source-cache", true}}) {
+        for (unsigned attempt = 1; !exercise(delay); ++attempt)
+            if (attempt == 3)
+                throw std::runtime_error(std::string("could not establish delayed validation at ") + delay.start);
     }
+    check(reused, "staging never retained a healthy observation stream");
 }
 #endif
 
@@ -1052,6 +1145,37 @@ void component_links(const fs::path& base) {
     }
 }
 #endif
+
+void resident_settings_replacement(const fs::path& base, const fs::path& profiles) {
+    auto request = project(base, profiles, "reader-settings", 37);
+    const auto settings = request.home / "projects" / digest(request.root.string()) / "config";
+    const auto moved = base / "original-settings";
+    std::shared_ptr<LocalQuerySession> reader;
+    const auto prepare = [&] {
+        reader.reset();
+        request.command = "status";
+        request.query_session = &reader;
+        check(local_project(request).at("ok") && reader, "resident preparation failed");
+        request.query_session = nullptr;
+    };
+    prepare();
+    check(reader->execute(request).at("ok"), "initial resident authority was rejected");
+    fs::rename(settings, moved);
+    ensure_private_directory(settings, true);
+    // A private, byte-identical copy still belongs to another directory.
+    check(write_private_archive(settings / "state.json", read_text(moved / "state.json", kMaximumStateBytes, true)),
+          "could not create replacement configuration");
+    try {
+        (void)reader->execute(request);
+        throw std::runtime_error("resident accepted a replacement configuration directory");
+    } catch (const Error& error) {
+        check(error.code == "directory-changed", "settings replacement returned the wrong refusal");
+    }
+    fs::remove_all(settings);
+    fs::rename(moved, settings);
+    prepare();
+    check(reader->execute(request).at("ok"), "restored configuration did not requalify");
+}
 
 void monitor_root_replacement(const fs::path& base, const fs::path& profiles) {
     auto request = project(base, profiles, "replaced-root", 31);
@@ -1481,17 +1605,10 @@ void compact_metadata_and_reader_audit(const fs::path& base, const fs::path& pro
     check(options.generation_admission != nullptr, "reader could not admit an unchanged qualified input");
     const auto* audit = options.generation_admission->doctor_source_audit(options);
     check(audit != nullptr, "reader did not capture a shared source audit");
-    if (audit->scanned_files != 3 || audit->findings.size() != 1)
-        throw std::runtime_error("shared source audit coverage: " + std::to_string(audit->scanned_files) +
-            " files, " + std::to_string(audit->findings.size()) + " findings");
+    check(audit->scanned_files == 3, "shared inventory must cover every selected file");
     const auto shared = core::inspect_generated_kb_health(options, true);
-    check(ordinary.counts.secret_findings == 1 && ordinary.counts.redacted_files == 1 &&
-        shared.counts.secret_findings == ordinary.counts.secret_findings &&
-        shared.counts.redacted_files == ordinary.counts.redacted_files &&
-        shared.counts.errors == ordinary.counts.errors, "shared source audit changed doctor verdict");
-    check(std::any_of(shared.issues.begin(), shared.issues.end(), [](const auto& issue) {
-        return issue.id == "source-redacted" && issue.path == "quoted.cpp" && issue.reason == "credential-assignment";
-    }), "shared source audit changed the redaction diagnostic");
+    check(ordinary.counts.errors == 0 && shared.counts.errors == ordinary.counts.errors &&
+          shared.counts.facts == ordinary.counts.facts, "shared inventory changed doctor verdict");
     options.generation_admission->verify_content(options);
     const auto compact = options.generation_admission->idle_checkpoint(digest);
     check(compact && compact->retained_bytes() < 8192, "small checkpoint retained unexpected metadata");
@@ -1733,6 +1850,8 @@ int main(int argc, char** argv) {
 #ifdef __APPLE__
             stage = "delayed reader events";
             delayed_reader_events(fixture.path, profiles);
+            stage = "delayed cold observation";
+            delayed_cold_observation(fixture.path, profiles);
             stage = "delayed idle events";
             delayed_idle_events(fixture.path, profiles);
 #endif
@@ -1767,6 +1886,8 @@ int main(int argc, char** argv) {
 #endif
         stage = "monitor root replacement";
         monitor_root_replacement(fixture.path, profiles);
+        stage = "resident settings replacement";
+        resident_settings_replacement(fixture.path, profiles);
         stage = "persistent process";
         persistent_process_and_suspend_boundary(first, fixture.path);
         LocalRefreshWorker worker;

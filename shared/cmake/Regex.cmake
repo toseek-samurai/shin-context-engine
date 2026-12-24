@@ -1,6 +1,6 @@
 include(FetchContent)
 
-function(shin_configure_secret_scanner)
+function(shin_configure_regex)
     # Static, pinned upstreams; do not add their tests, tools or install payloads.
     set(BUILD_SHARED_LIBS OFF)
     set(ABSL_PROPAGATE_CXX_STD ON)
@@ -34,9 +34,9 @@ function(shin_configure_secret_scanner)
     set_property(TARGET re2 PROPERTY SHIN_ABSEIL_LICENSE "${shin_abseil_SOURCE_DIR}/LICENSE")
 endfunction()
 
-shin_configure_secret_scanner()
+shin_configure_regex()
 
-function(shin_install_secret_scanner_notices component)
+function(shin_install_regex_notices component)
     get_target_property(re2_license re2 SHIN_RE2_LICENSE)
     get_target_property(abseil_license re2 SHIN_ABSEIL_LICENSE)
     install(FILES "${re2_license}" DESTINATION "share/${component}/licenses/re2")

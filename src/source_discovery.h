@@ -13,6 +13,9 @@ std::shared_ptr<PreloadedSourceCache> preload_source_cache(
 // Informational profile scope, bounded for agent delivery; never a readiness
 // verdict or an assertion that every project file has been searched.
 Json source_discovery_scope(const Profile& profile);
+// A named file constraint for comparing published selectors only. Never
+// interpret a query as a filesystem path or permission to open a file.
+std::string source_query_file_constraint(std::string_view query);
 // Retain raw text/identifiers and append CamelCase components for lexical recall.
 std::string source_search_projection(std::string_view text);
 // The same normalized vocabulary and expansion budget used by source search.
@@ -41,6 +44,9 @@ public:
 
     Json query(const RuntimeOptions& binding, const std::vector<std::string>& queries);
     Json context(const RuntimeOptions& binding, const std::string& query);
+    // Drop only reloadable pages of an idle reader's private SQLite image.
+    // A busy index keeps its pages. No publication is opened or changed.
+    void release_cached_pages() noexcept;
     // Fresh kit, one admitted publication. The caller holds its read lock.
     // Rebuild the private image even when the previous kit had the same inputs.
     void persist_prepared_cache(const fs::path& cache_directory, SnapshotLoadLimits limits);

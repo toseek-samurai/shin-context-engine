@@ -9,6 +9,9 @@ namespace shin::context {
 inline constexpr std::string_view kPythonSymbolScope = "python-symbol:";
 inline constexpr std::string_view kScriptLocalScope = "script-local:";
 inline constexpr std::string_view kScriptExportScope = "script-export:";
+inline std::string script_method_scope(const std::string& path, const std::string& owner, bool is_static) {
+    return std::string(is_static ? "member:ts-static:" : "member:ts-instance:") + owner + ":" + path;
+}
 
 struct SourceBinding {
     std::string scope;
@@ -30,6 +33,8 @@ struct SourceReference {
     std::string kind = "source-reference";
     std::string source_symbol{};
     int source_start_line = 0;
+    std::string target_class{};
+    CallResolution call_resolution = CallResolution::direct;
 };
 
 struct SourceImportCandidates {
@@ -67,6 +72,7 @@ struct SourceRelationInputs {
     std::vector<SourceReference> references;
     std::vector<SourceImportCandidates> imports;
     std::vector<ScriptUse> script;
+    std::vector<CppSite> cpp;
     // First is the declaring namespace. Further entries are explicit imports.
     std::vector<std::string> namespaces;
     // Intra-file handoff only. The resulting scoped references are cached.
@@ -74,6 +80,8 @@ struct SourceRelationInputs {
 };
 
 // Adapter inputs are structural observations, never compiler or runtime proof.
+void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
+                    std::vector<SourceRelationInputs>& inputs);
 void inspect_build_links(const std::string& path, const std::string& content,
                          const SourceMembership& files, SourceRelationInputs& links);
 std::vector<LinkRow> resolve_source_relations(
@@ -97,6 +105,7 @@ struct SourceGraph {
     // Stable across moves. Keep arbitrary display text and overflow labels
     // out of the shared dictionary. Appending never moves an earlier value.
     std::set<std::string> relation_labels;
+    std::set<std::string> target_classes;
     std::deque<std::string> relation_strings;
     std::vector<GraphLink> links;
     // Offsets only. No duplicate path or spelling storage on the reader.
@@ -111,12 +120,21 @@ struct SourceGraph {
 
 Json symbol_chains(const SourceGraph& graph, const std::string& path, const std::string& symbol,
                    unsigned depth_limit, std::size_t& remaining, int declaration_line = 0);
+struct CallPath {
+    static constexpr unsigned max_hops = 4;
+    static constexpr unsigned max_probes = 512;
+    std::string status;
+    std::vector<const GraphLink*> edges;
+    Json candidates{};
+};
+CallPath static_call_path(const SourceGraph& graph, std::string_view question);
 SourceGraph load_source_graph(const RuntimeOptions& options);
 std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions& options);
 bool source_relation_kind(std::string_view kind) noexcept;
 bool named_source_relation_kind(std::string_view kind) noexcept;
 bool function_reference_kind(std::string_view kind) noexcept;
 bool script_site_kind(std::string_view kind) noexcept;
+bool test_or_example(std::string_view path);
 bool jsx_usage_site(const GraphLink& link) noexcept;
 
 }  // namespace shin::context

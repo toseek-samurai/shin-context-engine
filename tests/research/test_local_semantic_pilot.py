@@ -30,9 +30,9 @@ class SemanticPilotTests(unittest.TestCase):
         child = {"path": "owned.cpp", "start_line": 2, "end_line": 2,
                  "parent_start_line": 1, "parent_end_line": 2, "parent_span_hash": "fnv1a64:1111111111111111",
                  "span_hash": "fnv1a64:2222222222222222", "range_origin": "semantic-line-window",
-                 "text": "return value;", "redacted": False, "truncated": False}
+                 "text": "return value;", "truncated": False}
         record = {**self.row, "record_id": "fact-1", "span_hash": child["parent_span_hash"],
-                  "symbol": "functionName", "redacted": False, "truncated": True, "chunking": {
+                  "symbol": "functionName", "truncated": True, "chunking": {
                       "status": "partitioned", "omitted_lines": 0, "clipped_chunks": 0, "chunks": [child]}}
         return units, record
 
@@ -56,7 +56,8 @@ class SemanticPilotTests(unittest.TestCase):
             invalid = {**record, "chunking": {**record["chunking"], "chunks": [{**child, **change}]}}
             with self.assertRaises(ValueError):
                 child_units(units, [invalid])
-        for change in ({"redacted": True}, {"record_id": "unpublished-parent"}):
+        self.assertEqual(child_units(units, [{**record, "path": "unknown.cpp"}])[0], [])
+        for change in ({"span_hash": "fnv1a64:bbbbbbbbbbbbbbbb"}, {"record_id": "unpublished-parent"}):
             with self.assertRaises(ValueError):
                 child_units(units, [{**record, **change}])
 
@@ -102,7 +103,7 @@ class SemanticPilotTests(unittest.TestCase):
         self.generated = self.base / "generated"
         self.generated.mkdir()
         self.row = {"id": "fact-1", "path": "owned.cpp", "start_line": 1, "end_line": 2,
-                    "title": "Owned function", "summary": "Published redacted summary"}
+                    "title": "Owned function", "summary": "Published summary"}
         self.project = {"id": "project", "root": str(self.root)}
 
     def units(self, facts, sections=()):
@@ -115,13 +116,13 @@ class SemanticPilotTests(unittest.TestCase):
         units, inventory = self.units(rows)
         self.assertEqual(len(units), 2)
         self.assertEqual(units[0]["record_ids"], ["fact-1", "fact-2"])
-        self.assertEqual(units[0]["text"].count("Published redacted summary"), 1)
+        self.assertEqual(units[0]["text"].count("Published summary"), 1)
         self.assertEqual(inventory["input_rows"], 3)
 
     def test_model_input_uses_published_text_not_raw_source(self):
         units, inventory = self.units([self.row])
         self.assertNotIn("unpublished-canary", units[0]["text"])
-        self.assertIn("Published redacted summary", units[0]["text"])
+        self.assertIn("Published summary", units[0]["text"])
         self.assertEqual(units[0]["source_sha256"], fingerprint(self.root / "owned.cpp"))
         self.assertEqual(sources_current(self.root, inventory["sources"]), [])
         (self.root / "owned.cpp").write_text("changed\n")
@@ -396,12 +397,12 @@ class SemanticPilotTests(unittest.TestCase):
     def test_body_projection_requires_original_records_and_retains_all_units(self):
         units, _ = self.units([self.row, {**self.row, "id": "fact-2", "start_line": 2}])
         record = {"path": "owned.cpp", "start_line": 1, "end_line": 2,
-                  "record_id": "fact-1", "text": "safe source", "truncated": True, "redacted": False}
+                  "record_id": "fact-1", "text": "safe source", "truncated": True}
         enriched, receipt = apply_ranges(units, [record])
         self.assertEqual(len(enriched), len(units))
         self.assertEqual(enriched[1], units[1])
         self.assertFalse(same_vector_input(units[0], enriched[0]))
-        self.assertEqual(receipt, {"changed_units": 1, "byte_truncated_units": 1, "redacted_units": 0})
+        self.assertEqual(receipt, {"changed_units": 1, "byte_truncated_units": 1})
         for invalid in ([{**record, "record_id": "other"}], [record, record]):
             with self.assertRaises(ValueError):
                 apply_ranges(units, invalid)

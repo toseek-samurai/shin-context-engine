@@ -123,15 +123,15 @@ Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::st
     if (code == "invalid-inspect-cursor")
         return {{"kind", "request-correction"}, {"responsible_party", "requester"},
             {"next_action", "resume-matching-inspection"}, {"retry_same_request", false},
-            {"message", "Use next_cursor from the same project, snapshot, path and symbol. "
+            {"message", "Use next_cursor from the same project, snapshot, path and inspection arguments. "
                 "If the scope changed, discard the previous pages and start without a cursor."}};
     if (code == "inspect-page-budget")
         return {{"kind", "request-correction"}, {"responsible_party", "requester"},
             {"next_action", "use-authorized-direct-sources"}, {"retry_same_request", false},
-            {"message", "A link exceeds the response budget. Coverage is incomplete. "
+            {"message", "The inspection exceeds its input or response budget. Coverage is incomplete. "
                 "Check the relevant authorized source files directly."}};
     if (code == "invalid-arguments" || code == "source-read-invalid-range" || code == "invalid-inspect-symbol" ||
-        code == "invalid-inspect-path")
+        code == "invalid-inspect-path" || code == "invalid-inspect-view")
         return {{"kind", "request-correction"}, {"responsible_party", "requester"},
             {"next_action", "correct-request-arguments"},
             {"message", "Correct the tool arguments using the documented bounds, then retry the corrected request."}};

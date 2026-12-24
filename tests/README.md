@@ -54,7 +54,7 @@ case exercises the Python evaluator.
 Run the recorder in each build directory. It runs normal source
 queries against an isolated index, including freshness checks, and renders
 the 8,192-byte Observer view with fixed-width test identities. Its output
-contains source paths, ranges, clipped line boundaries, redaction intervals,
+contains source paths, ranges, clipped line boundaries,
 the one-based shown-body inventory and sizes. Question text and source
 bodies stay out of the output.
 Use the same project alias, source tree, profile, snapshot and requests for
@@ -90,7 +90,7 @@ only counts for these boundaries. Use the same recorder for both builds.
 The report separates candidates, native bodies (including related code)
 and the text delivered to the agent. The recorder checks each span hash
 against the masked source. It records hidden candidate lines even if a
-body never fits. Hidden lines and omitted bodies cannot complete visible evidence. The original
+body never fits. Omitted bodies cannot complete visible evidence. The original
 overlap metric tracks the first range of the first alternative. With
 `--require-holdout-gain`, the comparison fails on any visible coverage loss,
 loss of an original overlap, or no newly complete holdout case. Review the
@@ -144,6 +144,18 @@ include both checks.
 
 The functional check compares streamed private cache images with SQLite's
 own serialization, including a partial last block and an interrupted write.
+It compares resident posting windows with SQLite BM25 on dense and sparse
+row IDs, including ties, uncached terms, interrupted scans and recycling.
+It also checks path and fragment projections, repeated identifiers and
+the scores and offsets of required and optional declaration matches.
+The `shin-context-source-chunking` test distinguishes complete text ranges
+after syntax errors from truncated partitions and parser limits.
+Run `ctest -R '^shin-context-large-automatic-source$'` in the build directory
+to exercise file routing. It checks for additional owners beyond the first
+vocabulary window, verifies same-size edits with restored timestamps and
+compares masked results after an interrupted refinement.
+Observer's `shin-local-incremental` repeats the searches in reverse order
+after each publication and checks the scores against a clean build.
 `shin-context-compact-terms` compares a multi-run merge with an independent
 dictionary in both clean and incremental builds.
 
@@ -185,7 +197,10 @@ Use `shin-brief-profile` for attribution only. Its extra timers count calls
 and exclusive wall time for candidate lookup, owner metadata, row offset
 lookup (including initial directory construction), row decoding,
 field scoring, evidence selection, document lifecycle, projection and
-exclusion checks. The opening exclusion check belongs to `session_ms`.
+exclusion checks. The score phase covers each uncached row, including
+field construction, early rejection and final row weights. Compare total
+latency with older builds that timed only the inner scoring loop.
+The opening exclusion check belongs to `session_ms`.
 For automatic projects, `phases.exclusions.calls` counts the two checks
 inside Brief at admission and return, plus a third when the manifest
 lists document relations or reports omitted ones. Compare the route and
@@ -193,16 +208,43 @@ the answer with the baseline even when this count changes.
 Uninstrumented work and timer overhead remain in `other_ms`. The `plan`
 field lists attempted routes in order, fallback use, candidate visits and
 score computations and reuses. Rejected attempts still count.
+`plan.field_score_probes` counts eligible comparisons that reach the field
+table after score bounds and byte filters. `plan.field_score_reuses` counts
+hits, including zero scores. Both reset on each question. The table shares
+the row budget, so a saturated request can recompute more complete rows
+while visiting the same candidates. Compare the answer and the logical
+visits independently of these counters.
+`source_fact_choices` measures standalone source facts below the ordinary
+match threshold. `considered` counts distinct matches in each planning pass,
+`admitted` counts insertions including replacements, and `retained` counts
+the units left for final selection. These counters accumulate across passes
+and reset for each question. They do not count delivered results.
 `candidate_strategies` counts per-store threshold decisions for empty
 results, single lists, membership probes, dense arrays and sparse maps.
 One question can have several attempts across five stores. The counters
 describe physical work and do not change the logical plan. `vocabulary`
 reports how many fields built a projected or full vocabulary and the total
 number of keys materialized in those fields. Direct matches and rejections
-that avoid vocabulary construction do not count. `field_work.eligible_pairs`
-counts field and query group pairs after the score bounds. Subtract
-`field_work.byte_mask_rejections` to obtain the number sent to the lexical
-matcher. These counts measure work inside a row. They do not change row
+that avoid vocabulary construction do not count. `field_work.input_fields`
+counts fields offered for scoring. `pruned_fields` counts those ruled out for
+every query group before constructing the scoring state. For remaining fields,
+`field_work.eligible_pairs` counts field and query group pairs after the
+score bounds. Subtract
+`field_work.byte_mask_rejections` to obtain the number reaching the field
+cache or lexical matcher. `shared_probe_misses` counts comparisons where
+one failed substring probe ruled out all aliases. `skipped_terms` sums
+the other alternatives in those groups. Neither counts field cache hits.
+`spelling_work` describes the bounded compact probe and the direct word
+check. `compact_positions` counts possible starts in folded bytes.
+`compact_skipped` counts positions rejected in complete blocks of 16
+before exact substring comparison. `compact_false_blocks` counts blocks
+that passed the two-byte test but failed the exact search. A block
+counts once even if several positions pass the initial test.
+For direct word checks, `word_positions`
+counts possible starts in the original field, `word_visited` counts those
+actually examined and `word_comparisons` counts those requiring a full
+spelling comparison. These counters reset for each question.
+These counts measure work inside a row. They do not change row
 visits or the candidate budget. The measurements contain no field values.
 For projected vocabularies, `key_work.length_matches` counts emitted keys
 with a requested length. `exact_probes` counts how many also passed the

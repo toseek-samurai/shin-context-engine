@@ -40,6 +40,7 @@ Json exchange_local_request(const LocalProjectRequest& request, const std::funct
     if (!request.source_range.is_null()) input["range"] = request.source_range;
     if (!request.inspect_symbol.empty()) input["symbol"] = request.inspect_symbol;
     if (!request.inspect_cursor.empty()) input["cursor"] = request.inspect_cursor;
+    if (!request.inspect_analysis.is_null()) input["analysis"] = request.inspect_analysis;
     if (request.diagnostic) input["diagnostic"] = true;
     if (!projection.empty()) input["status_projection"] = projection;
     if (request.command == "status" && !request.wait_for_ready) input["wait_for_ready"] = false;
@@ -51,10 +52,11 @@ Json exchange_local_request(const LocalProjectRequest& request, const std::funct
     const auto frame = input.dump() + '\n';
     if (frame.size() > request_limit) throw Error("service-frame-too-large", "Local request exceeds its byte limit.");
     service_write(*channel, frame, deadline, cancelled);
-    const auto response = parse_json(service_read(*channel, response_limit, deadline, cancelled));
+    auto response = parse_json(service_read(*channel, response_limit, deadline, cancelled));
     require_not_cancelled(cancelled);
-    auto result = mcp_runtime ? local_rpc::mcp_response(response,id,*mcp_runtime) :
-        control ? local_rpc::control_response(response, id, observer_version, core_version) : project_response(response, id);
+    auto result = mcp_runtime ? local_rpc::mcp_response(std::move(response), id, *mcp_runtime) :
+        control ? local_rpc::control_response(std::move(response), id, observer_version, core_version) :
+                  project_response(std::move(response), id);
     if (!control) result["request_trace"] = {{"request_id", digest(id)},
         {"session_correlated", !request.session_id.empty()}, {"model_id", request.model_id},
         {"model_attribution", request.model_id.empty() ? "unknown" : "caller-reported"}, {"task_outcome", "not-observed"}};

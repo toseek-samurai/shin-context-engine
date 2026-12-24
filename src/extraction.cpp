@@ -206,13 +206,11 @@ static void populate_markdown_indexed_text(const SourceDoc& doc,
         const auto end = std::min(doc.lines.size(), static_cast<std::size_t>(row.end_line));
         std::string body;
         for (auto line = begin; line < end; ++line) {
-            const auto text = redact_sensitive_text(compact_whitespace(doc.lines[line]));
+            const auto text = compact_whitespace(doc.lines[line]);
             if (text.empty()) continue;
             if (!body.empty()) body += ' ';
             body += text;
         }
-        // Sanitize the complete range before clipping, including secrets across the cutoff.
-        body = redact_sensitive_text(body);
         auto kept = std::min({body.size(), remaining, kMaxSectionIndexedTextBytes});
         if (kept < body.size()) {
             // A whitespace boundary preserves UTF-8 and never publishes a partial token.
@@ -547,7 +545,7 @@ static std::string first_present_json_context_value(const Json& object,
         }
         const std::string text = compact_json_context_value(*value);
         if (!text.empty()) {
-            return truncate_text(redact_sensitive_text(compact_whitespace(text)), 420);
+            return truncate_text(compact_whitespace(text), 420);
         }
     }
     return "";
@@ -577,7 +575,7 @@ static std::string jsonl_context_summary(const Json& object) {
             break;
         }
     }
-    return truncate_text(redact_sensitive_text(compact_whitespace(summary)), 420);
+    return truncate_text(compact_whitespace(summary), 420);
 }
 
 DocumentFactBuildResult build_fact_rows(const Profile& profile, const SourceDoc& doc) {
@@ -655,8 +653,8 @@ DocumentFactBuildResult build_fact_rows(const Profile& profile, const SourceDoc&
                                doc.path,
                                status,
                                first_present_json_context_value(object, {"area", "owner"}),
-                               redact_sensitive_text(title),
-                               redact_sensitive_text(summary),
+                               title,
+                               summary,
                                explicit_source.empty() ? "jsonl:" + doc.path + "#" + source_id : explicit_source,
                                authority_level,
                                doc.topics,
@@ -1051,7 +1049,7 @@ void add_source_fact_row(std::vector<FactRow>& rows,
     }
     const std::string record_type = language + "-" + kind;
     const std::string title = language + " " + kind + " " + name;
-    const std::string summary = truncate_text(redact_sensitive_text(compact_whitespace(declaration)), 420);
+    const std::string summary = truncate_text(compact_whitespace(declaration), 420);
     // Slugs discard punctuation and non-ASCII bytes. Automatic inventory can
     // select distinct files whose names have exactly the same slug.
     const auto id = profile.automatic_project_files
@@ -1716,6 +1714,7 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
             apply_syntax_source_facts(profile, path, syntax, lines, language, rows, relations, selected_paths);
         }
         enrich_language_source_facts(profile, path, language, lines, syntax, rows);
+        relations.cpp = std::move(syntax.cpp);
     }
     if (profile.automatic_project_files && (rows.empty() || (!structured.empty() && !is_web_text_extension(ext))) &&
         !ProjectFiles::is_document(path)) {
@@ -1772,10 +1771,9 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
         std::string content;
         if (!load_source_fact_content(profile, root, batch, path, source, content)) return false;
         const auto hash = reuse ? reuse->digest(content) : std::string{};
-        source.redaction_reason = redact_source(content, path).reason;
         // Even on a cache hit, resolve aliases against this generation's
         // observed configuration. Never retain original config in the cache.
-        if (content.size() <= 128 * 1024 && module_configuration(path) && source.redaction_reason.empty())
+        if (content.size() <= 128 * 1024 && module_configuration(path))
             configurations[index] = content;
         std::size_t chunks = 0;
         if (!reuse || !reuse->reuse(index, paths, hash, source, result.file_routing, large_corpus,
@@ -1792,7 +1790,7 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
             if (reuse) reuse->remember(index, result.file_routing, large_corpus, dependencies,
                                        rows, relations, source.routing_terms, chunks);
         }
-        // Use the masked bytes already in this scan, including on an
+        // Use the source bytes already in this scan, including on an
         // extraction hit. Rebind test descriptions after resolving links.
         collect_source_descriptions(source, content, rows);
         if (reuse) reuse->project_sealed_facts(index, path, rows);
@@ -1865,9 +1863,8 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     std::set<std::string> partial;
     for (const auto& row : source_rows)
         if (row.record_type.ends_with("-syntax-incomplete")) partial.insert(row.path);
-    for (const auto& source : result.sources)
-        if (!source.redaction_reason.empty()) partial.insert(source.path);
     bind_script_modules(paths.paths, indexed_paths, configurations, relations_by_file, partial);
+    bind_cpp_calls(paths.paths, indexed_paths, relations_by_file);
     result.relations = resolve_source_relations(relations_by_file, indexed_paths);
     return result;
 }

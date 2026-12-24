@@ -16,7 +16,7 @@
 
 namespace shin::context {
 namespace {
-// Compact, kit-local records of redacted extraction results, before global
+// Compact, kit-local records of extraction results, before global
 // resolution, sorting, caps or Retool decoration. No original source bytes.
 // Both directions share the field list. Decode only a verified private image.
 struct Miss {};
@@ -68,7 +68,7 @@ struct Budget {
     }
 };
 // Discard observations with a different structure before decoding them.
-constexpr std::uint32_t extraction_format = 3;
+constexpr std::uint32_t extraction_format = 5;
 struct Pack : Budget {
     std::string bytes;
     bool intern = true;
@@ -168,12 +168,16 @@ void fields(Stream& io, Facts& facts, Relations& in) {
         io(r.path); io(r.target); strings(r.candidates); io(r.line);
     });
     io.list(in.script, [&](auto& r) {
-        io(r.module); io(r.name); io(r.exported); io(r.kind); io(r.line);
+        io(r.module); io(r.name); io(r.selector); io(r.kind); io(r.line);
         io(r.source_symbol); io(r.source_start_line);
     });
     strings(in.namespaces);
+    io.list(in.cpp, [&](auto& r) {
+        io(r.scope); io(r.name); io(r.kind); io(r.owner);
+        io(r.line); io(r.end); io(r.owner_line); io(r.parameters);
+    });
 }
-// Frame every field, including redaction and span hashes, identically for
+// Frame every field, including span hashes, identically for
 // the per-file and global passes. An oversized group is never truncated.
 template<class Rows>
 std::string fact_identity(const Rows& rows, const IncrementalSources::Hash& digest,
@@ -456,7 +460,7 @@ void IncrementalSources::document(const Profile& profile, const SourceDoc& doc,
     owner.document_owner = true;
     auto& output = owner.document;
     const auto identity = digest(Json::array({digest(doc.content), doc.id, doc.kind, doc.doc_type, doc.area,
-        doc.status, doc.title, doc.summary, doc.topics, doc.content_hash, doc.redaction_reason,
+        doc.status, doc.title, doc.summary, doc.topics, doc.content_hash,
         doc.evidence_kind, doc.verification_level}).dump());
     const auto old = previous.find(doc.path);
     if (old != previous.end() && old->second.document) {
@@ -497,10 +501,9 @@ bool IncrementalSources::reuse(std::size_t index, const SourceFactPathResult& pa
     auto& file = *output_.at(index);
     file.sha256 = hash;
     file.content_hash = source.content_hash;
-    file.redacted = !source.redaction_reason.empty();
     const auto old = std::as_const(previous).find(source.path);
     if (old == previous.cend() || old->second.sha256 != file.sha256 ||
-        old->second.redacted != file.redacted || !old->second.extraction) return false;
+        !old->second.extraction) return false;
     try {
         std::string scratch;
         Unpack data{unpack(*old->second.extraction, scratch)};

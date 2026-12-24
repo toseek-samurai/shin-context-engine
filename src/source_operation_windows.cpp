@@ -33,18 +33,17 @@ void OperationWindows::observe(std::string_view excerpt) {
         if (std::popcount(words->word_bits(name)) >= 2) append_unique_string(labels, std::string(name));
 }
 
-void OperationWindows::refine_guide(Json& row, std::string_view masked, const SourceRedaction& redaction) {
+void OperationWindows::refine_guide(Json& row, std::string_view masked) {
     if (labels.size() < 2 || masked.size() > remaining ||
         !source_documentation_path(row.at("path").get_ref<const std::string&>()) ||
-        row.at("range_origin") != "bounded-text-fallback" ||
-        redaction.intersects(row.at("byte_start"), row.at("byte_end"))) return;
+        row.at("range_origin") != "bounded-text-fallback") return;
     remaining -= masked.size();
     std::optional<std::size_t> match;
     for (std::size_t begin = 0; begin < masked.size();) {
         const auto newline = masked.find('\n', begin);
         const auto end = newline == masked.npos ? masked.size() : newline + 1;
         const auto line = masked.substr(begin, end - begin);
-        if (line.size() <= 1024 && line.find('`') != line.npos && !redaction.intersects(begin, end) &&
+        if (line.size() <= 1024 && line.find('`') != line.npos &&
             std::count_if(labels.begin(), labels.end(), [&](const auto& label) {
                 return line.find("`" + label + "`") != line.npos;
             }) >= 2) {
@@ -65,7 +64,7 @@ void OperationWindows::refine_guide(Json& row, std::string_view masked, const So
 // through the same type name. Compare actual calls and declarations in
 // complete lines. Repeated uses of one stem still contribute just once.
 ImplementationDetails OperationWindows::find(const std::string& path, std::string_view masked,
-                                             const SourceRedaction& redaction, const Json* selected) {
+                                             const Json* selected) {
     if (!words || masked.size() > remaining || masked.size() > 24 * 1024 ||
         !source_program_path(path) || !source_implementation_candidate(path) ||
         path.starts_with("e2e/") || path.find("/e2e/") != path.npos) return {};
@@ -88,7 +87,7 @@ ImplementationDetails OperationWindows::find(const std::string& path, std::strin
         const auto end = newline == code.npos ? code.size() : newline + 1;
         auto text = std::string_view(code).substr(start, end - start);
         Line line{start, end, 0, 0};
-        if (text.size() <= 720 && !redaction.intersects(start, end)) {
+        if (text.size() <= 720) {
             line.terms = words->word_bits(text);
             if (line.terms) {
                 line.header = re2::RE2::PartialMatch(text, declaration);
@@ -116,7 +115,7 @@ ImplementationDetails OperationWindows::find(const std::string& path, std::strin
         Window candidate{i, i, 0, 0, lines[i].header, lines[i].exact};
         const auto indent = code.find_first_not_of(" \t", lines[i].begin) - lines[i].begin;
         for (auto j = i; j < lines.size() && j < i + 20; ++j) {
-            if (lines[j].end - lines[i].begin > 720 || redaction.intersects(lines[j].begin, lines[j].end)) break;
+            if (lines[j].end - lines[i].begin > 720) break;
             if (j > i && lines[j].header) break;
             candidate.last = j;
             candidate.operations |= lines[j].calls & ~subject;

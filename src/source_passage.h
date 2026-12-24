@@ -13,6 +13,32 @@
 
 namespace shin::context {
 
+struct StatementCue;
+
+// The FTS5 token view is valid only for the callback. Use the index's
+// built-in tokenizers directly so a query never needs a temporary FTS table.
+class SourceTokenizer {
+public:
+    enum class Mode { literal, porter };
+    SourceTokenizer(sqlite3* db, Mode mode);
+    template<class Visitor>
+    void each(std::string_view text, Visitor visit) const {
+        const auto callback = [](void* context, int, const char* stem, int size, int begin, int end) noexcept {
+            try {
+                (*static_cast<Visitor*>(context))(std::string_view(stem, static_cast<std::size_t>(size)),
+                    static_cast<std::size_t>(begin), static_cast<std::size_t>(end));
+                return SQLITE_OK;
+            } catch (...) { return SQLITE_NOMEM; }
+        };
+        scan(text, &visit, callback);
+    }
+private:
+    using Callback = int (*)(void*, int, const char*, int, int, int);
+    void scan(std::string_view text, void* visitor, Callback callback) const;
+    fts5_tokenizer_v2* api = nullptr;
+    std::unique_ptr<Fts5Tokenizer, void (*)(Fts5Tokenizer*)> instance{nullptr, nullptr};
+};
+
 // Ranking evidence only. A lexical match cannot establish a graph edge.
 struct SourcePassageMatch {
     unsigned strength = 0;
@@ -20,7 +46,7 @@ struct SourcePassageMatch {
     std::size_t matched_words = 0;
 };
 
-// Names observed in the masked lexical window of a single file, never
+// Names observed in the verified lexical window of a single file, never
 // shared between readers or treated as resolved symbol relationships.
 class PassageAliases {
 public:
@@ -52,6 +78,10 @@ public:
     struct Detail { int strength = 0; std::size_t offset = 0; };
     Detail detail(std::string_view text, std::string_view neighbor, SourceConcepts::Support shown) const;
     SourcePassageMatch match(std::string_view text) const;
+    bool seeks_statement() const { return statement_cue != nullptr; }
+    bool local_condition() const;
+    unsigned statement_score(std::string_view text, std::string_view path,
+                             std::string_view preceding = {}) const;
     SourcePassageMatch reference(std::string_view text, std::string_view name, unsigned support,
                                  bool documented, std::string_view setup) const;
     bool scoped_operation() const;
@@ -95,6 +125,10 @@ private:
                                SourceConcepts::Support original) const;
     static std::string split_case(std::string_view text);
     struct OperationWords;
+    void prepare_statement(std::string_view question, const std::vector<SourceConcepts::Word>& vocabulary);
+    std::uint32_t statement_arguments = 0, bound_names = 0;
+    bool absence_condition = false;
+    const StatementCue* statement_cue = nullptr;
     void prepare_operations(const std::vector<SourceConcepts::Word>& vocabulary, std::string_view question);
     const OperationWords* operation = nullptr;
     unsigned properties = 0;
@@ -116,8 +150,7 @@ private:
     std::span<const SourceConcepts::Word> leading_family;
     std::string object_stem;
     BehaviorMask behavior = 0;
-    fts5_tokenizer_v2* tokenizer = nullptr;
-    std::unique_ptr<Fts5Tokenizer, void (*)(Fts5Tokenizer*)> instance{nullptr, nullptr};
+    SourceTokenizer tokenizer;
     std::map<std::string, std::size_t, std::less<>> words;
     // IDs 0..63 are query stems. Separate uninterrupted runs so overlapping
     // pairs in different parts of a question cannot form a longer phrase.

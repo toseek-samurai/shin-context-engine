@@ -1,6 +1,6 @@
 # Architecture and scope
 
-This guide describes the search and indexing architecture in dev.169.
+This guide describes the search and indexing architecture in dev.171.
 For installed behavior, check the [published preview](README.md#current-preview)
 and the component versions in your kit. The [glossary](../GLOSSARY.md)
 distinguishes qualification, availability and coverage.
@@ -140,6 +140,12 @@ for admission, source verification or safety checks. Full Brief/Eval diagnostics
 separate computed and reused scores from the unchanged logical visit counters.
 The estimate describes retained scoring data, not process RSS.
 
+The document coverage planner reuses complete fact scores from earlier
+passes. Preliminary plans retain new scores for later ranking passes.
+The final coverage pass can score standalone source facts with the field
+table alone on a cache miss. Document facts still use the row cache
+because following lifecycle relations can revisit them.
+
 Brief also prepares a small exact-key plan for the same immutable query
 groups. It deduplicates raw, normalized and compact spellings using the
 indexer's signal rules. When a fresh field needs a vocabulary, the normal
@@ -160,7 +166,64 @@ spelling of every alias. An ASCII field of at most 96 bytes can skip that
 comparison only when it lacks a required bit. ASCII case pairs share bits.
 Collisions leave the exact matcher in charge. Longer fields, non-ASCII
 fields, groups with a non-ASCII spelling and later groups bypass this filter.
-All rows still count toward the same admission and resource limits.
+If every group is impossible, Brief skips constructing the field's scoring
+state. The remaining fields keep their relative order for tie breaking.
+Indexing and callers that prepare their own fields still see every field.
+
+Several aliases can share one necessary substring. For example, a field
+that lacks `client` cannot contain `clients` either. The plan can test the
+shortest compact spelling once when every alternative contains it and
+all use the same bounded ASCII probe. This applies to groups of 2–255
+alternatives among the first 64 groups, with nonempty compact spellings
+up to 32 bytes and fields up to 16 KiB. Only a miss rules out the group.
+Hits still require the original word, phrase or path checks in alias order.
+Unicode fields and prepared vocabularies keep the ordinary matching rules.
+
+For bounded compact probes, the reader tests two bytes at 16 possible
+starting positions together. It checks the first byte and initially
+prefers the rightmost byte that differs from it. A possible match
+triggers an exact search across just those 16 starts, including the full
+key at the last start. If none matches, the reader rotates the second
+offset for the next block. Short tails use individual comparisons.
+A separate check for a complete ASCII word scans both cases of the
+initial letter in one pass over the original field. It verifies both
+word boundaries, including identifier transitions, and the full spelling
+before accepting a direct match.
+
+The 16 KiB limit bounds temporary folded text per field. Larger fields
+use streaming checks for each spelling, so multiple lookups can cost
+more than repeated searches in one folded string. Neither route truncates
+the field at this threshold.
+
+Different rows often repeat a path, record type or identifier reference.
+After the first eligible row computation, the exact-key plan can reuse these
+comparisons in a 64-slot table charged to the same 4 MiB budget. The table
+owns up to 96 bytes per spelling and records scores, including zero, by
+query group. A hash selects a slot. The field kind, weight and every byte
+must match before reuse. If a comparison prepared a vocabulary for later
+groups, a hit restores the same projected keys. Longer fields, more than
+64 groups, caller-prepared fields and queries without an exact-key plan
+use ordinary scoring. The table never retains a source row or a query
+result across requests.
+
+Brief checks up to 256 identifiers per fact for duplicates in a fixed table
+of positions into the decoded row. Equal hash slots require exact string
+comparisons. For each fact category, Brief counts matches and duplicates
+before comparing the borrowed row with the last retained hit and the
+per-path limit. Only contenders need an owned copy of the ranked evidence.
+
+For indexed Brief and coverage planning, a resident reader checks the
+offset, byte limit and end of file before decoding a slice of its immutable
+snapshot. Empty slices are rejected. Within one pass, the first matching
+fact for an ID retains a reference to its encoded bytes and the decoder for
+its store. A repeated ID triggers decoding of that first row once. All
+rows sharing the ID are then compared by full decoded value, including
+source ranges and provenance. File reads and sequential scans use owned
+rows because their input buffers are temporary. These references expire
+before the pass returns. Selected evidence owns its contents.
+The ordinary indexed pass releases its duplicate keys before subsequent
+coverage checks. All rows still count toward the same admission and resource
+limits.
 
 #### Matching terms and covering documents
 
@@ -182,6 +245,31 @@ returning the typed index. The input remains bounded at 16 MiB and 65,536
 owners. A session can reuse a parsed index only for identical input bytes
 up to 1 MiB. Larger inputs are parsed on demand. No parsed owner index
 survives its retrieval session.
+
+The generated fact decoder walks the parsed object in the writer's field
+order. Each field name must match before the decoder consumes its value.
+At the first mismatch it looks up that field and all remaining fields
+from the start of the object. This preserves first-key lookup for duplicate
+keys, optional fields and reordered rows. Both paths use the same range,
+identifier and provenance checks. The cursor lives for one row.
+
+The planner tracks matching term groups for every unit. Section pruning
+needs the best evidence by both type and term group. Once the section pass
+ends, the planner keeps fact representatives only for the selected route.
+Preserving row ranking uses the best fact per type. Extending coverage
+uses the best fact per term group. Both routes retain the same scoring,
+tie order, provenance and candidate budgets.
+
+A source fact below the ordinary match threshold cannot gain coverage from
+another row. When extending coverage, the planner compares such facts with
+the same set of matched term groups. Their relative order stays fixed as
+other terms are covered. Once one wins, the others add no new groups.
+For a request selecting at most K units, the best fact on each of the best
+K distinct paths is sufficient. At most K−1 paths can have filled their
+per-file allowance before the last selection. Ties use the full unit key.
+The planner still scores and counts every match. Ordinary hits and document
+units keep their existing selection rules. When the temporary table reaches
+its bound, new group sets use exhaustive selection.
 
 ### Source scope and output limits
 
@@ -213,6 +301,24 @@ unknown identities and a new connection require a snapshot or fresh query.
 latency and process-scoped memory. These features are included in the
 [current preview](README.md#current-preview). Answer correctness is assessed separately.
 
+The stdio adapter uses the SDK response worker for both successful tools
+and errors. On completion, the tool signals that worker. The worker checks
+the pending futures under the queue mutex before sleeping, so completion
+before enqueue or during a scan cannot cost a polling interval. The SDK
+timer remains available for other asynchronous handlers. Delivery, cancellation
+and the release of admission slots still use the original response path.
+The [SDK build](../shared/cmake/Mcp.cmake) applies this change to the pinned
+sources in the build directory. It participates in the adapter contract.
+
+For a repeatable latency check, pass `--mcp-samples 20` to the
+[installed service probe](../tests/tooling/probe_installed_local_service.py).
+It times extra diagnostic calls on the first project's warm connection.
+The probe rejects refusals and snapshot changes. The optional `warm_mcp`
+summary stores p50 and p95 in milliseconds. Wall time includes the local
+RPC and the cost of writing and decoding MCP frames. The time outside
+the RPC also includes client scheduling. Percentiles are computed for
+each metric independently and cannot be added together.
+
 Managed projects admit eligible text regardless of extension. A CSS, SCSS,
 HTML or Razor result identifies a bounded source range. Use the browser,
 template engine or compiler to verify its runtime effect. Check `source_scope`
@@ -225,11 +331,72 @@ Users can speak to their agent in any language. UI locale does not affect
 retrieval. Identifiers, paths, diagnostics and source literals keep their
 original spelling, including non-ASCII text.
 
-The source reader keeps token positions from the temporary
-[SQLite FTS5 vocabulary](https://www.sqlite.org/fts5.html#the_fts5vocab_virtual_table_module)
-until it chooses the search direction and checks adjacent technical terms.
-The lexical ranking still uses deduplicated Porter stems and BM25. This
-provides a baseline for comparison with [lexical code search research](https://aclanthology.org/2021.nlp4prog-1.10/).
+The source reader invokes SQLite's built-in FTS5 tokenizers directly.
+It consumes `unicode61` tokens in source order for search direction and
+adjacent technical terms. For BM25 it selects the first spelling of each
+Porter stem and orders the stems consistently. The request owns the query
+text and its expansion. It creates no temporary vocabulary tables.
+When scoring descriptive fragments, a query-local mask rejects stems
+whose initial byte and length cannot match a query term or an alias.
+Collisions still require an exact stem lookup. Identifier matching consumes
+tokens in order, including unmatched tokens that break adjacency.
+
+The immutable chunk table uses an FTS5 auxiliary function for unweighted
+BM25. It counts each phrase directly from its positions and scores the
+phrases in SQLite order. A reader can reuse the token count of each row.
+Each reader fills them on demand from FTS5, using the verified row order
+for sparse incremental IDs. The table costs two bytes per chunk, at most
+128 KiB charged against the 4 MiB SQLite page-cache target. Counts that
+do not fit are read directly. Temporary routing fragments use SQLite’s built-in BM25
+because a subsequent question can assign the same row ID to different text.
+
+For up to 16 single ASCII alphanumeric terms the reader can rank a first
+window from in-memory posting lists. FTS5 supplies each missing list in
+row order. Only complete, nonempty lists enter the dictionary. A posting
+stores a dense row ordinal and the term frequency in four bytes. The
+reader maps the ordinal back to the verified row ID before delivery.
+Weights, scores, cursors and the 128-row scoring block are request-local.
+The dictionary and postings share at most 1 MiB charged to the same
+page-cache target. Capacity is checked against the worst case before
+scanning. Recycling happens between requests. Phrases, additional compound
+identifier expressions and over-budget requests use the SQL ranking path.
+
+The durable FTS5 table still receives incremental changes. Every published
+reader starts with an empty posting cache, including after a one-file
+change. No cached list crosses a snapshot boundary or goes to disk. The
+first lookup reads only the requested postings from the updated table.
+
+Both paths keep a bounded prefix of the BM25 results. If too
+many high-scoring rows come from the same files, the reader continues in
+SQL in the same order, using the row ID to break ties. The continuation can reach
+the last match. The limits on scored excerpts and delivered results still
+apply. See [lexical code search research](https://aclanthology.org/2021.nlp4prog-1.10/).
+
+For large projects the immutable table holds file vocabulary. Several
+rows can point to one file. The reader counts distinct paths and checks
+for another match beyond the shortlist before reporting complete coverage.
+The first 65 ranked rows are an optimization, not a coverage limit. The
+reader still verifies at most 16 files per question.
+
+Each selected file is reopened, checked against the published hash and
+verified before refinement. Within one snapshot the reader can reuse a
+verified file's partition by storing each chunk length and fallback flag
+in two bytes. The directory and lengths share 64 KiB of the page-cache
+target. When a completed parse reports a syntax error, the reader can
+reuse the full text partition with its fallback labels. A parser failure,
+cancellation, traversal limit or incomplete partition cannot supply these
+cached ranges. Changed sources must pass qualification again.
+
+The reader expands compound identifiers in a path once per file. Each
+fragment gets the original path, original bytes, path terms and fragment
+terms in the same order, including repeated spellings. The scratch buffer
+belongs to that file and is overwritten for each fragment. When a name
+is optional, the scorer checks for independent evidence in masked code
+before scoring declarations. A required name still gates selection unless
+a verified alias supports the match.
+
+The reader ranks fresh projections in a temporary FTS5 transaction. Rolling back those
+inserts after ranking leaves the empty table ready for the next question.
 
 The distinction between [grammatical subject](https://universaldependencies.org/u/dep/nsubj.html)
 and [agent in a passive clause](https://universaldependencies.org/u/dep/obl-agent.html)
@@ -247,11 +414,40 @@ the existing per-file and overall budgets. The selected-only refresh
 route cannot introduce graph-derived windows.
 
 For descriptive implementation questions, the reader inspects at most 96
-distinct masked fragments for ranking. It first checks adjacent words in a
+distinct verified fragments for ranking. It first checks adjacent words in a
 function name using the index's Porter tokenizer. For example, “Where are
 invoice rows compared?” can find `compare_invoice_rows` among many callers.
 A diagnostic needs support in the surrounding code. Up to two files with
 strong evidence can lead the lexical results.
+
+For a question about a single operation, the same inspected fragments can
+also supply one supporting statement. The reader uses the question's
+existing word stems to distinguish the action from its object. For example,
+“Where is the retry count incremented after clearing the queue?” favors
+`++` on a retry counter. Clearing the queue describes when to increment.
+The reader skips ambiguous actions and top scores tied across files.
+
+The reader scores both sides of the operation in masked code and checks
+nearby terms for independent support. A loop condition cannot supply the
+operand of a separate update. For a call or comparison, a simple assignment
+immediately above it can explain a bare argument. A nearby guard such as
+`if (items.empty())` can help when the question asks about an empty
+collection. If the question names no stronger operation, an explicit
+empty or zero test can support a match. An assignment of a named bound
+to a setting can also explain a limit. These two hints refine only the
+leading file. A guard at the very start of a fragment can use a bare
+variable's adjacent initializer from the preceding fragment only when
+both were already inspected and meet at exactly the same byte in that
+file. No extra files or fragments are read.
+
+An eligible fragment can take the second position while the first stays
+in place. Overlapping ranges are skipped. If a secondary lexical result
+already covers exactly that fragment, its text can get delivery priority
+without changing the order of the candidates. The same eight-candidate,
+two-per-file and delivery limits apply, so lower-ranked context can change.
+This is a ranking hint. It cannot prove a dependency or a runtime effect.
+Questions about a callback count or budget can ask for a guard in the implementation.
+Explicit requests for sites passing callbacks retain the function-value route.
 
 For JavaScript and TypeScript, declaration hints also cover named functions
 with destructured or default object arguments and arrow bindings with simple
@@ -278,6 +474,15 @@ lexical excerpt stays in place and up to four other files can compete for
 the remaining slots. Large projects use the same grouping to choose up to
 four of the 16 files when their initial file window overflows.
 
+For identical text and code fields the scorer can tokenize once and keep
+both field weights. A comment or string removed from the code field still
+requires independent evidence in the remaining code. On POSIX, a group
+of reads within a verification phase can share an open root directory.
+The reader checks the root identity and access again, opens each file,
+checks its current bytes against the snapshot and releases the directory
+when the phase ends. No file body or permission decision carries over
+to another request.
+
 A simple type alias such as `using Hub = Harbor;` or a named import such as
 `import { Harbor as Dock }` can help a question about a harbor find code that
 uses the local name. The reader collects up to eight bindings per file from
@@ -288,7 +493,7 @@ hint with no effect on symbol resolution, caller counts or access.
 
 #### Project terminology
 
-During indexing, Shin extracts project terminology from the same masked
+During indexing, Shin extracts project terminology from the same verified
 sources that produced the syntax records. A guide that spells out
 “Deferred Boarding Permit (DBP)” can help a later question about issuing a
 permit find `issueDbp`. The initials must agree. Conflicting expansions
@@ -312,7 +517,7 @@ callers have different locations, even if they share a name. It ignores
 calls from tests in this step. No operation is attributed to another
 function through a call.
 
-An incremental build observes the current masked bytes even when
+An incremental build observes the current original bytes even when
 reusing extracted declarations. It rebinds clues against the current
 documents and graph. A cached reader uses the glossary from the admitted
 snapshot. The glossary has a shared limit of 48,000 rows and 4 MiB.
@@ -348,7 +553,7 @@ The name provides a location. It cannot prove what the function does.
 An implementation description can end at a partition boundary. The reader
 can include the next declaration line with the matching comment when two
 distinct question stems occur in the comment and one indexed declaration
-starts immediately below it. The masked bytes must be contiguous in the
+starts immediately below it. The original bytes must be contiguous in the
 same file and snapshot. Both spans pass hash checks and the complete line
 must fit alongside the original excerpt in 1,024 bytes. The reader reserves
 at most one of the 96 fragment inspections for this step. It keeps the
@@ -360,7 +565,7 @@ For Python, an exact definition question can reach a function with no
 resolved incoming calls. If the graph has no matching target, the reader
 checks a complete posting for the exact, case-sensitive name in the
 published glossary. Multiple indexed locations cancel this hint. The
-reader verifies the name and signature with Tree-sitter in the masked
+reader verifies the name and signature with Tree-sitter in the verified
 source at the recorded line. A decorator can occupy that line. Typed
 signatures, nested defaults and async functions use the same syntax check.
 The glossary is selective, so this lookup cannot establish global uniqueness.
@@ -377,7 +582,7 @@ Header and statement excerpts each use at most 24 whole lines and
 After graph evidence, an overlapping function can also supply a missing
 range of whole lines within 1,024 bytes. The reader probes at most 64
 location records and checks at most four overlapping ranges in already
-opened files. Each range must match its masked source hash and fit in
+opened files. Each range must match its source hash and fit in
 4,096 bytes, or 16,384 for Python. A condition question keeps its lexical
 ranking. Selected-only refreshes skip this enrichment. If space remains,
 a selected implementation excerpt may finish a clipped boundary line
@@ -436,7 +641,7 @@ promote it without duplicating the source. Selected-only reads skip this
 lookup.
 
 The reader also gathers clues for one question from the current project's
-masked text. For example, a guide may say that departing
+indexed text. For example, a guide may say that departing
 travelers receive a paper voucher through `issueStub`. A question about
 paper vouchers can reach that exact definition even if the function body
 uses different words. A two-column Markdown table can pair a marked name
@@ -460,21 +665,21 @@ resolved name, file and declaration line. An unrelated declaration named
 identify a caller by at least three matching words in its name. If the
 question gives all three to six words of a compound name in order, one
 separate dependency word can be left out of the coverage denominator.
-The reader must still verify the name and declaration line in the masked
+The reader must still verify the name and declaration line in the verified
 fragment. If that owner has one distinct resolved call or constructor target, its definition
 can contribute a verified excerpt. Before assigning the last file slot,
 the reader can open the proposed caller inside the same window. It checks
 for homonymous owners across the published graph and declaration index,
 including outside that window. A competing owner, multiple targets or more
 than 512 outgoing records on the file disable this hint. For a typed script
-binding with a complex signature, the reader can parse the complete masked
+binding with a complex signature, the reader can parse the complete verified
 declaration again within the 1,024-byte window. The exported name and line
 range must agree with the resolved call. The reader uses only the current
 snapshot and skips graph hints on selected-only refresh reads.
 
 A description can rank a use site above a definition whose name does not
 appear in the question. After collecting the regular context, the reader
-can follow one distinct resolved cross-file call from the leading, unmasked
+can follow one distinct resolved cross-file call from the leading
 excerpt. The call site must be inside that excerpt. Its graph record must
 identify a syntax declaration by file, name and exact line range. Repeated
 calls to that declaration count once. Competing targets, a file with over
@@ -485,7 +690,7 @@ This candidate uses the remaining relation and related-body budgets. It
 keeps the original eight-candidate order and carries the actual source line
 in the outgoing relation. The reader reuses a file already verified for
 the query when possible. A new read must pass the same snapshot, byte and
-redaction checks. A large declaration can still be omitted.
+range checks. A large declaration can still be omitted.
 
 #### Caller and callee direction
 
@@ -539,7 +744,7 @@ If a popular name has too many occurrences to inspect, the reader asks
 the positional index for declaration prefixes such as `function` or
 `class` next to the strongest names. The narrower lookup must fit in
 full. Code must still contain a matching case-sensitive declaration after
-masking. Equally strong candidates in different files cancel promotion.
+removing comments and string literals. Equally strong candidates in different files cancel promotion.
 These additional clues expire with the question.
 
 ### Selecting source excerpts
@@ -634,7 +839,7 @@ compare other declarations in the same bounded set. It can also return one
 `implementation-detail` from a leading file. For example, the name can
 identify a boarding queue while a separate statement releases a seat when
 a ticket expires. The reader looks for a cluster of additional terms in
-the code. It can join contiguous masked partitions and trims the result
+the code. It can join contiguous verified partitions and trims the result
 before an existing excerpt. The two excerpts share the ordinary eight
 slots. A detail can belong to a different function in the file. It supplies
 no evidence of a call between the two regions.
@@ -667,7 +872,7 @@ into the project glossary. A lexical match can still point at the wrong implemen
 
 An `implementation-window` can start at a function signature near the end of
 a partition. The reader can use the following contiguous partition from the
-same masked file to finish the excerpt within 1 KiB. The ranking hint alone
+same verified file to finish the excerpt within 1 KiB. The ranking hint alone
 cannot establish the function's extent. If the published syntax records give
 a unique matching range and its hash agrees, one spare related excerpt can
 show the next whole lines inside it. Graph evidence keeps its slots. The
@@ -678,7 +883,7 @@ selected-only refresh route never appends this continuation.
 Core extracts file-local declarations and uses from the accepted syntax tree.
 Each generation binds local and imported calls, JSX tags, constructor sites
 and function values against its scanned files.
-Configuration inputs come from already observed, redacted project bytes.
+Configuration inputs come from already observed project bytes.
 The binder supports relative imports, literal `paths`, `baseUrl`, local
 `extends`, direct workspace exports and bounded named or star forwarding.
 Type-only bindings, shadowing, competing targets and cycles can prevent
@@ -725,14 +930,14 @@ formatter used?” still asks for usage sites. In JavaScript and TypeScript,
 including JSX and TSX, a resolved call in the same file can pair a selected
 function with an excerpt showing its arguments. A selected call can also
 lead back to a named function. The reader checks the declaration hash,
-the masked source and the selected range before spending one of the four
+the verified source and the selected range before spending one of the four
 related slots. The compact view favors this pair over whole imported files.
 An ambiguous match or a selected-only refresh skips this expansion.
 
 For multi-part implementation questions, Core compares stems in calls
 and declarations within the files already selected. It checks the original
 lexical spans before refining the excerpts and chooses graph edges from the
-delivered ranges. The comparison shares a 64 KiB work budget across masked
+delivered ranges. The comparison shares a 64 KiB work budget across verified
 sources, with at most 640 lines per code file. It can spend one related
 slot on a second requested operation. A unique documentation line listing
 two identifiers quoted in these excerpts can provide a compact reference.
@@ -773,9 +978,12 @@ Observer can place up to eight lines in one JSON segment of at most 256
 source bytes. Each label identifies the starting physical line and byte
 offset in the body. Count decoded newlines within the segment to recover
 subsequent line numbers. Previously admitted bodies remain visible.
-Redacted bodies and direct file reads keep individual line labels.
-The receipt still lists every displayed and omitted body. Redaction rules,
-source coordinates and hashes remain attached to the same evidence.
+Direct file reads keep individual line labels.
+For printable ASCII segments without quotes or backslashes, the renderer
+can write the JSON quotes and an optional escaped final newline directly.
+The JSON library handles all other segments, including UTF-8 validation.
+The receipt still lists every displayed and omitted body. Source coordinates
+and hashes remain attached to the same evidence.
 Consecutive path-only omissions with the same role and reason can share
 one `OMISSION` line. The `paths` array retains complete paths in order,
 including repetitions. Omissions with symbol or range details stay
@@ -790,10 +998,23 @@ query and checks all participating files before returning the result.
 
 One-shot and resident queries share the context delivery module. It owns source
 view projection, response fields and delivery summaries. The bounded renderer
-returns its structured receipt alongside the text; internal summaries consume
-that receipt directly. Callers retain admission, publication locks and final
+borrows the native evidence during projection and returns its structured
+receipt alongside the text. Internal summaries consume that receipt directly.
+Callers retain admission, publication locks and final
 source/authority verification. Retained partial context keeps its distinct
 verification and unknown-delivery semantics.
+
+The resident worker encodes its RPC reply once. The byte limit and worker
+metric cover that encoding plus one line terminator, excluding the private
+worker envelope. The coordinator validates the incoming frame and adds
+reader reuse information before enforcing the outgoing limit independently.
+The client checks request identity, versions and outcome before taking
+ownership of the result.
+
+Ordinary queries and follow-up reads on a fully qualified resident reader
+skip the scheduler journal. Status and explicit diagnostic requests still
+sample it. The journal is separate from the live change monitor, authority
+checks and source verification required for every retrieval.
 
 ### JSX usage and file inspection
 
@@ -801,7 +1022,7 @@ For a shared-control question, the source reader can reserve up to four of
 eight candidates for matching declarations. It ranks reuse by distinct
 importing files with observed tags. Large projects use the same sixteen-file
 verification window for those owners and lexical matches. Returned excerpts
-start at the declaration and retain the ordinary hash and redaction checks.
+start at the declaration and retain the ordinary hash checks.
 The compact view can also show two exact usage lines. Observer counts only
 examples delivered in that view. Core counts distinct resolved consumer lines
 separately from the number of importing files. Both counts exclude test and
@@ -831,6 +1052,107 @@ and literal CMake links add structural evidence. Explicit HTTP comparisons
 operate on two authorized, independently verified inspection results. They
 do not merge the projects or establish runtime reachability.
 
+### Snapshot-bound analysis views
+
+Optional `inspect` views run on demand. They use the existing scanned source
+bindings, syntax parsers and immutable relation graph. The service checks
+the accessed module files and paths in the delivered evidence before return.
+The ordinary inventory stays independent of these requests.
+
+- `surface` walks relative JS/TS module exports, including imported aliases,
+  type-only exports and ordinary star re-exports. Explicit names shadow stars.
+  Star exports omit default. Different origins for one name are ambiguous.
+  Each request has eight module levels, at most 16 opened modules and 1,024
+  export steps. Star expansion establishes the name set before paging.
+  Named re-exports outside the selected entry page require no module reads.
+  Package resolution, CommonJS evaluation and compiler semantics are outside
+  this view.
+- `context` selects a declaration by spelling and optionally its name line.
+  The definition comes first. Previews use complete physical lines in the
+  target and up to three other files. Locators survive text clipping.
+- `impact` maps current line ranges to syntax declarations. A method edit
+  does not automatically select its class. Up to 16 affected declarations
+  share a bounded scan of incoming links and a separate 2,048-edge budget
+  for named chains of up to three hops. Deletions need previous evidence.
+
+Each source is at most 1 MiB and the request reads at most 4 MiB of text
+for analysis. The page carries at most 16 rows (15 for exports) within a
+6 KiB analysis budget inside the client's 8 KiB view. Cursors bind the
+root, snapshot, file, symbol and analysis options. Counts describe observed
+evidence. A missing reference cannot establish that the caller does not exist.
+
+### JavaScript and TypeScript method calls
+
+A call on a known receiver can point to the method declaration. The
+syntax walk records lexical scopes, construction, parameter annotations
+and writes before binding receivers. A typed variable may receive a
+matching constructor in a separate setup callback. Arrows capture
+`this`. An ordinary function starts a new scope for it.
+
+Shin resolves imports and re-exports against the current files, then
+checks instance and static members separately. It follows up to eight
+`extends` links and selects the nearest implementation. A `super` call
+starts at the parent. Cycles and overlong chains stop resolution.
+A field or accessor can hide a method. An incomplete class cannot
+establish the absence of an override.
+
+A named function, a function held in a constant or a static method can
+supply a receiver when its sole result is an explicit `new` expression.
+This covers both `make().flush()` and `const q = make(); q.flush()`.
+Branching returns, async factories and return annotations alone do not
+identify the instance. Speculative factory sites use remaining slots
+after direct calls. A same-line chained call can share its factory's
+existing observation.
+
+A visible prototype change can invalidate calls in other modules.
+Simple local aliases, assignments, deletes and common `Object` and
+`Reflect` writes invalidate the affected member. Unknown keys can affect
+all methods. Binding the same method back to `this` preserves it. For a
+fresh instance, a single adjacent assignment of a known local function
+followed immediately by a call can instead point to that function.
+Shin checks the original method first to avoid treating a setter as
+a replacement. It skips an uncertain call rather than guessing by name.
+
+File-local syntax can be reused. Each generation binds parents, factories
+and mutations again, even when the caller is unchanged. The graph keeps
+the implementation's syntax range and, for methods, its `target_class`.
+An optional `call_resolution` explains `inherited`, `super`, `factory`,
+`factory-inherited` and `assigned-function` sites. Direct sites omit it.
+The last case targets a function without a class. Nested callbacks stop
+caller attribution. The `member-dispatch-not-exhaustive` advisory remains
+important for annotations, proxies, decorators, unseen mutations and
+data flow beyond these static checks.
+
+### Direct calls and declaration evidence
+
+For C++ the syntax pass records free functions, namespace-qualified calls and
+directly bound local `const auto` lambdas. A lambda owns its own calls.
+The binder runs over the current file set after both full and incremental
+extraction. It requires a unique matching definition. A cross-file call
+also needs a directly included definition or an explicit common header with
+a matching prototype. It skips competing overloads, shadowed names and
+unsupported forms. Class dispatch, type inference, transitive includes and
+macro expansion are outside this analysis. The grammar can insert a missing
+type before `{}` in a default parameter. This narrow gap preserves independent
+call evidence without clearing the incomplete-syntax flag. The impact pack
+can follow callers of a changed or removed C++ function in the historical
+snapshot, including a function template beginning above its name.
+
+[Path queries](cli.md#follow-a-path-between-two-functions) bind names in the
+observed graph. They distinguish owners by path, symbol and declaration line.
+Breadth-first traversal visits at most four hops and probes at most 512 outgoing
+entries after endpoint lookup. Only resolved direct calls with syntax targets
+can extend a path. Each call line and the terminal declaration must pass the
+usual source binding and byte checks. A failed path leaves ordinary
+search evidence available. A missing path never establishes absence.
+
+For descriptive implementation questions a spare related slot can carry one
+additional declaration excerpt. The selector inspects up to 2,048 postings
+for distinct name terms, skips dense postings and declines ties. The excerpt
+must contain the proposed identifier in verified code. It ends before the next
+known declaration and uses at most 21 lines and 960 bytes inside the existing
+view budget. A name match cannot create a graph edge.
+
 ## Quality gates and performance limitations
 
 The background service schedules verification independently of foreground
@@ -847,10 +1169,11 @@ Only the primary retains idle checkpoints. Each worker generation has a
 distinct identity. A worker change still requires independent verification
 before the reader can reuse a previously qualified result.
 
-On macOS the service launches refresh workers with the allocator hint
-`MallocSpaceEfficient=1` to reduce retained memory between checks. Only
-the refresh process receives this setting. Correctness and resource
-admission are independent of allocator support. POSIX refresh workers
+On macOS the service launches refresh workers and resident readers with
+the allocator hint `MallocSpaceEfficient=1` to reduce the memory retained
+after qualification. The parent and one-shot workers keep their existing
+allocator policy. Correctness and resource admission are independent of
+allocator support. POSIX refresh workers
 sleep on the control socket between requests. Incoming frames and a
 parent disconnect wake them directly. Active requests keep their deadlines.
 
@@ -984,10 +1307,33 @@ with the checkpoint miss. A lost or oversized macOS event batch invalidates
 the native stream for all its subscribers. A new subscription cannot reuse
 that stream. A fresh full qualification is required for each affected scope.
 
-#### Candidate validation and secret checks
+On macOS, starting a new FSEvents stream can block behind delivery on a
+different stream. Optional executable, checkpoint and source inventory
+watches allow 20 ms for native startup. Only one optional startup can be
+in flight per process. A late stream has no subscribers and never enters
+the shared pool. Initial event delivery has its own 20 ms budget. A missed
+budget restores direct verification. The worker cannot create a checkpoint
+or confirm a candidate through a deferred observation. After a successful
+full check without a checkpoint, a retained session for the same binding
+retries observation synchronously before another full check, subject to
+the descriptor reserve. Under descriptor pressure the worker can keep
+the binding digest for this retry. It releases the watcher, checkpoint
+and cached reply.
+This keeps short idle passes from repeatedly missing the opening budget.
+Changed or unsuccessful projects discard the session. Refresh diagnostics
+record `native-start-deferred` for a deferred checkpoint watch and
+`observation-deferred` for an incomplete opening drain. Existing checkpoint
+reuse still requires both synchronous delivery checks. The service and
+resident readers keep their mandatory watches.
+
+#### Candidate validation and source integrity
 
 Before candidate validation, the generation fingerprint checks its fresh source
-inventory against the one admitted for the build. Automatic validation can
+inventory against the one admitted for the build. Core hashes the inventory
+in compact JSON key order, one row at a time. The local and portable
+fingerprints share the hash state through the link dependencies. Only the
+local fingerprint includes the output directory. Each observation starts
+from fresh inputs and retains no per-file JSON tree. Automatic validation can
 recheck that inventory between gates when it observes a source change.
 A mismatch abandons the candidate, and other scopes keep their checkpoints.
 The refresh worker releases the generated buffers once the private candidate is
@@ -1000,10 +1346,9 @@ For automatic projects, the refresh worker hands the observed inventory,
 source audit and verified snapshot directly to qualification under the same
 publication lock. Independent reads use at most two workers and 512 KiB
 of queued file data, with larger files handled individually under the
-existing file limit. Once the reads finish, up to two workers hash and
-scan eligible text in those same buffers. The caller records each result
-in traversal order and sorts findings by path. If the file cap changes
-the selection, the audit runs again on the final sorted set.
+existing file limit. The caller hashes each verified buffer in traversal
+order. If the file cap changes the selection, the audit runs again on the
+final sorted set.
 During an automatic scan on macOS or Linux, concurrent reads in one batch
 share a directory descriptor. Each read checks the named root identity
 before and after reading, rechecks access and opens the file afresh. macOS
@@ -1011,10 +1356,18 @@ rejects symlinks in a single relative open. Linux opens each component with
 no-follow semantics. Windows keeps its native handle checks. No open source
 file or directory is cached between scans.
 
-The assignment scanner checks whether a key can end before a separator.
-When there is a possible match, RE2 receives the complete original input.
-Signature rules still run independently. Physical-line review, copied-value
-detection and redaction attribution are unchanged.
+Content selection operates at the file boundary. Text in admitted files
+can appear in the index, search results, reads and optional local exports.
+Shin does not inspect values for credentials. Checkpoints and execution
+reports follow the same policy. Path safety, authorization, schema checks,
+size limits and source hashes apply independently.
+
+Doctor parses the publication manifest once per invocation. It keeps the
+original bytes, row counts and exclusion binding, then
+releases the parsed tree before scanning the large artifacts. It checks
+the manifest on disk against those bytes before using the retained fields
+and again after the source audit. Even an edit that preserves the JSON
+values invalidates that check.
 
 For large automatic indexes, doctor can validate the lexical dictionary
 and the fact rows concurrently within the worker limit. Both checks must
@@ -1025,10 +1378,10 @@ and independently verifies the candidate and published bytes.
 Large metadata passes split the ordered paths between at most two readers.
 Both document and source expectations must agree for a shared path. Each
 pass reads fresh file stamps and joins its workers before continuing.
-The closing byte pass uses the same ordered union of both selections.
-It borrows paths and expected hashes from the locked inventory until all
-readers finish, checks both expectations for shared files and fingerprints
-each distinct path again.
+The byte checks merge the two ordered selections before building the list
+of files to verify. Shared paths must agree on both metadata and content
+hash. The insertion hint can save a tree search, but native path ordering
+still decides equality. Each pass fingerprints every distinct path again.
 
 Automatic generation puts document facts first and moves each file's rows
 directly into that same array. The source graph only sees the source portion.
@@ -1055,7 +1408,7 @@ replacing the active cache. Temporary query tables stay outside the image.
 Interrupted writes leave the previous cache intact until a complete replacement.
 
 Core enumerates the effective project and reads the selected bytes again.
-It runs the live redaction scan, compares per-file SHA-256 digests and checks
+It compares per-file SHA-256 digests and checks
 the presence **and absence** of paths used to resolve owners or imports.
 Unchanged files can reuse their syntax facts, unresolved references and
 search rows. Documents can reuse their sections and local facts. Core
@@ -1063,10 +1416,10 @@ resolves cross-file references, links, decisions, global limits and ordering
 against the current inventory. A rename is a removal and an addition.
 
 When one scan needs both syntax facts and file search windows, Core parses
-the masked file once. The two traversals have independent node budgets and
+the verified file once. The two traversals have independent node budgets and
 completion flags. A complete set of text windows can still cover a file
 with incomplete syntax. Adjacent declarations with the same header line
-range can share the last redacted preview within that file. Each declaration
+range can share the last bounded preview within that file. Each declaration
 retains its own symbol, byte offset and source range.
 
 Each file owns a stable range in the private SQLite image. The writer
@@ -1100,7 +1453,7 @@ Without cloning or on a byte mismatch, both passes keep the verified heap
 bytes. The mapping ends after validation, before cache transfer.
 
 Each generation pass can release large text fields early for a source-only
-file after reading and masking the current bytes, checking extraction
+file after reading the current bytes, checking extraction
 dependencies and collecting descriptions. The full ordered group must match
 the sealed SHA-256 identity. Documents, workflow decorations, ambiguous sort
 keys and groups subject to window removal keep their full rows. The remaining
@@ -1146,19 +1499,13 @@ and serialization under `term_render`.
 
 The independent validation pass can consult the previous sealed records
 only. It cannot reuse the candidate's newly computed records. A fresh read
-after generation compares all sources with the initial inventory and scans
-for sensitive content. Doctor checks this audit against the actual output.
+after generation compares all sources with the initial inventory.
 While native observation stays healthy and quiet, intermediate gates can
 share this read. They still check the live profile, file identities, ignore
 rules and link dependencies. Lost or dirty observations restore complete
 checks. A closing pass always rechecks the full selection and source bytes
 before admission, even if the event stream missed a change.
 
-The sensitive-content audit and source redaction use the same scanner.
-The whole-file pass records signature markers and raw assignment matches
-before evaluating the surrounding expression. Either triggers the full
-physical-line pass, even if the expression as a whole looks safe. When
-neither occurs, isolating a line cannot introduce a candidate.
 
 On macOS an optional membership check waits up to 20 ms for a synchronous
 event drain on a separate queue. Each shared stream allows one pending
@@ -1172,6 +1519,12 @@ The original stream must remain healthy at its original sequence. Any
 uncertainty restores full verification. A late completion never certifies
 a later request. Publication still requires synchronous fences and the
 final source byte check.
+
+An automatic refresh can keep the same source subscription through
+candidate staging. It releases the observation lock before building and
+keeps the subscription's original event sequence. A missing, unhealthy or
+changed subscription at handoff triggers a fresh attempt to subscribe.
+Events queued during staging still have to pass the normal drain checks.
 
 An incremental refresh always reads the opening inventory independently,
 even if the initial drain timed out. The read compares the full selection,
@@ -1234,7 +1587,7 @@ destinations still need separate admission. Each joint byte pass opens
 and closes with a complete input inventory. A document indexed as source
 code too must match both expected identities on every pass.
 On a quiet automatic project,
-the closing read also scans the sources for sensitive content. When a large
+the closing read also captures the verified source inventory. When a large
 artifact reaches 8 MiB and the budget allows four readers, two can hash
 outputs while up to two read and audit source batches. Both operations must
 finish before the final inventory and identity checks. The observer
@@ -1268,6 +1621,13 @@ and cache persistence each retain a 30-second
 deadline. Transferring a candidate between distinct output trees still
 requires independent checks of both trees.
 
+During a cache transfer on macOS, the publisher can open the same source
+tree concurrently with a resident reader. For automatic projects with at
+least 512 selected source files, the joint fingerprint pass that reads both
+sources and outputs uses at most four workers. A lower worker limit still
+applies. This bounds contention on file opens. Both passes keep their
+opening and closing inventory walks, content checks and output checks.
+
 #### Reading reuse counters
 
 In refresh diagnostics, `source_reused_files` and `source_reused_chunks`
@@ -1289,6 +1649,8 @@ checks that found a prior drain in progress. Of those,
 `validation_peer_checks` counts fresh confirmations by the worker stream.
 `validation_source_events` and `validation_watch_unavailable` count checks
 that saw a changed sequence or an unavailable project stream.
+`validation_watch_reused` indicates that the original subscription survived
+staging. The pass counters show how much verification actually ran.
 `candidate_reused_files` counts unchanged
 clones. `candidate_reused_bytes` includes matching blocks in changed files.
 `publication_cloned_files` counts verified staging clones. These are
@@ -1299,7 +1661,7 @@ audit that would otherwise run separately after the image transfer.
 Within this interval, `source_transfer_inputs_ms` covers the shared
 inventory, metadata and dependency checks. `source_transfer_walks` counts
 the complete opening and closing inventory walks for the two joint passes.
-It excludes the byte reads and the separate sensitive-content audit.
+It excludes the byte reads.
 
 For a detached project, storage cleanup requires an owned directory, the
 matching project, index, cache key and schema, and a successful SQLite
@@ -1320,7 +1682,11 @@ projects. Startup, recovery, externally managed routes, explicit profile review
 and blocked projects keep their existing admission rules.
 
 The service can ask that reader for direct source matches or for an explicit
-file read bound to the published snapshot. It suppresses document conclusions,
+file read bound to the published snapshot. If a query names a file through
+a path qualifier, an answer drawn from unchanged sources must include
+that file. Otherwise the service keeps the request pending for a fresh
+generation within its original deadline. It compares the qualifier with
+observed names and never opens a user-supplied query path. It suppresses document conclusions,
 relationship claims and whole-project coverage. An import can suggest a
 file to probe for an exact, unambiguous declaration named in the question.
 The reader verifies that file and span independently and returns the text
@@ -1328,7 +1694,7 @@ without asserting that the import still resolves. A request takes a fresh event 
 without advancing the reader's original token. It checks project authority,
 the active lifecycle, ignore rules, publication and cache identities, link
 dependencies and monitor health. Every selected file must match its published
-hash. Redaction, byte limits and the final metadata and event checks apply
+hash. Byte limits and the final metadata and event checks apply
 before delivery.
 
 A request gets at most one selection attempt. It reserves a waiting slot and
@@ -1349,6 +1715,11 @@ During the first 500 ms, admission can retry the lock every 20 ms. Longer
 waits use the ordinary 100 ms interval. Each admission rechecks scope
 and freshness. Neither timer extends the request or execution deadline.
 An attempted selection without verified evidence still waits for the new head.
+If a peer disconnects during selection, the service releases its waiting
+slot immediately and discards the pending reply. The reader keeps its
+execution slot until that reply arrives, for at most 500 ms and never past
+the original deadline. This lets a reader returning a busy lock serve
+the next request. A stalled reader is retired.
 The old reader retires when the head changes. A new reader
 still needs full qualification. During an active check, the project row
 in service telemetry exposes its most recent `active_refresh_stage` without
@@ -1420,8 +1791,7 @@ exclude the opening audit and mandatory publication fences.
 
 The refresh phase `qualification-doctor` extends to the next progress
 event. For a published candidate, `qualification_doctor_ms` measures the
-doctor call itself. It includes `qualification_projection_ms` when a
-finding requires independent verification of the redacted publication.
+doctor call itself.
 `qualification_freshness_ms` measures the separate readiness check after
 doctor. A reused verdict has no doctor call to time. The counters use the
 same bounded diagnostic record and do not extend the refresh deadline.
@@ -1469,11 +1839,15 @@ a running publication nor grants access to an unqualified index.
 A cold on-demand reader starts a separate process. Before serving its first
 request, it rechecks the qualified generation, including a fresh worktree
 inventory through `GenerationAdmission::reuse`, then opens its query session.
+The first background reconciliation for an already qualified project uses
+the four-worker limit so that concurrent reader requests have CPU and IO
+headroom. The same inventory, metadata and byte checks still run.
+
 The service holds a separate in-memory comparison digest for each successfully
 checked automatic project. A cold reader or a replacement refresh worker can
 reuse the structural doctor result only after independently observing the same
 binding, lifecycle, policy, receipt, inputs, outputs, link dependencies and
-secret scan findings. The profile check, live audit and final byte verification
+source counts. The profile check, live audit and final byte verification
 still run. The digest never enters a project, public request, history or disk
 cache. A normal worker refusal drops only that project's idle checkpoint.
 A hard timeout invalidates the worker's native watches and requires fresh
@@ -1501,6 +1875,21 @@ available for rollback. A preparation receipt alone cannot authorize a read.
 
 #### Publication handoff
 
+When an automatic reader first observes an edit or receives a selection
+request, it asks SQLite to release unused pages of its private search
+image once. This is a best-effort operation on an idle handle. The reader
+keeps the image, source bindings and observation epoch. Only the service
+can authorize a selection, and each read still checks the current policy,
+snapshot and selected bytes.
+
+Once the publisher reports the post-swap cache transfer, the previous
+reader accepts no new selections. After its last request drains, the
+service releases the process even when it cannot start a replacement
+yet. The active refresh retains the previous usage time for eviction
+ordering. A late waiter can start a preload in a free slot. It cannot
+evict another project to do so. This hint expires with the refresh and
+confers no read authority.
+
 After a publication the worker runs doctor on the destination and derives
 the comparison digest from the saved receipt, including its timestamp and
 image seal, and the updated binding. The next reader and the first
@@ -1512,8 +1901,13 @@ original deadlines.
 
 After an automatic head swap, the service can start the replacement reader
 in the retired reader's slot during cache transfer. A waiting source request
-can trigger this work. So can a successful read or query of verified,
-unchanged sources on that reader in the last 30 seconds. This second option
+can trigger this work. If a live byte check detects an edit before the
+filesystem notification arrives, the old reader may already have exited.
+The pending retry of that automatic reader can use a free slot at transfer
+without evicting another project. Its queue position and deadline stay fixed.
+
+A successful read or query of verified, unchanged sources on a parked reader
+in the last 30 seconds can also trigger early preparation. This second option
 requires an unconstrained refresh and no active or queued requests. It
 preserves the reader's eviction order. Status polls, failed selections and
 session operations do not renew the hint. It expires with the reader and
@@ -1522,7 +1916,7 @@ cannot schedule another refresh.
 Both paths require memory and CPU headroom, one active refresh and no
 other reader starting. The replacement uses at most two threads for its
 early snapshot and source checks. It independently reads the new artifacts,
-the full source inventory and the sensitive-content audit under one shared
+the full source inventory and its content hashes under one shared
 publication lock. The reader cannot serve requests at this point.
 
 The reader acknowledges its observation on its private channel. Once the
@@ -1564,9 +1958,8 @@ The reader path holds a process-local source observation while it
 prepares. An unchanged healthy observation avoids repeated intermediate
 membership enumeration; selected-file metadata, links and environment checks
 still run. Missing, changed or unhealthy observation restores the full walk.
-For a matching automatic-project qualification, the source fingerprint and
-doctor's source secret scan use the same bounded, verified read of each eligible
-file. Any mismatch requires the ordinary checks, including redaction validation.
+An automatic qualification fingerprints each eligible file in a bounded,
+verified read. Any mismatch requires the ordinary checks.
 The qualification pass streams the verified artifacts into the reader's
 private backing and transfers ownership of the parsed manifest. Both use the
 same bounded read of each artifact.
@@ -1634,16 +2027,54 @@ Changes confined to a logical subdirectory retain their own scope.
 Idle full readers on macOS check the notification token delivered by the
 stream callback. Lookups require fresh evidence on admission and before
 returning a result. A qualified automatic reader keeps a digest of the
-admitted worktree metadata. At each check it waits up to 20 ms for a
-synchronous FSEvents drain on a separate queue. If the stream already
-has a pending drain or the wait expires, the reader independently enumerates
-the live project under the publication lock. It checks paths, document and
-source membership, limits, exclusions and file identities including change
-times against the digest. If the synchronous drain from this exact check
-finishes first, the reader discards the partial inventory and uses the
-completed drain. A different check cannot use that completion. Both
-paths require a healthy unchanged watch token. Authority, dependencies, output and cache identities,
-and the selected source bytes still have to pass their own checks.
+admitted worktree metadata. Each check allows 10 ms for a synchronous
+FSEvents drain on a separate queue. Background membership probes retain
+their 20 ms wait budget.
+
+A synchronous flush can finish before macOS reports a new directory
+entry. A full automatic reader also checks the identity and change
+times of the project root and the directories in its exclusion binding.
+Any difference requires a complete membership walk under the publication
+lock. A pending event flush cannot interrupt that walk. If an excluded
+file caused the change, the reader may refresh the directory stamps only
+after confirming an identical inventory and stable directory metadata.
+
+If the wait expires and directory stamps match, the reader begins an independent walk of the live
+project under the publication lock. Only completion of this check's own
+drain can replace the partial inventory. If another drain is already in
+flight when the check begins, the reader starts the walk immediately
+and must finish it. This path can use the verified APFS leaf checks
+described in [idle reconciliation](#idle-reconciliation).
+
+The reader compares paths, document and source membership, limits,
+exclusions and file identities including change times against the digest.
+Every path requires a healthy unchanged watch token. Authority, dependencies,
+output and cache identities, and the selected source bytes still have to
+pass their own checks.
+
+On macOS, Observer can open a directory with `O_NOFOLLOW_ANY` to reject
+symlinks in every component in one kernel lookup. It also checks read and
+search permissions on the ancestors with the effective user identity.
+Every recheck resolves the path again and compares the opened directory
+with the held one. Long paths and systems without these flags use the
+descriptor-relative walk. An open refusal never triggers a weaker retry.
+
+For an automatic project, the resident reader binds the state and settings
+directories by identity. The state directory is the workspace or its
+approved private slot. Before and after retrieval, the reader reopens each
+directory, checks its identity and permissions, and reads the current
+`state.json`. A replacement settings directory invalidates the reader even
+if the replacement contains identical JSON. No file handle or access
+decision is shared between these checks.
+
+On POSIX, the fresh identity-checked open serves as the first directory
+check for that single read. The reader rechecks the named directory after
+the read, including when the file is missing. Reused stores and every retry
+still resolve the directory before reading. A concurrent file change can
+trigger a retry, with at most three attempts. Directory mismatches fail
+immediately. Windows retains
+the native handle and private ACL checks. Publication, source freshness
+and selected-file checks remain independent.
 
 #### Background checkpoint timing
 
@@ -1711,6 +2142,20 @@ Native callers supplying only an opaque cancellation predicate retain the former
 20 ms probe bound. Storage maintenance waits on its existing five-minute interval
 with stop-token cancellation instead of waking every 100 ms. None of these
 scheduling hints grants publication authority or changes qualification budgets.
+
+After a healthy change notification for a current or partially ready project,
+the next check can run 100 ms after the previous check completed. The first
+stable worktree observation can request confirmation after 100 ms. This is
+a scheduling floor. An interrupted source read keeps its normal delay.
+It provides no worktree to confirm, so the first successful quiet observation
+can still request one short confirmation. Further interruptions in the same
+burst cannot renew it. Repeated observations, events during verification, a
+degraded watcher and failures keep their ordinary retry rules. Publication
+still requires a matching second observation and all qualification checks.
+
+The private SQLite reader groups small reads in a window of up to 64 KiB per
+open image. It never shares bytes across handles or publications. Verification
+before and after transfer still covers the pinned image and source inventory.
 
 #### Executable identity
 

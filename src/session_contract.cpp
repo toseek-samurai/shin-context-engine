@@ -163,7 +163,6 @@ std::string session_string(const Json& object, const std::string& field, std::si
         throw_usage_error("invalid-session-string", "Missing or invalid session string: " + field + ".");
     }
     const std::string text = value->get<std::string>();
-    require_session_safe_text(text);
     if (trim(text).empty() || text.size() > maximum ||
         std::any_of(text.begin(), text.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
         throw_usage_error("invalid-session-string", "Session strings must be bounded, non-empty, and control-free: " + field + ".");

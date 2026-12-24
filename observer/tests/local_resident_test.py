@@ -226,8 +226,10 @@ class LocalResidentTests(unittest.TestCase):
         other_preparation = self.resident(initial, second)['preparation']
         status = self.ready_request('status', first)
         self.assert_contract(status, first, selected=False)
+        self.assertTrue(status['watch']['running'])
         original = self.ready_request('query', first, query='readLimit')
         self.assert_contract(original, first)
+        self.assertNotIn('watch', original)
         self.assert_body(original, 'return 7107;', 'return 9909;')
         summary = original['context_result']
         self.assertEqual(summary['availability'], 'ready')
@@ -259,17 +261,23 @@ class LocalResidentTests(unittest.TestCase):
                          original['work_performed']['request_sequence'] + 1)
         for key in ['snapshot_id', 'state', 'background_readiness', 'source_context']:
             self.assertEqual(repeated[key], original[key], key)
+        diagnostic = self.ready_request('query', first, query='readLimit', diagnostic=True)
+        self.assertTrue(diagnostic['watch']['running'])
+        for key in ['snapshot_id', 'state', 'background_readiness', 'source_context', 'freshness_contract']:
+            self.assertEqual(diagnostic[key], original[key], key)
         self.assertEqual(self.resident(self.service_status(), first)['preparation'], preparation)
         literal = self.ready_request('query', first, query='--limit')
         self.assertEqual(literal['document_context']['query'], '--limit')
 
         inventory = self.ready_request('inspect', first, path='limits.js', snapshot=snapshot)
         self.assert_contract(inventory, first)
+        self.assertNotIn('watch', inventory)
         self.assertEqual(inventory['source_inventory']['snapshot_id'], snapshot)
         record = next(row['id'] for row in inventory['source_inventory']['records'] if row['name'] == 'readLimit')
         for selector in [{'path': 'limits.js'}, {'record': record}]:
             read = self.ready_request('read', first, snapshot=snapshot, **selector)
             self.assert_contract(read, first)
+            self.assertNotIn('watch', read)
             self.assertEqual(read['snapshot_id'], snapshot)
             self.assertTrue(read['native_read_complete'])
             self.assert_body(read, 'return 7107;', 'return 9909;')
@@ -299,19 +307,28 @@ class LocalResidentTests(unittest.TestCase):
         # file, manually refreshing, or changing the production idle schedule.
         os.utime(first, None)
 
-        def metadata_checked():
+        def artifact_baseline():
+            nonlocal idle_ticks
             current = self.service_status()
             row = next(row for row in current['telemetry']['project_states'] if row['root'] == str(first))
-            return current if row['ticks'] > idle_ticks and row['phase'] == 'current' and self.resident(current, first) else None
+            if row['ticks'] <= idle_ticks or row['phase'] != 'current' or not self.resident(current, first):
+                return None
+            # Fence both readers after the setup events. If another idle tick
+            # completed during these calls, the next two delays can already be
+            # 4 + 8 seconds. Re-establish the short cadence before editing.
+            answer = self.ready_request('query', first, query='readLimit')
+            other = self.ready_request('status', second)
+            self.assert_contract(other, second, selected=False)
+            status = self.service_status()
+            latest = next(item for item in status['telemetry']['project_states'] if item['root'] == str(first))
+            if latest['phase'] == 'current' and latest['ticks'] == row['ticks'] and latest['retry_after_ms'] <= 2000:
+                return answer, other, status
+            idle_ticks = latest['ticks']
+            os.utime(first, None)
+            return None
 
-        self.wait_for(metadata_checked, 'background metadata check', 10)
-        before_artifact = self.ready_request('query', first, query='readLimit')
-        # Fence both readers after the setup/root-metadata events. The ignored
-        # artifact case must compare both against the same immediate baseline,
-        # not project B's preparation from before those independent events.
-        other_before_artifact = self.ready_request('status', second)
-        self.assert_contract(other_before_artifact, second, selected=False)
-        baseline = self.service_status()
+        before_artifact, other_before_artifact, baseline = self.wait_for(
+            artifact_baseline, 'background metadata check', 10)
         artifact_preparation = self.resident(baseline, first)['preparation']
         other_artifact_preparation = self.resident(baseline, second)['preparation']
         self.assertEqual(artifact_preparation['snapshot_id'], preparation['snapshot_id'])

@@ -147,6 +147,10 @@ void projected_vocabulary_matches_complete_scoring() {
 
     const auto alternatives = prepare_term_groups({{"cache", "control"}, {"other", "server"},
         {"ffi", "office"}, {"kelvin"}, {"strasse"}, {"source-file"}, {"query"}, {"alpha beta"}});
+    // An ASCII plan still has to match Unicode fields. A Unicode alias in
+    // an otherwise ASCII plan also needs the ordinary folding checks.
+    check(prepare_term_groups({{"alpha", "café"}, {"kelvin"}}), "cafe\u0301 Kelvin");
+    check(prepare_term_groups({{"strasse"}, {"office"}, {"kelvin"}}), "Straße oﬃce Kelvin");
     for (const std::string text : {"Control HTTPServer", "oﬃce Kelvin Straße", "sourceFile alpha-beta",
              "query", "1uery", "alpha.bEta", "cache CONTROL", "source/file"}) {
         for (std::size_t length : {0, 95, 96, 97}) {
@@ -158,6 +162,23 @@ void projected_vocabulary_matches_complete_scoring() {
     std::vector<std::vector<std::string>> repeated(64, {"absent"});
     repeated.push_back({"present"});
     check(prepare_term_groups(repeated), "PRESENT");
+
+    // A late field or alias can provide the only primary match. Pruning
+    // other fields must preserve its score, topic booster and group number.
+    FactRow row;
+    row.identifier_terms.assign(255, "unrelated");
+    row.identifier_terms.push_back("CacheControl");
+    row.topics = {"unrelated", "cache"};
+    for (std::size_t count : {1U, 64U, 65U}) {
+        std::vector<std::vector<std::string>> groups(count, {"missing"});
+        groups.back() = {"absent", "cache"};
+        const auto prepared = prepare_term_groups(groups);
+        RequestScoring work(prepared);
+        const auto score = score_fact_match(row, prepared, 1, nullptr, &work);
+        require(score.total > 0 && score.matched_group_indices == std::vector<int>{static_cast<int>(count - 1)} &&
+                score.components.contains("topics") && equal(score, score_fact_match(row, prepared, 1)),
+                "early field rejection discarded a late match or topic booster");
+    }
 }
 void normalized_pairs_and_compounds() {
     const auto terms = lexical_match_terms("alpha\t\n\tBETA---Gamma cafe\u0301\u00a0delta HTTPServerCache");
@@ -172,9 +193,248 @@ void normalized_pairs_and_compounds() {
     const auto match = score_section_match(row, groups, 1, nullptr, &work);
     require(match.matched_group_indices == std::vector<int>{0}, "phrase order or spelling collision affected scoring");
 }
+// Keep changing row identity so the full-row cache cannot hide field misses.
+MatchScore check_fact(RequestScoring& work, const PreparedTermGroups& groups, FactRow& row, int required = 1) {
+    ++row.line;
+    const auto score = score_fact_match(row, groups, required, nullptr, &work);
+    require(equal(score, score_fact_match(row, groups, required)), "field reuse changed score or provenance");
+    return score;
+}
+
+void coverage_reuses_without_retaining_rows() {
+    const auto groups = prepare_term_groups({{"cobalt"}, {"harbor"}});
+    RequestScoring work(groups);
+    FactRow row;
+    row.id = "shared"; row.path = "src/cobalt.cpp";
+    const auto expected = score_fact_match(row, groups, 1);
+    require(expected.total > 0 && work.fact(row, groups, 2, nullptr).total == 0,
+            "fixture needs a partial match");
+    require(equal(work.coverage_fact(row, groups), expected) && work.metrics()["score_reuses"] == 1,
+            "coverage did not recover the earlier complete score");
+    for (int i = 0; i < 1200; ++i) {
+        row.line = i + 2;
+        row.title = i % 2 ? "harbor" : "quartz";
+        require(equal(work.coverage_fact(row, groups), score_fact_match(row, groups, 1)),
+                "coverage confused facts sharing the same identifier");
+    }
+    const auto info = work.metrics();
+    require(info["retained_entries"] == 1 && info["score_reuses"] == 1 && info["field_score_reuses"] > 0,
+            "coverage should reuse fields without displacing earlier rows");
+    const auto other = prepare_term_groups({{"quartz"}});
+    require(equal(work.coverage_fact(row, other), score_fact_match(row, other, 1)),
+            "coverage reused a different query");
+    require(equal(work.fact(row, groups, 2, nullptr), score_fact_match(row, groups, 2)) &&
+            work.metrics()["retained_entries"] == 2, "coverage disabled later retention");
+}
+
+void field_identity_and_capacity() {
+    const auto groups = prepare_term_groups({{"alpha"}, {"unrelated"}});
+    RequestScoring work(groups);
+    FactRow row;
+    row.path = "alpha";
+    const auto first = check_fact(work, groups, row);
+    require(work.metrics()["field_score_probes"] == 0, "one row should not allocate field storage");
+    check_fact(work, groups, row, 2);
+    const auto repeated = check_fact(work, groups, row);
+    require(equal(first, repeated) && work.metrics()["field_score_reuses"] > 0, "no cross-row path reuse");
+    SectionRow section;
+    section.path = row.path;
+    require(equal(score_section_match(section, groups, 1),
+                  score_section_match(section, groups, 1, nullptr, &work)), "section reused the fact path weight");
+    row.path.clear();
+    row.record_type = "alpha";
+    const auto type = check_fact(work, groups, row);
+    row.record_type.clear();
+    row.identifier_terms = {"alpha"};
+    const auto identifier = check_fact(work, groups, row);
+    require(type.total != first.total && identifier.total != type.total, "field roles need different scores");
+
+    // Select a real collision for this standard library rather than hard-coding a hash.
+    const auto slot = [](std::string_view text) { return std::hash<std::string_view>{}(text) % FieldScoreCache::slots; };
+    std::string miss;
+    for (int i = 0; i < 10000 && miss.empty(); ++i) {
+        const auto name = "xalphax" + std::to_string(i);
+        if (slot(name) == slot("alpha")) miss = name;
+    }
+    require(!miss.empty(), "could not build collision fixture");
+    row.identifier_terms.clear();
+    for (const auto& text : std::vector<std::string>{"alpha", miss, miss, "alpha", "alpha"}) {
+        row.path = text;
+        require((check_fact(work, groups, row).total > 0) == (text == "alpha"),
+                "colliding positive or negative score escaped its key");
+    }
+    require(work.metrics()["score_reuses"] == 0, "test unexpectedly reused a complete row");
+    for (auto bytes : {0U, 8192U, 32768U}) {
+        RequestScoring small(groups, bytes, 1);
+        for (int i = 0; i < 16; ++i) check_fact(small, groups, row);
+        const auto info = small.metrics();
+        require(info["retained_payload_bytes_estimate"].get<std::size_t>() <= bytes &&
+                info["retained_entries"].get<std::size_t>() <= 1, "field storage escaped request budget");
+        require((info["field_score_reuses"] > 0) == (bytes == 32768), "wrong field cache budget fallback");
+    }
+}
+
+void field_boundaries_and_replay() {
+    const auto exercise = [](const PreparedTermGroups& groups, std::string path, bool cacheable) {
+        RequestScoring work{PreparedTermGroups(groups)};
+        FactRow row;
+        row.path = std::move(path);
+        for (int required : {1, 2, 1, 0}) check_fact(work, groups, row, required);
+        const auto info = work.metrics();
+        require((info["field_score_reuses"] > 0) == cacheable, "unexpected field reuse at boundary");
+    };
+    const auto word = prepare_term_groups({{"alpha"}});
+    for (std::size_t n : {95, 96, 97, 4096}) {
+        exercise(word, "alpha/" + std::string(n - 6, 'x'), n <= 96);
+        const std::string start = "alpha/é";
+        exercise(word, start + std::string(n - start.size(), 'z'), n <= 96);
+    }
+    const auto mixed = prepare_term_groups({{"absent", "strasse"}, {"café"}, {"alpha beta gamma"},
+        {"gamma alpha beta"}, {"ПРОВЕРКА"}, {"HTTPServer"}, {"cache-control"}});
+    exercise(mixed, "Straße/cafe\u0301/alpha---beta gamma/проверка/HTTPServer/CacheControl", true);
+    exercise(prepare_term_groups({{"alpha"}, {"beta"}}), std::string("alpha\0beta", 10), true);
+    auto prefixed = word;
+    prefixed[0][0].allow_prefix = true;
+    exercise(prefixed, "alphasuffix", false);
+    for (std::size_t n : {64, 65}) {
+        std::vector<std::vector<std::string>> repeated(n, {"absent"});
+        repeated.back() = {"alpha"};
+        exercise(prepare_term_groups(repeated), "alpha", n == 64);
+    }
+    // Unicode forces vocabulary preparation on the first group. The last
+    // group must still see the highest bit of the restored 64-key vocabulary.
+    std::vector<std::vector<std::string>> full{{"café"}};
+    for (int i = 0; i < 62; ++i) full.push_back({"item" + std::to_string(i)});
+    full.push_back({"zulu"});
+    exercise(prepare_term_groups(full), "cafe\u0301/zulu", true);
+    full.back().push_back("extra");
+    exercise(prepare_term_groups(full), "cafe\u0301/zulu", false);
+}
+
+void shared_spelling_and_early_rejection() {
+    const auto check = [](const std::vector<std::string>& spellings, const std::string& text, bool hit) {
+        const auto groups = prepare_term_groups({spellings});
+        RequestScoring work(groups);
+        FactRow fact;
+        fact.path = text;
+        SectionRow section;
+        section.indexed_text = text;
+        section.topics = {"client"}; // a topic cannot win without primary evidence
+        for (int i = 0; i < 3; ++i) {
+            require((check_fact(work, groups, fact).total > 0) == hit, "wrong shared spelling result");
+            section.level = i + 1;
+            const auto score = score_section_match(section, groups, 1, nullptr, &work);
+            require(equal(score, score_section_match(section, groups, 1)) && (score.total > 0) == hit,
+                    "early rejection changed section or topic evidence");
+        }
+    };
+    // A compact hit alone does not establish a word boundary or a phrase.
+    check({"client", "clients"}, "tneilc", false);
+    check({"client", "clients"}, "clientele", false);
+    check({"client", "clients"}, "CLIENTS", true);
+    check({"clients", "client"}, "client", true);
+    check({"client", "api-client"}, "apiClient", true);
+    check({"alpha beta gamma", "alpha beta gammas"}, "alpha betagamma", false);
+    check({"alpha beta gamma", "alpha beta gammas"}, "alpha-beta gamma", true);
+    // Non-overlapping aliases, Unicode, and lengths outside the substring
+    // probe must still reach their ordinary comparisons.
+    check({"policy", "policies"}, "policies", true);
+    check({"client", "customer"}, "customer", true);
+    check({"office", "offices"}, "oﬃce", true);
+    check({"café", "cafés"}, "cafe\u0301s", true);
+    for (std::size_t size : {31, 32, 33}) {
+        const std::string key(size, 'x');
+        check({key, key + "s"}, key + "s", true);
+    }
+    for (const auto size : {kMaxSectionIndexedTextBytes, kMaxSectionIndexedTextBytes + 1}) {
+        check({"clients", "client"}, std::string(size - 6, ' ') + "client", true);
+    }
+}
+
+void spelling_windows_and_word_boundaries() {
+    using Kind = LexicalMatchKind;
+    const auto check = [](const std::string& text, const std::string& key, Kind expected, bool prefix = false) {
+        auto term = prepare_match_term(key);
+        term.allow_prefix = prefix;
+        FieldMatchInput field{"summary", text, 20, true};
+        require(field_match_kind(field, term) == expected, "wrong spelling or word boundary");
+    };
+    // Each offset is measured in folded bytes. Cover every lane, the
+    // scalar tail, and a candidate that straddles two blocks.
+    for (std::size_t width : {2, 3, 15, 16, 17, 31, 32, 33}) {
+        const auto key = "a" + std::string(width - 2, 'b') + "z";
+        for (std::size_t offset = 0; offset <= 48; ++offset) {
+            const auto before = std::string(offset, 'x') + " / ";
+            check(before + key, key, Kind::exact);
+            check(before + key + " " + std::string(48 - offset, 'x'), key, Kind::exact);
+            check(before + key.substr(0, width - 1), key, Kind::none);
+        }
+    }
+    // A matching first and last byte can precede the real hit.
+    check("cxxxe " + std::string(40, 'x') + " CACHE", "cache", Kind::exact);
+    check("cxxxe " + std::string(40, 'x') + " cxxxe", "cache", Kind::none);
+    // Repeated pairs can pass the cheap test throughout the first block.
+    // Put the only true spelling at each start of the next block or tail.
+    for (std::size_t start = 16; start <= 48; ++start) {
+        std::string periodic;
+        while (periodic.size() < start) periodic += "ab";
+        periodic.resize(start);
+        check(periodic + " ACDB", "acdb", Kind::exact);
+        check(periodic + " ACDB " + std::string(64, 'x'), "acdb", Kind::exact);
+        check(periodic + " ACDBsuffix", "acdb", Kind::none);
+        check(periodic + " acdbSuffix", "acdb", Kind::exact);
+        check(periodic + " acdbable", "acdb", Kind::prefix, true);
+    }
+    for (const std::string key : {"aa", "aaaa", "aba", "abaaaa", "abcba"}) {
+        const std::string run(96, 'a');
+        check(run + " " + key, key, Kind::exact);
+        check(run + "x" + key, key, Kind::none);
+    }
+    check("HTTPServerCache", "server", Kind::exact);
+    check("gzip2Cache", "cache", Kind::exact);
+    check("precachecache", "cache", Kind::none);
+    check("cacheable", "cache", Kind::prefix, true);
+    check(std::string("cache\0client", 12), "client", Kind::exact);
+    check("Straße", "strasse", Kind::exact);
+    for (auto length : {kMaxSectionIndexedTextBytes - 1, kMaxSectionIndexedTextBytes,
+                        kMaxSectionIndexedTextBytes + 1}) {
+        for (char initial : {'a', 'A'}) {
+            auto text = std::string(length - 6, initial) + " alpha";
+            check(text, "alpha", Kind::exact);
+            text.back() = 'z';
+            check(text, "alpha", Kind::none);
+        }
+        check(std::string(length - 8, 'x') + " al-pha ", "alpha", Kind::exact);
+        check(std::string(length - 8, 'x') + " al pha ", "alpha", Kind::none);
+        check(std::string(length - 8, 'x') + " ALPHA  ", "alpha", Kind::exact);
+        check(std::string(length - 9, 'x') + " Straße ", "strasse", Kind::exact);
+    }
+}
+
+void changed_groups_and_caller_fields() {
+    const auto groups = prepare_term_groups({{"alpha"}, {"beta"}});
+    RequestScoring work(groups);
+    FactRow row;
+    row.path = "alpha";
+    for (int i = 0; i < 3; ++i) check_fact(work, groups, row);
+    const auto before = work.metrics();
+    const auto reversed = prepare_term_groups({{"beta"}, {"alpha"}});
+    check_fact(work, reversed, row);
+    check_fact(work, prepare_term_groups({{"missing"}, {"beta", "alpha"}}), row);
+    auto prepared = fact_match_fields(row);
+    for (auto& field : prepared) if (field.name == "path") field.score = 72;
+    auto other = prepared;
+    require(equal(score_fact_match(row, groups, 1, &prepared, &work),
+                  score_fact_match(row, groups, 1, &other)), "prepared field lost its own weight");
+    require(work.metrics()["field_score_probes"] == before["field_score_probes"],
+            "foreign groups or prepared fields touched the field table");
+    check_fact(work, groups, row);
+    require(work.metrics()["field_score_reuses"] > before["field_score_reuses"], "foreign groups polluted the cache");
+}
+
 void independent_requests() {
     std::vector<std::future<void>> tasks;
-    for (int worker = 0; worker < 8; ++worker) tasks.push_back(std::async(std::launch::async, [] {
+    for (int worker = 0; worker < 8; ++worker) tasks.push_back(std::async(std::launch::async, [worker] {
         const auto groups = prepare_term_groups({{"alpha"}, {"beta"}});
         SectionRow row; row.heading = "alpha beta";
         for (int request = 0; request < 4; ++request) {
@@ -184,6 +444,14 @@ void independent_requests() {
                               score_section_match(row, groups, threshold, nullptr, &work)), "concurrent request changed scoring");
             require(work.metrics()["score_computations"] == 1 && work.metrics()["score_reuses"] == 2,
                     "scoring state leaked across requests");
+            const auto terms = prepare_term_groups({{(worker + request) % 2 ? "alpha" : "alpah"}});
+            RequestScoring independent(terms);
+            FactRow fact;
+            fact.path = "alpha";
+            for (int i = 0; i < 2; ++i) check_fact(independent, terms, fact);
+            require(independent.metrics()["field_score_reuses"] == 0, "field result survived another request");
+            check_fact(independent, terms, fact);
+            require(independent.metrics()["field_score_reuses"] == 1, "request-local field reuse missing");
         }
     }));
     for (auto& task : tasks) task.get();
@@ -193,7 +461,10 @@ int main() {
     try {
         threshold_and_row_identity(); aliases_and_prepared_fields();
         capacity_is_not_a_search_budget(); projected_vocabulary_matches_complete_scoring();
-        normalized_pairs_and_compounds(); independent_requests();
-        std::cout << "request scoring: 6 groups passed\n";
+        normalized_pairs_and_compounds(); field_identity_and_capacity(); field_boundaries_and_replay();
+        shared_spelling_and_early_rejection(); changed_groups_and_caller_fields(); independent_requests();
+        coverage_reuses_without_retaining_rows();
+        spelling_windows_and_word_boundaries();
+        std::cout << "request scoring: 12 groups passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

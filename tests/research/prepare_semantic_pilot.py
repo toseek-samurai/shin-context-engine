@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze published, redacted Shin units for a local candidate-only experiment."""
+"""Freeze published Shin units for a local candidate-only experiment."""
 
 import argparse
 import hashlib

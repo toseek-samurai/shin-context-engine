@@ -320,19 +320,6 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
             text(summary, amber, notice_id++);
         const auto next = recovery.next.empty() ? explanation.next : recovery.next;
         if (!next.empty()) text(next, muted, 57);
-        if (view.connected() && partial_coverage) {
-            const auto& coverage = project.at("source_coverage");
-            const auto files = coverage.value("files", Json::array());
-            if (files.is_array() && !files.empty()) {
-                text(tr("Files with hidden lines"), muted, 128);
-                for (std::size_t i = 0; i < std::min<std::size_t>(8, files.size()); ++i) {
-                    const auto scanner_rule = shin::context::source_redaction_rule(text_field(files[i], "reason", 64));
-                    text(text_field(files[i], "path", 512) + " · " + std::string(scanner_rule), ink, 129 + static_cast<int>(i));
-                }
-                if (count(coverage, "omitted_files"))
-                    text(std::string(tr("Other files with hidden lines: ")) + std::to_string(count(coverage, "omitted_files")), muted, 138);
-            }
-        }
         ImGui::Unindent(8);
         ImGui::EndGroup();
         ImGui::GetWindowDrawList()->AddLineV(origin.x + 1, origin.y, ImGui::GetItemRectMax().y,

@@ -44,6 +44,9 @@ public:
     Ranking shortlist(sqlite3* db, const std::string& table, std::size_t limit,
                       std::span<const File> files = {}) const;
 private:
+    // A bit can only rule out a stem. The map owns the exact spelling
+    // and the distinction between a direct match and a family member.
+    std::array<std::uint32_t, 32> initials_by_length{};
     std::map<std::string, unsigned char, std::less<>> labels;
     std::vector<unsigned char> phrases;
     std::size_t group_count = 0;
@@ -52,4 +55,13 @@ private:
 
 fts5_api* source_fts_api(sqlite3* db);
 void register_source_concepts(sqlite3* db);
+
+// The chunk table is immutable for a reader. Dense publications use
+// one-based IDs. Incremental ones supply their validated, sparse row order.
+struct SourceTokenCounts {
+    std::span<const std::int64_t> ids;
+    std::span<std::uint16_t> lengths;
+    double average = 0;
+};
+void bind_source_token_counts(sqlite3_stmt* statement, int parameter, SourceTokenCounts& counts);
 }

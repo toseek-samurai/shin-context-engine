@@ -331,9 +331,15 @@ QuestionIntent source_question_intent(const std::vector<std::string>& words) {
     if (has({"not", "never", "without", "except", "excluding"}) || negated) return Intent::literal;
     if (has({"definition", "defined", "declared", "declaration", "implemented", "implements"}))
         return Intent::definition;
-    if (has({"callback", "callbacks"}) || adjacent("call", "back") ||
-        (has({"passed", "pass", "passes", "supplied", "provided", "receive", "receives", "takes"}) &&
-         has({"prop", "props", "argument", "arguments", "handler", "parameter", "listener"})))
+    // A quantified callback is an operand of a limit check, not necessarily
+    // a request for sites that pass a function value.
+    const bool passing = has({"passed", "pass", "passes", "supplied", "provided", "receive", "receives", "takes"});
+    const bool measured = adjacent("callback", "limit") || adjacent("callback", "budget") ||
+                          adjacent("callback", "count") || adjacent("callback", "threshold");
+    const bool counted = !passing && (measured || (has({"callbacks"}) &&
+        has({"many", "count", "number", "limit", "budget", "maximum", "exceeds", "threshold"})));
+    if ((!counted && has({"callback", "callbacks"})) || adjacent("call", "back") ||
+        (passing && has({"prop", "props", "argument", "arguments", "handler", "parameter", "listener"})))
         return Intent::callback;
 
     // Who calls X? vs What does X call? In passive forms the agent

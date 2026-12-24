@@ -48,6 +48,7 @@ struct LocalProjectRequest {
     Json source_range;
     std::string inspect_symbol;
     std::string inspect_cursor;
+    Json inspect_analysis;
     std::string profile_revision;
     std::string profile_review_token;
     std::string marker_revision;

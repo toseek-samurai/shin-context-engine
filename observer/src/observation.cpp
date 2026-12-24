@@ -94,7 +94,7 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
                                    core::observe_worktree(options);
         refresh_progress(progress, "observation-comparison");
         diagnostic_stage = "source-identity"; operation = "build-identity";
-        result["worktree_id"] = core::fnv1a64(core::worktree_identity(options, inventory).dump());
+        result["worktree_id"] = core::worktree_id(options, inventory);
         result["source_counts"] = {{"documents", inventory.documents.size()}, {"source_facts", inventory.source_facts.size()},
             {"candidate_files", inventory.source_fact_candidate_files}, {"capped_files", inventory.source_fact_capped_files},
             {"skipped_files", std::count_if(inventory.source_facts.begin(), inventory.source_facts.end(),

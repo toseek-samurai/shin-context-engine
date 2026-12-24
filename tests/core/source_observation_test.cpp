@@ -128,6 +128,20 @@ void root_wiki_membership(const fs::path& parent) {
     expect(enumerate_source_paths(profile, root).empty(), "wiki scope respects the document extension allowlist");
 }
 
+void inventory_path_guards() {
+    for (const auto* name : {"app.js", "data..old", ".github", "metrics-\xc3\xa9.md", "a/b/c"})
+        expect(profile_relative_path_valid(name), "ordinary project path rejected");
+    for (const auto* name : {"", ".", "..", "/root", "a/", "a\\b", "./file", "a/../b", "x/./y"})
+        expect(!profile_relative_path_valid(name), "unsafe component accepted");
+    expect(profile_relative_path_valid(".", true) && !profile_relative_path_valid("..", true),
+           "allowing the project root also allowed its parent");
+    for (const auto* path : {"docs/kb/.shin-context", "DoCs/KB/.SHIN-Context-owner",
+                            "before/../docs/./kb/.shin-context-backup/state"})
+        expect(shin_internal_control_path(path), "normalized internal path became visible");
+    for (const auto* path : {"docs/kb/help.md", "docs/other/.shin-context", "docs/kb/.shin-context/../public"})
+        expect(!shin_internal_control_path(path), "unrelated path classified as an internal control");
+}
+
 void automatic_membership_and_exclusion_fences(const fs::path& parent) {
     Fixture fixture(parent);
     const auto& root = fixture.root;
@@ -500,6 +514,7 @@ int main(int argc, char** argv) {
         shin::context::enumeration_is_lexical_and_keeps_coverage(argv[1]);
         shin::context::explicit_document_aliases_preserve_selection(argv[1]);
         shin::context::root_wiki_membership(argv[1]);
+        shin::context::inventory_path_guards();
         shin::context::automatic_membership_and_exclusion_fences(argv[1]);
         shin::context::layered_project_ignore_rules(argv[1]);
         shin::context::automatic_document_links_resolve_from_the_document(argv[1]);

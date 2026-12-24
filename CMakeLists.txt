@@ -103,7 +103,6 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/adoption_plan.cpp
     src/authority.cpp
     src/core.cpp
-    src/secret_scan.cpp
     src/profiles.cpp
     src/project_ignore.cpp
     src/project_files.cpp
@@ -127,7 +126,9 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/source_relations.cpp
     src/symbol_chains.cpp
     src/source_syntax.cpp
+    src/cpp_calls.cpp
     src/jsx_structure.cpp
+    src/script_receivers.cpp
     src/script_modules.cpp
     src/member_links.cpp
     src/structure_syntax.cpp
@@ -150,6 +151,9 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/brief_compact_render.cpp
     src/retrieval_session.cpp
     src/inspect.cpp
+    src/inspection_analysis.cpp
+    src/symbol_inspection.cpp
+    src/script_surface.cpp
     src/read.cpp
     src/source_read.cpp
     src/source_routing.cpp
@@ -206,7 +210,7 @@ endif()
 target_include_directories(shin-context-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(shin-context-core SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(shin-context-core PUBLIC Threads::Threads shin-syntax-vendor shin-unicode-vendor)
-include(shared/cmake/SecretScanner.cmake)
+include(shared/cmake/Regex.cmake)
 target_link_libraries(shin-context-core PRIVATE re2::re2 absl::inlined_vector)
 if(APPLE AND SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
     # Optional representation of private same-kit records, never a public format.
@@ -309,7 +313,7 @@ set(SHIN_PORTABLE_CONTRACTS
 
 if(SHIN_CONTEXT_BUILD_CLI)
     install(TARGETS shin-context RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    shin_install_secret_scanner_notices(shin-context)
+    shin_install_regex_notices(shin-context)
     install(FILES VERSION DESTINATION "${CMAKE_INSTALL_DATADIR}/shin-context")
     install(FILES LICENSE NOTICE DESTINATION "${CMAKE_INSTALL_DATADIR}/shin-context")
     install(FILES ${SHIN_GENERIC_PROFILES}
@@ -363,8 +367,9 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
         set(SHIN_SOURCE_CACHE src/source_cache.cpp)
     endif()
     add_library(shin-source-discovery-provider STATIC
-        src/source_discovery.cpp src/source_query_terms.cpp src/source_query_plan.cpp src/source_passage.cpp src/source_concepts.cpp
+        src/source_discovery.cpp src/source_query_terms.cpp src/source_query_plan.cpp src/source_passage.cpp src/source_concepts.cpp src/source_postings.cpp
         src/source_vocabulary.cpp src/source_terminology.cpp src/source_operation_hints.cpp src/source_associations.cpp
+        src/source_statement.cpp
         src/source_context.cpp src/source_implementation.cpp src/source_member_windows.cpp src/source_operation_windows.cpp
         src/source_cache_sqlite.cpp src/incremental_index.cpp ${SHIN_SOURCE_CACHE})
     target_link_libraries(shin-source-discovery-provider PRIVATE re2::re2)
@@ -583,12 +588,6 @@ if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)
     target_compile_options(shin-profile-policy-tests PRIVATE ${SHIN_CXX_WARNINGS})
     add_test(NAME shin-context-profile-policy-api
         COMMAND $<TARGET_FILE:shin-profile-policy-tests> ${CMAKE_CURRENT_BINARY_DIR})
-    add_executable(shin-secret-assignment-tests tests/core/secret_assignment_test.cpp)
-    target_link_libraries(shin-secret-assignment-tests PRIVATE shin-context-core)
-    target_compile_options(shin-secret-assignment-tests PRIVATE ${SHIN_CXX_WARNINGS})
-    add_test(NAME shin-context-secret-assignment COMMAND shin-secret-assignment-tests
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/secret_assignment_test.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/observer/tests/source_query_test.py")
     add_executable(shin-scanner-prototype-tests tests/core/scanner_prototypes.c)
     set_target_properties(shin-scanner-prototype-tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_link_libraries(shin-scanner-prototype-tests PRIVATE shin-syntax-vendor)
@@ -732,7 +731,7 @@ if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)
     add_executable(shin-brief-bench EXCLUDE_FROM_ALL tests/benchmarks/brief_bench.cpp)
     add_executable(shin-brief-profile EXCLUDE_FROM_ALL tests/benchmarks/brief_bench.cpp
         src/commands.cpp src/document_candidates.cpp src/document_lifecycle.cpp src/index.cpp
-        src/lexical_matching.cpp src/project_files.cpp src/retrieval.cpp)
+        src/lexical_matching.cpp src/planned_retrieval.cpp src/project_files.cpp src/retrieval.cpp)
     target_compile_definitions(shin-brief-profile PRIVATE SHIN_EXPERIMENT_BRIEF_PROFILE=1)
     target_include_directories(shin-brief-profile PRIVATE tests/benchmarks)
     foreach(driver IN ITEMS shin-brief-bench shin-brief-profile)

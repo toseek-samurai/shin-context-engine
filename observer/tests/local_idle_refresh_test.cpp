@@ -715,6 +715,11 @@ void delayed_candidate_events(const fs::path& base, const fs::path& profiles) {
         peer.flush();
         check(blocker.healthy() && peer.healthy(), "delayed events require both native streams");
         const auto stale = worker.execute(payload(request), [] { return false; });
+        check(stale.value("phase", "") == "coalescing", "edit was not observed before delaying delivery");
+        // The first observation also touched the workspace. Finish setup
+        // delivery on both queues before arming a specific stream.
+        blocker.flush();
+        peer.flush();
         auto frame = payload(request, stale.at("observation").at("worktree_id"));
         frame["diagnostics"] = true;
         bool held = false, edited = false;
@@ -742,7 +747,6 @@ void delayed_candidate_events(const fs::path& base, const fs::path& profiles) {
         } else {
             if (!result.contains("refresh_work")) throw std::runtime_error(result.dump());
             const auto& work = result.at("refresh_work");
-            reused |= work.value("validation_watch_reused", false);
             // Opening a bounded observation can decline even on a pinned
             // stream. Verify the stronger fallback, then arrange the same
             // case again. Fallback alone must never pass the delay test.
@@ -757,14 +761,33 @@ void delayed_candidate_events(const fs::path& base, const fs::path& profiles) {
                 work.value("validation_drain_pending", 0u) == 0 || work.at("validation_full_passes") < 1)
                 throw std::runtime_error(std::string("incomplete delayed validation at ") + delay.start +
                                          (delay.both ? " (both streams) " : " ") + work.dump());
+            const bool validated = work.value("validation_peer_checks", 0u) != 0;
+            const bool cached = work.value("source_peer_checks", 0u) != 0;
             if (delay.both) {
                 check(!work.contains("validation_peer_checks") && !work.contains("source_peer_checks") &&
                       work.at("validation_full_passes") > 1 && work.at("source_membership_walks") >= 1,
                       "two delayed streams did not fall back to independent source walks");
-            } else {
-                if (!work.value("validation_peer_checks", 0u) || !work.value("source_peer_checks", 0u))
-                    throw std::runtime_error(std::string("incomplete peer checks at ") + delay.start + " " + work.dump());
+            } else if (!validated || !cached) {
+                // An unblocked peer may itself time out, or observe queued
+                // events. Require proof of the fallback in each affected
+                // phase, then re-establish this SAME case within its cap.
+                // It still has to complete with both positive confirmations.
+                const auto miss = work.value("idle_checkpoint_miss", "");
+                const bool deferred = miss == "observation-deferred" || miss == "observation-unavailable";
+                if (!validated && (work.at("validation_full_passes") < 3 ||
+                        work.at("validation_metadata_only_files") != 0 ||
+                        !(deferred || work.contains("validation_peer_busy") || work.contains("validation_peer_changed"))))
+                    throw std::runtime_error(std::string("unexplained validation fallback at ") + delay.start + " " + work.dump());
+                // If every validation pass read all bytes, finish_refresh
+                // transfers no audit. The cache then has no peer to consult
+                // and must walk membership on both sides of its read.
+                const bool full_cache = !validated && work.at("source_membership_walks") >= 2;
+                if (!cached && !full_cache && (work.at("source_membership_walks") < 1 ||
+                        !(deferred || work.contains("source_peer_busy") || work.contains("source_peer_changed"))))
+                    throw std::runtime_error(std::string("unexplained cache fallback at ") + delay.start + " " + work.dump());
+                return false;
             }
+            reused |= work.value("validation_watch_reused", false);
         }
         return true;
     };
@@ -964,6 +987,32 @@ void qualification_progress(const LocalProjectRequest& request) {
           "repeated doctor stage renewed its stall deadline");
 }
 
+void recover_manifest_drift(const fs::path& base, const fs::path& profiles) {
+    const auto request = project(base, profiles, "manifest-drift", 43);
+    const auto receipt = request.home / "projects" / digest(request.root.string()) / "qualification/state.json";
+    // A newly excluded build folder changes the generated counters, not
+    // worktree membership. Only a missing receipt should force staging.
+    const auto build = request.root / "build";
+    ensure_private_directory(build, true);
+    write(build / "noise.ts", "export const ignored = 1;\n");
+    LocalRefreshWorker repair_worker;
+    const auto unchanged = current(repair_worker, request);
+    check(!unchanged.at("rebuilt").get<bool>(), "ignored directory triggered a needless publication");
+    const auto prior_snapshot = unchanged.at("observation").at("snapshot_id");
+    fs::remove(receipt);
+    const auto retry = repair_worker.execute(payload(request), [] { return false; });
+    if (retry.value("phase", "") != "coalescing" || retry.contains("live_qualification") || fs::exists(receipt))
+        throw std::runtime_error("manifest drift bypassed the first observation: " + retry.dump());
+    auto repair_frame = payload(request, retry.at("observation").at("worktree_id"));
+    repair_frame["diagnostics"] = true;
+    const auto repaired = repair_worker.execute(repair_frame, [] { return false; });
+    if (repaired.value("phase", "") != "current" || !repaired.value("rebuilt", false) ||
+        repaired.at("snapshot_id") == prior_snapshot || repaired.at("refresh_work").at("live_checks_reused") != false ||
+        repaired.at("live_qualification").get<std::string>().size() != 64)
+        throw std::runtime_error("manifest was not independently rebuilt and qualified: " + repaired.dump());
+    check(hit(warm(repair_worker, request)), "repaired manifest did not settle");
+}
+
 void verified_handoff(const fs::path& base, const fs::path& profiles) {
     const auto request = project(base, profiles, "continuation", 39);
     const auto other = project(base, profiles, "different-scope", 39);
@@ -997,6 +1046,10 @@ void verified_handoff(const fs::path& base, const fs::path& profiles) {
     const auto replacement = fresh(request, identity);
     check(replacement.at("refresh_work").at("live_checks_reused") == false,
           "a replaced source reused the previous doctor decision");
+#ifdef __APPLE__
+    // Include the excluded directory in the newly published inventory.
+    ensure_private_directory(request.root / "node_modules", true);
+#endif
     write(source, "int quotaLimit() { return 91; }\n");
     fs::last_write_time(source, stamp);
     const auto stale = fresh(request, replacement.at("live_qualification"));
@@ -1119,6 +1172,38 @@ void verified_handoff(const fs::path& base, const fs::path& profiles) {
     const auto recovered_identity = recovered.at("live_qualification").get<std::string>();
     check(recovered_identity != committed && reused(recovered_identity) && !reused(committed),
           "reader did not bind the new full qualification exactly");
+#ifdef __APPLE__
+    // A missing receipt requires full qualification even when the optional
+    // project stream cannot open an inventory. Hold its queue until the
+    // replacement worker has returned, without changing any eligible input.
+    {
+        using namespace std::chrono_literals;
+        std::promise<void> entered, release;
+        const auto resume = release.get_future().share();
+        std::atomic<bool> armed{false};
+        LocalChanges blocker({request.root}, [&](const auto&, bool) {
+            if (armed.exchange(false)) { entered.set_value(); resume.wait_for(5s); }
+            return false;
+        });
+        blocker.flush();
+        fs::remove(receipt);
+        armed.store(true);
+        write(request.root / "node_modules/hold.ts", "excluded");
+        check(entered.get_future().wait_for(5s) == std::future_status::ready, "handoff stream did not pause");
+        auto repair = std::async(std::launch::async, [&] { return fresh(request, recovered_identity); });
+        const auto completed = repair.wait_for(2s);
+        release.set_value();
+        const auto repaired = repair.get();
+        check(completed == std::future_status::ready, "qualification waited for an optional event stream");
+        if (repaired.value("phase", "") != "current" || hit(repaired))
+            throw std::runtime_error("full recovery failed without native events: " + repaired.dump());
+        check(repaired.at("refresh_work").at("live_checks_reused") == false,
+              "unavailable events allowed reuse after receipt removal");
+        const auto replacement_id = repaired.at("live_qualification").get<std::string>();
+        check(replacement_id != recovered_identity && reused(replacement_id) && !reused(recovered_identity),
+              "independent verification lost the new handoff or admitted the previous receipt");
+    }
+#endif
     auto next = stages.begin();
     for (const auto* gate : {"validation-profile-check", "validation-check", "validation-doctor",
                             "validation-vacuum", "validation-freshness", "validation-generation", "publication"}) {
@@ -1880,6 +1965,8 @@ int main(int argc, char** argv) {
         qualification_progress(first);
         stage = "verified handoff";
         verified_handoff(fixture.path, profiles);
+        stage = "manifest drift after receipt loss";
+        recover_manifest_drift(fixture.path, profiles);
 #ifndef _WIN32
         stage = "component links";
         component_links(fixture.path);

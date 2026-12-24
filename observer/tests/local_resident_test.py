@@ -43,6 +43,7 @@ class LocalResidentTests(unittest.TestCase):
             (root / 'limits.js').write_text(f'export function readLimit() {{ return {value}; }}\n')
             # Use an otherwise admitted extension to exercise directory filtering.
             (root / 'build').mkdir()
+            (root / 'bin').mkdir()
             (root / 'build/generated.js').write_text('export function buildOnly() { return 31337; }\n')
             initialized = self.ce('init', '--offline', '--no-service', '--root', str(root),
                                   '--home', str(self.home), '--profile-dir', str(REGISTRY))
@@ -91,7 +92,7 @@ class LocalResidentTests(unittest.TestCase):
             if last:
                 return last
             # Retry pacing only: the observed condition above determines success.
-            time.sleep(min(0.025, self.remaining(deadline)))
+            time.sleep(min(0.025, max(0, deadline - time.monotonic())))
         self.fail(f'{label} did not become observable before its deadline: {last!r}')
 
     def rpc(self, command, root=None, **extra):
@@ -303,9 +304,11 @@ class LocalResidentTests(unittest.TestCase):
         idle = self.wait_for(idle_maintenance, 'idle maintenance backoff', 20)
         idle_ticks = next(row['ticks'] for row in idle['telemetry']['project_states'] if row['root'] == str(first))
         # Begin the ignored-artifact case just after a real background check.
-        # A directory metadata event wakes the watcher without editing a source
-        # file, manually refreshing, or changing the production idle schedule.
-        os.utime(first, None)
+        # Use a named directory inside the stream. A touch of the watched
+        # root itself need not produce a child event. bin/ is a source
+        # directory for automatic projects, unlike the build/ control below.
+        probe = first / 'bin'
+        os.utime(probe, None)
 
         def artifact_baseline():
             nonlocal idle_ticks
@@ -324,7 +327,7 @@ class LocalResidentTests(unittest.TestCase):
             if latest['phase'] == 'current' and latest['ticks'] == row['ticks'] and latest['retry_after_ms'] <= 2000:
                 return answer, other, status
             idle_ticks = latest['ticks']
-            os.utime(first, None)
+            os.utime(probe, None)
             return None
 
         before_artifact, other_before_artifact, baseline = self.wait_for(

@@ -450,6 +450,40 @@ void only_the_callers_drain_can_stop_a_scan() {
     check(!peer && changes.sequence() != before, "late completion erased an edit or certified a peer");
 }
 
+void replaced_root_during_delayed_delivery() {
+    using namespace std::chrono_literals;
+    Fixture fixture;
+    const auto root = fixture.root / "source";
+    fs::create_directory(root);
+    std::promise<void> entered, release;
+    const auto resume = release.get_future().share();
+    std::atomic<bool> armed{false};
+    LocalChanges blocker({root}, [&](const auto&, bool) {
+        if (armed.exchange(false)) { entered.set_value(); resume.wait_for(5s); }
+        return false;
+    });
+    LocalChanges reader({root}, [](const auto&, bool) { return false; });
+    reader.flush();
+    const auto before = reader.sequence();
+    armed.store(true);
+    write(root / "hold", "delay native delivery");
+    check(entered.get_future().wait_for(5s) == std::future_status::ready, "root delivery did not pause");
+    fs::rename(root, fixture.root / "old");
+    fs::create_directory(root);
+    std::function<bool()> completed;
+    bool refused = false;
+    try { (void)reader.flush_for_query(completed); }
+    catch (const Error& error) { refused = error.code == "project-updating"; }
+    const bool lost = !reader.healthy() && !blocker.healthy() && reader.sequence() != before &&
+                      reader.failure_reason() == "root-changed";
+    release.set_value();
+    check(refused && lost, "replacement root remained usable behind a delayed callback");
+    reader.flush();
+    check(!reader.healthy(), "delayed delivery revived a replaced root");
+    LocalChanges replacement({root}, [](const auto&, bool) { return true; });
+    sees(replacement, [&] { write(root / "replacement", "new subscription"); });
+}
+
 void shared_callback_does_not_pin_peer_teardown() {
     Fixture fixture;
     std::atomic<bool> armed{false};
@@ -600,6 +634,7 @@ int main() {
         shared_roots_preserve_scope_lifetime_and_root_loss();
         concurrent_shared_root_subscriptions();
         only_the_callers_drain_can_stop_a_scan();
+        replaced_root_during_delayed_delivery();
         shared_callback_does_not_pin_peer_teardown();
 #endif
 #if defined(__linux__) || defined(_WIN32)

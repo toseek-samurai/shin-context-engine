@@ -188,6 +188,10 @@ void automatic_membership_and_exclusion_fences(const fs::path& parent) {
                automatic_project_event_relevant(root, "bin/new-util", false) &&
                !automatic_project_event_relevant(root, "hidden/new.cpp", false),
            "watch admitted changes and changes to scope");
+    expect(!skip_common_project_directory("bin") && !skip_common_project_directory(".mvn") &&
+               !skip_common_project_directory("BIN") && skip_common_project_directory("build") &&
+               skip_common_project_directory("node_modules"),
+           "scheduler must wake for automatic script and Maven edits but ignore shared build outputs");
     std::ofstream(root / ".shinignore") << "!../hidden/private.cpp\n";
     bool invalid = false;
     try { (void)ProjectFiles::scan(profile, root); }

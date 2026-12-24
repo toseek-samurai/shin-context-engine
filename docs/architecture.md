@@ -1278,6 +1278,9 @@ A continuously watched private index can step from
 checks with a healthy native watcher. File events and pending reader demand
 can advance the next check. Loss of observation restores the short cadence,
 and periodic reconciliation covers missed events and external dependencies.
+The scheduler prunes a directory only when both automatic discovery and
+the source profile filter exclude it. Edits in `bin/` and `.mvn/` can
+therefore wake an idle automatic project.
 
 On local APFS, periodic reconciliation can verify a previously classified
 leaf directory directly. The entry count must match the complete set of
@@ -1300,6 +1303,12 @@ checkpoints in memory for up to 16 scopes and charges their allocated metadata
 and cached replies to a byte budget based on the former 8192-row capacity.
 When it runs out of space, admission favors the checkpoints that save more
 repeated verification work.
+The worker also checks the qualification receipt's identity and timestamps
+before and after reuse, even when no change notification has arrived.
+A missing receipt requires fresh verification. If the eligible files
+are unchanged but the manifest alone has drifted (for example, the count
+of ignored directories changed), the private worker confirms the observation
+again and stages a full rebuild. All candidate checks still apply.
 Small policy and authority files are still read; the diagnostic verification
 flags describe the work performed, not raw operating-system I/O counters.
 When native observation fails, refresh diagnostics retain its bounded reason
@@ -1647,6 +1656,10 @@ checks that shared the live observation. `validation_drain_timeouts` counts
 expired waits on the project stream. `validation_drain_pending` counts
 checks that found a prior drain in progress. Of those,
 `validation_peer_checks` counts fresh confirmations by the worker stream.
+`validation_peer_busy` counts busy or timed-out worker drains and
+`validation_peer_changed` counts invalidations. The corresponding
+`source_peer_busy` and `source_peer_changed` counters describe cache
+construction. Neither outcome provides a confirmation.
 `validation_source_events` and `validation_watch_unavailable` count checks
 that saw a changed sequence or an unavailable project stream.
 `validation_watch_reused` indicates that the original subscription survived
@@ -2023,6 +2036,9 @@ identical normalized root sets. Each subscription retains its own predicate,
 invalidation token, sticky health and teardown fence. A weak process-local registry
 does not retain unused streams. Loss of a native root or event stream publishes
 a terminal invalidation token to all subscribers before the first notification.
+The stream checks native root device and inode identities at subscription
+and delivery fences. A query can detect a replaced root even while a
+subscriber is blocking delivery of the rename.
 Changes confined to a logical subdirectory retain their own scope.
 Idle full readers on macOS check the notification token delivered by the
 stream callback. Lookups require fresh evidence on admission and before

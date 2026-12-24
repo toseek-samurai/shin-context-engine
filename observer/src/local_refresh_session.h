@@ -106,7 +106,8 @@ inline std::vector<fs::path> local_refresh_monitor_roots(std::vector<fs::path> r
 // never serialized, accepted from RPC, or used as request/source-read authority.
 class LocalRefreshSession {
 public:
-    bool reuse(const shin::context::RuntimeOptions& options, const fs::path& workspace, const std::string& key, Json& result) {
+    bool reuse(const shin::context::RuntimeOptions& options, const fs::path& workspace, const std::string& key,
+               Json& result, const fs::path& data = {}) {
         namespace core = shin::context;
         const auto start = std::chrono::steady_clock::now();
         miss_reason_ = "no-checkpoint";
@@ -170,14 +171,25 @@ public:
                 return miss("descriptor-budget");
             }
         }
-        // Start before the opening inventory. Keep source events sticky for
-        // this entire attempt, independently of our own staging activity.
-        source_changed_.store(false, std::memory_order_release);
+        // A flush can complete before delivery of the receipt replacement.
+        // This stamp can only veto reuse. A missing receipt needs a fresh
+        // qualification, and the next pass must observe the saved file.
+        const auto receipt = (data.empty() ? workspace : data) / "qualification/state.json";
+        const auto previous = receipt_stamp_;
+        receipt_stamp_ = receipt_stamp(receipt);
+        if (checkpoint_ && (!receipt_stamp_ || receipt_stamp_ != previous)) {
+            reset_checkpoint();
+            miss_reason_ = "binding-changed";
+        }
+        // A previous edit can still be in flight while the stream opens.
+        // Only establish a peer baseline AFTER draining it and BEFORE the
+        // independent opening inventory. Keep later source events sticky.
         if (!checkpoint_ && !reconcile) {
             // No prior inventory is eligible. The fresh full read must not
             // depend on an unfinished drain or offer it as a peer witness.
             if (changes_->begin_observation()) {
                 attempt_epoch_ = changes_->sequence();
+                source_changed_.store(false, std::memory_order_release);
             } else {
                 if (!changes_->healthy()) observation_unavailable();
                 else miss_reason_ = "observation-deferred";
@@ -193,6 +205,7 @@ public:
             if (!changes_->healthy()) observation_unavailable();
             else if (checkpoint_) miss_reason_ = "filesystem-event";
             reset_checkpoint();
+            source_changed_.store(false, std::memory_order_release);
             return false;
         }
         try {
@@ -201,7 +214,8 @@ public:
             checkpoint_->verify(options);
             const auto verified = std::chrono::steady_clock::now();
             changes_->flush(&closing);
-            if (!changes_->healthy() || changes_->sequence() != qualified_epoch_) {
+            if (!changes_->healthy() || changes_->sequence() != qualified_epoch_ ||
+                receipt_stamp(receipt) != receipt_stamp_) {
                 if (!changes_->healthy()) observation_unavailable();
                 reset_checkpoint();
                 return miss(changes_->healthy() ? "filesystem-event" : "observation-unavailable");
@@ -244,14 +258,16 @@ public:
 
     // A fresh drain can confirm source membership only. A workspace event
     // still invalidates the idle checkpoint through the original epoch.
-    bool confirm_sources() const noexcept {
-        if (!changes_ || source_changed_.load(std::memory_order_acquire)) return false;
+    LocalChanges::Membership confirm_sources() const noexcept {
+        using Membership = LocalChanges::Membership;
+        if (!changes_) return Membership::unavailable;
+        if (source_changed_.load(std::memory_order_acquire)) return Membership::changed;
         const auto before = changes_->sequence();
-        return changes_->membership_since(before) == LocalChanges::Membership::quiet &&
-               !source_changed_.load(std::memory_order_acquire);
+        const auto status = changes_->membership_since(before);
+        return source_changed_.load(std::memory_order_acquire) ? Membership::changed : status;
     }
     void remember(const shin::context::RuntimeOptions& options, const Json& result) {
-        if (!changes_ || !options.generation_admission || !result.value("ok", false) || result.value("phase", "") != "current" ||
+        if (!changes_ || !receipt_stamp_ || !options.generation_admission || !result.value("ok", false) || result.value("phase", "") != "current" ||
             result.value("recovery_pending", false) || result.value("rebuilt", false) ||
             !result.contains("observation") || !result.at("observation").value("snapshot_current", false)) return;
         changes_->flush();
@@ -287,6 +303,15 @@ public:
     std::string take_observation_failure() { return std::exchange(observation_failure_, {}); }
     const char* dropped() const { return dropped_; }
 private:
+    static std::optional<shin::context::FileMetadata> receipt_stamp(const fs::path& path) {
+        try {
+            if (fs::is_directory(fs::symlink_status(path.parent_path())) &&
+                fs::is_regular_file(fs::symlink_status(path))) return shin::context::file_metadata(path);
+        } catch (const std::exception&) {
+            // The full qualification path owns all state errors and recovery.
+        }
+        return std::nullopt;
+    }
     void observation_unavailable() {
         miss_reason_ = "observation-unavailable";
         const auto reason = changes_->failure_reason();
@@ -300,6 +325,7 @@ private:
     std::atomic<bool> source_changed_{true};
     std::unique_ptr<LocalChanges> changes_;
     std::unique_ptr<const shin::context::IdleGenerationCheckpoint> checkpoint_;
+    std::optional<shin::context::FileMetadata> receipt_stamp_;
     std::string result_;
     std::string key_;
     std::string observation_failure_;

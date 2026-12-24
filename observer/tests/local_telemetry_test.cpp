@@ -568,6 +568,8 @@ int telemetry_scenario() {
                           {"parallelism_limit", 999u}, {"validation_full_passes", -1},
                           {"validation_drain_timeouts", 0.5}, {"validation_drain_pending", 65536u},
                           {"validation_peer_checks", "yes"}, {"validation_source_events", "/private"},
+                          {"validation_peer_busy", -1}, {"validation_peer_changed", "event"},
+                          {"source_peer_busy", true}, {"source_peer_changed", 65536u},
                           {"validation_watch_unavailable", true}, {"source_peer_checks", -1},
                           {"source_membership_walks", 65536u}, {"source_transfer_walks", 0.5},
                           {"source_transfer_inputs_ms", -1.0}, {"metadata_open_ms", -1},
@@ -630,6 +632,10 @@ int telemetry_scenario() {
             large["validation_drain_timeouts"] = 1u;
             large["validation_drain_pending"] = 3u;
             large["validation_peer_checks"] = 2u;
+            large["validation_peer_busy"] = 3u;
+            large["validation_peer_changed"] = 1u;
+            large["source_peer_busy"] = 1u;
+            large["source_peer_changed"] = 2u;
             large["validation_source_events"] = 4u;
             large["validation_watch_unavailable"] = 1u;
             large["source_peer_checks"] = 1u;
@@ -644,6 +650,8 @@ int telemetry_scenario() {
                 trimmed.at("parallelism_limit") != 4u ||
                 trimmed.at("validation_full_passes") != 2u || trimmed.at("validation_drain_timeouts") != 1u ||
                 trimmed.at("validation_drain_pending") != 3u || trimmed.at("validation_peer_checks") != 2u ||
+                trimmed.at("validation_peer_busy") != 3u || trimmed.at("validation_peer_changed") != 1u ||
+                trimmed.at("source_peer_busy") != 1u || trimmed.at("source_peer_changed") != 2u ||
                 trimmed.at("validation_source_events") != 4u || trimmed.at("validation_watch_unavailable") != 1u ||
                 trimmed.at("source_peer_checks") != 1u || trimmed.at("source_membership_walks") != 2u ||
                 trimmed.at("validation_verified_source_files") != large.at("validation_verified_source_files") ||

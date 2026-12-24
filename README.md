@@ -27,13 +27,17 @@ macOS Monitor in dev.167 with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
-**[Preview dev.171](docs/releases/v2.0.5-dev.171.md)** adds three ways to
+**[Preview dev.172](docs/releases/v2.0.5-dev.172.md)** improves background
+refresh when filesystem events arrive late. Changes in `bin/` and `.mvn/`
+can now wake an idle project.
+
+[Preview dev.171](docs/releases/v2.0.5-dev.171.md) adds three ways to
 inspect code before a refactor. Explore the exports of an entry point,
 follow a symbol to its callers and tests, or check which declarations
 a change touches. [See the CLI and MCP examples](docs/cli.md#inspect-exports-a-symbol-or-a-change).
 
 > [!IMPORTANT]
-> **Before upgrading to dev.171**, review your project exclusions. Shin
+> **Before upgrading to dev.171 or later**, review your project exclusions. Shin
 > no longer detects credentials or masks lines. An authorized agent can
 > receive any line in an included file. [Review what Shin indexes](docs/local-kit.md#project-text-and-exclusions).
 

@@ -86,7 +86,14 @@ int native_cli_helper(int argc, char** argv) {
     while (::kill(parent, 0) == 0 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     const bool exited = ::kill(parent, 0) != 0;
-    std::ofstream(receipt) << Json{{"parent_exited", exited}, {"helper_pid", getpid()}}.dump();
+    // The parent is already gone. Publish only a complete, closed receipt
+    // so the waiting test cannot observe the empty file created by open().
+    const auto pending = receipt.string() + ".pending";
+    std::ofstream out(pending);
+    out << Json{{"parent_exited", exited}, {"helper_pid", getpid()}}.dump();
+    out.close();
+    if (!out) return 4;
+    fs::rename(pending, receipt);
     return exited ? 0 : 1;
 }
 

@@ -53,6 +53,7 @@ void bound_refresh_work(Json& work, const std::string& last_stage) {
             "idle_observation_failure", "idle_checkpoint_dropped", "source_files",
             "validation_verified_source_files", "validation_metadata_only_files", "validation_full_passes",
             "validation_drain_timeouts", "validation_drain_pending", "validation_peer_checks",
+            "validation_peer_busy", "validation_peer_changed", "source_peer_busy", "source_peer_changed",
             "validation_source_events", "validation_watch_unavailable", "validation_watch_reused",
             "source_peer_checks", "source_membership_walks",
             "source_transfer_walks"})
@@ -445,6 +446,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
             work["parallelism_limit"] = limit;
         for (const auto* key : {"validation_full_passes", "validation_drain_timeouts", "validation_drain_pending",
                                 "validation_peer_checks", "validation_source_events", "validation_watch_unavailable",
+                                "validation_peer_busy", "validation_peer_changed", "source_peer_busy", "source_peer_changed",
                                 "source_peer_checks", "source_membership_walks", "source_transfer_walks"}) {
             const auto count = supplied_work.find(key);
             if (count != supplied_work.end() && count->is_number_unsigned() && *count <= 65535u)

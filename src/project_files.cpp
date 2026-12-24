@@ -275,6 +275,10 @@ Json ProjectFiles::summary() const {
             {"binary_files", omissions.binary_files}};
 }
 
+bool skip_common_project_directory(const std::string& name) {
+    return should_skip_source_fact_dir(name) && skip_directory(to_lower(name));
+}
+
 bool automatic_project_event_relevant(const fs::path& root, const std::string& relative, bool directory) {
     if (to_lower(relative) == ".shinignore") return true;
     if (!safe_project_path(relative)) return false;

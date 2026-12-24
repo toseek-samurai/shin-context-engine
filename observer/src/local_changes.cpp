@@ -202,6 +202,7 @@ public:
     struct MacStream {
         explicit MacStream(std::vector<fs::path> paths) : roots(std::move(paths)) {}
         const std::vector<fs::path> roots;
+        std::vector<std::pair<dev_t, ino_t>> identities;
         FSEventStreamRef stream = nullptr;
         dispatch_queue_t queue = nullptr;
         bool started = false;
@@ -289,14 +290,29 @@ public:
             std::erase(subscribers, target);
         }
 
+        // WatchRoot notifications can still be waiting behind a subscriber.
+        // A new directory at the same path must not inherit this stream.
+        bool verify_roots() noexcept {
+            for (std::size_t i = 0; i < roots.size(); ++i) {
+                struct stat st{};
+                if (::lstat(roots[i].c_str(), &st) || !S_ISDIR(st.st_mode) ||
+                    st.st_dev != identities[i].first || st.st_ino != identities[i].second) {
+                    invalidate("root-changed");
+                    return false;
+                }
+            }
+            return true;
+        }
+
         void start() {
             std::vector<std::string> names;
-            std::vector<struct stat> identities(roots.size());
-            for (std::size_t i = 0; i < roots.size(); ++i) {
-                names.push_back(roots[i].string());
-                if (::lstat(names.back().c_str(), &identities[i]) != 0 || !S_ISDIR(identities[i].st_mode)) {
+            for (const auto& root : roots) {
+                names.push_back(root.string());
+                struct stat st{};
+                if (::lstat(root.c_str(), &st) || !S_ISDIR(st.st_mode)) {
                     throw Error("change-monitor-setup", "Cannot identify monitor root");
                 }
+                identities.emplace_back(st.st_dev, st.st_ino);
             }
             queue = dispatch_queue_create("shin.observer.local-changes", DISPATCH_QUEUE_SERIAL);
             if (!queue) throw Error("change-monitor-setup", "Cannot create monitor dispatch queue");
@@ -321,14 +337,8 @@ public:
             FSEventStreamSetDispatchQueue(stream, queue);
             started = FSEventStreamStart(stream);
             if (!started) throw Error("change-monitor-setup", "Cannot start native event stream");
-            for (std::size_t i = 0; i < roots.size(); ++i) {
-                require_directory(roots[i]);
-                struct stat current{};
-                if (::lstat(names[i].c_str(), &current) != 0 || current.st_dev != identities[i].st_dev ||
-                    current.st_ino != identities[i].st_ino) {
-                    throw Error("change-monitor-setup", "Monitor root changed during stream setup");
-                }
-            }
+            for (const auto& root : roots) require_directory(root);
+            if (!verify_roots()) throw Error("change-monitor-setup", "Monitor root changed during stream setup");
         }
 
         bool flush(FlushTiming* timing = nullptr) {
@@ -408,7 +418,8 @@ public:
             const auto found = pool.find(paths);
             if (found != pool.end()) existing = found->second.lock();
         }
-        if (existing && existing->reusable.load(std::memory_order_acquire)) return existing;
+        if (existing && existing->reusable.load(std::memory_order_acquire) && existing->verify_roots())
+            return existing;
         auto created = open_stream(paths, mode);
         if (!created) return {};
         std::shared_ptr<MacStream> raced, selected;
@@ -447,6 +458,10 @@ public:
         verify_roots();
     }
     void verify_roots() {
+        if (native && !native->verify_roots()) {
+            failed("root-changed");
+            return;
+        }
         for (std::size_t i = 0; i < identities.size(); ++i) {
             struct stat status{};
             if (::lstat(roots[i].c_str(), &status) || !S_ISDIR(status.st_mode) ||

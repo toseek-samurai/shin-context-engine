@@ -20,6 +20,14 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
+### Changes in dev.172
+
+[Preview dev.172](releases/v2.0.5-dev.172.md) restores prompt refresh for
+scripts in `bin/` and Maven files in `.mvn/`. It also improves
+[idle reconciliation](architecture.md#idle-reconciliation) after a missed
+event or a lost qualification receipt. On macOS, replacing a watched folder
+invalidates its old subscription even while notifications are delayed.
+
 ### Changes in dev.171
 
 [Preview dev.171](releases/v2.0.5-dev.171.md) introduces three

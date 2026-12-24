@@ -19,6 +19,9 @@ void require_project_exclusions(const fs::path& root, const ProjectIgnoreBinding
 
 bool observed_link_exists(bool automatic, const fs::path& root, const std::string& relative);
 
+// The scheduler does not load a profile or ignore files on each notification.
+// Prune a subtree only when both discovery modes exclude the directory.
+bool skip_common_project_directory(const std::string& name);
 bool automatic_project_event_relevant(const fs::path& root, const std::string& relative, bool directory);
 
 struct ProjectFileCounts {

@@ -8,10 +8,10 @@
 
 ## Current preview
 
-[Download preview dev.170](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.170)
-or read the [release notes](releases/v2.0.5-dev.170.md).
-The packages use Core **2.0.5-dev.54** and Observer, CLI and MCP **2.0.5-dev.170**.
-The desktop packages also include Monitor **2.0.5-dev.170**.
+[Download preview dev.172](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.172)
+or read the [release notes](releases/v2.0.5-dev.172.md).
+The packages use Core **2.0.5-dev.56** and Observer, CLI and MCP **2.0.5-dev.172**.
+The desktop packages also include Monitor **2.0.5-dev.172**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -19,6 +19,14 @@ CI run, attempt and SHA-256 values.
 Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
+
+### Changes in dev.173
+
+[Preview dev.173](releases/v2.0.5-dev.173.md) keeps large Java projects
+searchable when same-class calls fill the graph budget. Look for
+`local-call-limit` in symbol inspection. The update also improves
+multi-function questions, exact paths, CSS selectors and cross-project
+HTTP comparisons.
 
 ### Changes in dev.172
 

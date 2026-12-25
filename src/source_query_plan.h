@@ -1,5 +1,6 @@
 #pragma once
 
+#include "context_types.h"
 #include "source_passage.h"
 #include "source_query_terms.h"
 
@@ -28,8 +29,14 @@ public:
     SourceQuery input;
     SourcePreference preference;
     QuestionIntent context_intent;
+    // A constrained example may illustrate the leading question without
+    // authorizing a caller count. Only the planner can grant that scope.
+    bool allow_call_example = false;
 private:
     std::optional<SourcePassageQuery> passage_query;
     bool deferred_condition = false;
 };
+class BoundSourceReader;
+void refine_call_examples(const SourceQueryPlan& plan, const SourceQueryPlan::Graph& graph,
+                          std::string_view question, BoundSourceReader& reader, std::size_t max_bytes, Json& ranked);
 } // namespace shin::context

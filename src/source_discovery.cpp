@@ -2872,16 +2872,22 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
             }, false, operation ? &*operation : nullptr, preference, std::move(ranked), partitions, {},
                {row_ids, token_counts}, eligible ? &postings : nullptr, std::span(lookup).first(lookup_size), deadline);
         }
+        if (scope != SourceContextScope::selected)
+            refine_call_examples(*plan, current_graph, query, candidates, source_file_budget(options), ranked);
         // Refine the leading file during its existing bound read, before
         // rank numbers, relation selection or the delivery budget are fixed.
         for (std::size_t i = 0; i < ranked.size(); ++i) {
             const auto& path = ranked[i].at("path").get_ref<const std::string&>();
             MemberQuestion member;
-            if (i == 0 && scope != SourceContextScope::selected && !operation && !workspace_configuration &&
+            if (i == 0 && ranked[i].at("range_origin") != "call-site-window" &&
+                scope != SourceContextScope::selected && !operation && !workspace_configuration &&
                 preference.declarations.empty() && !preference.prefers_files())
                 member = MemberQuestion::parse(query, path, intent);
-            if (!member.owner.empty() || (!file_routing && (at_snapshot || cache_status == "restored"))) {
+            const bool style = i == 0 && scope != SourceContextScope::selected &&
+                preference.focus == SourceFocus::styles && path.ends_with(".css");
+            if (style || !member.owner.empty() || (!file_routing && (at_snapshot || cache_status == "restored"))) {
                 auto content = candidates.read(path, ranked[i].at("source_content_hash"), source_file_budget(options));
+                if (style) refine_style_window(query, path, content, ranked[i]);
                 if (!member.owner.empty()) {
                     std::optional<SourcePassageQuery> literal;
                     if (!preference.passages) literal.emplace(raw, query, false, false);

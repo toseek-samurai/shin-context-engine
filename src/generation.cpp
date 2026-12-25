@@ -778,11 +778,12 @@ static void append_generated_source_fact_rows(const Profile& profile, const fs::
                                               GeneratedRows& rows, bool retain_source_rows, const ProjectFiles* project, IncrementalSources* reuse) {
     if (project && !retain_source_rows) {
         // The document offsets used by the decisions pass stay unchanged.
-        rows.source_facts = build_source_fact_rows(profile, root, project->sources, reuse, std::move(rows.facts));
+        rows.source_facts = build_source_fact_rows(profile, root, project->sources, reuse, std::move(rows.facts), rows.links);
         rows.facts = std::move(rows.source_facts.rows);
     } else {
-        rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources, reuse)
-                                    : build_source_fact_rows(profile, root);
+        rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources, reuse, {}, rows.links)
+                                    : build_source_fact_rows(profile, root, enumerate_source_fact_paths(profile, root),
+                                                             nullptr, {}, rows.links);
     }
     const auto append = [retain_source_rows](auto& combined, auto& source) {
         if (retain_source_rows) {

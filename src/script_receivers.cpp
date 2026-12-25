@@ -61,11 +61,17 @@ TSNode annotation(TSNode node) {
 
 ScriptReceiver current_class(TSNode node) {
     // Arrows capture this. A normal function or object-literal method does not.
-    for (unsigned depth = 0; depth < kPathDepthLimit && !ts_node_is_null(node); ++depth, node = parent(node)) {
+    TSNode inner{};
+    for (unsigned depth = 0; depth < kPathDepthLimit && !ts_node_is_null(node); ++depth, inner = node, node = parent(node)) {
         const auto type = node_type(node);
-        if (type == "method_definition") {
+        if (type == "method_definition" || type == "public_field_definition") {
+            // A computed key or decorator is evaluated outside the
+            // initializer's receiver. Only descend from the value itself.
+            if (type == "public_field_definition" && !ts_node_eq(inner, field(node, "value"))) return {};
+            if (type == "method_definition" && !ts_node_eq(inner, field(node, "body")) &&
+                !ts_node_eq(inner, field(node, "parameters"))) return {};
             const auto owner = parent(parent(node));
-            if (node_type(owner) != "class_declaration") return {};
+            if (!script_class(node_type(owner))) return {};
             const auto enclosing = parent(owner);
             if (node_type(enclosing) != "program" && !(node_type(enclosing) == "export_statement" &&
                 node_type(parent(enclosing)) == "program")) return {};
@@ -152,7 +158,7 @@ void ScriptReceivers::observe(TSNode node, std::string_view type, bool collect, 
         if (!ts_node_is_null(scope))
             hidden_types_[node_text(field(node, "name"), source_)].push_back(
                 {ts_node_start_byte(scope), ts_node_end_byte(scope)});
-    } else if (type == "class_declaration" || type == "function_declaration") {
+    } else if (script_class(type) || type == "function_declaration") {
         const auto scope = owner;
         if (node_type(scope) != "program" && node_type(scope) != "export_statement")
             uncertain_.insert(node_text(field(node, "name"), source_));

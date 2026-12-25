@@ -68,7 +68,7 @@ struct Budget {
     }
 };
 // Discard observations with a different structure before decoding them.
-constexpr std::uint32_t extraction_format = 5;
+constexpr std::uint32_t extraction_format = 6;
 struct Pack : Budget {
     std::string bytes;
     bool intern = true;
@@ -163,7 +163,9 @@ void fields(Stream& io, Facts& facts, Relations& in) {
     });
     io.list(in.references, [&](auto& r) {
         io(r.scope); io(r.path); io(r.target_symbol); io(r.line); io(r.kind);
+        if (r.scope.starts_with("member:java:")) { io(r.source_symbol); io(r.source_start_line); }
     });
+    io.list(in.java_calls, [&](auto& r) { io(r.target); io(r.caller); io(r.line); });
     io.list(in.imports, [&](auto& r) {
         io(r.path); io(r.target); strings(r.candidates); io(r.line);
     });

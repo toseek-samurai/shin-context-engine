@@ -36,6 +36,64 @@ void require_relation_fields(const LinkRow& link) {
     }
 }
 
+// Conservative upper bound for links_jsonl, including field names, decimal
+// positions, delimiters and worst-case JSON escaping of every variable byte.
+constexpr std::size_t link_envelope = 384;
+std::size_t link_budget(const LinkRow& row) {
+    return link_envelope + 6 * (row.path.size() + row.kind.size() + row.text.size() + row.target.size() +
+        row.status.size() + row.resolved_path.size() + row.target_range_origin.size() +
+        row.source_symbol.size() + row.resolution_reason.size() + row.target_class.size());
+}
+
+// A call through this or an implicit receiver was bound inside the class.
+// Keep compact slots until all mandatory, cross-file work has been charged.
+void append_local_calls(const std::vector<SourceRelationInputs>& inputs, std::size_t used,
+                        std::span<const LinkRow> documents, const std::set<std::string>& indexed_paths,
+                        std::vector<LinkRow>& links) {
+    if (documents.size() >= kMaxRelationInputs - used) return;
+    std::vector<const SourceRelationInputs*> pending;
+    for (const auto& input : inputs)
+        if (!input.java_calls.empty()) pending.push_back(&input);
+    if (pending.empty()) return;
+    auto rows = kMaxRelationInputs - used - documents.size();
+    std::size_t bytes = kMaxGraphBytes;
+    for (const auto& row : documents) bytes -= std::min(bytes, link_budget(row));
+    for (const auto& row : links) bytes -= std::min(bytes, link_budget(row));
+
+    // Visit one site per file per pass. No fixed per-file quota: a busy
+    // class can use all remaining room once the shorter lists are done.
+    for (std::size_t i = 0; !pending.empty(); ++i) {
+        std::size_t next = 0;
+        for (const auto* input : pending) {
+            if (!rows || bytes < link_envelope) return;
+            const auto& site = input->java_calls[i];
+            const auto& target = input->bindings.at(static_cast<std::size_t>(site.target) - 1);
+            const auto& path = target.declaration_path;
+            if (!indexed_paths.contains(path) || !target.scope.starts_with("member:java:") ||
+                target.range_origin != "syntax-declaration" || target.line < 1 || target.end_line < target.line)
+                throw std::logic_error("Invalid local Java declaration.");
+            LinkRow edge{path, "source-call", target.symbol, target.symbol, "resolved", path,
+                         site.line, target.line, target.end_line, target.range_origin};
+            edge.target_class = target.scope.substr(target.scope.find_last_of(":.") + 1);
+            if (site.caller) {
+                const auto& owner = input->bindings.at(static_cast<std::size_t>(site.caller) - 1);
+                if (owner.declaration_path != path || owner.scope != target.scope ||
+                    owner.line > site.line || site.line > owner.end_line)
+                    throw std::logic_error("Invalid local Java caller.");
+                edge.source_symbol = owner.symbol;
+                edge.source_start_line = owner.line;
+            }
+            const auto cost = link_budget(edge);
+            if (cost > bytes) continue;
+            bytes -= cost;
+            --rows;
+            links.push_back(std::move(edge));
+            if (i + 1 < input->java_calls.size()) pending[next++] = input;
+        }
+        pending.resize(next);
+    }
+}
+
 }  // namespace
 
 bool source_relation_kind(std::string_view kind) noexcept {
@@ -72,7 +130,8 @@ bool jsx_usage_site(const GraphLink& link) noexcept {
 }
 
 std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationInputs>& inputs,
-                                             const std::set<std::string>& indexed_paths) {
+                                             const std::set<std::string>& indexed_paths,
+                                             std::span<const LinkRow> documents) {
     using Key = std::pair<std::string, std::string>;
     std::map<Key, std::vector<const SourceBinding*>> bindings;
     std::map<std::string_view, std::string_view> namespaces;
@@ -159,6 +218,10 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                     links.back().target_range_origin = binding.range_origin;
                     links.back().source_symbol = reference.source_symbol;
                     links.back().target_class = reference.target_class;
+                    if (reference.kind == "source-call" && binding.scope.starts_with("member:java:")) {
+                        const auto& key = binding.scope;
+                        links.back().target_class = key.substr(key.find_last_of(":.") + 1);
+                    }
                     links.back().call_resolution = reference.call_resolution;
                     links.back().source_start_line = reference.source_start_line;
                 }
@@ -175,6 +238,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                              matched.size() == 1 ? *matched.begin() : "", import.line});
         }
     }
+    append_local_calls(inputs, input_count, documents, indexed_paths, links);
     for (const LinkRow& link : links) require_relation_fields(link);
     const auto key = [](const LinkRow& row) {
         return std::tie(row.path, row.line, row.kind, row.target, row.status, row.resolved_path,

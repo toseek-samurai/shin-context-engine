@@ -334,6 +334,21 @@ int main() {
         check(verify(source_view(lookup, 4096)).contains(1));
         related["range_origin"] = "declared-reference-site";
         check(verify(source_view(lookup, 4096)).contains(2));
+        auto ref = body(std::string(2200, 'x'), "src/plan.js");
+        ref.update({{"role", "related"}, {"range_origin", "whole-related-file"},
+                    {"source_path", "src/execute.js"}, {"source_line", 8}, {"target_symbol", "reviewPlan"}});
+        auto named = envelope(Json::array({body("leading"),
+            body(std::string(1500, 's'), "src/sibling.js"),
+            body("doWork();\nreviewPlan();\n" + std::string(1450, 's'), "src/execute.js"), ref}));
+        auto& result = named["source_context"];
+        result["results"] = Json::array({{{"query", "Where does the action call reviewPlan?"}}});
+        const auto selected = verify(source_view(named, 4096));
+        check(selected.size() == 2 && selected.contains(1) && selected.contains(3));
+        result["results"][0]["query"] = "Where does the action call reviewPlanner?";
+        check(verify(source_view(named, 4096)).contains(2));
+        result["results"][0]["query"] = "Who calls reviewPlan?";
+        result["context"]["bodies"][3]["source_line"] = 12;
+        check(verify(source_view(named, 4096)).contains(2));
         Json many = Json::array();
         for (int i = 0; i < 12; ++i) many.push_back(body(std::string(600, 'a'), "src/record" + std::to_string(i) + ".cpp"));
         many[11]["role"] = "related";

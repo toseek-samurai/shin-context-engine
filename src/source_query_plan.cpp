@@ -41,16 +41,28 @@ struct DependencyQuestion {
     bool allows_non_call_usage;
 };
 
+// A delivery instruction can request both a site and its declaration.
+// It must never authorize an excluded, indirect or second caller target.
+bool mixed_relation(std::string_view question) {
+    static const re2::RE2 excluded(R"((?i:\b(?:except|excluding|neither|nor|without|never|not|cannot|avoid|outside|indirect(?:ly)?|transitive(?:ly)?)\b|n't))");
+    static const re2::RE2 compound(R"((?i:\b(?:and|or)\b))");
+    static const re2::RE2 delivery(R"((?i)^\s*include\s+[^?]+$)");
+    if (re2::RE2::PartialMatch(question, excluded)) return true;
+    const auto end = question.find('?');
+    if (end != question.npos && re2::RE2::FullMatch(question.substr(end + 1), delivery))
+        question = question.substr(0, end);
+    return re2::RE2::PartialMatch(question, compound);
+}
+
 // Parse the operator and its argument together. In "who relies on X" the
 // argument is the target. In "what does X rely on" it is the caller.
 // A rejected clause must never be reparsed as a positive occurrence
 // of its first identifier. Only a complete clause authorizes a count.
-std::optional<DependencyQuestion> dependency_question(std::string_view question, QuestionIntent intent) {
+std::optional<DependencyQuestion> dependency_question(std::string_view question, QuestionIntent intent, bool mixed) {
     using Intent = QuestionIntent;
     if (intent == Intent::literal || intent == Intent::definition ||
         question.size() > 512 || question.find_first_of("/\\\"#") != question.npos) return {};
-    static const re2::RE2 mixed(R"((?i:\b(?:and|or|except|excluding|neither|nor|without|never|not|cannot|avoid|outside|indirect(?:ly)?|transitive(?:ly)?)\b|n't))");
-    if (re2::RE2::PartialMatch(question, mixed)) {
+    if (mixed) {
         // A denied relation is distinct from an ordinary lookup. A broad
         // topic such as "tables and dialogs" can still use component search.
         if (intent == Intent::callers || intent == Intent::callback || intent == Intent::callees)
@@ -302,10 +314,12 @@ SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQ
     const bool eligible = allow_graph && !workspace_configuration && !operation && !preference.prefers_files();
     const ScopedQuestion question(query);
     const auto clause = question.file.empty() ? std::string_view(query) : std::string_view(question.clause);
-    const auto request = eligible ? dependency_question(clause, intent) : std::nullopt;
+    const bool mixed = eligible && clause.size() <= 512 && mixed_relation(clause);
+    const auto request = eligible ? dependency_question(clause, intent, mixed) : std::nullopt;
     const auto subject = request ? std::string_view{} : source_subject(clause, intent);
     if (eligible) {
         preference.target_file = question.file;
+        allow_call_example = intent != QuestionIntent::literal && !mixed;
         if (request && request->direction == QuestionIntent::literal) {
             context_intent = QuestionIntent::literal;
             incoming_terms.reset();

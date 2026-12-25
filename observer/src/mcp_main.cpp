@@ -294,12 +294,14 @@ Json compare_http_records(const Json& left, const Json& right, const std::string
             throw Error("source-inspection-unavailable", "Both source inventories must be verified.");
         for (const auto& row : inventory.at("records")) {
             auto type = row.at("record_type").get<std::string>();
+            const bool wrapper = type == "ts-http-client-hint";
+            if (wrapper) type = "ts-http-client";
             if (type != "ts-http-client" && type != "java-http-handler" && type != "yaml-http-operation") continue;
             const auto name = row.at("name").get<std::string>();
             const auto space = name.find(" /");
             if (space == name.npos || name.size() > 256) continue;
             rows.push_back({{"role", type}, {"method", name.substr(0, space)}, {"route", name.substr(space+1)},
-                            {"line", row.at("start_line")}});
+                            {"line", row.at("start_line")}, {"wrapper", wrapper}});
         }
         return rows;
     };
@@ -313,6 +315,8 @@ Json compare_http_records(const Json& left, const Json& right, const std::string
         matches.push_back({{"route", a.at("route")}, {"basis", known ? "method-and-path" : "path-only"},
             {"local_method", a.at("method")}, {"peer_method", b.at("method")},
             {"local_line", a.at("line")}, {"peer_line", b.at("line")}});
+        if (a.at("wrapper") == true || b.at("wrapper") == true)
+            matches.back()["wrapper_hint"] = a.at("wrapper") == true ? "local" : "peer";
     }
     return report;
 }

@@ -424,9 +424,11 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
     ReadWindow window;
     window.selected_only = selected_only;
     window.selection_inventory = selection_inventory;
-    auto* read = request.command == "status" ? nullptr : &window;
+    // A status probe occupies the same worker as a search. On macOS a
+    // synchronous event drain can outlast the whole admission queue. Use
+    // the same bounded drain and verified inventory fallback at both fences.
     LocalChanges::FlushTiming admission_wait, final_wait;
-    if (!state.guard(read, nullptr, mode == ReadMode::notify_on_edit && can_retain_sources(),
+    if (!state.guard(&window, nullptr, mode == ReadMode::notify_on_edit && can_retain_sources(),
                      request.diagnostic ? &admission_wait : nullptr))
         return nullptr;
     const double admission_ms = core::elapsed_ms_since(started);
@@ -598,7 +600,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         result["native_read_complete"] = false;
     } else if (request.command == "inspect" || request.command == "read") delivery.followup(source, request.source_range);
     if (timing) timing->mark("projection");
-    state.guard(read, timing, false, timing ? &final_wait : nullptr);
+    state.guard(&window, timing, false, timing ? &final_wait : nullptr);
     for (const auto& [path, metadata] : observed)
         if (core::profile_path_contains_symlink(state.config.root, path) || core::file_metadata(state.config.root / path) != metadata)
             core::throw_file_changed_during_verification(state.config.root / path);

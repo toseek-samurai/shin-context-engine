@@ -1756,7 +1756,8 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
 
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
                                             const SourceFactPathResult& paths, IncrementalSources* reuse,
-                                            std::vector<FactRow> document_facts) {
+                                            std::vector<FactRow> document_facts,
+                                            std::span<const LinkRow> document_links) {
     SourceFactBuildResult result;
     const bool large_corpus = profile.automatic_project_files && exceeds_eager_source_work(paths);
     result.file_routing = profile.automatic_project_files && needs_source_file_routing(paths);
@@ -1865,7 +1866,7 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
         if (row.record_type.ends_with("-syntax-incomplete")) partial.insert(row.path);
     bind_script_modules(paths.paths, indexed_paths, configurations, relations_by_file, partial);
     bind_cpp_calls(paths.paths, indexed_paths, relations_by_file);
-    result.relations = resolve_source_relations(relations_by_file, indexed_paths);
+    result.relations = resolve_source_relations(relations_by_file, indexed_paths, document_links);
     return result;
 }
 

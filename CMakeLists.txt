@@ -371,6 +371,7 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
         src/source_vocabulary.cpp src/source_terminology.cpp src/source_operation_hints.cpp src/source_associations.cpp
         src/source_statement.cpp
         src/source_context.cpp src/source_implementation.cpp src/source_member_windows.cpp src/source_operation_windows.cpp
+        src/source_call_windows.cpp
         src/source_cache_sqlite.cpp src/incremental_index.cpp ${SHIN_SOURCE_CACHE})
     target_link_libraries(shin-source-discovery-provider PRIVATE re2::re2)
     FetchContent_GetProperties(shin_re2 SOURCE_DIR shin_re2_headers)

@@ -1,8 +1,10 @@
 #include "source_view.h"
 #include "source_read.h"
+#include "source_evidence.h"
 #include "retrieval_session.h"
 
 #include <algorithm>
+#include <array>
 
 namespace shin::observer {
 namespace {
@@ -279,6 +281,27 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
             return body.value("role", "") == "related" &&
                    (origin == "local-call-window" || origin == "local-function-definition");
         });
+        // If a question names a related target, show the selected code
+        // using it before secondary windows. A path alone cannot do this:
+        // require both the recorded line and the spelling in the excerpt.
+        std::array<bool, 12> witness{};
+        if (!incoming && native.contains("results") && native.at("results").size() == 1) {
+            const auto question = native.at("results").front().value("query", "");
+            for (const auto& target : bodies) {
+                if (target.value("role", "") != "related" || !target.contains("source_line") ||
+                    !target.contains("source_path")) continue;
+                const auto symbol = target.value("target_symbol", "");
+                if (!shin::context::mentions_identifier(question, symbol)) continue;
+                const int line = target.at("source_line");
+                for (std::size_t i = 0; i < bodies.size(); ++i) {
+                    const auto& site = bodies[i];
+                    if (site.at("role") == "selected" && site.at("path") == target.at("source_path") &&
+                        site.at("start_line") <= line && line <= site.at("end_line") &&
+                        shin::context::mentions_identifier(site.at("text").get_ref<const std::string&>(), symbol))
+                        witness[i] = true;
+                }
+            }
+        }
         // Only change TEXT delivery order. Preserve SOURCE numbering, whole
         // bodies and the exact receipt for every omission.
         const auto rank = [&](std::size_t i) {
@@ -296,7 +319,7 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
             }
             // A verified definition competes ahead of additional lexical
             // windows. Keep the leading excerpt and exact audit order.
-            if (i == 0 || (!incoming && origin == "referenced-definition")) return 1;
+            if (i == 0 || witness[i] || origin == "call-site-window" || (!incoming && origin == "referenced-definition")) return 1;
             if (!incoming && pair != bodies.end() && body.at("path") == pair->at("path")) return 1;
             if (origin == "named-operation-window" || origin == "implementation-window" ||
                 origin == "implementation-detail" || origin == "referenced-definition" ||

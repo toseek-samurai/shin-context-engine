@@ -107,6 +107,7 @@ Targets select_targets(InspectionRows& rows, const SyntaxFacts& syntax, const Js
 
 struct Sites {
     std::vector<const GraphLink*> callees, callers, tests;
+    std::size_t local_member_calls = 0;
 };
 
 bool matches(const Declaration& decl, const std::string& name, int line) {
@@ -126,6 +127,8 @@ Sites select_sites(const SourceGraph& graph, const std::string& path, const Targ
             const auto& link = graph.links.at(id);
             if (link.status != "resolved" || link.target_start_line <= 0 || !named_source_relation_kind(link.kind))
                 continue;
+            if (!outgoing && link.kind == "source-call" && link.path == path && !link.target_class.empty())
+                ++sites.local_member_calls;
             const auto& name = outgoing ? link.source_symbol : link.target;
             const auto line = outgoing ? link.source_start_line : link.target_start_line;
             if (name.empty() || line <= 0) continue;
@@ -201,6 +204,11 @@ void inspect_symbols(const RuntimeOptions& options, InspectionInputs& files, con
     if (targets.empty()) return;
     const auto graph = reader_source_graph(options);
     const auto sites = select_sites(*graph, path, targets, context, rows);
+    // The source is verified for this snapshot. Compare its bounded local
+    // observations with the persisted graph, including after a cache hit.
+    if (syntax.java_calls_limited ||
+        (sites.local_member_calls < syntax.java_calls.size() && !rows.gaps.contains("edge-work-limit")))
+        rows.gaps.insert("local-call-limit");
     if (graph->resolution_issues.contains(path)) rows.gaps.insert("unresolved-links-in-file");
     if (std::any_of(targets.begin(), targets.end(), [](const auto* decl) { return decl->kind == "method"; }))
         rows.gaps.insert("member-dispatch-not-exhaustive");

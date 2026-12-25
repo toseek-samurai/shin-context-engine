@@ -245,7 +245,7 @@ std::string_view java_declaration_kind(std::string_view type) noexcept {
 
 std::string_view typescript_declaration_kind(TSNode node) noexcept {
     const std::string_view type(ts_node_type(node));
-    if (type == "class_declaration") return "class";
+    if (structure::script_class(type)) return "class";
     if (type == "interface_declaration") return "interface";
     if (type == "enum_declaration") return "enum";
     if (type == "type_alias_declaration") return "type";
@@ -254,7 +254,7 @@ std::string_view typescript_declaration_kind(TSNode node) noexcept {
         type == "abstract_method_signature") {
         return "method";
     }
-    if (type != "variable_declarator") return {};
+    if (type != "variable_declarator" && type != "public_field_definition") return {};
     const TSNode value = ts_node_child_by_field_name(node, "value", 5);
     return !ts_node_is_null(value) && std::string_view(ts_node_type(value)) == "arrow_function"
                ? "arrow-function"
@@ -285,10 +285,14 @@ void append_declaration(SyntaxFacts &facts,
     facts.declarations.push_back({node_text(name, content), std::string(kind), top_level,
                                   source_line(ts_node_start_point(name)), source_line(start),
                                   source_end_line(end), ts_node_start_byte(name)});
-    if (kind == "method" && (language == SyntaxLanguage::TypeScript || language == SyntaxLanguage::Tsx) &&
-        structure::node_type(parent) == "class_body") {
+    if ((kind == "method" || (kind == "arrow-function" && structure::node_type(node) == "public_field_definition")) &&
+        (language == SyntaxLanguage::TypeScript || language == SyntaxLanguage::Tsx ||
+                              language == SyntaxLanguage::Java)) {
         const auto owner = structure::parent(parent);
-        if (structure::node_type(owner) != "class_declaration") return;
+        const auto type = structure::node_type(owner);
+        if (language == SyntaxLanguage::Java) {
+            if (type != "class_declaration" && type != "interface_declaration" && type != "record_declaration") return;
+        } else if (structure::node_type(parent) != "class_body" || !structure::script_class(type)) return;
         const auto id = declaration_name(owner);
         if (!ts_node_is_null(id) && is_safe_declaration_name(id) && byte_range_valid(id, content)) {
             auto& decl = facts.declarations.back();

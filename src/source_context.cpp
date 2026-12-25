@@ -507,8 +507,24 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     if (!selected_only && incoming_terms) for (const auto& seed : seeds) select_relations(seed, true);
     if (intent != QuestionIntent::direct_callers && intent != QuestionIntent::imports && intent != QuestionIntent::callback)
         for (const auto& seed : seeds) select_relations(seed, false);
-    // Keep existing payload delivery ahead of newly available declaration ranges.
-    std::stable_partition(retained.begin() + static_cast<std::ptrdiff_t>(incoming_count), retained.end(),
+    // A selected static call and the requested method body belong
+    // together. Keep incoming reservations and the ordinary payload
+    // order for every other relation, including unrelated imports.
+    auto outgoing = retained.begin() + static_cast<std::ptrdiff_t>(incoming_count);
+    const bool examples = !selected_only && !candidates.empty() &&
+                          candidates.front().value("range_origin", "") == "call-site-window";
+    const auto paired_method = [&](const GraphLink& link) {
+        return examples && link.kind == "source-call" && !link.target_class.empty() && link.target_start_line > 0 &&
+            std::any_of(candidates.begin(), candidates.end(), [&](const Json& row) {
+                return row.at("range_origin") == "call-site-window" && row.at("path") == link.path &&
+                    row.at("start_line") <= link.line && link.line <= row.at("end_line");
+            });
+    };
+    if (examples)
+        outgoing = std::stable_partition(outgoing, retained.end(), [&](const RelatedLink& item) {
+            return paired_method(*item.link);
+        });
+    std::stable_partition(outgoing, retained.end(),
                           [](const RelatedLink& related) { return related.link->target_start_line == 0; });
     std::set<std::tuple<std::string, int, int>> related;
     std::size_t attempted_related = 0;
@@ -537,7 +553,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         const auto& path = incoming ? link->path : link->resolved_path;
         // Explicit identifiers use the unambiguous import probe. A
         // supplemental call has its own independently bound declaration.
-        if (!incoming && !supplemental && link->kind == "source-call" &&
+        if (!incoming && !supplemental && link->kind == "source-call" && !paired_method(*link) &&
             std::any_of(retained.begin(), retained.end(), [&](const RelatedLink& item) {
                 return !item.incoming && item.link->kind == "source-import" &&
                        item.link->path == link->path && item.link->resolved_path == path;

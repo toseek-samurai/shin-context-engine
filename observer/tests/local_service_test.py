@@ -1492,6 +1492,58 @@ class LocalServiceTests(unittest.TestCase):
         self.assertFalse(status['resident_projects'][0]['preparation'].get('startup_qualification', False))
         self.assertFalse(status['resident_errors'])
 
+    def test_ready_status_queues_behind_other_projects_without_extra_workers(self):
+        for i in range(3):
+            root = self.base / f'peer-{i}'
+            root.mkdir()
+            (root / 'limits.js').write_text(f'export const limit = {i};\n')
+            self.init(root=root)
+            self.roots.append(root)
+        service = self.start()
+        # Submit all five frames in one poll. The service collects worker
+        # replies before admitting the batch, so the final frame observes
+        # two occupied slots and two waiters. Let the readers run normally:
+        # decoding the witness in Python must not hold up their replies.
+        os.kill(service.pid, signal.SIGSTOP)
+        try:
+            self.assertTrue(os.WIFSTOPPED(os.waitpid(service.pid, os.WUNTRACED)[1]))
+            clients = [self.connect() for _ in self.roots]
+            probe = self.connect()
+            for i, (root, client) in enumerate(zip(self.roots, clients)):
+                request = self.frame('status', root=root, wait_for_ready=False, request_id=f'probe-{i}')
+                client.sendall((json.dumps(request) + '\n').encode())
+            probe.sendall((json.dumps(self.frame('service-status')) + '\n').encode())
+        finally:
+            os.kill(service.pid, signal.SIGCONT)
+        state = self.receive(probe)['result']
+        self.assertEqual((state['query_workers'], state['waiting_requests']), (2, 2))
+        for i, client in enumerate(clients):
+            response = self.receive(client)
+            self.assertTrue(response['ok'], response)
+            self.assertEqual(response['result']['root'], str(self.roots[i]))
+        self.assertEqual(self.raw('service-status')['result']['waiting_requests'], 0)
+
+        # Sustained contention still refuses before execution. A status
+        # cannot turn its brief queue slot into a preparation wait.
+        pids = [self.hold_reader(root) for root in self.roots[:2]]
+        occupied = [self.connect(), self.connect()]
+        try:
+            for i, client in enumerate(occupied):
+                request = self.frame('status', root=self.roots[i], request_id=f'held-{i}')
+                client.sendall((json.dumps(request) + '\n').encode())
+            self.wait_service_state(lambda state: state['query_workers'] == 2)
+            error = self.raw('status', root=self.roots[2], wait_for_ready=False)['error']
+            self.assertEqual(error['code'], 'service-busy')
+            self.assertEqual(error['diagnostic']['reason'], 'execution-capacity')
+            self.assertFalse(error['diagnostic']['execution_started'])
+            self.assertEqual(error['diagnostic']['execution_wait_limit_ms'], 500)
+        finally:
+            for pid in pids:
+                os.kill(pid, signal.SIGCONT)
+        for client in occupied:
+            self.assertTrue(self.receive(client)['ok'])
+        self.assertTrue(self.raw('status', root=self.roots[2], wait_for_ready=False)['ok'])
+
     def test_short_same_project_collision_waits_and_preserves_execution_capacity(self):
         other=self.base/'independent';other.mkdir()
         (other/'limits.js').write_text('export function readLimit() { return 99; }\n')
@@ -2172,6 +2224,7 @@ if __name__ == '__main__':
                            'test_publication_wait_is_not_execution_contention',
                            'test_project_queue_is_fifo_bounded_and_resolves_each_frame_once',
                            'test_short_same_project_collision_waits_and_preserves_execution_capacity',
+                           'test_ready_status_queues_behind_other_projects_without_extra_workers',
                            'test_cancelled_waiter_releases_only_its_queue_slot'}}
         names=set(unittest.defaultTestLoader.getTestCaseNames(LocalServiceTests))
         assert set.union(*dedicated.values()) <= names

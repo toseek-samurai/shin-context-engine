@@ -10,6 +10,9 @@ class SourcePassageQuery;
 enum class QuestionIntent;
 
 // Refine only the leading file. The caller owns verification.
+void refine_style_window(std::string_view question, const std::string& path, const std::string& content,
+                         Json& row);
+
 struct MemberQuestion {
     std::string owner;
     std::vector<std::string> names;

@@ -466,7 +466,7 @@ static BriefResult collect_brief_from_candidates(const RuntimeOptions& options,
             result.identifier_scope_used = true;
         }
         push_indexed_brief_fact_match(result, seen, fact, ref, match, request.limit, request.per_doc_limit);
-    });
+    }, identifier_key.empty() ? &request.prepared_term_groups : nullptr);
     return result;
 }
 

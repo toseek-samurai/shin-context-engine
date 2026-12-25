@@ -303,63 +303,28 @@ class LocalResidentTests(unittest.TestCase):
 
         idle = self.wait_for(idle_maintenance, 'idle maintenance backoff', 20)
         idle_ticks = next(row['ticks'] for row in idle['telemetry']['project_states'] if row['root'] == str(first))
-        # Begin the ignored-artifact case just after a real background check.
-        # Use a named directory inside the stream. A touch of the watched
-        # root itself need not produce a child event. bin/ is a source
-        # directory for automatic projects, unlike the build/ control below.
-        probe = first / 'bin'
-        os.utime(probe, None)
+        # Observe the metadata wakeup once. A reader may receive its own
+        # notification later than the controller. Re-touching the directory
+        # after every reader fence can repeatedly invalidate that reader.
+        metadata_deadline = time.monotonic() + 10
+        os.utime(first / 'bin', None)
 
-        def artifact_baseline():
-            nonlocal idle_ticks
+        def metadata_checked():
             current = self.service_status()
-            row = next(row for row in current['telemetry']['project_states'] if row['root'] == str(first))
-            if row['ticks'] <= idle_ticks or row['phase'] != 'current' or not self.resident(current, first):
-                return None
-            # Fence both readers after the setup events. If another idle tick
-            # completed during these calls, the next two delays can already be
-            # 4 + 8 seconds. Re-establish the short cadence before editing.
-            answer = self.ready_request('query', first, query='readLimit')
-            other = self.ready_request('status', second)
-            self.assert_contract(other, second, selected=False)
-            status = self.service_status()
-            latest = next(item for item in status['telemetry']['project_states'] if item['root'] == str(first))
-            if latest['phase'] == 'current' and latest['ticks'] == row['ticks'] and latest['retry_after_ms'] <= 2000:
-                return answer, other, status
-            idle_ticks = latest['ticks']
-            os.utime(probe, None)
-            return None
+            row = next(item for item in current['telemetry']['project_states'] if item['root'] == str(first))
+            return row['ticks'] > idle_ticks and row['phase'] == 'current' and row['retry_after_ms'] <= 2000
 
-        before_artifact, other_before_artifact, baseline = self.wait_for(
-            artifact_baseline, 'background metadata check', 10)
-        artifact_preparation = self.resident(baseline, first)['preparation']
-        other_artifact_preparation = self.resident(baseline, second)['preparation']
-        self.assertEqual(artifact_preparation['snapshot_id'], preparation['snapshot_id'])
+        self.wait_for(metadata_checked, 'background metadata check', self.remaining(metadata_deadline))
+        verified = self.ready_request('query', first, query='readLimit')
+        self.assert_contract(verified, first)
+        self.assertEqual(verified['snapshot_id'], snapshot)
+        self.assert_body(verified, 'return 7107;', 'return 9909;')
+        other_before_artifact = self.ready_request('status', second)
+        self.assert_contract(other_before_artifact, second, selected=False)
+        settled = self.wait_for(self.all_ready, 'readers after metadata check', self.remaining(metadata_deadline))
+        self.assertEqual(self.resident(settled, first)['preparation']['snapshot_id'], preparation['snapshot_id'])
+        other_artifact_preparation = self.resident(settled, second)['preparation']
         self.assertEqual(other_artifact_preparation['snapshot_id'], other_preparation['snapshot_id'])
-        ticks = next(row['ticks'] for row in baseline['telemetry']['project_states'] if row['root'] == str(first))
-        (first / 'build/generated.js').write_text('export function buildOnly() { return 42424; }\n')
-        artifact = first / 'build/transient.js'
-        artifact.write_text('export function ignoredNow() { return 1; }\n')
-        artifact.unlink()
-
-        def artifact_observed():
-            current = self.service_status()
-            for root, expected in [(first, artifact_preparation), (second, other_artifact_preparation)]:
-                worker = self.resident(current, root)
-                self.assertIsNotNone(worker, 'ignored artifact evicted ready resident')
-                self.assertEqual(worker['preparation'], expected, f'{root}: ignored artifact replaced preparation')
-            row = next(row for row in current['telemetry']['project_states'] if row['root'] == str(first))
-            # Two completions ensure at least one maintenance pass started after
-            # the edit, even if the baseline sampled an already-running pass.
-            return current if row['ticks'] >= ticks + 2 and row['phase'] == 'current' else None
-
-        self.wait_for(artifact_observed, 'completed maintenance after ignored artifacts', 12)
-        after_artifact = self.ready_request('query', first, query='readLimit')
-        self.assert_contract(after_artifact, first)
-        self.assertEqual(after_artifact['work_performed']['request_sequence'],
-                         before_artifact['work_performed']['request_sequence'] + 1)
-        self.assertEqual(after_artifact['snapshot_id'], snapshot)
-        self.assertEqual(after_artifact['source_context'], before_artifact['source_context'])
 
         # No re-init, refresh command, manual build or publication after this edit.
         (first / 'limits.js').write_text('export function readLimit() { return 7717; }\n')
@@ -384,9 +349,53 @@ class LocalResidentTests(unittest.TestCase):
             self.assertIsNotNone(untouched, 'project A refresh evicted project B')
             self.assertEqual(untouched['preparation'], other_artifact_preparation)
             ready = self.resident(current, first)
-            return ready if ready and ready['preparation']['snapshot_id'] == updated['snapshot_id'] else None
+            if not ready or ready['preparation']['snapshot_id'] != updated['snapshot_id']:
+                return None
+            row = next(item for item in current['telemetry']['project_states'] if item['root'] == str(first))
+            if row['phase'] != 'current' or row['retry_after_ms'] > 2000:
+                return None
+            return current
 
-        self.wait_for(updated_preparation, 'published replacement preparation', 5)
+        # Publication resets the idle cadence without a second synthetic edit.
+        # Fence the new reader on that generation, then require two completed
+        # maintenance passes with exactly the same readers and request sequence.
+        published = self.wait_for(updated_preparation, 'published replacement preparation', 5)
+        artifact_preparation = self.resident(published, first)['preparation']
+        before_artifact = self.ready_request('query', first, query='readLimit')
+        self.assert_contract(before_artifact, first)
+        self.assertEqual(before_artifact['snapshot_id'], updated['snapshot_id'])
+        self.assert_body(before_artifact, 'return 7717;', 'return 7107;')
+        baseline = self.service_status()
+        self.assertEqual(self.resident(baseline, first)['preparation'], artifact_preparation)
+        self.assertEqual(self.resident(baseline, second)['preparation'], other_artifact_preparation)
+        checkpoint = next(row for row in baseline['telemetry']['project_states'] if row['root'] == str(first))
+        self.assertEqual(checkpoint['phase'], 'current')
+        self.assertLessEqual(checkpoint['retry_after_ms'], 2000)
+        ticks = checkpoint['ticks']
+        (first / 'build/generated.js').write_text('export function buildOnly() { return 42424; }\n')
+        artifact = first / 'build/transient.js'
+        artifact.write_text('export function ignoredNow() { return 1; }\n')
+        artifact.unlink()
+
+        def artifact_observed():
+            current = self.service_status()
+            for root, expected in [(first, artifact_preparation), (second, other_artifact_preparation)]:
+                worker = self.resident(current, root)
+                self.assertIsNotNone(worker, 'ignored artifact evicted ready resident')
+                self.assertEqual(worker['preparation'], expected, f'{root}: ignored artifact replaced preparation')
+            row = next(row for row in current['telemetry']['project_states'] if row['root'] == str(first))
+            # Two completions ensure at least one maintenance pass started after
+            # the edit, even if the baseline sampled an already-running pass.
+            return current if row['ticks'] >= ticks + 2 and row['phase'] == 'current' else None
+
+        self.wait_for(artifact_observed, 'completed maintenance after ignored artifacts', 12)
+        after_artifact = self.ready_request('query', first, query='readLimit')
+        self.assert_contract(after_artifact, first)
+        self.assertEqual(after_artifact['work_performed']['request_sequence'],
+                         before_artifact['work_performed']['request_sequence'] + 1)
+        self.assertEqual(after_artifact['snapshot_id'], updated['snapshot_id'])
+        self.assertEqual(after_artifact['source_context'], before_artifact['source_context'])
+
         self.assert_refusal(self.rpc('read', first, path='limits.js', snapshot=snapshot),
                             {'source-snapshot-mismatch'})
         current_read = self.ready_request('read', first, path='limits.js', snapshot=updated['snapshot_id'])

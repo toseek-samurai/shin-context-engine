@@ -499,8 +499,16 @@ an alias. Check `target_class` and the declaration range. An optional
 `call_resolution` explains a call through an inherited method, `super`
 or a factory result. A proven `assigned-function` call appears under
 the replacement function and has no `target_class`.
+The source build also supports qualified Java method names in `context`
+and recognizes concrete methods in abstract TypeScript classes. A
+`call-site-window` shows a specific example. Use `context` or `impact`
+to inspect the other callers and gaps.
 The `member-dispatch-not-exhaustive` advisory means that other runtime
 implementations or unobserved callers may exist.
+For Java, `local-call-limit` means some same-class sites did not fit in the
+graph. Read the relevant method before drawing conclusions from a zero
+count. The file remains searchable. A named TypeScript arrow field such
+as `Queue.save` can also be inspected with `view=context`.
 
 Ask “Where is loadItems passed as a callback?” to check
 `context_result.function_value_usage`. For a known declaration use
@@ -540,12 +548,22 @@ from those queries. Omit `symbol` and `cursor`.
 
 `http_comparison.matches` lists up to six static candidates. Check the
 method for a `path-only` match. Literal fetch calls, simple request wrappers,
-Spring mappings and OpenAPI operations cover a subset of routes. Dynamic
-prefixes, rewrites, hosts and runtime authorization require separate checks.
+Spring mappings and OpenAPI operations cover a subset of routes.
+When `wrapper_hint` is `local` or `peer`, check that side's imported helper.
+Shin inferred the method from a naming convention or a literal method
+argument. A module-level constant plus a literal suffix can supply a path.
+Shin recognizes global fetch, the default export of `node-fetch` and the
+named `fetch` export of `undici`, including aliases. An unrelated import
+named `fetch` does not establish an HTTP call.
+Dynamic prefixes, rewrites, hosts and runtime authorization require separate checks.
 Each side retains its own grant and snapshot. A changed snapshot requires a
 fresh query.
 
 ### Queries during preparation and refresh
+
+The source build lets a ready project's status probe wait up to 500 ms
+when other projects occupy all execution slots. A busy reader on the same
+project or a reader still preparing returns its status immediately.
 
 When `shin_status` reports `state=preparing`, submit the useful `shin_query`.
 `query_available=true` explicitly permits that call while `local_ready=false`.

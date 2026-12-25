@@ -179,7 +179,7 @@ static void add_index_term(const Emit& add, std::string_view raw) {
 template<class Emit>
 static std::string for_each_lexical_key(std::string_view text, bool pairs, const Emit& add) {
     PreparedMatchTerm prepared_text;
-    if (text.size() <= 96) prepared_text = prepare_match_term(text);
+    if (text.size() <= kWholeLexicalFieldBytes) prepared_text = prepare_match_term(text);
     else prepared_text.normalized = normalize_match_text(text);
     if (pairs) {
         // Both normalizers separate words with one ASCII space. The emitter
@@ -192,7 +192,7 @@ static std::string for_each_lexical_key(std::string_view text, bool pairs, const
             previous = word;
         });
     }
-    if (text.size() <= 96) {
+    if (text.size() <= kWholeLexicalFieldBytes) {
         add_prepared_index_term(add, prepared_text, false);
     } else {
         for_each_normalized_word(prepared_text.normalized, add);

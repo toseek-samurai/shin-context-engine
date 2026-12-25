@@ -1399,7 +1399,11 @@ private:
             return;
         }
         if (active_workers() >= worker_limit) {
-            wait_for_admission(client,AdmissionWait::capacity,wait_for_ready);
+            // A ready, idle reader can still be behind another project's
+            // short status probe. Share the existing execution deadline
+            // and FIFO slots. A probe never waits for its own busy reader
+            // or for preparation, even if readiness changes in the queue.
+            wait_for_admission(client, AdmissionWait::capacity, true);
             return;
         }
         auto frame = request;

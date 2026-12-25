@@ -24,6 +24,10 @@ inline std::string_view node_type(TSNode node) {
     return ts_node_is_null(node) ? std::string_view{} : ts_node_type(node);
 }
 
+inline bool script_class(std::string_view kind) {
+    return kind == "class_declaration" || kind == "abstract_class_declaration";
+}
+
 inline TSNode field(TSNode node, std::string_view name) {
     return ts_node_is_null(node) ? TSNode{} :
         ts_node_child_by_field_name(node, name.data(), static_cast<uint32_t>(name.size()));

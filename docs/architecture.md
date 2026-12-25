@@ -289,6 +289,19 @@ including the original tie order. Missing/capped posting proof uses normal
 scoring. Candidate discovery and optional-work ceilings still account for the
 whole admitted row set; full diagnostics report `section_score_prunes` separately.
 
+An oversized fact selection keeps the sequential scan. For a verified
+snapshot with complete postings and indexable terms, Brief can reject
+impossible fact scores using a request-local bit mask. Each selected fact
+sets a bit before the oversized candidate lists are discarded. Distant
+row IDs can share a bit, which only adds scoring work. The mask occupies
+at most the byte budget of one candidate ID list. Every row still passes
+its decoder. Incomplete coverage, prefix matches and unindexed exact paths
+keep full scoring. Row counts and resource assertions stay unchanged.
+Fields longer than 96 bytes can be indexed in segments. A long path with
+whitespace, including a space generated from a hyphen or underscore, can
+still score by whole-path equality. These aliases prevent posting-only
+selection and rejection by the scan mask.
+
 Compact Pack output uses unindented JSON. The CLI, Pack
 evaluation, benchmark and telemetry share its serializer, so byte ceilings measure
 the emitted representation before the record-terminating newline. Evidence,
@@ -923,6 +936,19 @@ The compact view prioritizes incoming sites for usage
 questions, matching declarations for definition queries and the first
 ranked excerpt ahead of unrelated whole files. An implementation question
 can show a verified referenced definition before secondary lexical windows.
+When a question names a related symbol, a selected fragment containing
+its use at the recorded location takes priority over other secondary hits.
+The view preserves SOURCE numbering and reports any displaced text.
+
+A constrained caller question can show up to two `call-site-window`
+examples from one already ranked file. These illustrate a static call
+without claiming a complete inventory. The planner rejects compound,
+negative and indirect targets for this refinement. Disjoint windows from
+the same file remain eligible for delivery. CSS state questions can focus the
+leading stylesheet on a single cluster of matching selector rules within
+the same excerpt limit. An explicit class or ID attached to the state must
+match outside quoted attributes. This requires complete syntax for a stylesheet of
+at most 64 KiB. It does not evaluate the cascade.
 
 For a question such as “How does the formatter build labels used by the
 calendar?”, the reader looks for the implementation. “Where is the
@@ -1046,7 +1072,7 @@ JSX and constructor edges can extend a chain. Passing a function to another
 call or JSX prop is a separate observation with no execution claim.
 Inspection reports file neighbors separately for broader review. The CLI
 impact pack uses the published graph for changed historical declarations
-and labels that evidence with its basis. Typed Java fields, C#
+and labels that evidence with its basis. Typed Java fields and same-class calls, C#
 partial types and route handlers, C ABI entry points, local Maven modules
 and literal CMake links add structural evidence. Explicit HTTP comparisons
 operate on two authorized, independently verified inspection results. They
@@ -1081,13 +1107,32 @@ for analysis. The page carries at most 16 rows (15 for exports) within a
 root, snapshot, file, symbol and analysis options. Counts describe observed
 evidence. A missing reference cannot establish that the caller does not exist.
 
+Java methods can refer to a unique method of the same type through
+an implicit receiver or `this`, including inside a lambda. A different
+arity, overload, varargs declaration, explicit inheritance or nested class prevents that
+inference. Implicit Object overloads also constrain `equals` and `wait`.
+Calls inside lambdas retain their location without claiming the enclosing
+method as their direct caller. Dispatch remains a static approximation.
+
+Same-class Java calls share the file observation budget. Repeated sites
+with the same caller, target and line collapse before admission. Declarations,
+routes and cross-file links take priority. The incremental cache stores
+file-local binding positions and replays admission on each generation.
+Remaining graph rows and bytes are shared one site per file per pass.
+Inspection reports `local-call-limit` when local observations were capped.
+Ordinary source search remains available for the indexed text.
+
 ### JavaScript and TypeScript method calls
 
 A call on a known receiver can point to the method declaration. The
 syntax walk records lexical scopes, construction, parameter annotations
 and writes before binding receivers. A typed variable may receive a
 matching constructor in a separate setup callback. Arrows capture
-`this`. An ordinary function starts a new scope for it.
+`this`, including inside a field initializer. A named arrow field can own
+its direct sites in context inspection. An ordinary function starts
+a new scope for it. An abstract class can own a concrete method.
+A field with a simple literal computed key hides that key alone.
+Unknown computed keys block instance resolution conservatively.
 
 Shin resolves imports and re-exports against the current files, then
 checks instance and static members separately. It follows up to eight
@@ -1724,6 +1769,10 @@ wait for the same lock without issuing competing retries. The 500 ms
 contention budget counts only time queued for an occupied reader or execution
 slot. Returning to preparation preserves the unused portion of that budget.
 The preparation deadline always runs from the original request receipt.
+An MCP status probe reports a busy project or a preparing reader immediately.
+For an idle current reader, the probe can use the same 500 ms budget and
+bounded queue when other projects occupy all execution slots. Each wakeup
+rechecks admission. A timeout returns `service-busy` before execution.
 During the first 500 ms, admission can retry the lock every 20 ms. Longer
 waits use the ordinary 100 ms interval. Each admission rechecks scope
 and freshness. Neither timer extends the request or execution deadline.
@@ -2041,8 +2090,8 @@ and delivery fences. A query can detect a replaced root even while a
 subscriber is blocking delivery of the rename.
 Changes confined to a logical subdirectory retain their own scope.
 Idle full readers on macOS check the notification token delivered by the
-stream callback. Lookups require fresh evidence on admission and before
-returning a result. A qualified automatic reader keeps a digest of the
+stream callback. Lookups and project status probes require fresh evidence
+on admission and before returning a result. A qualified automatic reader keeps a digest of the
 admitted worktree metadata. Each check allows 10 ms for a synchronous
 FSEvents drain on a separate queue. Background membership probes retain
 their 20 ms wait budget.

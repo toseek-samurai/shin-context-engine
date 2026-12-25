@@ -547,6 +547,11 @@ void member_window_checks(const fs::path& parent) {
         "  preview() { return this.measure(); }\n" + pad +
         "  measure() {\n    return sensor.read(altitude);\n  }\n}\n";
     f.write("src/instruments.ts", source);
+    f.write("src/Relay.java", "class Relay {\n  Relay() { initialize(); }\n" + pad +
+            "  void submit() { write(); }\n" + pad + "  void write() { persist(); }\n}\n");
+    f.options.profile.source_fact_extensions.push_back(".css");
+    f.write("src/theme.css", "/* theme.css button hover rules */\n.label { color: red; }\n/*" +
+        std::string(980, 'x') + "*/\n.card:hover { border: solid; }\n.card:hover .icon { opacity: 1; }\n");
     const auto secret = "sk-" + std::string(64, 'Q');
     f.write("src/SignalPanel.java", "class SignalPanel {\n"
             "  SignalPanel() { flash(); }\n"
@@ -561,6 +566,18 @@ void member_window_checks(const fs::path& parent) {
     Json first;
     for (int pass = 0; pass < 2; ++pass) {
         SourceDiscoveryIndex reader(binding, f.base / "cache");
+        const auto pair = reader.context_at_snapshot(binding,
+            "In Relay.java, where do submit and write run? Show both method bodies.");
+        const auto& picked = pair.at("results")[0].at("candidates");
+        expect(picked.size() >= 2 && picked[0].at("path") == "src/Relay.java" &&
+               picked[1].at("path") == "src/Relay.java" &&
+               std::set{picked[0].value("target_symbol", ""), picked[1].value("target_symbol", "")} ==
+                   std::set<std::string>{"submit", "write"}, "a file extension is not a qualified member name");
+        const auto css = reader.context_at_snapshot(binding, "Which CSS rules in theme.css show button hover?");
+        const auto& style = css.at("context").at("bodies").front();
+        expect(style.at("path") == "src/theme.css" && style.at("start_line") <= 4 && style.at("end_line") >= 5 &&
+               style.at("text").get<std::string>().find(".card:hover .icon") != std::string::npos,
+               "a comment must not outrank matching CSS selectors");
         for (const auto* query : {"WeatherStation.measure", "Where does WeatherStation.measure read altitude?"}) {
             const auto result = reader.context_at_snapshot(binding, query);
             const auto& body = result.at("context").at("bodies").front();
@@ -2860,6 +2877,228 @@ void operation_checks(const fs::path& parent) {
     expect(selected_text(dispatch, "src/ShipmentBatchRouter.java", "handler.onShipmentBatchOpened(") &&
            selected_text(dispatch, "src/ShipmentBatchListener.java", "service.onShipmentBatchOpened("),
            "event dispatch retrieval selects the route and the listener implementation");
+}
+
+void java_local_budget_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("store/Store.java", "package store; public class Store { public void flush(){} }\n");
+    f.write("Ticket.java", R"java(class Ticket {
+    public boolean equals(Ticket t) { return true; }
+    public boolean check(Object o) { return this.equals(o); }
+    public boolean checkLocal(Ticket t) { return equals(t); }
+    void wait(String value) {}
+    void timed() throws Exception { wait(100L); }
+})java");
+    std::string bulk, repeated;
+    for (int i = 0; i < 520; ++i) {
+        bulk += "ping();\n";
+        repeated += "ping(); ";
+    }
+    f.write("Job.java", "import store.Store;\nclass Job { Store store;\nprivate void ping() {}\nvoid bulk(){\n"
+        + bulk + "}\nvoid persist() { store.flush(); }\n}\n");
+    f.write("Small.java", "class Small {\n void ping() {}\n void run() { " + repeated + "}\n}\n");
+    f.write("Field.ts", "export abstract class Base { protected read(){return 1} }\n"
+        "export class Impl extends Base {\n save = () => super.read()\n"
+        " delayed = () => { setTimeout(() => this.read(), 10) }\n}\n");
+    IncrementalSources prior([](const std::string& data) { return fnv1a64(data); });
+    (void)generate_outputs(f.options.profile, f.options.root, nullptr, &prior);
+    f.write("Unrelated.java", "class Unrelated {}\n");
+    IncrementalSources next([](const std::string& data) { return fnv1a64(data); });
+    next.previous = std::move(prior.next);
+    const auto updated = generate_outputs(f.options.profile, f.options.root, nullptr, &next);
+    expect(next.reused() >= 5 && updated.files == generate_outputs(f.options.profile, f.options.root).files,
+           "reused calls, owners and lexical bindings must match clean generation");
+    f.publish();
+    RetrievalSession session(GeneratedSnapshot::load(f.options), true);
+    auto context = [&](const std::string& path, const std::string& symbol) {
+        return session.inspect(path, symbol, "", {{"view", "context"}}).at("analysis");
+    };
+    const auto ticket = context("Ticket.java", "Ticket.equals");
+    expect(ticket.at("direct_sites") == 1 && ticket.at("items").at(1).at("source_line") == 4 &&
+           context("Ticket.java", "Ticket.wait").at("direct_sites") == 0,
+           "an inherited Object overload must not bind to a same-arity declaration");
+    expect(context("store/Store.java", "Store.flush").at("direct_sites") == 1 &&
+           context("Job.java", "Job.persist").at("outgoing_sites") == 1,
+           "local traffic must not displace external references or their owners");
+    const auto large = context("Job.java", "Job.ping");
+    const auto small = context("Small.java", "Small.run");
+    expect(large.at("direct_sites") > 0 && large.at("direct_sites") < 520 &&
+           large.at("gaps").dump().find("local-call-limit") != std::string::npos &&
+           small.at("outgoing_sites") == 1 && small.at("gaps").dump().find("local-call-limit") == std::string::npos,
+           "local-call coverage must count distinct locations and report bounded observations");
+    expect(context("Field.ts", "Impl.save").at("outgoing_sites") == 1 &&
+           context("Field.ts", "Impl.delayed").at("outgoing_sites") == 0,
+           "field arrow owns its call, not a nested anonymous callback");
+
+    // Exceed the project budget independently of tree parsing or the file cap.
+    std::vector<SourceRelationInputs> inputs(420);
+    std::set<std::string> paths;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto path = "Api" + std::to_string(i) + ".java";
+        paths.insert(path);
+        auto& input = inputs[i];
+        input.bindings.push_back({"member:java:Api", "emit", path, "", 1, 1, "syntax-declaration"});
+        input.bindings.push_back({"member:java:Api", "run", path, "", 2, 490, "syntax-declaration"});
+        for (int line = 3; line < 483; ++line) input.java_calls.push_back({1, 2, line});
+    }
+    const auto bounded = resolve_source_relations(inputs, paths);
+    std::set<std::string> retained;
+    for (const auto& link : bounded) retained.insert(link.path);
+    expect(retained == paths && bounded.size() < 200000, "a large graph must preserve bounded coverage across files");
+    for (std::size_t i = 1; i < inputs.size(); ++i) inputs[i].java_calls.resize(1);
+    expect(resolve_source_relations(inputs, paths).size() == 480 + inputs.size() - 1,
+           "unused per-file shares must be available to a larger class");
+}
+
+void receiver_boundary_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("helpers.ts", "export function createFixture() { return {}; }\n");
+    f.write("reports.spec.ts", "import { createFixture } from './helpers';\n// " + std::string(970, 'z') +
+        "\nexport function run() { return createFixture(); }\n");
+    f.write("Dispatch.java", R"java(class Dispatch {
+    void deliver() {
+        run(() -> emit(1));
+        this.emit(/* current */ 2);
+        other.emit(3);
+        emit();
+        new Runnable() { public void run() { emit(4); } };
+        class Inner { void other() { emit(5); } }
+        repeat(1);
+        spread(1);
+    }
+    private void emit(int value) {}
+    private void repeat(int value) {}
+    private void repeat(String value) {}
+    private void spread(int... values) {}
+}
+class Derived extends Library {
+    void emit(Object o) {}
+    void entry() { emit("inherited string overload"); }
+})java");
+    f.write("base.ts", R"ts(export abstract class Writer {
+    ['constructor']: typeof Writer
+    protected flush() { return 1 }
+    start() { return this.flush() }
+    abstract finish(): void
+})ts");
+    f.write("module.ts", "export { Writer as Base } from './base'\n");
+    f.write("target.ts", R"ts(import {Base} from './module'
+export class Queue extends Base {
+    publish = () => super.flush()
+    save = () => { return this.flush() }
+    bad = function() { return this.flush() }
+    nested = { run() { return this.flush() } }
+    finish() {}
+}
+class Hidden extends Base {
+    ['flush'] = () => 7
+    test() { return this.flush() }
+}
+class Unknown extends Base {
+    [key] = other
+    test() { return this.flush() }
+}
+)ts");
+    f.publish();
+    const auto graph = load_source_graph(f.options);
+    std::set<std::pair<std::string, int>> sites;
+    for (const auto& edge : graph.links) {
+        if (edge.status != "resolved" || edge.kind != "source-call") continue;
+        if (edge.path == "reports.spec.ts") {
+            expect(edge.resolved_path == "helpers.ts" && edge.target == "createFixture",
+                   "fixture helper binding changed");
+            continue;
+        } else if (edge.path == "Dispatch.java") {
+            expect(edge.resolved_path == edge.path && edge.target == "emit" &&
+                   edge.target_class == "Dispatch" && edge.target_start_line == 12 &&
+                   (edge.line == 3 ? edge.source_symbol.empty() : edge.source_symbol == "deliver"),
+                   "a nested receiver, ambiguous overload or incompatible arity became a Java call");
+        } else {
+            expect(edge.resolved_path == "base.ts" && edge.target_class == "Writer" &&
+                   edge.target == "flush" && edge.target_start_line == 3,
+                   "incorrect abstract class member binding");
+            if (edge.path == "target.ts")
+                expect(edge.call_resolution == (edge.line == 3 ? CallResolution::super_call : CallResolution::inherited),
+                       "field initializer lost its receiver kind");
+        }
+        sites.emplace(edge.path, edge.line);
+    }
+    expect(sites == std::set<std::pair<std::string, int>>{{"Dispatch.java", 3}, {"Dispatch.java", 4},
+           {"base.ts", 4}, {"target.ts", 3}, {"target.ts", 4}}, "member call sites or receiver safety changed");
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    SourceDiscoveryIndex reader(binding);
+    const auto query = "Who calls the private emit method in Dispatch.java? Include same-file calls.";
+    const auto result = reader.context_at_snapshot(binding, query);
+    const auto& first = result.at("context").at("bodies").front();
+    expect(first.at("range_origin") == "call-site-window" && first.at("start_line") <= 3 && first.at("end_line") >= 4,
+           "named caller example lost the invocation");
+    const auto inherited = reader.context_at_snapshot(binding,
+        "Which methods call the inherited Writer.flush through super? Include target.ts and the base declaration.");
+    const auto& bodies = inherited.at("context").at("bodies");
+    expect(bodies.front().at("range_origin") == "call-site-window" &&
+           std::any_of(bodies.begin(), bodies.end(), [](const Json& row) {
+               return row.at("path") == "base.ts" && row.at("start_line") <= 3 && row.at("end_line") >= 3;
+           }), "an explicit inherited call and its implementation should travel together");
+    const auto negative = reader.context_at_snapshot(binding, "Who never calls emit in Dispatch.java?");
+    expect(negative.dump().find("call-site-window") == std::string::npos,
+           "a negative question cannot authorize a positive site refinement");
+    expect(reader.selected_context_at_snapshot(binding, query).dump().find("call-site-window") == std::string::npos,
+           "refresh selections cannot borrow graph examples");
+    const auto test = reader.context_at_snapshot(binding,
+        "Which browser tests call createFixture to prepare the Reports page?");
+    const auto& example = test.at("context").at("bodies").front();
+    expect(example.at("path") == "reports.spec.ts" && example.at("range_origin") == "call-site-window" &&
+           example.at("end_line") == 3 && example.at("text").get<std::string>().find("return createFixture()") !=
+               std::string::npos, "a test question needs the call, even on the last line, not just the import");
+}
+
+void http_wrapper_checks() {
+    const auto imports = inspect_source_syntax(R"ts(import fetch from "./mock"
+import {fetch as lookup} from "./dictionary"
+import download from "node-fetch"
+import {fetch as request} from "undici"
+fetch("/local")
+lookup("/not-a-route")
+download("/download")
+request("/items")
+function test(download: Fn) { download("/shadow") }
+)ts", "bindings.ts");
+    std::vector<std::string> imported;
+    for (const auto& decl : imports.declarations)
+        if (decl.kind.starts_with("http-")) imported.push_back(decl.kind + " " + decl.name);
+    expect(imports.complete && imported == std::vector<std::string>{"http-client GET /download", "http-client GET /items"},
+           "direct HTTP classification must respect the imported module, symbol and scope");
+    const auto facts = inspect_source_syntax(R"ts(import {getJson as load, sendText} from './http'
+import {getJson as read} from './storage'
+import type {postJson} from './http'
+const prefix = '/books'
+const dynamic = choose()
+load<Item[]>(prefix + '/items')
+sendText(prefix + '/items', 'PUT', body)
+read(prefix + '/unrelated')
+postJson('/types')
+function shadow(prefix: string) { load(prefix + '/shadow') }
+function other(load: Fn) { load('/wrong') }
+load(dynamic + '/dynamic')
+load(prefix + '/items/' + id)
+sendText('/unknown', verb, body)
+fetch(`${prefix}/detail`)
+fetch(`${prefix}/detail/${id}`)
+fetch(prefix + '/other')
+)ts", "client.ts");
+    std::vector<std::string> routes;
+    for (const auto& decl : facts.declarations)
+        if (decl.kind.starts_with("http-")) routes.push_back(decl.kind + " " + decl.name);
+    expect(facts.complete && routes == std::vector<std::string>{"http-client-hint GET /books/items",
+           "http-client-hint PUT /books/items", "http-client GET /books/detail", "http-client GET /books/other"},
+           "HTTP hints must preserve literal routes and reject unknown or shadowed bindings");
 }
 
 void java_mapping_markers() {
@@ -5669,6 +5908,9 @@ int main(int argc, char** argv) {
         shin::context::structure_source_checks(argv[1]);
         shin::context::operation_checks(argv[1]);
         shin::context::java_mapping_markers();
+        shin::context::http_wrapper_checks();
+        shin::context::receiver_boundary_checks(argv[1]);
+        shin::context::java_local_budget_checks(argv[1]);
         shin::context::graph_storage_checks(argv[1]);
         shin::context::mixed_impact(argv[1]);
         shin::context::script_resolution_checks(argv[1]);

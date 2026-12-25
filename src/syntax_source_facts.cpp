@@ -122,7 +122,12 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
         relations.direct.push_back({path, "source-include", entry.name, entry.name, "", header, entry.line});
         if (header.ends_with(".h")) headers.insert(header);
     }
-    for (const auto& entry : syntax.relations) {
+    // The per-file cache stores binding slots, independent of the syntax
+    // pass's interleaving of declarations, implements clauses and calls.
+    std::vector<int> slots;
+    if (!syntax.java_calls.empty()) slots.resize(syntax.relations.size() + 1);
+    for (std::size_t i = 0; i < syntax.relations.size(); ++i) {
+        const auto& entry = syntax.relations[i];
         std::string scope;
         switch (entry.domain) {
             case SyntaxRelationDomain::trigger_argument:
@@ -199,10 +204,18 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
         if (entry.definition) {
             relations.bindings.push_back({std::move(scope), entry.name, path, "", entry.line,
                                           entry.end_line, "syntax-declaration"});
+            if (!slots.empty()) slots[i + 1] = static_cast<int>(relations.bindings.size());
         } else {
             relations.references.push_back({std::move(scope), path, entry.name, entry.line, entry.kind});
+            if (entry.caller) {
+                const auto& owner = syntax.relations.at(entry.caller - 1);
+                relations.references.back().source_symbol = owner.name;
+                relations.references.back().source_start_line = owner.line;
+            }
         }
     }
+    for (const auto& site : syntax.java_calls)
+        relations.java_calls.push_back({slots.at(site.target), slots.at(site.caller), site.line});
 }
 
 }  // namespace

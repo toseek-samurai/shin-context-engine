@@ -1114,6 +1114,16 @@ static void apply_term_candidate_cutoff(CandidateRows& candidates, std::size_t m
     candidates.discovered_row_count = row_count;
     candidates.from_terms_index = candidates.term_index_coverage_complete && row_count <= max_rows;
     if (!candidates.from_terms_index) {
+        // Preserve negative information before discarding an oversized
+        // selection. Folding high IDs can only cause extra scoring. Charge
+        // at most one candidate list of bits, regardless of corpus size.
+        if (candidates.term_index_coverage_complete && !candidates.facts.empty()) {
+            auto& mask = candidates.fact_scan_mask;
+            const auto words = static_cast<std::size_t>(*candidates.facts.rbegin()) / 64 + 1;
+            mask.resize(std::min(words, kMaxIndexedCandidateRows * sizeof(int) / sizeof(std::uint64_t)));
+            for (const auto row : candidates.facts)
+                mask[(row / 64) % mask.size()] |= std::uint64_t{1} << (row % 64);
+        }
         candidates.sections.clear();
         candidates.facts.clear();
         candidates.decisions.clear();
@@ -1469,6 +1479,15 @@ static CandidateRows select_candidates_by_required_groups(const PreparedTermGrou
     return select_candidate_groups(groups, required_group_matches);
 }
 
+// A whole path can score through raw equality even when its individual
+// segments are the only indexed keys. Include generated aliases in the proof.
+static bool covers_whole_paths(const PreparedTermGroup& group) {
+    return std::none_of(group.begin(), group.end(), [](const auto& term) {
+        return term.raw.size() > kWholeLexicalFieldBytes &&
+               term.raw.find_first_of(" \t\r\n") != std::string::npos;
+    });
+}
+
 static CandidateRows load_candidate_rows_from_terms_index(const RuntimeOptions& options,
                                                    const fs::path& generated_root,
                                                    const PreparedTermGroups& term_groups,
@@ -1487,7 +1506,8 @@ static CandidateRows load_candidate_rows_from_terms_index(const RuntimeOptions& 
     candidates =
         select_candidates_by_required_groups(term_groups, loaded.lookup, required_group_matches);
     candidates.term_index_coverage_complete =
-        candidates.term_index_coverage_complete && loaded.coverage_complete;
+        candidates.term_index_coverage_complete && loaded.coverage_complete &&
+        std::all_of(term_groups.begin(), term_groups.end(), covers_whole_paths);
     apply_term_candidate_cutoff(candidates, kMaxIndexedCandidateRows);
     return candidates;
 }
@@ -1527,8 +1547,9 @@ std::vector<CandidateRows> load_generated_query_group_candidates(
         const auto posting = group_posting(group, loaded.lookup);
         CandidateRows candidates;
         candidates.discovered_row_count = candidate_row_count(posting);
-        candidates.term_index_coverage_complete = loaded.coverage_complete;
-        candidates.from_terms_index = loaded.coverage_complete && candidates.discovered_row_count <= kMaxIndexedCandidateRows;
+        candidates.term_index_coverage_complete = loaded.coverage_complete && covers_whole_paths(group);
+        candidates.from_terms_index = candidates.term_index_coverage_complete &&
+                                      candidates.discovered_row_count <= kMaxIndexedCandidateRows;
         if (candidates.from_terms_index) merge_term_posting(candidates, posting);
         groups.push_back(std::move(candidates));
     }
@@ -1849,13 +1870,30 @@ bool MatchedFacts::insert(const FactRow& fact, SnapshotFactRef ref) {
 
 void for_each_generated_fact_candidate(
     const RuntimeOptions& options, const CandidateRows& candidates,
-    const std::function<void(const FactRow&, SnapshotFactRef)>& handle) {
+    const std::function<void(const FactRow&, SnapshotFactRef)>& handle,
+    const PreparedTermGroups* brief_scan_groups) {
+    // All primary fact fields contribute postings. A raw path outside
+    // the index vocabulary, or a prefix without complete expansion, can
+    // still score. In those cases keep the ordinary exhaustive scorer.
+    const auto& mask = candidates.fact_scan_mask;
+    const bool filter = !mask.empty() && !candidates.from_terms_index && candidates.term_index_coverage_complete &&
+        brief_scan_groups && !brief_scan_groups->empty() && options.generated_snapshot &&
+        std::all_of(brief_scan_groups->begin(), brief_scan_groups->end(), [](const auto& group) {
+            return covers_whole_paths(group) && std::all_of(group.begin(), group.end(), [](const auto& term) {
+                return !term.allow_prefix && index_term_has_signal(term.raw);
+            });
+        });
     const fs::path generated_root = options.out_root / kGeneratedDir;
     const bool stable = options.generated_snapshot && candidates.from_terms_index;
     const auto visit = [&](const char* data, const char* index, const std::set<int>& rows,
                            FactRow (*parse)(std::string_view)) {
+        const bool check = filter && parse == parse_generated_fact_row;
+        std::size_t ordinal = 0;
         const auto consume = [&](std::string_view line) {
             const auto fact = parse(line);
+            // Keep decoding and validating every row, including misses.
+            const auto row = ordinal++;
+            if (check && !(mask[(row / 64) % mask.size()] & (std::uint64_t{1} << (row % 64)))) return;
             if (!fact.id.empty()) handle(fact, stable ? SnapshotFactRef{line, parse} : SnapshotFactRef{});
         };
         if (candidates.from_terms_index) {

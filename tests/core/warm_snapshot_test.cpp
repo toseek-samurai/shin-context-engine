@@ -344,6 +344,84 @@ void assert_fact_identity(const fs::path& parent) {
            "same bytes from different stores lost their original decoder");
 }
 
+void assert_overflow_score_filter(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    const auto options = make_fixture_options(temporary.path());
+    write_text(options.root / "README.md", "# Ranking\n");
+    write_text(options.root / "src/logic.cpp",
+        "int amber_leaf() { return 1; }\nint copper_pear() { return 2; }\nint amber_tree() { return 3; }\n");
+    publish_generation(options);
+    const RetrievalSession resident(GeneratedSnapshot::load(options), false);
+    auto groups = prepare_term_groups({{"amber"}});
+    auto rows = load_generated_query_candidates(resident.options(), groups, 1);
+    expect(rows.from_terms_index && !rows.facts.empty(), "missing real posting list");
+    // Force the final union over budget without a large fixture. One
+    // distant row deliberately collides with the first local record.
+    const auto width = kMaxIndexedCandidateRows * sizeof(int) * 8;
+    rows.facts.insert(static_cast<int>(width));
+    for (std::size_t i = 0; i < kMaxIndexedCandidateRows; ++i) rows.facts.insert(100 + static_cast<int>(i));
+    const auto over = select_generated_group_candidates({rows}, 1);
+    expect(!over.from_terms_index && over.facts.empty() && over.discovered_row_count > kMaxIndexedCandidateRows &&
+           over.fact_scan_mask.size() * sizeof(std::uint64_t) <= kMaxIndexedCandidateRows * sizeof(int),
+           "score filter cannot turn an oversized union into an indexed plan");
+    const auto scan = [&](const CandidateRows& candidates, const PreparedTermGroups* hint) {
+        std::pair<int, std::vector<std::string>> result;
+        for_each_generated_fact_candidate(resident.options(), candidates, [&](const FactRow& row, SnapshotFactRef ref) {
+            expect(!ref.decode, "scan fallback unexpectedly borrowed stream bytes");
+            ++result.first;
+            if (score_fact_match(row, groups, 1).total > 0) result.second.push_back(row.id);
+        }, hint);
+        return result;
+    };
+    const auto all = scan(over, nullptr);
+    const auto filtered = scan(over, &groups);
+    expect(filtered.first < all.first && !all.second.empty() && filtered.second == all.second,
+           "overflow scan lost evidence or scored every row");
+    auto incomplete = over;
+    incomplete.term_index_coverage_complete = false;
+    expect(scan(incomplete, &groups) == all, "incomplete postings cannot reject a row");
+    groups.front().front().allow_prefix = true;
+    expect(scan(over, &groups).first == all.first, "prefix expansion must retain exhaustive fallback");
+    groups = prepare_term_groups({{std::string(129, 'a')}});
+    expect(scan(over, &groups).first == all.first, "a non-indexed path cannot be excluded");
+}
+
+void assert_whole_path_coverage(const fs::path& parent) {
+    TempDirectory temporary(parent);
+    auto options = make_fixture_options(temporary.path());
+    options.profile.automatic_project_files = true;
+    options.profile.source_fact_roots = {"."};
+    options.profile.source_fact_extensions.clear();
+    write_text(options.root / "README.md", "# Paths\n");
+    // The real posting lists must cross the cutoff, including on Windows.
+    for (int i = 0; i < 128; ++i) {
+        std::string content;
+        for (int j = 0; j < 160; ++j)
+            content += "int sample_" + std::to_string(i) + "x" + std::to_string(j) +
+                       "() { return " + std::to_string(j) + "; }\n";
+        write_text(options.root / "src/lotus/cobalt" / ("file" + std::to_string(i) + ".cpp"), content);
+    }
+    std::vector<std::string> paths;
+    for (auto size : {96, 97, 105}) {
+        auto& path = paths.emplace_back("src/" + std::string(size - 20, 'a') + "/target tale.cpp");
+        write_text(options.root / path, "int lotus() { return 1; }\n");
+    }
+    publish_generation(options);
+    RetrievalSession session(GeneratedSnapshot::load(options), false);
+    for (const auto& path : paths) for (const auto separator : {'-', '_'}) {
+        auto alias = path;
+        std::replace(alias.begin(), alias.end(), ' ', separator);
+        const auto request = query(options, {"--", "lotus cobalt " + alias}, 4);
+        const auto& groups = request.prepared_term_groups;
+        const auto required = relaxed_required_group_matches(request);
+        const auto rows = load_generated_query_candidates(session.options(), groups, required);
+        expect(rows.discovered_row_count > kMaxIndexedCandidateRows, "fixture did not exceed posting cutoff");
+        const auto ranked = session.brief(request, BriefProjection::compact).at("ranked_paths");
+        expect(!ranked.empty() && ranked.front().at("path") == path,
+               "an exact path with a generated space alias was lost in Brief");
+    }
+}
+
 void assert_candidate_slice_bounds(const fs::path& parent) {
     TempDirectory temporary(parent);
     const auto options = make_fixture_options(temporary.path());
@@ -1290,6 +1368,8 @@ int run_warm_snapshot_test(const fs::path& temporary_parent) {
     assert_carry_forward_selection(temporary_parent);
     assert_source_fact_choices(temporary_parent);
     assert_fact_identity(temporary_parent);
+    assert_overflow_score_filter(temporary_parent);
+    assert_whole_path_coverage(temporary_parent);
     assert_candidate_slice_bounds(temporary_parent);
     std::vector<CandidateRows> groups(2);
     for (auto& group : groups) {

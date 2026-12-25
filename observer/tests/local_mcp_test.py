@@ -2046,7 +2046,50 @@ class McpTests(unittest.TestCase):
         uncertain = self.tool(child, 'shin_inspect', dict(args, path='uncertain.ts'))['source_inventory']
         self.assertEqual(uncertain['relation_page']['unresolved_in_file']['partial-module'], 1)
 
+    def test_managed_constrained_questions_keep_delivered_evidence(self):
+        from source_query_test import decode_source_view
+
+        (self.root / 'hooks.ts').write_text('export function refresh() { return 42 }\n'
+                                            'export function discard() { return 7 }\n')
+        (self.root / 'flows.spec.ts').write_text(
+            'import { refresh, discard } from "./hooks";\nexport function open() { return refresh(); }\n'
+            + '// padding\n' * 140 + 'export function close() { return discard(); }\n')
+        (self.root / 'theme.css').write_text(
+            '/* save button border warm tone */\n[data-kind="save"] .save:hover { border-color: orange; }\n'
+            + '/* ' + 'x' * 970 + ' */\n\n.menu:hover { border-color: purple; }\n'
+            + '[title=".save:hover"] { border-color: red; }\n')
+        self.init()
+        self.start()
+        child = self.adapter()
+
+        def delivered(question, path):
+            result = self.tool(child, 'shin_query', {'query': question})
+            _, sources, bodies, _ = decode_source_view(result['source_context'].encode())
+            return [body for i, body in bodies.items() if sources[i]['path'] == path], sources
+
+        for clause in ('refresh and discard', 'refresh or discard', 'refresh via an indirect call'):
+            texts, records = delivered(f'Which flows tests call {clause}?', 'flows.spec.ts')
+            self.assertFalse(any(row['range_origin'] == 'call-site-window' for row in records.values()))
+            if 'discard' in clause:
+                self.assertIn(b'return refresh();', b''.join(texts))
+                self.assertIn(b'return discard();', b''.join(texts))
+        styles, _ = delivered('Which CSS rule in theme.css styles the .save:hover button border?', 'theme.css')
+        self.assertIn(b'.save:hover { border-color: orange;', styles[0])
+        self.finish_adapter(child)
+
     def test_managed_static_impact_and_scoped_http(self):
+        (self.root / 'mock.ts').write_text('export function fetch(name: string) { return name }\n')
+        (self.root / 'local.ts').write_text('import {fetch as lookup} from "./mock"; lookup("/api/sample/items");\n')
+        (self.root / 'network.ts').write_text('import download from "node-fetch"; download("/api/sample/items");\n')
+        (self.root / 'http.ts').write_text(
+            'export function getJson(path: string) { return fetch(path) }\n'
+            'export function sendJson(path: string, method: string) { return fetch(path, {method}) }\n')
+        (self.root / 'routes.ts').write_text(
+            'import {getJson as load, sendJson} from "./http"\n'
+            'const base = "/api/sample"\n'
+            'load(base + "/items")\n'
+            'sendJson(base + "/items", "POST")\n'
+            'sendJson(base + "/items", "DELETE")\n')
         (self.root / 'client.ts').write_text(
             'const base = "/api/sample";\n'
             'export function loadItems() { return fetch(`${base}/items`); }\n'
@@ -2085,12 +2128,23 @@ class McpTests(unittest.TestCase):
             return self.tool(child, 'shin_inspect', dict(args, compare_http={**peer, **extra}))
         match = compare()
         self.assertTrue(match['ok'], match)
+        def imported(path):
+            result = self.tool(child, 'shin_inspect', dict(args, path=path, compare_http=peer))
+            return result['http_comparison']['matches']
+        self.assertEqual(imported('local.ts'), [])
+        self.assertEqual([r['basis'] for r in imported('network.ts')], ['method-and-path'])
         found = match['http_comparison']
         self.assertFalse(found['runtime_verified'])
         self.assertEqual({(m['basis'], m['route'], m['peer_method']) for m in found['matches']},
                          {('method-and-path', '/api/sample/items', 'GET'), ('path-only', '/api/sample/pending', 'GET')})
         api = compare(path='openapi.yaml')
         self.assertEqual([m['basis'] for m in api['http_comparison']['matches']], ['method-and-path'], api)
+        wrapper = dict(args, path='routes.ts')
+        for local, remote, side in [(wrapper, peer, 'local'), (peer, wrapper, 'peer')]:
+            comparison = self.tool(child, 'shin_inspect', dict(local, compare_http=remote))['http_comparison']
+            self.assertFalse(comparison['runtime_verified'])
+            self.assertEqual([(row['local_method'], row['peer_method'], row['wrapper_hint'])
+                              for row in comparison['matches']], [('GET', 'GET', side), ('POST', 'POST', side)])
         for invalid in (dict(snapshot=left['mcp_snapshot']), dict(project=a), dict(extra='unsupported'),
                         dict(project='p' + '0' * 64)):
             error = compare(**invalid)

@@ -150,7 +150,10 @@ struct Module {
             statement = parent(statement);
         if (ts_node_is_null(statement)) return;
         const auto module = module_name(statement, source);
-        if (module.empty()) return;
+        if (module.empty()) {
+            shadowed.insert(local);
+            return;
+        }
         if (has_token(statement, "type") || has_token(node, "type")) {
             if (!type_imports.emplace(local, Import{module, symbol}).second) shadowed.insert(local);
         } else if (!imports.emplace(local, Import{module, symbol}).second) shadowed.insert(local);
@@ -180,7 +183,10 @@ struct Module {
     Owner owner_of(TSNode node) const {
         for (unsigned depth = 0; depth < kPathDepthLimit && !ts_node_is_null(node); ++depth, node = parent(node)) {
             const auto kind = node_type(node);
-            if (kind == "method_definition") {
+            if (kind == "method_definition" ||
+                (kind == "arrow_function" && node_type(parent(node)) == "public_field_definition" &&
+                 ts_node_eq(node, field(parent(node), "value")))) {
+                if (kind == "arrow_function") node = parent(node);
                 const auto cls = parent(parent(node));
                 const auto owner = identifier(field(cls, "name"), source);
                 if (!known_class(owner) || !ts_node_eq(definitions.at(owner), cls)) break;
@@ -189,7 +195,7 @@ struct Module {
                 return {name, line_of(node)};
             }
             if (kind == "generator_function" ||
-                kind == "generator_function_declaration" || kind == "class_declaration") break;
+                kind == "generator_function_declaration" || script_class(kind)) break;
             if (kind != "function_declaration" && kind != "function_expression" && kind != "arrow_function") continue;
             const auto declaration = kind == "function_declaration" ? node : parent(node);
             if (!function_value(declaration)) break;
@@ -205,7 +211,7 @@ struct Module {
 
     bool known_class(Word name) const {
         const auto it = definitions.find(name);
-        return it != definitions.end() && node_type(it->second) == "class_declaration" &&
+        return it != definitions.end() && script_class(node_type(it->second)) &&
                !imports.contains(name) && !type_imports.contains(name) && !shadowed.contains(name);
     }
 
@@ -262,7 +268,12 @@ struct Module {
                 if (kind != "method_definition" && kind != "public_field_definition" &&
                     kind != "abstract_method_signature") continue;
                 const auto id = field(method, "name");
-                const auto member = identifier(id, source);
+                auto member = identifier(id, source);
+                // A literal computed field hides exactly that key. Dynamic or
+                // escaped keys still veto every possibly shadowed method.
+                if (kind == "public_field_definition" && node_type(id) == "computed_property_name" &&
+                    ts_node_named_child_count(id) == 1 && node_type(child(id, 0)) == "string")
+                    member = literal(node_text(child(id, 0), source));
                 const auto is_static = has_token(method, "static");
                 if (node_type(id) == "private_property_identifier") continue;
                 if (member == "constructor" && !is_static) {
@@ -401,7 +412,7 @@ struct Module {
             import_name(node, identifier(child(node, 0), source), "default");
         } else if (type == "namespace_import") {
             import_name(node, identifier(child(node, 0), source), "*");
-        } else if (type == "function_declaration" || type == "class_declaration") {
+        } else if (type == "function_declaration" || script_class(type)) {
             definition(node, node, field(node, "name"));
         } else if (type == "variable_declarator") {
             definition(node, enclosing, field(node, "name"));
@@ -443,7 +454,7 @@ struct Module {
             const auto owner = enclosing;
             const auto kind = node_type(owner);
             if ((kind == "variable_declarator" || kind == "function_declaration" ||
-                 kind == "class_declaration") && ts_node_eq(node, field(owner, "name"))) return;
+                 script_class(kind)) && ts_node_eq(node, field(owner, "name"))) return;
             if (type == "shorthand_property_identifier_pattern" ||
                 ts_node_eq(node, field(owner, "pattern")) || ts_node_eq(node, field(owner, "parameter")) ||
                 ts_node_eq(node, field(owner, "name")) || kind == "array_pattern" || kind == "rest_pattern" ||
@@ -465,28 +476,92 @@ struct Module {
         }
     }
 
-    void http(const Observations& out, const Site& site) const {
-        if (site.kind != "source-call" || !site.member.empty() || (site.local != "fetch" && site.local != "request")) return;
-        const auto args = field(parent(site.tag), "arguments");
-        auto url = child(args, 0);
-        auto text = node_text(url, source);
-        if (text.size() < 3 || text.size() > 256) return;
-        const auto verb = site.local == "fetch" && ts_node_named_child_count(args) == 1 ? "GET" : "?";
-        if (node_type(url) == "string") {
-            route(out, url, verb, text.substr(1, text.size()-2), "http-client");
+    // Only resolve a module constant at this use site. Parameter shadowing,
+    // dynamic expressions, escapes and additional template slots stay unknown.
+    Word literal_path(TSNode node) const {
+        const auto text = node_text(node, source);
+        if (node_type(node) != "string" || text.size() < 3 || text.size() > 242 ||
+            text.find('\\') != Word::npos) return {};
+        return text.substr(1, text.size() - 2);
+    }
+
+    Word prefix(TSNode node) const {
+        if (node_type(node) != "identifier") return {};
+        const auto key = identifier(node, source);
+        const auto at = definitions.find(key);
+        if (at == definitions.end() || imports.contains(key) || hidden({node, key, {}, {}}) ||
+            node_type(at->second) != "variable_declarator" ||
+            ts_node_end_byte(at->second) > ts_node_start_byte(node) ||
+            !has_token(parent(at->second), "const")) return {};
+        return literal_path(field(at->second, "value"));
+    }
+
+    std::string route_path(TSNode url) const {
+        const auto text = node_text(url, source);
+        if (text.size() < 3 || text.size() > 256) return {};
+        if (node_type(url) == "string") return std::string(literal_path(url));
+        Word base, suffix;
+        if (node_type(url) == "binary_expression" && node_type(field(url, "operator")) == "+") {
+            base = prefix(field(url, "left"));
+            suffix = literal_path(field(url, "right"));
         } else if (node_type(url) == "template_string" && text.starts_with("`${")) {
-            const auto end = text.find('}');
-            if (end == Word::npos) return;
-            const auto key = text.substr(3, end-3);
-            auto at = definitions.find(key);
-            if (at == definitions.end() || rebound.contains(key) || ts_node_is_null(at->second) ||
-                !has_token(parent(at->second), "const")) return;
-            auto prefix = field(at->second, "value");
-            auto literal = node_text(prefix, source);
-            if (node_type(prefix) != "string" || literal.size() < 3) return;
-            route(out, url, verb, std::string(literal.substr(1, literal.size()-2)) +
-                  std::string(text.substr(end+1, text.size()-end-2)), "http-client");
+            const auto slot = child(url, 0);
+            if (node_type(slot) != "template_substitution" || ts_node_named_child_count(slot) != 1) return {};
+            base = prefix(child(slot, 0));
+            const auto end = ts_node_end_byte(slot) - ts_node_start_byte(url);
+            if (end >= text.size()) return {};
+            suffix = text.substr(end, text.size() - end - 1);
+            if (suffix.empty()) return std::string(base);
         }
+        if (base.empty() || suffix.empty()) return {};
+        return std::string(base) + std::string(suffix);
+    }
+
+    // An imported HTTP helper is a convention, not proof of forwarding.
+    // Keep it distinguishable from a fetch site on both sides of comparison.
+    Word wrapper_verb(const Import& wrapper, TSNode args) const {
+        const auto leaf = filename(wrapper.module);
+        const auto module = leaf.substr(0, leaf.find_last_of('.'));
+        if (module != "http" && module != "api" && module != "client" && module != "request") return {};
+        const auto name = wrapper.symbol;
+        const auto split = name.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        if (split == Word::npos) return {};
+        const auto format = name.substr(split);
+        if (format != "Json" && format != "JSON" && format != "Text" && format != "Empty") return {};
+        const auto verb = name.substr(0, split);
+        if (verb == "get") return "GET";
+        if (verb == "post") return "POST";
+        if (verb == "put") return "PUT";
+        if (verb == "patch") return "PATCH";
+        if (verb == "delete") return "DELETE";
+        if (verb != "send" && verb != "request") return {};
+        const auto method = literal_path(child(args, 1));
+        if (method == "GET" || method == "POST" || method == "PUT" ||
+            method == "PATCH" || method == "DELETE") return method;
+        return {};
+    }
+
+    void http(const Observations& out, const Site& site) const {
+        if (site.kind != "source-call" || !site.member.empty() || hidden(site) ||
+            definitions.contains(site.local) || type_imports.contains(site.local)) return;
+        const auto it = imports.find(site.local);
+        // A local module may export a function named fetch that performs
+        // no I/O. Resolve imported calls by public binding, never by alias.
+        const bool global = it == imports.end();
+        const bool fetch = global ? site.local == "fetch" :
+            (it->second.module == "node-fetch" && it->second.symbol == "default") ||
+            (it->second.module == "undici" && it->second.symbol == "fetch");
+        const bool direct = fetch || (global && site.local == "request");
+        if (!direct && it == imports.end()) return;
+        auto call = parent(site.tag);
+        if (node_type(call) == "await_expression") call = parent(call);
+        const auto args = field(call, "arguments");
+        if (ts_node_is_null(args)) return;
+        const Word verb = direct ? Word(fetch && ts_node_named_child_count(args) == 1 ? "GET" : "?")
+                                 : wrapper_verb(it->second, args);
+        if (verb.empty()) return;
+        const auto url = child(args, 0);
+        route(out, url, verb, route_path(url), direct ? "http-client" : "http-client-hint");
     }
 
     void triggers(const Observations& out) const {
@@ -640,8 +715,7 @@ ScriptInterface collect_script_exports(TSNode root, Word source) {
         };
         if (kind == "lexical_declaration" || kind == "variable_declaration") {
             each(decl, [&](TSNode item) { if (node_type(item) == "variable_declarator") define(item); });
-        } else if (type || kind == "function_declaration" || kind == "class_declaration" ||
-                   kind == "abstract_class_declaration" || kind == "enum_declaration" ||
+        } else if (type || kind == "function_declaration" || script_class(kind) || kind == "enum_declaration" ||
                    kind == "generator_function_declaration") define(decl);
         else if (exported) result.complete = false;
     });

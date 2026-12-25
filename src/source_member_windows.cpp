@@ -135,6 +135,68 @@ Choice choose(const Member& member, const SourcePassageQuery& words, std::string
 }
 } // namespace
 
+// Restrict state queries to real selector ranges in the leading stylesheet.
+// Preserve lexical ranking for ambiguous targets and incomplete syntax.
+void refine_style_window(std::string_view question, const std::string& path, const std::string& content,
+                         Json& row) {
+    if (content.size() > 64 * 1024 || !path.ends_with(".css")) return;
+    static const re2::RE2 state(R"(\b(focus-visible|focus-within|focus|hover|disabled|checked|invalid|required|active|visited|selected)\b)");
+    std::string_view token, input = question;
+    if (!re2::RE2::FindAndConsume(&input, state, &token)) return;
+    const auto key = ":" + std::string(token);
+    // Preserve an explicit CSS subject. A different control sharing the
+    // same state cannot replace the leading text match.
+    static const re2::RE2 named(R"(([.#][A-Za-z_-][\w-]*):([\w-]+))");
+    std::string_view subject, name, pseudo, rest = question;
+    while (re2::RE2::FindAndConsume(&rest, named, &name, &pseudo)) {
+        if (pseudo != token || (!subject.empty() && name != subject)) return;
+        subject = name;
+    }
+    std::string_view other;
+    while (re2::RE2::FindAndConsume(&input, state, &other)) if (other != token) return;
+    if (content.find(key) == content.npos) return;
+    const auto syntax = inspect_source_syntax(content, path);
+    if (!syntax.complete) return;
+    const auto offsets = source_line_offsets(content);
+    const auto after = [&](int end) {
+        return static_cast<std::size_t>(end) < offsets.size() ? offsets[end] : content.size();
+    };
+    int first = 0, last = 0;
+    for (const auto& decl : syntax.declarations) {
+        if (decl.kind != "selector") continue;
+        auto selector = std::string_view(decl.name);
+        if (selector.find(key) == selector.npos) continue;
+        if (selector.find('\\') != selector.npos || selector.find("/*") != selector.npos) return;
+        bool matched = false;
+        char quote = 0;
+        for (std::size_t i = 0; i < selector.size(); ++i) {
+            const auto c = selector[i];
+            if (quote) { if (c == quote) quote = 0; continue; }
+            if (c == '"' || c == '\'') { quote = c; continue; }
+            if (c != ':' || !selector.substr(i).starts_with(key) ||
+                !selector.substr(0, i).ends_with(subject)) continue;
+            const auto end = i + key.size();
+            if (end < selector.size() && (is_ascii_alnum(selector[end]) || selector[end] == '-' ||
+                selector[end] == '_' || static_cast<unsigned char>(selector[end]) >= 128)) continue;
+            matched = true;
+            break;
+        }
+        if (!matched) continue;
+        if (decl.start_line < 1 || static_cast<std::size_t>(decl.start_line) > offsets.size()) return;
+        if (!first) first = decl.start_line;
+        // Do not replace an existing match with a distant, arbitrary one.
+        if ((last && decl.start_line > last + 2) || after(decl.end_line) - offsets[first - 1] > max_excerpt)
+            return;
+        last = std::max(last, decl.end_line);
+    }
+    if (!first) return;
+    const auto begin = offsets[first - 1], end = after(last);
+    if (begin >= end || (row.at("byte_start") <= begin && row.at("byte_end") >= end)) return;
+    row.update({{"start_line", first}, {"end_line", last}, {"byte_start", begin}, {"byte_end", end},
+                {"span_hash", fnv1a64(std::string_view(content).substr(begin, end - begin))},
+                {"range_origin", "implementation-window"}});
+}
+
 MemberQuestion MemberQuestion::parse(std::string_view question, const std::string& path, QuestionIntent intent) {
     if (intent != QuestionIntent::implementation && intent != QuestionIntent::definition &&
         intent != QuestionIntent::lookup) return {};
@@ -149,6 +211,8 @@ MemberQuestion MemberQuestion::parse(std::string_view question, const std::strin
     std::string_view type, member;
     while (re2::RE2::FindAndConsume(&question, qualified, &type, &member)) {
         if (named_file && type != stem) continue;
+        // A file suffix in the question is not a member selector.
+        if (named_file && path.substr(path.rfind('.') + 1) == member) continue;
         if (!result.owner.empty() && result.owner != type) return {};
         result.owner = type;
         append_unique_string(result.names, std::string(member));
@@ -242,7 +306,8 @@ void MemberQuestion::refine(const RuntimeOptions& options, std::string_view ques
         return a.evidence.score() > b.evidence.score();
     });
     const auto& best = choices.front();
-    if (!scoped && !best.evidence.score()) return;
+    if (!scoped && !best.evidence.score() &&
+        std::count_if(members.begin(), members.end(), [](const auto& item) { return item.named; }) < 2) return;
     if (!best.member->named && choices.size() > 1 &&
         choices[1].evidence.score() == best.evidence.score()) return;
     Json preferred = Json::array();

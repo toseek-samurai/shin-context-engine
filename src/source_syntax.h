@@ -52,6 +52,13 @@ struct SyntaxRelation {
     bool definition;
     std::string qualifier{};
     std::string kind = "source-reference";
+    int caller = 0;
+};
+
+// One-based declaration slots, first in the syntax relations and then in
+// the file's bindings. A lambda has a location but no named caller.
+struct JavaLocalCall {
+    int target, caller, line;
 };
 
 // Only names and locations from the syntax tree. File membership
@@ -75,6 +82,8 @@ struct SyntaxFacts {
     std::vector<SyntaxDeclaration> declarations;
     std::vector<SyntaxImport> imports;
     std::vector<SyntaxRelation> relations;
+    std::vector<JavaLocalCall> java_calls;
+    bool java_calls_limited = false;
     std::vector<ScriptUse> script;
     // Receiver observations share the structural budget with declarations
     // and relations. They must not displace existing script sites.

@@ -638,6 +638,9 @@ struct CandidateRows {
     std::set<int> decisions;
     std::set<int> contracts;
     std::set<int> runbooks;
+    // Optional rejection mask for sequential Brief scoring only. Never a
+    // row list or authority to admit an over-budget indexed plan.
+    std::vector<std::uint64_t> fact_scan_mask{};
 };
 
 struct GeneratedPathProbe {

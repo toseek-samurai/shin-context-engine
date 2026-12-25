@@ -3,6 +3,7 @@
 #include "context_types.h"
 #include "source_syntax.h"
 #include <deque>
+#include <span>
 
 namespace shin::context {
 
@@ -70,6 +71,7 @@ struct SourceRelationInputs {
     std::vector<LinkRow> direct;
     std::vector<SourceBinding> bindings;
     std::vector<SourceReference> references;
+    std::vector<JavaLocalCall> java_calls;
     std::vector<SourceImportCandidates> imports;
     std::vector<ScriptUse> script;
     std::vector<CppSite> cpp;
@@ -86,7 +88,7 @@ void inspect_build_links(const std::string& path, const std::string& content,
                          const SourceMembership& files, SourceRelationInputs& links);
 std::vector<LinkRow> resolve_source_relations(
     const std::vector<SourceRelationInputs>& inputs,
-    const std::set<std::string>& indexed_paths);
+    const std::set<std::string>& indexed_paths, std::span<const LinkRow> documents = {});
 
 using GraphLink = LinkFields<const std::string&>;
 

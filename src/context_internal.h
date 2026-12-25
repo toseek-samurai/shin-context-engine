@@ -242,7 +242,8 @@ SourceFactPathResult enumerate_source_fact_paths(const Profile& profile, const f
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root);
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
                                             const SourceFactPathResult& paths, IncrementalSources* reuse = nullptr,
-                                            std::vector<FactRow> document_facts = {});
+                                            std::vector<FactRow> document_facts = {},
+                                            std::span<const LinkRow> document_links = {});
 SourceScanCorpus build_source_scan_corpus(const Profile& profile, const fs::path& root);
 void add_source_fact_row(std::vector<FactRow>& rows,
                          const Profile& profile,
@@ -297,6 +298,7 @@ int run_vacuum(const RuntimeOptions& options, const std::vector<std::string>& ar
 // Caller holds the normal Core shared publication lock for options.out_root.
 VacuumAssessment inspect_generated_kb_vacuum(const RuntimeOptions& options);
 long long file_size_or_zero(const fs::path& path);
+inline constexpr std::size_t kWholeLexicalFieldBytes = 96;
 bool index_term_has_signal(std::string_view term);
 
 PreparedTermGroups prepare_term_groups(const std::vector<std::vector<std::string>>& term_groups);
@@ -498,7 +500,8 @@ void for_each_generated_section_candidate(
     const std::function<void(int, const SectionRow&)>& handle);
 void for_each_generated_fact_candidate(
     const RuntimeOptions& options, const CandidateRows& candidates,
-    const std::function<void(const FactRow&, SnapshotFactRef)>& handle);
+    const std::function<void(const FactRow&, SnapshotFactRef)>& handle,
+    const PreparedTermGroups* brief_scan_groups = nullptr);
 void for_each_generated_fact_matching_terms(
     const RuntimeOptions& options,
     const CandidateRows& candidates,

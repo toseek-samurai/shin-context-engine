@@ -2923,11 +2923,12 @@ void java_local_budget_checks(const fs::path& parent) {
     expect(context("store/Store.java", "Store.flush").at("direct_sites") == 1 &&
            context("Job.java", "Job.persist").at("outgoing_sites") == 1,
            "local traffic must not displace external references or their owners");
-    const auto large = context("Job.java", "Job.ping");
-    const auto small = context("Small.java", "Small.run");
-    expect(large.at("direct_sites") > 0 && large.at("direct_sites") < 520 &&
-           large.at("gaps").dump().find("local-call-limit") != std::string::npos &&
-           small.at("outgoing_sites") == 1 && small.at("gaps").dump().find("local-call-limit") == std::string::npos,
+    const auto distinct_lines = context("Job.java", "Job.ping");
+    const auto repeated_line = context("Small.java", "Small.run");
+    expect(distinct_lines.at("direct_sites") > 0 && distinct_lines.at("direct_sites") < 520 &&
+           distinct_lines.at("gaps").dump().find("local-call-limit") != std::string::npos &&
+           repeated_line.at("outgoing_sites") == 1 &&
+           repeated_line.at("gaps").dump().find("local-call-limit") == std::string::npos,
            "local-call coverage must count distinct locations and report bounded observations");
     expect(context("Field.ts", "Impl.save").at("outgoing_sites") == 1 &&
            context("Field.ts", "Impl.delayed").at("outgoing_sites") == 0,

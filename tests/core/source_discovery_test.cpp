@@ -3009,7 +3009,14 @@ class Unknown extends Base {
     f.publish();
     const auto graph = load_source_graph(f.options);
     std::set<std::pair<std::string, int>> sites;
+    int deferred_sites = 0;
     for (const auto& edge : graph.links) {
+        if (edge.status == "resolved" && edge.kind == "source-deferred-call") {
+            expect(edge.path == "Dispatch.java" && edge.line == 3 && edge.source_symbol == "deliver" &&
+                   edge.target == "emit" && edge.target_class == "Dispatch",
+                   "the lambda must keep its lexical owner, separately from direct calls");
+            ++deferred_sites;
+        }
         if (edge.status != "resolved" || edge.kind != "source-call") continue;
         if (edge.path == "reports.spec.ts") {
             expect(edge.resolved_path == "helpers.ts" && edge.target == "createFixture",
@@ -3018,7 +3025,7 @@ class Unknown extends Base {
         } else if (edge.path == "Dispatch.java") {
             expect(edge.resolved_path == edge.path && edge.target == "emit" &&
                    edge.target_class == "Dispatch" && edge.target_start_line == 12 &&
-                   (edge.line == 3 ? edge.source_symbol.empty() : edge.source_symbol == "deliver"),
+                   edge.source_symbol == "deliver",
                    "a nested receiver, ambiguous overload or incompatible arity became a Java call");
         } else {
             expect(edge.resolved_path == "base.ts" && edge.target_class == "Writer" &&
@@ -3030,7 +3037,7 @@ class Unknown extends Base {
         }
         sites.emplace(edge.path, edge.line);
     }
-    expect(sites == std::set<std::pair<std::string, int>>{{"Dispatch.java", 3}, {"Dispatch.java", 4},
+    expect(deferred_sites == 1 && sites == std::set<std::pair<std::string, int>>{{"Dispatch.java", 4},
            {"base.ts", 4}, {"target.ts", 3}, {"target.ts", 4}}, "member call sites or receiver safety changed");
     auto binding = f.options;
     binding.generated_snapshot = GeneratedSnapshot::load(binding);
@@ -4525,6 +4532,13 @@ int qualified() { return fees::apply(5); }
     f.write("large.cpp", "int wide(){return 0;}\nint enter(){return wide();" + std::string(520, ' ') + "}\n");
     f.write("one.cpp", "static int single(){return 0;}\nint forked(){return single();}\n");
     f.write("two.cpp", "static int single(){return 0;}\nint forked(){return single();}\n");
+    f.write("colliding.h", "namespace a {int same();}\nnamespace b {int same();}\n");
+    f.write("colliding.cpp", "#include \"colliding.h\"\n"
+                            "namespace a {int same(){return 1;}} namespace b {int same(){return 2;}}\n");
+    f.write("caller.cpp", "#include \"colliding.h\"\nint separate(){return a::same();}\n");
+    std::string fan_in = "int popular(){return 0;}\n";
+    for (unsigned i = 0; i < 620; ++i) fan_in += "int client" + std::to_string(i) + "(){return popular();}\n";
+    f.write("popular.cpp", fan_in);
     f.publish();
     auto bound = f.options;
     bound.generated_snapshot = GeneratedSnapshot::load(bound);
@@ -4540,6 +4554,18 @@ int qualified() { return fees::apply(5); }
            "static path binds local lambda, call line and header-backed definition");
     expect(ask("Trace qualified to rate").at("call_path").at("steps").size() == 2,
            "explicit namespace selects its own definition");
+    const auto exact = index.context_at_snapshot(bound,
+        "How does fees::checkout in invoice.cpp:4 reach fees::rate in rates.cpp?");
+    expect(exact.at("context").at("call_path").at("status") == "observed" &&
+           exact.at("context").at("call_path").at("steps").size() == 3 &&
+           exact.at("results").at(0).at("candidates").empty(),
+           ("qualified exact path bypasses lexical selection: " + exact.at("context").at("call_path").dump()).c_str());
+    for (const auto* query : {"Trace fees::checkout in invoice.cpp:3 to fees::rate in rates.cpp",
+                             "Trace checkout to foreign::rate in rates.cpp"})
+        expect(ask(query).at("call_path").at("status") == "not-observed", query);
+    const auto popular = ask("Trace client618 to popular").at("call_path");
+    expect(popular.at("status") == "observed" && popular.at("steps").size() == 1,
+           "many callers of one declaration do not exhaust endpoint resolution");
     expect(ask("Trace startRoute to endRoute").at("call_path").at("steps").size() == 1,
            "breadth-first search prefers a direct call");
     for (const auto* query : {"Trace hidden to apply", "Trace unrelated to rate", "Trace noHeader to rate",
@@ -4548,7 +4574,15 @@ int qualified() { return fees::apply(5); }
         expect(ask(query).at("call_path").at("status") == "not-observed", query);
     const auto collision = ask("Trace forked to single").at("call_path");
     expect(collision.at("status") == "ambiguous" && collision.at("examples").size() == 2 &&
+           collision.at("from_candidates").size() == 2 && collision.at("to_candidates").size() == 2 &&
            !collision.contains("steps"), "homonymous endpoints are not a path");
+    const auto scoped = ask("Trace forked in two.cpp:2 to single in two.cpp:1").at("call_path");
+    expect(scoped.at("status") == "observed" && scoped.at("steps").size() == 1,
+           "exact paths and declaration lines select a single pair");
+    expect(ask("Trace forked in two.cpp to single in one.cpp").at("call_path").at("status") == "not-observed",
+           "homonyms in separate files do not create a route");
+    expect(ask("Trace separate to a::same in colliding.cpp").at("call_path").at("status") == "not-observed",
+           "same-spelling C++ declarations on one physical line have no distinct graph address");
     expect(ask("Trace over to tail").at("call_path").at("status") == "limited",
            "a chain beyond four hops cannot prove absence");
     const auto wide = ask("Trace enter to wide");
@@ -4558,6 +4592,242 @@ int qualified() { return fees::apply(5); }
     expect(!index.selected_context_at_snapshot(bound, "Trace checkout to rate").at("context").contains("call_path"),
            "selected-only requests cannot traverse a prior graph");
     expect(!ask("How does checkout not reach rate?").contains("call_path"), "negation is not a path request");
+    expect(!call_path_request("Trace checkout in ./ to rate"),
+           "a directory qualifier must not turn into an unqualified endpoint");
+}
+
+void managed_member_paths(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.options.profile.source_fact_extractors = {"language", "retool"};
+    f.write("Planner.java", R"(class Planner {
+  int apply(int value) { return value; }
+  int entry(int value) { return apply(value); }
+  java.util.function.IntSupplier defer(int value) { return () -> apply(value); }
+  int overloaded(int value) { return value; }
+  int overloaded(String value) { return value.length(); }
+  int pick(int value) { return overloaded(value); }
+  int later() { return 1; }
+  java.util.function.IntSupplier schedule() { return () -> later(); }
+})");
+    f.write("Entry.cs", R"(using Example.Contracts;
+namespace Example;
+public sealed partial class Entry {
+  private readonly Worker worker;
+  private readonly IStore store;
+  public int Run(int value) { return Normalize(value); }
+  public int Dispatch(int value) { return Apply(value); }
+  private int Normalize(int value) { return worker.Clamp(value); }
+  public int Save(int value) { return this.store.Save(value); }
+  public int Unclear(int value) { return Overloaded(value); }
+  private int Overloaded(int value) { return value; }
+  private int Overloaded(string value) { return value.Length; }
+  public int Shadow(int value) { var worker = Other(); return worker.Clamp(value); }
+})");
+    f.write("Entry.Part.cs", "namespace Example; public sealed partial class Entry { private int Apply(int value) { return value; } }\n");
+    f.write("Worker.cs", "namespace Example { public sealed class Worker { public int Clamp(int value) { return value; } } }\n");
+    f.write("Contracts.cs", "namespace Example.Contracts; public interface IStore { int Save(int value, int flags = 0); }\n");
+    f.write("Implementation.cs", "using Example.Contracts; namespace Example; class Store : IStore { public int Save(int value, int flags = 0) { return value; } }\n");
+    f.write("StoreClient.cs", "using Example.Contracts; namespace Example; class Client { int Submit(IStore store) { return store.Save(1, 0); } }\n");
+    f.write("Adjacent.cs", "class Left { int Start() { return Hop(); } int Hop() { return 1; } } "
+                           "class Right { int Hop() { return End(); } int End() { return 2; } }\n");
+    f.write("Adjacent.java", "class Left { int start() { return hop(); } int hop() { return 1; } } "
+                             "class Right { int hop() { return end(); } int end() { return 2; } }\n");
+    f.write("Shadow.cs", R"(namespace Example;
+class Shadow {
+  Worker worker;
+  void Each(Other[] items) { foreach (var worker in items) worker.Clamp(1); }
+  void Match(object item) { if (item is Other worker) worker.Clamp(1); }
+  void Output() { if (TryGet(out var worker)) worker.Clamp(1); }
+  void Lambda() { Register(worker => worker.Clamp(1)); }
+  void Explicit() { Register(worker => this.worker.Clamp(1)); }
+}
+)");
+    f.write("PublicApi.java", "package lib; public class PublicApi { public void send(int n) {} }\n");
+    f.write("External.java", "import lib.PublicApi; class External {\n"
+        " void run(PublicApi api) { api.send(1); }\n"
+        " void stale(PublicApi api) { api.send(); }\n}\n");
+    f.write("Conditional.cs", R"(namespace Example;
+class Conditional {
+  int Entry(string value) { return Select(value); }
+  int Select(object value) { return 0; }
+#if FIXTURE
+  int Select(string value) { return 1; }
+#endif
+}
+class Equality {
+  bool Compare(object value) { return Equals(value); }
+  bool Equals(Equality value) { return true; }
+}
+)");
+    f.write("resources/Demo/resource.json", R"({"uuid":"synthetic-resource"})");
+    f.write("apps/Example/queries.rsx", R"(<SqlQueryUnified id="load" resourceName="synthetic-resource" />
+<SqlQueryUnified id="dynamic" resourceName={selectedResource.value} resourceDisplayName="Demo" />
+)");
+    f.write("workflows/Main/Commented.yml", "# Workflow block\nid: Commented\nblockData:\n"
+            "  uuid: fixture-commented\n  incomingPorts:\n    - blockId: fixture-start\n");
+    for (const auto* scope : {"Main", "Other"}) {
+        const std::string base = "workflows/" + std::string(scope) + "/";
+        f.write(base + "workflow.yml", "name: Fixture\n");
+        f.write(base + "Start.yml", "id: Start\nblockData:\n  uuid: fixture-start\n");
+        f.write(base + "Middle.yml", "id: Middle\nblockData:\n  uuid: fixture-middle\n"
+            "  incomingPorts:\n    - portId: fixture-port\n      blockId: fixture-start\n");
+        f.write(base + "End.yml", "id: End\nresourceName: synthetic-resource\nresourceDisplayName: Demo\n"
+            "blockData:\n  uuid: fixture-end\n  incomingPorts:\n    - blockId: fixture-middle\n"
+            "  unrelated:\n    blockId: fixture-start\n");
+    }
+    f.publish();
+    auto bound = f.options;
+    bound.generated_snapshot = GeneratedSnapshot::load(bound);
+    SourceDiscoveryIndex index(bound);
+    const auto trace = [&](const char* query) {
+        return index.context_at_snapshot(bound, query).at("context").at("call_path");
+    };
+    expect(trace("Trace Planner.entry in Planner.java to Planner.apply in Planner.java").at("status") == "observed" &&
+           trace("Trace Planner.defer in Planner.java to Planner.apply in Planner.java").at("status") == "not-observed" &&
+           trace("Trace Planner.pick in Planner.java to Planner.overloaded in Planner.java:5").at("status") == "not-observed",
+           "Java trace must distinguish deferred calls and avoid selecting overloads by name");
+    const auto path = trace("Trace Entry.Run in Entry.cs to Worker.Clamp in Worker.cs");
+    expect(path.at("status") == "observed" && path.at("steps").size() == 2 &&
+           path.at("steps").at(1).at("call_resolution") == "declared-receiver",
+           ("C# ordinary and declared receiver trace: " + path.dump()).c_str());
+    expect(trace("Trace Entry.Dispatch in Entry.cs to Entry.Apply in Entry.Part.cs").at("status") == "observed" &&
+           trace("Trace Entry.Shadow in Entry.cs to Worker.Clamp in Worker.cs").at("status") == "not-observed" &&
+           trace("Trace Entry.Unclear in Entry.cs to Entry.Overloaded in Entry.cs:11").at("status") == "not-observed" &&
+           trace("Trace Entry.Save in Entry.cs to IStore.Save in Contracts.cs").at("status") == "not-observed",
+           "partial type, shadowing, overloads and unmatched optional argument calls");
+    expect(trace("Trace Client.Submit in StoreClient.cs to IStore.Save in Contracts.cs").at("status") == "observed" &&
+           trace("Trace Client.Submit in StoreClient.cs to Store.Save in Implementation.cs").at("status") == "not-observed",
+           "an interface call targets the declared method, with implementations separate");
+    expect(trace("Trace Conditional.Entry in Conditional.cs to Conditional.Select in Conditional.cs:4").at("status") == "not-observed" &&
+           trace("Trace Equality.Compare in Conditional.cs to Equality.Equals in Conditional.cs").at("status") == "not-observed",
+           "conditional and implicit Object overloads must not become exact C# paths");
+    for (const auto* question : {"Trace Start in Adjacent.cs to End in Adjacent.cs",
+                                "Trace start in Adjacent.java to end in Adjacent.java",
+                                "Trace External.stale in External.java to PublicApi.send in PublicApi.java"})
+        expect(trace(question).at("status") != "observed", question);
+    expect(trace("Trace External.run in External.java to PublicApi.send in PublicApi.java").at("status") == "observed",
+           "an imported Java call with matching arity still resolves");
+    RetrievalSession session(bound.generated_snapshot, true);
+    const auto context = session.inspect("Planner.java", "Planner.apply", "", {{"view", "context"}}).at("analysis");
+    expect(context.at("direct_sites") == 1 && context.at("deferred_sites") == 1 &&
+           context.at("items").back().at("source_symbol") == "defer",
+           "Java lambda evidence retains its exact lexical owner");
+    const auto later = session.inspect("Planner.java", "Planner.later", "", {{"view", "context"}}).at("analysis");
+    expect(later.at("direct_sites") == 0 && later.at("deferred_sites") == 1 &&
+           later.at("incoming_coverage") == "observed-static-sites",
+           "a method used only inside a lambda still has incoming evidence");
+    const auto graph = reader_source_graph(bound);
+    int explicit_sites = 0;
+    for (const auto& edge : graph->links) {
+        if (edge.path != "Shadow.cs" || edge.target != "Clamp" || edge.status != "resolved") continue;
+        expect(edge.kind == "source-deferred-call" && edge.source_symbol == "Explicit",
+               "a local or lambda parameter shadowing a field cannot inherit the field type");
+        ++explicit_sites;
+    }
+    expect(explicit_sites == 1, "an explicit this receiver remains accessible inside a lambda");
+    const auto deferred = session.inspect("Worker.cs", "Worker.Clamp", "", {{"view", "context"}}).at("analysis");
+    expect(deferred.at("direct_sites") == 1 && deferred.at("deferred_sites") == 1,
+           "shadowed receivers cannot affect the declared member's direct or deferred site counts");
+    const auto connected = [&](std::string_view from, std::string_view kind, std::string_view to) {
+        return std::count_if(graph->links.begin(), graph->links.end(), [&](const GraphLink& edge) {
+            return edge.path == from && edge.kind == kind && edge.status == "resolved" && edge.resolved_path == to;
+        });
+    };
+    expect(connected("Implementation.cs", "source-implements", "Contracts.cs") == 1,
+           "explicit interface implementation is indexed independently of method dispatch");
+    expect(connected("apps/Example/queries.rsx", "source-resource-binding", "resources/Demo/resource.json") == 1,
+           "only a literal RSX resource identifier can establish a resource binding");
+    expect(connected("workflows/Main/Commented.yml", "source-workflow-predecessor", "workflows/Main/Start.yml") == 1,
+           "a leading YAML comment must not hide the workflow document");
+    expect(connected("workflows/Main/End.yml", "source-workflow-predecessor", "workflows/Main/Middle.yml") == 1 &&
+           connected("workflows/Main/Middle.yml", "source-workflow-predecessor", "workflows/Main/Start.yml") == 1 &&
+           connected("workflows/Main/End.yml", "source-workflow-predecessor", "workflows/Main/Start.yml") == 0 &&
+           connected("workflows/Main/End.yml", "source-workflow-predecessor", "workflows/Other/Middle.yml") == 0 &&
+           connected("workflows/Main/End.yml", "source-resource-binding", "resources/Demo/resource.json") == 1,
+           "workflow traversal follows declared incoming ports and unique resource identities within their scopes");
+
+    IncrementalSources prior([](const std::string& data) { return fnv1a64(data); });
+    (void)generate_outputs(f.options.profile, f.options.root, nullptr, &prior);
+    f.write("workflows/Main/Duplicate.yml", "id: Duplicate\nblockData:\n  uuid: fixture-middle\n");
+    f.write("resources/Alias/resource.json", R"({"uuid":"synthetic-resource"})");
+    f.write("OtherWorker.cs", "namespace Example; class Worker { }\n");
+    IncrementalSources next([](const std::string& data) { return fnv1a64(data); });
+    next.previous = std::move(prior.next);
+    const auto dirty = generate_outputs(f.options.profile, f.options.root, nullptr, &next);
+    expect(next.reused() >= 8 && dirty.files == generate_outputs(f.options.profile, f.options.root).files,
+           "cached typed bindings re-resolve against newly ambiguous workflow, resource and C# type identities");
+    const auto& links = dirty.files.at((kGeneratedDir / "links.jsonl").generic_string());
+    int ambiguous_links = 0;
+    for (const auto& line : split_lines(links)) {
+        if (line.empty()) continue;
+        const auto row = Json::parse(line);
+        if (row.at("path") == "workflows/Main/End.yml" &&
+            (row.at("kind") == "source-workflow-predecessor" || row.at("kind") == "source-resource-binding")) {
+            expect(row.at("status") == "ambiguous" && row.at("resolved_path") == "",
+                   "a reused relation must not choose between duplicate Retool identities");
+            ++ambiguous_links;
+        }
+        expect(row.at("path") != "Entry.cs" || row.at("target") != "Clamp" || row.at("status") != "resolved",
+               "a reused receiver must not select a method from an ambiguous C# type");
+    }
+    expect(ambiguous_links == 2, "both duplicated Retool identities must surface as ambiguous");
+}
+
+void c_call_path_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write("native.h", "#ifndef NATIVE_H\n#define NATIVE_H\nint native_apply(int input);\n#endif\n");
+    f.write("native.c", "#include \"native.h\"\nstatic int adjust(int x) {return x+1;}\n"
+                       "int native_apply(int x) {return adjust(x);}\n");
+    f.write("runner.c", "#include \"native.h\"\nint native_run(void) {return native_apply(1);}\n"
+                       "int redirect(int (*native_apply)(int)) {return native_apply(2);}\n");
+    f.write("other.c", "int adjust(int x) {return x-1;}\n"
+                      "int unbound(void) {return native_apply(1);}\n");
+    f.write("macro.h", "#define native_apply(x) x\n");
+    f.write("macro_user.c", "#include \"native.h\"\n#include \"macro.h\"\n"
+                           "int expanded(void) {return native_apply(4);}\n");
+    f.write("conditional.c", "#include \"native.h\"\n#if FEATURE\n"
+                            "int switched(void) {return native_apply(3);}\n#endif\n");
+    IncrementalSources::Files previous;
+    const auto check = [&](bool cross_file) {
+        IncrementalSources delta([](const std::string& data) { return fnv1a64(data); });
+        const bool reused = !previous.empty();
+        delta.previous = std::move(previous);
+        const auto fast = generate_outputs(f.options.profile, f.options.root, nullptr, &delta);
+        expect(fast.files == generate_outputs(f.options.profile, f.options.root).files,
+               "C graph from reused files matches full generation after a header change");
+        if (reused) expect(delta.reused() >= 5, "C recompares declarations with reused translation units");
+        previous = std::move(delta.next);
+        f.publish();
+        auto bound = f.options;
+        bound.generated_snapshot = GeneratedSnapshot::load(bound);
+        SourceDiscoveryIndex index(bound);
+        RetrievalSession session(bound.generated_snapshot, true);
+        expect(session.inspect("runner.c", "native_run").at("relations").at("impact").at("coverage") ==
+               "no-indexed-sites", "C functions without callers still have a supported relation inventory");
+        const auto ask = [&](const char* question) {
+            return index.context_at_snapshot(bound, question).at("context").at("call_path");
+        };
+        const auto trace = ask("Trace native_run in runner.c to adjust in native.c:2");
+        if (cross_file) {
+            expect(trace.at("status") == "observed" && trace.at("steps").size() == 2 &&
+                   trace.at("steps").at(0).at("callee") == "native_apply",
+                   "C common header and translation-unit static linkage");
+        } else expect(trace.at("status") == "not-observed", "C prototype spelling must match the definition");
+        for (const auto* question : {"Trace redirect to native_apply", "Trace unbound to native_apply",
+             "Trace expanded to native_apply", "Trace switched to native_apply", "Trace native_apply to adjust in other.c"})
+            expect(ask(question).at("status") == "not-observed", question);
+    };
+    check(true);
+    f.write("native.h", "int native_apply(double input);\n");
+    check(false);
+    f.write("native.h", "long native_apply(int input);\n");
+    check(false);
 }
 
 void cpp_reuse_checks(const fs::path& parent) {
@@ -4580,7 +4850,7 @@ void cpp_reuse_checks(const fs::path& parent) {
         previous = std::move(delta.next);
         f.publish();
         const auto graph = load_source_graph(f.options);
-        const auto path = static_call_path(graph, "Trace checkout to price");
+        const auto path = static_call_path(graph, call_path_request("Trace checkout to price").value());
         expect((path.status == "observed") == expected, "cross-file C++ call follows current declaration");
     };
     check_binding(true);
@@ -5869,6 +6139,8 @@ int main(int argc, char** argv) {
         shin::context::scoped_relation_checks(argv[1]);
         shin::context::compound_hint_checks(argv[1]);
         shin::context::call_path_checks(argv[1]);
+        shin::context::managed_member_paths(argv[1]);
+        shin::context::c_call_path_checks(argv[1]);
         shin::context::cpp_reuse_checks(argv[1]);
         shin::context::passage_checks(argv[1]);
         shin::context::chunk_score_checks();

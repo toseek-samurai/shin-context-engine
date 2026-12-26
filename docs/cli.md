@@ -458,11 +458,15 @@ See [the MCP equivalent](native-client-setup.md#find-jsx-usages).
 
 ### Follow a path between two functions
 
-Use two exact, unqualified identifiers in a single question.
+Use two exact endpoint names in a single question. Add an exact
+project-relative path and optionally a declaration start line to either
+endpoint. Qualified spellings such as `stock::reserve` must match the
+observed declaration.
 
 ```sh
 shin-ce query "How does checkout reach reserveStock?"
 shin-ce query "Trace checkout to reserveStock"
+shin-ce query "Trace checkout in src/order.cpp:42 to stock::reserve in src/stock.cpp"
 ```
 
 In MCP, use the same question with `shin_query`. Look at
@@ -474,10 +478,14 @@ read for any missing lines. Static evidence cannot establish runtime execution.
 
 | Status | What to do |
 |---|---|
-| `ambiguous` | Review the example locations and inspect the intended declaration by path and symbol. |
-| `limited` | Split the request at an intermediate function. Traversal reached four hops or its edge budget. |
+| `ambiguous` | Check `from_candidates` and `to_candidates`. Add the intended path and declaration line. |
+| `limited` | Qualify an endpoint by path and line, or split the request at an intermediate function. |
 | `evidence-unavailable` | Review the lexical results. A complete set of short, visible lines could not be returned. |
 | `not-observed` | Check the source directly. The observed graph could not establish a path in that direction. |
+
+If `context_result.call_ambiguity` accompanies a caller question, each group
+counts only the observed sites of its declaration. Use the group's path and
+line in an inspection. The counts describe the published graph.
 
 Queries restricted to selected spans during refresh cannot trace the older graph.
 Callback arguments, dynamic dispatch and JSX tags do not establish direct calls.

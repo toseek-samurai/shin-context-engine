@@ -53,7 +53,8 @@
       "Event owner, event, action, and plugin target",
       "Inline RSX and payload runtime calls or data references",
       "Query or workflow block to external resource binding",
-      "Workflow incoming UUID edges resolved to human block ids"
+      "Workflow incoming UUID edges resolved to human block ids within one workflow",
+      "Source graph links from workflow blocks to their declared predecessors and from queries to unique indexed resource UUIDs"
     ],
     "authority": {
       "apps/admin resources workflows": "source-fact",

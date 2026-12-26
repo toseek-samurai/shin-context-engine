@@ -189,6 +189,7 @@
       "source-reference",
       "source-import",
       "source-call",
+      "source-deferred-call",
       "source-jsx",
       "source-construct",
       "source-callback",
@@ -197,17 +198,21 @@
       "source-member",
       "source-implements",
       "source-module",
-      "source-dependency"
+      "source-dependency",
+      "source-workflow-predecessor",
+      "source-resource-binding"
     ],
     "retool": {
       "include": "Static Retool Include src observations emit source-include.",
       "payload": "Static include(...) observations in supported Retool runtime expressions emit source-payload.",
       "runtimeNameReferences": "Lexically observed Retool runtime names, Event pluginId references, direct trigger wrapper arguments and scope bindings emit source-reference candidates. They are structural observations, not calls proven to execute.",
-      "scope": "Retool bindings and references resolve only within their recorded source scope."
+      "scope": "App identifiers resolve within their recorded source scope. Workflow block UUIDs resolve within one workflow folder.",
+      "workflow": "A block links to a unique indexed predecessor UUID from blockData.incomingPorts. The edge source is the successor file where the declaration is physically present. An exact resource UUID can link a query or block to a unique indexed resource descriptor."
     },
     "java": {
-      "binding": "Top-level Java types use qualified names. For a type without explicit inheritance, implicit and this calls can bind to a unique same-class method with matching fixed arity, even in a lambda. Resolved methods may report target_class. Calls through explicitly imported field and parameter types require a unique method declaration. Interface implementation and a call to that interface have different kinds.",
-      "import": "An explicit non-static, non-wildcard qualified Java import references that exact type name. It resolves only when exactly one indexed binding exists in the matching scope and the target path is indexed."
+      "binding": "Top-level Java types use qualified names. For a type without explicit inheritance, implicit and this calls can bind to a unique same-class method with matching fixed arity, even in a lambda. Resolved methods may report target_class. Calls through explicitly imported field and parameter types require a unique method declaration and matching fixed arity. Java and C# methods sharing the same file, name and declaration start line cannot establish a call path. Interface implementation and a call to that interface have different kinds.",
+      "import": "An explicit non-static, non-wildcard qualified Java import references that exact type name. It resolves only when exactly one indexed binding exists in the matching scope and the target path is indexed.",
+      "deferred": "An invocation inside a lambda can identify the enclosing named method and use source-deferred-call. Inspection separates these sites from direct calls. Direct call paths do not traverse deferred sites."
     },
     "typescript": {
       "methods": "Static source-call sites can carry target_class for a named JS/TS class with an exact syntax-declaration method range. Match local construction, a typed parameter, a single matching delayed constructor assignment, class static access or lexical this, including field initializer arrows and concrete methods of abstract classes. Instance and static namespaces are distinct. Resolve aliases after incremental reuse. Do not infer a target solely from the property spelling or assert runtime dispatch. Follow up to eight unambiguous extends links. A single explicit constructor result can identify a factory receiver. Reject cycles, shadowing and uncertain writes. Optional call_resolution values are inherited, super, factory, factory-inherited and assigned-function. The last targets a local replacement function without target_class. Direct sites omit the field.",
@@ -256,8 +261,8 @@
       "inspection": "Exact symbols select local and imported calls, non-test JSX sites and other typed references. Links are grouped by declaration, source line, kind and named owner. Page up to sixteen links within the byte limits. Static named chains and file neighbors have separate scopes."
     },
     "mixedSources": {
-      "native": "Physical includes use unique indexed local and ancestor include paths. A direct C call can point to an explicit C ABI definition with a shared local header.",
-      "dotnet": "Partial type methods, named Map handlers and typed parameter member reads are static references. Overload resolution and runtime binding are outside this scope.",
+      "native": "Physical includes use unique indexed local and ancestor include paths. Bound C calls retain translation-unit-local static definitions. Calls across C files require a matching prototype in a directly shared header. Known macros and uncertain conditional project includes suppress C bindings. The separate C ABI reference can point to an explicit C++ definition with a shared header. These are source observations without preprocessing or compiler semantics.",
+      "dotnet": "Ordinary and partial methods can resolve an unambiguous call by declaring type and exact arity. Typed field and parameter calls may resolve to the declared method and use declared-receiver provenance. Explicit interface implementations are type-level links. Ambiguous types, competing overloads, inherited or conditional method sets and generic receivers are outside this method binding. Named Map handlers and typed parameter member reads keep their separate relationship kinds.",
       "http": "Literal client paths, Spring mappings and OpenAPI operations can be compared across two independently verified MCP inventories. Unknown client methods support only a path hint."
     },
     "buildAndSql": {

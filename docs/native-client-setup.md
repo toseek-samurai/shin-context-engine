@@ -491,6 +491,13 @@ inspection steps as for JSX, using the declaration file and exact name.
 `sites_shown` counts the explicit examples that reached the agent. Use the
 same snapshot to read any missing range.
 
+In dev.175, `context_result.call_ambiguity.groups` separates
+observed calls by declaration. Use a group's exact file and line to inspect it.
+For a route, ask “Trace checkout in src/order.cpp:42 to stock::reserve in
+src/stock.cpp”. `context_result.call_path` gives the observed steps, any
+ambiguous endpoints and the address of the terminal declaration. Check the
+returned SOURCE lines before relying on the route.
+
 Starting with dev.171, ask “Who calls Queue.flush in src/queue.ts?”
 for a JS/TS method. When `shin_inspect` advertises `view`, use
 `view=context`, `path=src/queue.ts` and `symbol=Queue.flush` with the same
@@ -499,7 +506,7 @@ an alias. Check `target_class` and the declaration range. An optional
 `call_resolution` explains a call through an inherited method, `super`
 or a factory result. A proven `assigned-function` call appears under
 the replacement function and has no `target_class`.
-The source build also supports qualified Java method names in `context`
+Since dev.174, Shin also supports qualified Java method names in `context`
 and recognizes concrete methods in abstract TypeScript classes. A
 `call-site-window` shows a specific example. Use `context` or `impact`
 to inspect the other callers and gaps.
@@ -509,6 +516,19 @@ For Java, `local-call-limit` means some same-class sites did not fit in the
 graph. Read the relevant method before drawing conclusions from a zero
 count. The file remains searchable. A named TypeScript arrow field such
 as `Queue.save` can also be inspected with `view=context`.
+
+In dev.175, Java and C# lambda sites are listed as `deferred` with their
+enclosing method. C# `declared-receiver` sites point to the method declared on
+the receiver type. Inspect the type's file to find explicit interface
+implementations. Use each declaration and its source line to distinguish
+these relationships when reviewing a change.
+
+For a Retool workflow, inspect a block's YAML path without a symbol.
+`source-workflow-predecessor` points from the block to its declared
+predecessor. Inspect the predecessor's file for incoming links from
+dependent blocks. `source-resource-binding` points to the indexed resource
+descriptor when its UUID resolves uniquely. Follow these paths with the same
+project and snapshot.
 
 Ask “Where is loadItems passed as a callback?” to check
 `context_result.function_value_usage`. For a known declaration use
@@ -561,7 +581,7 @@ fresh query.
 
 ### Queries during preparation and refresh
 
-The source build lets a ready project's status probe wait up to 500 ms
+Since dev.174, a ready project's status probe can wait up to 500 ms
 when other projects occupy all execution slots. A busy reader on the same
 project or a reader still preparing returns its status immediately.
 

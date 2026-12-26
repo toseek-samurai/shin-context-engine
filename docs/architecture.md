@@ -1065,8 +1065,9 @@ records a position and grants no access.
 
 For JS and TS, a named owner is a top-level function or a directly bound
 function expression or arrow. Traversal checks its path, name and declaration
-line at every hop. A secondary array of row offsets groups named callers
-by target. Unrelated symbols in the same file consume no traversal budget.
+line at every hop. Row offsets group named callers by target spelling, path
+and declaration line. Outgoing offsets group calls by the same owner identity.
+Unrelated symbols in the same file consume no traversal budget.
 Nested anonymous callbacks stop the chain. Static call,
 JSX and constructor edges can extend a chain. Passing a function to another
 call or JSX prop is a separate observation with no execution claim.
@@ -1170,6 +1171,26 @@ data flow beyond these static checks.
 
 ### Direct calls and declaration evidence
 
+Java call sites inside a lambda keep their enclosing method and use
+`source-deferred-call`. Symbol inspection reports them separately from direct
+sites. Call paths and direct-caller totals use direct edges. C# calls can link
+ordinary and partial methods by declaring type and exact arity. Calls on an
+explicitly typed field or parameter can point to its indexed method declaration
+with `call_resolution: declared-receiver`. Explicitly declared interface
+implementations have separate type-level links. Competing types and overloads
+leave the method unresolved.
+
+Retool workflow blocks link to predecessors declared in
+`blockData.incomingPorts` through `source-workflow-predecessor`. Inspecting
+the predecessor exposes the reverse direction. Resource UUIDs can link
+requests to indexed resource descriptors. The workflow folder scopes block
+UUIDs, and duplicated UUIDs leave those relations unresolved.
+
+An exact call path with verified source fragments returns its source evidence
+without running document Brief. Incomplete, ambiguous or missing paths retain
+the normal source and document search. Both routes use the same freshness
+and selected-source verification.
+
 For C++ the syntax pass records free functions, namespace-qualified calls and
 directly bound local `const auto` lambdas. A lambda owns its own calls.
 The binder runs over the current file set after both full and incremental
@@ -1183,8 +1204,18 @@ call evidence without clearing the incomplete-syntax flag. The impact pack
 can follow callers of a changed or removed C++ function in the historical
 snapshot, including a function template beginning above its name.
 
+[C translation units](machine/source-member-ranges-v1.json) use the same call
+evidence. A definition can resolve inside its file with C static linkage or
+across two C files with a matching prototype in a directly shared header.
+Known macros, unresolved object calls and conditional project headers can
+block a C link. Build flags, system headers and macro expansion remain outside
+the static observation.
+
 [Path queries](cli.md#follow-a-path-between-two-functions) bind names in the
-observed graph. They distinguish owners by path, symbol and declaration line.
+observed graph. Paths, exact declaration lines and verified qualified spellings
+can disambiguate endpoints. Only an observed path with bound source lines can
+skip lexical source ranking. Ambiguous caller counts stay grouped by
+declaration.
 Breadth-first traversal visits at most four hops and probes at most 512 outgoing
 entries after endpoint lookup. Only resolved direct calls with syntax targets
 can extend a path. Each call line and the terminal declaration must pass the

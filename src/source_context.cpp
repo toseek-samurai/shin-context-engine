@@ -172,6 +172,8 @@ bool materialize_path(const CallPath& trace, Json& context, const std::map<std::
     if (trace.status == "ambiguous") {
         path["reason"] = "multiple-observed-declarations";
         path["examples"] = trace.candidates;
+        if (!trace.from_candidates.is_null()) path["from_candidates"] = trace.from_candidates;
+        if (!trace.to_candidates.is_null()) path["to_candidates"] = trace.to_candidates;
     }
     Json steps = Json::array(), windows = Json::array(), links = Json::array();
     const MaterializedSource* previous = nullptr;
@@ -201,12 +203,16 @@ bool materialize_path(const CallPath& trace, Json& context, const std::map<std::
             !window(edge->path, edge->line, false)) break;
         steps.push_back({{"caller", edge->source_symbol}, {"callee", edge->target},
             {"source", windows.size()}, {"declaration_line", edge->source_start_line}});
+        if (edge->call_resolution != CallResolution::direct)
+            steps.back()["call_resolution"] = call_resolution_name(edge->call_resolution);
         links.push_back({{"direction", "outgoing"}, {"kind", edge->kind}, {"status", edge->status},
             {"source_path", edge->path}, {"source_line", edge->line}, {"source_symbol", edge->source_symbol},
             {"source_start_line", edge->source_start_line}, {"path", edge->resolved_path},
             {"target_path", edge->resolved_path}, {"target_symbol", edge->target},
             {"target_start_line", edge->target_start_line}, {"target_end_line", edge->target_end_line},
             {"target_range_origin", edge->target_range_origin}});
+        if (edge->call_resolution != CallResolution::direct)
+            links.back()["call_resolution"] = call_resolution_name(edge->call_resolution);
     }
     if (!trace.edges.empty()) {
         const auto& endpoint = *trace.edges.back();
@@ -238,7 +244,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                             const Json& ranked, const std::map<std::string, std::string>& sources,
                             const std::optional<std::vector<std::string>>& incoming_terms, std::string_view query,
                             SourceContextScope scope, const SourceGraph* ranked_graph, QuestionIntent intent,
-                            const SourcePreference* preference) {
+                            const SourcePreference* preference, const CallPathRequest* exact_path) {
     require_context(ranked.is_array() && ranked.size() <= 8);
     Json context = {{"policy", "selected-source-and-declared-target-ranges-v5"},
         {"answer_complete", false}, {"compiler_semantics", false}, {"readiness_assessed", false},
@@ -333,14 +339,53 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     const auto& graph = ranked_graph ? *ranked_graph : *local_graph;
     const auto read_extra = [&](const std::string& name) -> const MaterializedSource* {
         if (!sources.contains(name)) return nullptr;
-        if (!contents.contains(name) && (contents.size() - seeds.size() >= kRelatedBodies ||
+        const auto extra_limit = exact_path ? CallPath::max_hops + 1 : kRelatedBodies;
+        if (!contents.contains(name) && (contents.size() - seeds.size() >= extra_limit ||
             (file_budget > kSourceBytes - source_bytes &&
              source_file_metadata(options.root / name, "read-source-metadata").byte_count > kSourceBytes - source_bytes)))
             return nullptr;
         return &read(name);
     };
-    if (!selected_only && materialize_path(static_call_path(graph, query), context, sources, source_bytes, read_extra))
+    if (exact_path) {
+        require_context(!selected_only && ranked.empty());
+        std::map<std::string, SyntaxFacts> declarations;
+        const auto qualify = [&](const CallEndpoint& endpoint, const std::string& file, int line) -> std::optional<bool> {
+            auto found = declarations.find(file);
+            if (found == declarations.end()) {
+                const auto* source = read_extra(file);
+                if (!source) return std::nullopt;
+                found = declarations.try_emplace(file, inspect_source_syntax(source->text, file)).first;
+            }
+            const auto& facts = found->second;
+            auto name = std::string_view(endpoint.symbol);
+            if (name.starts_with("::")) name.remove_prefix(2);
+            const auto separator = name.find_last_of(".:");
+            const auto local = separator == name.npos ? name : name.substr(separator + 1);
+            if (facts.language == "cpp") {
+                // The C++ collector accepts only independently observed
+                // definitions, including those outside a known parser gap.
+                const CppSite* declaration = nullptr;
+                for (const auto& row : facts.cpp) {
+                    if (row.line != line || row.name != local ||
+                        (row.kind != "definition" && row.kind != "static")) continue;
+                    if (declaration) return std::nullopt;
+                    declaration = &row;
+                }
+                return declaration && declaration->scope + declaration->name == name;
+            }
+            if (!facts.complete) return std::nullopt;
+            const SyntaxDeclaration* declaration = nullptr;
+            for (const auto& row : facts.declarations) {
+                if (row.start_line != line || row.name != local ||
+                    (row.kind != "function" && row.kind != "method" && row.kind != "arrow-function")) continue;
+                if (declaration) return std::nullopt;
+                declaration = &row;
+            }
+            return declaration && (!declaration->qualified_name.empty() ? declaration->qualified_name : declaration->name) == name;
+        };
+        materialize_path(static_call_path(graph, *exact_path, qualify), context, sources, source_bytes, read_extra);
         return context;
+    }
     // A verified definition and its local call outrank a lexical hint.
     // Resolve the pair only once, before an excerpt could displace it.
     const auto pair = !selected_only && !incoming_terms && intent == QuestionIntent::implementation && preference
@@ -808,6 +853,18 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             [](const Json& body) { return body.at("state") == "complete"; }) &&
         context["relations_omitted"] == 0 && std::all_of(context["relation_inventories"].begin(),
         context["relation_inventories"].end(), [](const Json& row) { return row.at("complete") == true; });
+    if (!selected_only && preference && !preference->call_ambiguity.groups.empty()) {
+        Json groups = Json::array();
+        bool limited = preference->call_ambiguity.limited;
+        for (const auto& target : preference->call_ambiguity.groups) {
+            if (target.path.size() > 256) { limited = true; continue; }
+            groups.push_back({{"path", target.path}, {"symbol", target.symbol}, {"declaration_line", target.line},
+                              {"end_line", target.end_line}, {"sites_found", target.sites},
+                              {"consumer_files", target.consumers}});
+        }
+        context["call_ambiguity"] = {{"status", "ambiguous"}, {"scope", "observed-static-calls"},
+            {"runtime_reachability_proven", false}, {"groups", std::move(groups)}, {"limited", limited}};
+    }
     require_context(context.dump().size() <= kContextBytes);
     return context;
 }

@@ -187,6 +187,47 @@ void bound_read_rechecks_directory_after_open() {
     }
 }
 
+void project_state_rechecks_both_directories() {
+    for (const bool replace_parent : {false, true}) {
+        Fixture fixture;
+        const auto project = fixture.root / "project";
+        const auto config = project / "config";
+        ensure_private_directory(project);
+        ensure_private_directory(config);
+        const auto project_identity = directory_identity(project, true);
+        const auto config_identity = directory_identity(config, true);
+        StateStore binding_writer(project, true);
+        StateStore settings_writer(config, true);
+        const Json binding{{"binding", 1}}, settings{{"settings", 2}};
+        binding_writer.save(binding);
+        settings_writer.save(settings);
+        const auto matches = [&] {
+            return StateStore::matches_project_state(project, project_identity, binding, config_identity, settings);
+        };
+        check(matches(), "matching project binding and settings were refused");
+        settings_writer.save(Json{{"settings", 3}});
+        check(!matches(), "changed settings were accepted");
+        settings_writer.save(settings);
+        Interleaving interleaving{settings_writer, 0};
+        interleaving.change_directory = [&] {
+            if (interleaving.attempts != 2) return;
+            if (replace_parent) {
+                fs::rename(project, fixture.root / "original");
+                ensure_private_directory(project);
+                // Keep the same settings inode at the public path. The
+                // enclosing project state directory still needs to match.
+                fs::rename(fixture.root / "original" / "config", config);
+            } else {
+                fs::rename(config, project / "original");
+                ensure_private_directory(config);
+            }
+        };
+        const ScopedInterleaving scope(interleaving);
+        rejects("directory-changed", [&] { (void)matches(); });
+        check(interleaving.attempts == 2, "the settings read did not exercise replacement");
+    }
+}
+
 void bound_read_retries_only_file_replacements() {
     for (const unsigned limit : {1U, 3U}) {
         Fixture fixture;
@@ -530,6 +571,7 @@ int main() {
         {"one_replacement_returns_new_json", one_replacement_returns_new_json},
         {"repeated_replacement_stops_after_three_attempts", repeated_replacement_stops_after_three_attempts},
         {"bound_read_rechecks_directory_after_open", bound_read_rechecks_directory_after_open},
+        {"project_state_rechecks_both_directories", project_state_rechecks_both_directories},
         {"bound_read_retries_only_file_replacements", bound_read_retries_only_file_replacements},
         {"missing_state_still_checks_directory", missing_state_still_checks_directory},
         {"unsafe_replacement_is_not_bypassed", unsafe_replacement_is_not_bypassed},

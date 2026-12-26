@@ -106,8 +106,9 @@ Targets select_targets(InspectionRows& rows, const SyntaxFacts& syntax, const Js
 }
 
 struct Sites {
-    std::vector<const GraphLink*> callees, callers, tests;
+    std::vector<const GraphLink*> callees, callers, tests, deferred;
     std::size_t local_member_calls = 0;
+    bool incoming_deferred = false;
 };
 
 bool matches(const Declaration& decl, const std::string& name, int line) {
@@ -127,7 +128,8 @@ Sites select_sites(const SourceGraph& graph, const std::string& path, const Targ
             const auto& link = graph.links.at(id);
             if (link.status != "resolved" || link.target_start_line <= 0 || !named_source_relation_kind(link.kind))
                 continue;
-            if (!outgoing && link.kind == "source-call" && link.path == path && !link.target_class.empty())
+            const bool deferred = link.kind == "source-deferred-call";
+            if (!outgoing && (link.kind == "source-call" || deferred) && link.path == path && !link.target_class.empty())
                 ++sites.local_member_calls;
             const auto& name = outgoing ? link.source_symbol : link.target;
             const auto line = outgoing ? link.source_start_line : link.target_start_line;
@@ -138,6 +140,14 @@ Sites select_sites(const SourceGraph& graph, const std::string& path, const Targ
             });
             if (count > 1) rows.gaps.insert("ambiguous-site");
             if (count != 1) continue;
+            if (deferred) {
+                if (!outgoing) sites.incoming_deferred = true;
+                // A recursive callback can appear in both adjacency directions.
+                if (!outgoing || link.path != link.resolved_path ||
+                    std::find(sites.deferred.begin(), sites.deferred.end(), &link) == sites.deferred.end())
+                    sites.deferred.push_back(&link);
+                continue;
+            }
             if (outgoing) sites.callees.push_back(&link);
             else if (test_or_example(link.path)) sites.tests.push_back(&link);
             else sites.callers.push_back(&link);
@@ -214,9 +224,10 @@ void inspect_symbols(const RuntimeOptions& options, InspectionInputs& files, con
         rows.gaps.insert("member-dispatch-not-exhaustive");
     rows.summary.update({{"declarations", targets.size()}, {"direct_sites", sites.callers.size() + sites.tests.size()},
                          {"test_or_example_sites", sites.tests.size()}});
-    rows.summary["incoming_coverage"] = sites.callers.empty() && sites.tests.empty()
+    rows.summary["incoming_coverage"] = sites.callers.empty() && sites.tests.empty() && !sites.incoming_deferred
         ? "no-indexed-sites" : "observed-static-sites";
     if (context) rows.summary["outgoing_sites"] = sites.callees.size();
+    if (!sites.deferred.empty()) rows.summary["deferred_sites"] = sites.deferred.size();
     for (const auto* decl : targets) {
         auto item = location(*decl);
         item["role"] = context ? "target" : "changed-declaration";
@@ -224,10 +235,11 @@ void inspect_symbols(const RuntimeOptions& options, InspectionInputs& files, con
         rows.add(std::move(item));
     }
     // Interleave buckets so a popular name does not displace all test sites.
-    for (std::size_t i = 0; i < std::max({sites.callees.size(), sites.callers.size(), sites.tests.size()}); ++i) {
+    for (std::size_t i = 0; i < std::max({sites.callees.size(), sites.callers.size(), sites.tests.size(), sites.deferred.size()}); ++i) {
         if (i < sites.callees.size()) rows.add(site_row(*sites.callees[i], "outgoing"));
         if (i < sites.callers.size()) rows.add(site_row(*sites.callers[i], "direct"));
         if (i < sites.tests.size()) rows.add(site_row(*sites.tests[i], "test-or-example"));
+        if (i < sites.deferred.size()) rows.add(site_row(*sites.deferred[i], "deferred"));
     }
     if (context) add_previews(files, path, content, offsets, rows);
     else {

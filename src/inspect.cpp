@@ -76,7 +76,8 @@ Json symbol_impact(const SourceGraph& graph, const std::string& path, const std:
     const auto ext = fs::path(path).extension().generic_string();
     const bool supported = ext == ".ts" || ext == ".js" || ext == ".tsx" || ext == ".jsx" ||
         ext == ".mts" || ext == ".cts" || ext == ".mjs" || ext == ".cjs" || ext == ".py" ||
-        ext == ".java" || ext == ".cs" || ext == ".cpp" || ext == ".cc" || ext == ".cxx";
+        ext == ".java" || ext == ".cs" || ext == ".c" || ext == ".C" ||
+        ext == ".cpp" || ext == ".cc" || ext == ".cxx";
     Json result = {{"coverage", calls + jsx + other ? "observed-static-sites" :
                      supported ? "no-indexed-sites" : "symbol-analysis-unsupported"},
         {"exhaustive", false}, {"call_sites", calls}, {"jsx_sites", jsx}, {"other_references", other},
@@ -115,7 +116,7 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
     const auto priority = symbol.empty() ? sample_sites(graph, path) : std::vector<std::size_t>{};
     std::size_t total = 0;
     std::size_t calls = 0, jsx = 0, other = 0;
-    std::size_t local = 0, callbacks = 0, props = 0, constructs = 0;
+    std::size_t local = 0, callbacks = 0, props = 0, constructs = 0, deferred = 0;
     if (auto issues = graph.resolution_issues.find(path); issues != graph.resolution_issues.end())
         result["unresolved_in_file"] = issues->second;
     std::set<std::string> direct;
@@ -143,7 +144,8 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
             }
             if (link.path == link.resolved_path) edge["same_file"] = true;
             if (script_site_kind(link.kind) || link.kind == "source-member" ||
-                link.kind == "source-handler" || link.kind == "source-implements" || link.kind == "source-dependency") {
+                link.kind == "source-handler" || link.kind == "source-implements" || link.kind == "source-dependency" ||
+                link.kind == "source-workflow-predecessor" || link.kind == "source-resource-binding") {
                 edge["target_symbol"] = link.target;
                 if (test_or_example(link.path)) edge["test_or_example"] = true;
             }
@@ -164,6 +166,7 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
                 if ((link.target != symbol && !implementation) || link.target_start_line <= 0 ||
                     (link.path == path && !script_site_kind(link.kind) && link.kind != "source-handler")) continue;
                 if (link.kind == "source-call") ++calls;
+                else if (link.kind == "source-deferred-call") { ++deferred; ++other; }
                 else if (jsx_usage_site(link)) ++jsx;
                 else if (function_reference_kind(link.kind) || link.kind == "source-construct" ||
                          implementation || link.kind == "source-member" || link.kind == "source-handler") ++other;
@@ -186,6 +189,7 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
         impact["callback_arguments"] = callbacks;
         impact["jsx_function_props"] = props;
         impact["constructor_sites"] = constructs;
+        if (deferred) impact["deferred_call_sites"] = deferred;
         std::size_t remaining = 2048;
         impact["chains"] = symbol_chains(graph, path, symbol, 3, remaining);
         result["impact"] = std::move(impact);

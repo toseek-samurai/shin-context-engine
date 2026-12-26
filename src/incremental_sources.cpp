@@ -68,7 +68,7 @@ struct Budget {
     }
 };
 // Discard observations with a different structure before decoding them.
-constexpr std::uint32_t extraction_format = 6;
+constexpr std::uint32_t extraction_format = 9;
 struct Pack : Budget {
     std::string bytes;
     bool intern = true;
@@ -160,12 +160,18 @@ void fields(Stream& io, Facts& facts, Relations& in) {
         if (r.scope.starts_with(kScriptExportScope) || r.scope.starts_with(kScriptLocalScope)) {
             io(r.declared_name); io(r.function_value);
         }
+        if (r.scope.starts_with("member:cs:") || r.scope.starts_with("member:java:")) io(r.member_arity);
+        if (r.scope == "csharp-type") io(r.csharp_type_flags);
+        if (r.scope.starts_with("retool-workflow-uuid:") || r.scope == "retool-resource-uuid") io(r.declared_name);
     });
     io.list(in.references, [&](auto& r) {
         io(r.scope); io(r.path); io(r.target_symbol); io(r.line); io(r.kind);
-        if (r.scope.starts_with("member:java:")) { io(r.source_symbol); io(r.source_start_line); }
+        if (r.scope.starts_with("member:java:") || r.scope.starts_with("member:cs:") ||
+            r.scope.starts_with("member:cs-receiver:")) {
+            io(r.source_symbol); io(r.source_start_line); io(r.member_arity);
+        }
     });
-    io.list(in.java_calls, [&](auto& r) { io(r.target); io(r.caller); io(r.line); });
+    io.list(in.java_calls, [&](auto& r) { io(r.target); io(r.caller); io(r.line); io(r.deferred); });
     io.list(in.imports, [&](auto& r) {
         io(r.path); io(r.target); strings(r.candidates); io(r.line);
     });

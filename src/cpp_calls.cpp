@@ -6,6 +6,15 @@
 #include <tuple>
 
 namespace shin::context {
+namespace {
+constexpr char kReturnTypeSeparator = '\0';
+bool c_translation_unit(std::string_view path) {
+    return path.ends_with(".c") || path.ends_with(".C");
+}
+bool c_header(std::string_view path) {
+    return path.ends_with(".h") || path.ends_with(".H");
+}
+}
 namespace structure {
 namespace {
 
@@ -63,9 +72,27 @@ std::string parameter_types(TSNode declarator, std::string_view source) {
     return result + ")";
 }
 
+bool static_specifier(TSNode node, std::string_view content) {
+    for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+        const auto item = child(node, i);
+        if (node_type(item) == "storage_class_specifier" && node_text(item, content) == "static") return true;
+    }
+    return false;
+}
+
+bool header_guard(TSNode node, std::string_view content) {
+    if (node_type(node) != "preproc_ifdef" || node_type(parent(node)) != "translation_unit" ||
+        !node_text(node, content).starts_with("#ifndef") || !ts_node_is_null(field(node, "alternative"))) return false;
+    const auto name = field(node, "name");
+    auto sibling = ts_node_next_named_sibling(name);
+    while (node_type(sibling) == "comment") sibling = ts_node_next_named_sibling(sibling);
+    return node_type(sibling) == "preproc_def" && ts_node_is_null(field(sibling, "value")) &&
+        node_text(field(sibling, "name"), content) == node_text(name, content);
+}
+
 class Calls {
 public:
-    explicit Calls(const Observations& observation) : out(observation) {}
+    Calls(const Observations& observation, bool c_file, bool header) : out(observation), c_file(c_file), header(header) {}
 
     void walk(TSNode node, std::string_view scope, Body* owner, unsigned depth) {
         if (exhausted || ts_node_is_null(node)) return;
@@ -89,6 +116,8 @@ public:
             macros.insert(node_text(field(node, "name"), out.content));
             return;
         }
+        if ((c_file || header) && (type == "preproc_if" || type == "preproc_ifdef") &&
+            !(header && header_guard(node, out.content))) conditional = true;
         if (type == "namespace_definition") {
             const auto name = node_text(field(node, "name"), out.content);
             if (scope.size() + name.size() > 256) { exhausted = true; return; }
@@ -103,24 +132,29 @@ public:
             auto decl = field(node, "declarator");
             while (node_type(decl) == "pointer_declarator" || node_type(decl) == "reference_declarator")
                 decl = cpp_inner(decl);
-            if (node_type(decl) != "function_declarator") return;
             const auto id = field(decl, "declarator");
-            if (node_type(id) != "identifier") return;
+            if (node_type(decl) != "function_declarator" || node_type(id) != "identifier") {
+                if (c_file && type == "declaration") {
+                    for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+                        const char* key = ts_node_field_name_for_child(node, i);
+                        if (!key || std::string_view(key) != "declarator") continue;
+                        const auto name = declarator_name(ts_node_child(node, i));
+                        if (!ts_node_is_null(name)) macros.insert(node_text(name, out.content));
+                    }
+                }
+                return;
+            }
             const auto name = node_text(id, out.content);
             if (!valid(name)) return;
             if (type == "declaration") {
-                emit(scope, name, "prototype", node, nullptr, decl);
+                emit(scope, name, (c_file || header) && static_specifier(node, out.content)
+                     ? "static-prototype" : "prototype", node, nullptr, decl);
                 return;
             }
             const auto body = field(node, "body");
             if (node_type(body) != "compound_statement") return;
             const auto range = node_type(parent(node)) == "template_declaration" ? parent(node) : node;
-            bool internal = anonymous != 0;
-            for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
-                const auto item = child(node, i);
-                if (node_type(item) == "storage_class_specifier" && node_text(item, out.content) == "static")
-                    internal = true;
-            }
+            const bool internal = anonymous != 0 || static_specifier(node, out.content);
             emit(scope, name, internal ? "static" : "definition",
                  range, nullptr, decl);
             Body function{std::string(name), line_of(range), {}, {}};
@@ -195,7 +229,16 @@ public:
 
     void commit() {
         if (exhausted || default_gaps != out.facts.error_nodes) return;
-        std::erase_if(sites, [&](const auto& site) { return macros.contains(site.name); });
+        std::erase_if(sites, [&](const auto& site) { return macros.contains(site.name) || macros.contains(site.owner); });
+        if (c_file || header) {
+            std::vector<CppSite> guards;
+            if (conditional) guards.push_back({{}, {}, "conditional", {}, 0, 0, 0});
+            if (header) guards.push_back({{}, {}, "c-header-observed", {}, 0, 0, 0});
+            for (const auto name : macros)
+                if (valid(name)) guards.push_back({{}, std::string(name), "macro-or-object", {}, 0, 0, 0});
+            // The C linker only needs the prefix when it inspects a header.
+            sites.insert(sites.begin(), std::make_move_iterator(guards.begin()), std::make_move_iterator(guards.end()));
+        }
         out.facts.cpp = std::move(sites);
     }
 private:
@@ -207,9 +250,30 @@ private:
     void emit(std::string_view scope, std::string_view name, const char* kind, TSNode node,
               Body* owner = nullptr, TSNode declarator = {}) {
         if (++count > kObservationLimit * 4) { exhausted = true; return; }
+        auto parameters = parameter_types(declarator, out.content);
+        if (!parameters.empty() && (c_file || header)) {
+            const auto type = field(node, "type");
+            const auto id = field(declarator, "declarator");
+            if (!ts_node_is_null(type) && !ts_node_is_null(id)) {
+                auto begin = ts_node_start_byte(type);
+                const auto end = ts_node_start_byte(id);
+                for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+                    const auto part = child(node, i);
+                    if (ts_node_start_byte(part) >= begin) break;
+                    if (node_type(part) == "type_qualifier") begin = ts_node_start_byte(part);
+                }
+                if (end > begin && end - begin <= 128) {
+                    // Keep the original C++ parameter comparison. C also
+                    // compares the observed return type and pointer prefix.
+                    const auto spelling = out.content.substr(begin, end - begin);
+                    parameters += kReturnTypeSeparator;
+                    parameters += spelling.substr(0, spelling.find_last_not_of(" \t\r\n") + 1);
+                }
+            }
+        }
         sites.push_back({std::string(scope), std::string(name), kind, owner ? owner->name : "",
                          line_of(node), end_line_of(node), owner ? owner->line : 0,
-                         parameter_types(declarator, out.content)});
+                         std::move(parameters)});
     }
     void children(TSNode node, std::string_view scope, Body* owner, unsigned depth) {
         TreeCursor cursor(node);
@@ -228,15 +292,16 @@ private:
         }
     }
     const Observations& out;
+    bool c_file, header;
     std::vector<CppSite> sites;
     std::set<std::string_view> macros;
     unsigned visited = 0, count = 0, anonymous = 0, default_gaps = 0;
-    bool exhausted = false;
+    bool exhausted = false, conditional = false;
 };
 } // namespace
 
-void inspect_cpp_calls(const Observations& out, TSNode root) {
-    Calls calls(out);
+void inspect_cpp_calls(const Observations& out, TSNode root, bool c_file, bool header) {
+    Calls calls(out, c_file, header);
     calls.walk(root, {}, nullptr, 0);
     calls.commit();
 }
@@ -248,30 +313,73 @@ void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::s
                     std::vector<SourceRelationInputs>& inputs) {
     using Key = std::pair<std::string_view, std::string_view>;
     using Site = std::pair<std::size_t, const CppSite*>;
+    using NameLine = std::pair<std::string_view, int>;
     std::map<Key, std::vector<Site>> declarations;
+    std::set<std::pair<std::size_t, NameLine>> collisions;
     // Own header names: adding resolved calls can reallocate direct.
     std::map<std::size_t, std::set<std::string>> headers;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         if (inputs[i].cpp.empty()) continue;
         for (const auto& edge : inputs[i].direct)
             if (edge.kind == "source-include") headers[i].insert(edge.resolved_path);
+        std::set<NameLine> owners;
         for (const auto& site : inputs[i].cpp) {
-            if (site.kind == "definition" || site.kind == "static" || site.kind == "prototype")
+            if (site.kind == "definition" || site.kind == "static" || site.kind == "prototype" ||
+                site.kind == "static-prototype")
                 declarations[{site.scope, site.name}].emplace_back(i, &site);
+            if ((site.kind == "lambda" || site.kind == "definition" || site.kind == "static") &&
+                !owners.emplace(site.name, site.line).second) collisions.emplace(i, NameLine{site.name, site.line});
         }
     }
     const auto includes = [&](std::size_t i, std::size_t header) {
         const auto it = headers.find(i);
         return it != headers.end() && it->second.contains(paths[header]);
     };
+    const auto c_hidden_names = [&](std::size_t file, std::set<std::string_view>& names) {
+        // Only project-observed includes participate. Decline C call claims
+        // when a known include is unparsed or conditional. Build flags and
+        // unresolved/system headers still require a compiler.
+        std::vector<std::size_t> pending{file};
+        std::set<std::size_t> visited{file};
+        std::size_t remaining = 8192;
+        for (std::size_t pos = 0; pos < pending.size(); ++pos) {
+            const auto id = pending[pos];
+            bool observed = id == file;
+            for (const auto& site : inputs[id].cpp) {
+                if (site.line != 0) break;
+                if (remaining == 0 || site.kind == "conditional") return false;
+                --remaining;
+                if (site.kind == "c-header-observed") observed = true;
+                if (site.kind == "macro-or-object") names.insert(site.name);
+            }
+            if (!observed) return false;
+            const auto local_headers = headers.find(id);
+            if (local_headers == headers.end()) continue;
+            for (const auto& path : local_headers->second) {
+                if (remaining == 0) return false;
+                --remaining;
+                const auto item = std::lower_bound(paths.begin(), paths.end(), path);
+                if (item == paths.end() || *item != path) return false;
+                const auto included = static_cast<std::size_t>(item - paths.begin());
+                if (visited.insert(included).second) pending.push_back(included);
+                if (pending.size() > 128) return false;
+            }
+        }
+        return true;
+    };
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         auto& in = inputs[i];
         if (in.cpp.empty() || !indexed.contains(paths[i])) continue;
+        const bool c_file = c_translation_unit(paths[i]);
+        std::set<std::string_view> hidden;
+        if (c_file && !c_hidden_names(i, hidden)) continue;
         using LambdaKey = std::tuple<int, std::string_view, std::string_view>;
         std::map<LambdaKey, const CppSite*> lambdas;
         for (const auto& site : in.cpp)
             if (site.kind == "lambda") lambdas.emplace(LambdaKey{site.owner_line, site.owner, site.name}, &site);
         for (const auto& call : in.cpp) {
+            if (collisions.contains({i, {call.owner, call.owner_line}})) continue;
+            if (c_file && (hidden.contains(call.name) || hidden.contains(call.owner))) continue;
             Site target{};
             if (call.kind == "local") {
                 const auto lambda = lambdas.find({call.owner_line, call.owner, call.name});
@@ -282,22 +390,42 @@ void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::s
                 if (it == declarations.end() || it->second.size() > 32) continue;
                 Site prototype{};
                 unsigned definitions = 0, prototypes = 0;
+                const bool local_static = c_file && std::any_of(it->second.begin(), it->second.end(),
+                    [&](const Site& item) { return item.first == i && item.second->kind == "static"; });
                 for (auto [file, def] : it->second) {
-                    if (def->kind == "prototype") {
+                    if (def->kind == "prototype" || def->kind == "static-prototype") {
+                        if (c_file && file != i && !c_header(paths[file])) continue;
                         if (file == i || includes(i, file)) { ++prototypes; prototype = {file, def}; }
                     } else if (file == i || def->kind != "static") {
+                        if ((c_file && file != i && (local_static || !c_translation_unit(paths[file]))) ||
+                            (!c_file && c_translation_unit(paths[file]))) continue;
                         target = {file, def};
                         ++definitions;
                     }
                 }
                 if (definitions != 1 || prototypes > 1) continue;
-                if (prototype.second && (prototype.second->parameters.empty() ||
-                    prototype.second->parameters != target.second->parameters)) continue;
+                if (prototype.second) {
+                    const auto prototype_signature = std::string_view(prototype.second->parameters);
+                    const auto target_signature = std::string_view(target.second->parameters);
+                    if (prototype_signature.empty()) continue;
+                    if (c_file) {
+                        if (prototype_signature.find(kReturnTypeSeparator) == prototype_signature.npos ||
+                            prototype_signature != target_signature) continue;
+                    } else if (prototype_signature.substr(0, prototype_signature.find(kReturnTypeSeparator)) !=
+                               target_signature.substr(0, target_signature.find(kReturnTypeSeparator))) continue;
+                }
                 if (target.first == i && target.second->line > call.line && !prototype.second) continue;
+                if (c_file && target.first != i) {
+                    if (!prototype.second || prototype.first == i || prototype.second->kind == "static-prototype" ||
+                        prototype.second->parameters.starts_with("()") || !includes(target.first, prototype.first)) continue;
+                    std::set<std::string_view> target_hidden;
+                    if (!c_hidden_names(target.first, target_hidden) || target_hidden.contains(call.name)) continue;
+                }
                 if (target.first != i && !includes(i, target.first) &&
                     (!prototype.second || !includes(target.first, prototype.first))) continue;
             }
             if (!target.second || !indexed.contains(paths[target.first])) continue;
+            if (collisions.contains({target.first, {target.second->name, target.second->line}})) continue;
             const auto& def = *target.second;
             in.direct.push_back({paths[i], "source-call", call.name, call.name, "", paths[target.first],
                 call.line, def.line, def.end, "syntax-declaration", call.owner, call.owner_line});

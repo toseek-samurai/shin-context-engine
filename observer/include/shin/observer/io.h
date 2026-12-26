@@ -71,6 +71,9 @@ public:
     // One synchronous read against an already approved directory identity.
     // No descriptor, file bytes or access decision survive this call.
     static std::optional<Json> read_bound(const fs::path& directory, const std::string& expected_identity);
+    // Compare the project state and config/state.json in one directory observation.
+    static bool matches_project_state(const fs::path& directory, const std::string& identity, const Json& binding,
+                                      const std::string& config_identity, const std::optional<Json>& settings);
     std::optional<Json> load() const;
     void save(const Json& state);
     void recover_pending();

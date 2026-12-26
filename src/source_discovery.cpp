@@ -2782,7 +2782,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
     else (void)validate_current();
     const auto admission_ms = elapsed_ms_since(started);
     sqlite3* raw = database.get();
-    auto record = prepare(raw, "SELECT payload FROM cache_meta WHERE id=?");
+    Statement record(nullptr, sqlite3_finalize);
     Json results = Json::array();
     FileRefinementWork work;
     std::shared_ptr<const SourceGraph> graph;
@@ -2791,9 +2791,26 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         return *graph;
     };
     std::optional<SourceQueryPlan> plan;
+    Json context, path_diagnostic;
+    double exact_path_ms = 0;
     for (const auto& query : queries) {
         check_time();
         const auto query_started = SteadyClock::now();
+        if (materialize && *scope == SourceContextScope::with_relations) {
+            if (const auto request = call_path_request(query)) {
+                context = collect_source_context(options, snapshot_id, Json::array(), sources, std::nullopt,
+                    query, *scope, &current_graph(), QuestionIntent::lookup, nullptr, &*request);
+                exact_path_ms = elapsed_ms_since(query_started);
+                if (context.at("call_path").at("status") == "observed") {
+                    results.push_back({{"query", query}, {"candidates", Json::array()}, {"query_ms", exact_path_ms},
+                        {"distinct_paths_first", false}, {"answer_complete", false}, {"source_inspection_required", true}});
+                    break;
+                }
+                path_diagnostic = std::move(context.at("call_path"));
+                context = nullptr;
+            }
+        }
+        if (!record) record = prepare(raw, "SELECT payload FROM cache_meta WHERE id=?");
         plan.emplace(raw, query, prepare_source_query(raw, query), terminology, current_graph,
                      scope != SourceContextScope::selected, has_jsx);
         auto& [terms, distinct_paths_first, incoming, workspace_configuration, operation, focus, intent] = plan->input;
@@ -2917,21 +2934,21 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         if (!file_coverage.is_null()) results.back()["file_coverage"] = std::move(file_coverage);
     }
     const auto collection_started = SteadyClock::now();
-    Json context;
-    if (materialize) {
+    if (materialize && plan) {
         plan->prepare_context(raw, queries.front(), terminology);
         context = collect_source_context(options, snapshot_id, results[0].at("candidates"), sources,
                                          plan->input.incoming_terms, queries.front(), *scope, graph.get(),
                                          plan->context_intent, &plan->preference);
+        if (!path_diagnostic.is_null()) context["call_path"] = std::move(path_diagnostic);
         if (*scope == SourceContextScope::with_relations && results[0].contains("file_coverage")) {
             context["file_coverage"] = results[0].at("file_coverage");
             if (context.at("file_coverage").at("matching_files_complete") == false)
                 context["collection_complete"] = false;
-            require(context.dump().size() <= context.at("limits").at("max_serialized_bytes").get<std::size_t>(),
-                    "source-discovery-output-limit");
         }
+        require(context.dump().size() <= context.at("limits").at("max_serialized_bytes").get<std::size_t>(),
+                "source-discovery-output-limit");
     }
-    const auto collection_ms = elapsed_ms_since(collection_started);
+    const auto collection_ms = exact_path_ms + elapsed_ms_since(collection_started);
     // Explicit snapshot calls verify returned sources above; the owner supplies
     // final source/authority checks. Regular calls still recheck the corpus.
     const auto revalidation_started = SteadyClock::now();

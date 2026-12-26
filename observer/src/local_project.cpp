@@ -2327,8 +2327,7 @@ static Json local_project_impl(const LocalProjectRequest& input) {
             if (require_local_project_active(workspace) != lifecycle)
                 throw Error("project-detached", "Project lifecycle changed; prepare a new resident reader.");
             guard_enrollment();
-            const auto current = StateStore::read_bound(data, data_identity);
-            if (!current || *current != binding || StateStore::read_bound(data / "config", settings_identity) != config_document ||
+            if (!StateStore::matches_project_state(data, data_identity, binding, settings_identity, config_document) ||
                 core::make_profile(config.profile, config.profile_dir).config_hash != binding.at("profile_config_hash").get<std::string>() ||
                 directory_identity(root) != binding.at("root_identity").get<std::string>() ||
                 directory_identity(workspace, true) != binding.at("workspace_identity").get<std::string>() ||

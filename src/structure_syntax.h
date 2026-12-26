@@ -8,6 +8,6 @@ namespace shin::context {
 const TSLanguage* structure_grammar(std::string_view language) noexcept;
 void inspect_structure_node(SyntaxFacts& facts, TSNode node, std::string_view content,
                             std::string_view path);
-void inspect_structure_links(SyntaxFacts& facts, TSNode root, std::string_view content);
+void inspect_structure_links(SyntaxFacts& facts, TSNode root, std::string_view content, std::string_view path);
 
 }  // namespace shin::context

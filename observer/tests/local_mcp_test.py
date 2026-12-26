@@ -517,11 +517,21 @@ class McpTests(unittest.TestCase):
         self.assertEqual(denied['error']['code'],'mcp-runtime-invalid')
         file.write_bytes(saved)
         self.assertTrue(self.bridge_reply(child,listener,second)['ok'])
+        # Live manifest bytes are also fenced when the validated inventory
+        # and its file identities would otherwise be unchanged.
+        manifest_path=prefix/'share/shin-context/mcp-runtime.json'
+        manifest_bytes=manifest_path.read_bytes()
+        def reformat():
+            manifest_path.write_bytes(manifest_bytes+b'\n')
+        reformatted=self.bridge_reply(child,listener,second,before_reply=reformat)
+        self.assertEqual(reformatted['error']['code'],'mcp-runtime-changed')
+        changed_manifest={**second,'runtime_sha256':hashlib.sha256(manifest_path.read_bytes()).hexdigest()}
+        self.assertTrue(self.bridge_reply(child,listener,changed_manifest)['ok'])
         # A response from the old generation must not escape an in-flight swap.
         def change():
             file.write_text('next generation')
             self.runtime_manifest(prefix,newer)
-        raced=self.bridge_reply(child,listener,second,before_reply=change)
+        raced=self.bridge_reply(child,listener,changed_manifest,before_reply=change)
         self.assertEqual(raced['error']['code'],'mcp-runtime-changed')
         contract_path=prefix/'share/shin-context/mcp-runtime.json'
         manifest=json.loads(contract_path.read_text());manifest['adapter_contract_sha256']='0'*64
@@ -1921,7 +1931,12 @@ class McpTests(unittest.TestCase):
         self.start()
         child = self.adapter()
         both = self.tool(child, 'shin_query', {'query': 'Show callers for shipParcel'})
-        self.assertNotIn('call_usage', both['context_result'])
+        summary = both['context_result']
+        self.assertNotIn('call_usage', summary)
+        ambiguity = summary['call_ambiguity']
+        self.assertEqual(ambiguity['status'], 'ambiguous')
+        self.assertEqual([(group['path'], group['sites_found']) for group in ambiguity['groups']],
+                         [('east.ts', 2), ('west.ts', 1)])
         self.assertNotIn('declared-reference-site', both['source_context'])
         for name, expected in (('east', 2), ('west', 1)):
             scoped = self.tool(child, 'shin_query', {'query': f'Show callers for shipParcel in {name}.ts'})
@@ -2015,7 +2030,8 @@ class McpTests(unittest.TestCase):
         self.assertFalse(summary['answer_assessed'])
         self.assertIn('TEXT', summary['guidance'])
         from source_query_test import decode_source_view
-        path = self.tool(child, 'shin_query', {'query': 'How does Panel reach saveEntry?'})
+        path = self.tool(child, 'shin_query', {
+            'query': 'How does Panel in actions.tsx reach saveEntry in actions.tsx:1?'})
         trace = path['context_result']['call_path']
         self.assertEqual(trace['status'], 'observed')
         self.assertFalse(trace['runtime_reachability_proven'])
@@ -2027,6 +2043,11 @@ class McpTests(unittest.TestCase):
         self.assertIn(b'saveEntry()', lines[trace['steps'][1]['source']])
         self.assertIn(b'const saveEntry', lines[trace['target_source']])
         self.assertEqual(path['context_result']['source_basis'], 'static-reference-examples')
+        self.assertEqual(path['document_context']['query_coverage']['scope'], 'verified-call-path')
+        self.assertFalse(path['document_context']['evidence'])
+        miss = self.tool(child, 'shin_query', {'query': 'Trace saveEntry in actions.tsx to Panel in actions.tsx'})
+        self.assertEqual(miss['context_result']['call_path']['status'], 'not-observed')
+        self.assertEqual(miss['document_context']['command'], 'brief')
         for question in ('What does apply call?', 'Which functions are invoked by apply?'):
             callees = self.tool(child, 'shin_query', {'query': question})
             self.assertNotIn('call_usage', callees['context_result'])

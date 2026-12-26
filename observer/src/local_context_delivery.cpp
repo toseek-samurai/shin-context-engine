@@ -78,6 +78,7 @@ void LocalContextDelivery::query(Json documents, const Json& source, const Json&
     });
     jsx_usage_ = direct_usage(bodies, shown, Usage::jsx);
     call_usage_ = direct_usage(bodies, shown, Usage::calls);
+    if (context.contains("call_ambiguity")) call_ambiguity_ = context.at("call_ambiguity");
     if (context.contains("call_path")) {
         call_path_ = context.at("call_path");
         call_path_["all_fragments_shown"] = call_path_.contains("steps") && shown.size() == bodies.size();
@@ -147,6 +148,7 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
             {"memory_scope", "reader-process-lifetime-peak-not-query-allocation"}}}};
     auto& summary = result["context_result"];
     if (!call_usage_.empty()) summary["call_usage"] = call_usage_;
+    if (!call_ambiguity_.is_null()) summary["call_ambiguity"] = call_ambiguity_;
     if (!call_path_.is_null()) summary["call_path"] = call_path_;
     if (!function_usage_.empty()) summary["function_value_usage"] = function_usage_;
     if (!jsx_usage_.empty()) summary["jsx_usage"] = jsx_usage_;
@@ -162,6 +164,9 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
             summary["guidance"] = call_path_.at("all_fragments_shown") == true ?
                 "Check each call line and the final declaration. A static path cannot prove execution." :
                 "Read the omitted path fragments at this snapshot before relying on this static path.";
+        } else if (!call_ambiguity_.is_null()) {
+            summary["source_basis"] = "search-candidates";
+            summary["guidance"] = "Several declarations have observed callers. Select a group by file and inspect its declaration line.";
         } else if (has_visible_site(call_usage_) || has_visible_site(function_usage_) || has_visible_site(jsx_usage_)) {
             summary["source_basis"] = "static-reference-examples";
             summary["guidance"] = "Check the shown sites and their relation kinds. Static references cannot prove execution.";

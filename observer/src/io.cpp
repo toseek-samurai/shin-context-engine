@@ -542,9 +542,14 @@ void remove_user_archive(const fs::path& path, const std::string& expected_conte
 
 class StateStore::Impl {
 public:
-    Impl(fs::path requested_directory, bool requested_writer, const std::string& expected_identity, bool create_lock)
+    enum class CloseCheck { here, with_config };
+
+    Impl(fs::path requested_directory, bool requested_writer, const std::string& expected_identity, bool create_lock,
+         const Impl* parent = nullptr)
         : path(normalized_absolute(requested_directory, "unsafe-directory", "State directory is invalid.")),
-          directory(open_directory(path, "unsafe-directory", "State directory is invalid.")), writer(requested_writer) {
+          parent(parent),
+          directory(open(parent ? &parent->directory : nullptr, "unsafe-directory", "State directory is invalid.")),
+          writer(requested_writer) {
         const struct stat status = directory_status();
         require_private_directory(status, "unsafe-directory", "State directory is not private.");
         directory_before = stamp(status);
@@ -571,17 +576,30 @@ public:
         stable();
     }
 
-    void stable() const {
+    Descriptor open(const Descriptor* anchor, const char* code, const char* message) const {
+        if (!anchor) return open_directory(path, code, message);
+        Descriptor result(::openat(anchor->get(), "config", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (result.get() < 0) fail_system(code, message, errno);
+        return result;
+    }
+
+    Descriptor reopen() const {
         const struct stat held_status = directory_status();
         require_private_directory(held_status, "directory-changed", "State directory changed during the operation.");
         if (!same_inode(directory_before, stamp(held_status))) {
             fail("directory-changed", "State directory changed during the operation.");
         }
-        Descriptor current = open_directory(path, "directory-changed", "State directory changed during the operation.");
+        const auto current_parent = parent ? parent->reopen() : Descriptor{};
+        auto current = open(parent ? &current_parent : nullptr, "directory-changed", "State directory changed during the operation.");
         const FileStamp current_stamp = descriptor_stamp(current.get(), "directory-changed", "State directory changed during the operation.");
         if (!same_inode(directory_before, current_stamp)) {
             fail("directory-changed", "State directory changed during the operation.");
         }
+        return current;
+    }
+
+    void stable() const {
+        (void)reopen();
         if (writer) {
             const FileStamp held_lock = descriptor_stamp(lock.get(), "lock-changed", "Observer writer lock changed during the operation.");
             const FileStamp named_lock = named_stamp(directory.get(), kLockName, "lock-changed", "Observer writer lock changed during the operation.");
@@ -592,7 +610,7 @@ public:
         }
     }
 
-    std::optional<Json> load(bool just_opened) const;
+    std::optional<Json> load(bool just_opened, CloseCheck close = CloseCheck::here) const;
 
     void recover_pending() {
         stable();
@@ -626,6 +644,7 @@ public:
     }
 
     fs::path path;
+    const Impl* parent;
     Descriptor directory;
     Descriptor lock;
     FileStamp directory_before {};
@@ -648,19 +667,35 @@ std::optional<Json> StateStore::read_bound(const fs::path& path, const std::stri
     return reader.load(true);
 }
 
-std::optional<Json> StateStore::Impl::load(bool just_opened) const {
+bool StateStore::matches_project_state(const fs::path& path, const std::string& identity, const Json& binding,
+                                       const std::string& config_identity, const std::optional<Json>& settings) {
+    if (identity.empty() || config_identity.empty())
+        fail("directory-changed", "State directory identity is required.");
+    const Impl project(path, false, identity, false);
+    if (project.load(true, Impl::CloseCheck::with_config) != binding) {
+        project.stable();
+        return false;
+    }
+    // The child closes the check by re-resolving the project's absolute
+    // path and the config directory below it. Both files have separate
+    // name/descriptor/size checks and bounded retries.
+    const Impl config(path / "config", false, config_identity, false, &project);
+    return config.load(true) == settings;
+}
+
+std::optional<Json> StateStore::Impl::load(bool just_opened, CloseCheck close) const {
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         // Only read_bound enters directly from a fresh, identity-checked
         // open. A reused store and every retry must re-resolve the path.
         if (!just_opened || attempt != 0) stable();
         if (missing_name(directory.get(), kStateName)) {
-            stable();
+            if (close == CloseCheck::here) stable();
             return std::nullopt;
         }
         try {
             const std::string content = read_named_file(directory.get(), kStateName, kMaxStateBytes, true,
                                                         "state-unsafe", "state-too-large", "state-changed");
-            stable();
+            if (close == CloseCheck::here) stable();
             return parse_json(content);
         } catch (const Error& error) {
             if (error.code != "file-changed" && error.code != "state-changed") throw;

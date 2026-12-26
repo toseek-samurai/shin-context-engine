@@ -57,11 +57,22 @@ struct RelationWriter {
     }
 
     void reference(const std::string& scope, const std::string& path,
-                   const std::string& target, int line) {
+                   const std::string& target, int line, const char* kind = "source-reference") {
         require_capacity();
-        inputs.references.push_back({scope, path, target, line});
+        inputs.references.push_back({scope, path, target, line, kind});
+    }
+
+    void identity(const std::string& scope, const std::string& symbol, const std::string& name,
+                  const std::string& path, int line) {
+        require_capacity();
+        inputs.bindings.push_back({scope, symbol, path, "", line, line, "syntax-declaration", name});
     }
 };
+
+bool static_retool_id(std::string_view value) {
+    return !value.empty() && value.size() <= 160 &&
+        value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == value.npos;
+}
 
 void scan_runtime_references(const Profile& profile,
                              const std::string& path,
@@ -675,6 +686,12 @@ void scan_rsx_relations(const RsxTag& tag, const RetoolFiles& files, const std::
             relations.reference(scope, path, target, tag.attribute_sources.at("pluginId").line);
         }
     }
+    if (classify_rsx_symbol(tag.name) == "query") {
+        const auto resource_id = static_value("resourceName");
+        if (static_retool_id(resource_id) && !intrinsic_retool_resource(resource_id, static_value("resourceDisplayName")))
+            relations.reference("retool-resource-uuid", path, resource_id, tag.attribute_sources.at("resourceName").line,
+                                "source-resource-binding");
+    }
 
     std::string principal_payload;
     for (const auto& [key, attribute] : tag.attribute_sources) {
@@ -1004,34 +1021,13 @@ std::string yaml_scalar(const std::vector<std::string>& lines, const std::string
     return "";
 }
 
-std::string yaml_block_data_scalar(const std::vector<std::string>& lines, const std::string& key) {
-    bool in_block_data = false;
-    const std::string marker = key + ":";
-    for (const std::string& raw : lines) {
-        if (raw == "blockData:") {
-            in_block_data = true;
-            continue;
-        }
-        if (!in_block_data) {
-            continue;
-        }
-        if (!raw.empty() && !is_ascii_space(static_cast<unsigned char>(raw.front()))) {
-            break;
-        }
-        const std::string compact = trim(raw);
-        if (starts_with(compact, marker)) {
-            return trim(compact.substr(marker.size()));
-        }
-    }
-    return "";
-}
-
 void scan_workflow_yaml(const Profile& profile,
                         const RetoolFiles& files,
                         const std::string& path,
                         const std::vector<std::string>& lines,
                         std::vector<FactRow>& rows,
-                        RelationWriter& relations) {
+                        RelationWriter& relations,
+                        const SyntaxFacts* syntax) {
     const std::string workflow = workflow_owner(files, path);
     if (fs::path(path).filename() == "workflow.yml") {
         const std::string name = yaml_scalar(lines, "name");
@@ -1062,8 +1058,14 @@ void scan_workflow_yaml(const Profile& profile,
     const std::string subtype = yaml_scalar(lines, "subtype");
     const std::string resource_name = yaml_scalar(lines, "resourceName");
     const std::string resource_display = yaml_scalar(lines, "resourceDisplayName");
-    const std::string uuid = yaml_block_data_scalar(lines, "uuid");
-    const std::string block_id = id.empty() ? fs::path(path).stem().generic_string() : id;
+    const auto observations = syntax && syntax->complete ?
+        std::span<const SyntaxRelation>(syntax->relations) : std::span<const SyntaxRelation>();
+    const auto identity = std::find_if(observations.begin(), observations.end(), [](const auto& row) {
+        return row.domain == SyntaxRelationDomain::retool_workflow_block && row.definition;
+    });
+    const std::string uuid = identity == observations.end() ? "" : identity->name;
+    const std::string block_id = identity == observations.end() ?
+        (id.empty() ? fs::path(path).stem().generic_string() : id) : identity->qualifier;
     const bool external_resource = (!resource_name.empty() || !resource_display.empty()) &&
                                    !intrinsic_retool_resource(resource_name, resource_display);
     std::string summary = "workflow=" + workflow + " id=" + block_id + " uuid=" + uuid +
@@ -1081,17 +1083,21 @@ void scan_workflow_yaml(const Profile& profile,
                         "workflow=" + workflow + " block=" + block_id + " resource_name=" + resource_name +
                             " resource_display=" + resource_display);
     }
-    for (std::size_t line_index = 0; line_index < lines.size(); ++line_index) {
-        const std::string compact = trim(lines[line_index]);
-        if (!starts_with(compact, "blockId:")) {
-            continue;
-        }
-        const std::string predecessor = trim(compact.substr(8));
-        if (!predecessor.empty()) {
-            add_retool_fact(rows, profile, path, static_cast<int>(line_index + 1), "workflow-edge",
-                            predecessor + " to " + block_id + " " + workflow,
-                            "workflow=" + workflow + " predecessor_uuid=" + predecessor +
-                                " target=" + block_id + " target_uuid=" + uuid);
+    if (!observations.empty() && files.regular_file(fs::path(workflow) / "workflow.yml")) {
+        const auto scope = "retool-workflow-uuid:" + workflow;
+        for (const auto& port : observations) {
+            if (port.domain != SyntaxRelationDomain::retool_workflow_block) continue;
+            if (port.definition) relations.identity(scope, port.name, port.qualifier, path, port.line);
+            else if (port.kind == "source-resource-binding") {
+                if (external_resource)
+                    relations.reference("retool-resource-uuid", path, port.name, port.line, "source-resource-binding");
+            } else {
+                relations.reference(scope, path, port.name, port.line, "source-workflow-predecessor");
+                add_retool_fact(rows, profile, path, port.line, "workflow-edge",
+                                port.name + " to " + block_id + " " + workflow,
+                                "workflow=" + workflow + " predecessor_uuid=" + port.name +
+                                    " target=" + block_id + " target_uuid=" + uuid);
+            }
         }
     }
     scan_runtime_references(profile, path, lines, block_id, rows, 1);
@@ -1101,7 +1107,8 @@ void scan_retool_json(const Profile& profile,
                       const RetoolFiles& files,
                       const std::string& path,
                       const std::string& content,
-                      std::vector<FactRow>& rows) {
+                      std::vector<FactRow>& rows,
+                      RelationWriter& relations) {
     Json json;
     if (!try_parse_json_text(content, json)) {
         return;
@@ -1116,6 +1123,7 @@ void scan_retool_json(const Profile& profile,
                         name + " " + type + " " + uuid,
                         "resource=" + name + " type=" + type + " uuid=" + uuid +
                             " environment=" + environment);
+        if (static_retool_id(uuid)) relations.identity("retool-resource-uuid", uuid, name, path, 1);
         return;
     }
     if (starts_with(path, "apps/") && file.filename() == "metadata.json") {
@@ -1185,7 +1193,8 @@ void scan_retool_source_facts(const Profile& profile,
                               const std::vector<std::string>& lines,
                               std::vector<FactRow>& rows,
                               SourceRelationInputs& relations,
-                              const SourceMembership& selected_paths) {
+                              const SourceMembership& selected_paths,
+                              const SyntaxFacts* workflow_syntax) {
     if (!starts_with(path, "apps/") && !starts_with(path, "resources/") && !starts_with(path, "workflows/")) {
         return;
     }
@@ -1195,9 +1204,9 @@ void scan_retool_source_facts(const Profile& profile,
     if (extension == ".rsx") {
         scan_rsx(profile, files, path, content, rows, writer);
     } else if (starts_with(path, "workflows/") && (extension == ".yml" || extension == ".yaml")) {
-        scan_workflow_yaml(profile, files, path, lines, rows, writer);
+        scan_workflow_yaml(profile, files, path, lines, rows, writer, workflow_syntax);
     } else if (extension == ".json") {
-        scan_retool_json(profile, files, path, content, rows);
+        scan_retool_json(profile, files, path, content, rows, writer);
     } else if (extension == ".js" || extension == ".sql" || extension == ".query" ||
                extension == ".css" || extension == ".html") {
         scan_payload(profile, path, lines, rows);
@@ -1221,7 +1230,8 @@ void finalize_retool_source_facts(const Profile& profile, std::span<FactRow> row
         const std::string id = summary_field(row.summary, "id");
         const std::string workflow = workflow_field(row.summary);
         if (!workflow.empty() && !uuid.empty() && !id.empty()) {
-            block_by_uuid.emplace(workflow + '\n' + uuid, id);
+            const auto [entry, fresh] = block_by_uuid.emplace(workflow + '\n' + uuid, id);
+            if (!fresh) entry->second.clear();
         }
     }
     for (FactRow& row : rows) {
@@ -1231,7 +1241,7 @@ void finalize_retool_source_facts(const Profile& profile, std::span<FactRow> row
         const std::string predecessor_uuid = summary_field(row.summary, "predecessor_uuid");
         const std::string workflow = workflow_field(row.summary);
         const auto predecessor = block_by_uuid.find(workflow + '\n' + predecessor_uuid);
-        if (predecessor == block_by_uuid.end()) {
+        if (predecessor == block_by_uuid.end() || predecessor->second.empty()) {
             continue;
         }
         const std::string target = summary_field(row.summary, "target");

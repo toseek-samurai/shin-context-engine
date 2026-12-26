@@ -162,7 +162,7 @@ class ImpactTests(unittest.TestCase):
             self.assertLessEqual(len(record["scopes"]), 6)
             if (not record["baseline_scope_probe_complete"] or record["current_reread_omitted"] or
                     not record["syntax_observation_complete"] or record["relations_omitted"] or
-                    record["scopes_omitted"]):
+                    record["scopes_omitted"] or record.get("declaration_review_limited")):
                 self.assertFalse(coverage["evidence_complete"], f"unreported evidence omission: {record['path']}")
             for scope in record["scopes"]:
                 self.assert_scope_provenance(record, scope)
@@ -287,11 +287,25 @@ class ImpactTests(unittest.TestCase):
                          "int compute(int x) {return applyFee(x);}\n"
                          "int submit() {return compute(2);}\n")
         self.build()
-        owner.write_text(owner.read_text().replace("x + 1", "x + 2"))
+        original = owner.read_text()
+        owner.write_text(original.replace("x + 1", "x + 2"))
+        body = self.record(self.impact("--depth", "2"), "src/fees.cpp")
+        self.assertEqual([s["symbol"] for s in body["symbol_chains"][0]["examples"][0]], ["compute", "submit"])
+        self.assertFalse(body["declaration_changes"][0].get("observed_header_changed", False))
+        owner.write_text("\n" + original.replace("T applyFee(T x)", "T applyFee(const T x)"))
         record = self.record(self.impact("--depth", "2"), "src/fees.cpp")
         review, = record["symbol_chains"]
         self.assertEqual((review["symbol"], review["declaration_line"]), ("applyFee", 1))
         self.assertEqual([s["symbol"] for s in review["examples"][0]], ["compute", "submit"])
+        change, = record["declaration_changes"]
+        self.assertEqual((change["symbol"], change["change"]), ("applyFee", "span-changed"))
+        self.assertTrue(change["observed_header_changed"])
+        self.assertEqual((change["before"]["start_line"], change["after"]["start_line"]), (1, 2))
+        self.assertEqual((change["before"]["basis"], change["after"]["basis"]),
+                         ("published-snapshot", "observed-worktree"))
+        self.assertIn("applyFee(T x)", change["before"]["header_excerpt"])
+        self.assertIn("applyFee(const T x)", change["after"]["header_excerpt"])
+        self.assertNotEqual(change["before"]["span_hash"], change["after"]["span_hash"])
 
     def test_review_follows_previous_owner_not_neighboring_export(self):
         leaf = self.root / "src" / "leaf.ts"
@@ -302,12 +316,23 @@ class ImpactTests(unittest.TestCase):
         (leaf.parent / "entry.ts").write_text(
             "import { run, unrelated } from './run'\n"
             "export function view() {run()}\nexport function wrong() {unrelated()}\n")
+        (leaf.parent / "run.test.ts").write_text(
+            "import { run } from './run'\nexport function verifyRun() {run()}\n")
         self.build()
         leaf.write_text("export function compute() {return 2}\nexport function sibling() {}\n")
         record = self.record(self.impact("--depth", "2"), "src/leaf.ts")
         review, = record["symbol_chains"]
         self.assertEqual((review["symbol"], review["basis"]), ("compute", "historical-snapshot"))
         self.assertEqual([s["symbol"] for s in review["examples"][0]], ["run", "view"])
+        witness = review["test_or_example_witnesses"]
+        self.assertEqual(witness["execution"], "not-run")
+        self.assertEqual([s["symbol"] for s in witness["examples"][0]], ["run", "verifyRun"])
+        leaf.write_text("export function sibling() {}\n")
+        record = self.record(self.impact("--depth", "2"), "src/leaf.ts")
+        change, = record["declaration_changes"]
+        self.assertEqual((change["symbol"], change["change"]), ("compute", "removed"))
+        self.assertIsNotNone(change["before"])
+        self.assertIsNone(change["after"])
         self.assertNotIn("symbol_chains", self.record(self.impact("--depth", "0"), "src/leaf.ts"))
 
     def test_stale_default_require_current_and_strict_are_distinct(self):

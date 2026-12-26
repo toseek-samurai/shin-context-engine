@@ -704,15 +704,16 @@ SyntaxFacts ParsedSource::facts(std::string_view path) const {
     std::size_t optional_gaps = 0;
     visit_tree(facts, tree.get(), language, content, path, visited, optional_gaps);
     const bool only_optional_gaps = facts.complete && optional_gaps && optional_gaps == facts.error_nodes;
-    if (language == SyntaxLanguage::Cpp && facts.complete)
-        structure::inspect_cpp_calls({facts, content}, ts_tree_root_node(tree.get()));
+    if ((language == SyntaxLanguage::Cpp || language == SyntaxLanguage::C) && facts.complete)
+        structure::inspect_cpp_calls({facts, content}, ts_tree_root_node(tree.get()),
+                                     language == SyntaxLanguage::C, path.ends_with(".h") || path.ends_with(".H"));
     if (facts.error_nodes != 0) facts.complete = false;
     if ((language == SyntaxLanguage::Java || facts.language == "csharp") && facts.complete)
         structure::inspect_member_links({facts, content}, ts_tree_root_node(tree.get()));
     if ((language == SyntaxLanguage::Tsx || language == SyntaxLanguage::TypeScript) && (facts.complete || only_optional_gaps))
         structure::inspect_script_links({facts, content}, ts_tree_root_node(tree.get()));
     if (language == SyntaxLanguage::Structure && facts.complete)
-        inspect_structure_links(facts, ts_tree_root_node(tree.get()), content);
+        inspect_structure_links(facts, ts_tree_root_node(tree.get()), content, path);
     return facts;
 }
 

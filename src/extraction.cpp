@@ -1677,6 +1677,7 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
     const std::string ext = extension_of(path);
     const auto structured = structure_language(path, content);
     std::string language;
+    std::optional<SyntaxFacts> workflow_syntax;
     if (is_web_text_extension(ext)) scan_lexical_text(profile, path, content, rows, "web", file_routing);
     for (const std::string& extractor : profile.source_fact_extractors) {
         if (extractor == "language") {
@@ -1701,16 +1702,18 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                 language = structured;
             }
         } else if (extractor == "retool") {
-            scan_retool_source_facts(profile, root, path, content, lines, rows, relations, selected_paths);
+            if (retool_workflow_yaml(path)) workflow_syntax = inspect_source_syntax(content, path, routing);
+            scan_retool_source_facts(profile, root, path, content, lines, rows, relations, selected_paths,
+                                     workflow_syntax ? &*workflow_syntax : nullptr);
         }
     }
     const bool inspect = !language.empty() && (language == "java" || language == "ts" ||
         language == "c" || language == "cpp" || language == "objc" || language == "objcpp" || !structured.empty());
-    if (routing && !inspect) *routing = chunk_source_syntax(content, path);
+    if (routing && !inspect && !workflow_syntax) *routing = chunk_source_syntax(content, path);
     if (!language.empty()) {
         SyntaxFacts syntax;
         if (inspect) {
-            syntax = inspect_source_syntax(content, path, routing);
+            syntax = workflow_syntax ? std::move(*workflow_syntax) : inspect_source_syntax(content, path, routing);
             apply_syntax_source_facts(profile, path, syntax, lines, language, rows, relations, selected_paths);
         }
         enrich_language_source_facts(profile, path, language, lines, syntax, rows);

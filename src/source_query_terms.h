@@ -25,6 +25,10 @@ struct DeclarationTarget {
     UsageKind usage = UsageKind::jsx;
     bool path_scoped = false;
 };
+struct CallAmbiguity {
+    std::vector<DeclarationTarget> groups{};
+    bool limited = false;
+};
 inline bool call_owner_window(std::string_view origin) {
     return origin == "named-declaration-window" || origin == "path-scoped-call-owner";
 }
@@ -41,6 +45,7 @@ struct SourcePreference {
     std::optional<SourceVocabulary::Target> terminology{};
     const SourceTerminology* owner_index = nullptr;
     const SourcePassageQuery* operations = nullptr;
+    CallAmbiguity call_ambiguity{};
     bool prefers_files() const { return focus == SourceFocus::styles || focus == SourceFocus::documentation; }
     bool prefers_path(std::string_view path) const;
 };

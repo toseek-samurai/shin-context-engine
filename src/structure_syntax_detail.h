@@ -115,7 +115,7 @@ void inspect_python(const Observations& out, TSNode node);
 void inspect_python_links(const Observations& out, TSNode root);
 void inspect_script_links(const Observations& out, TSNode root);
 void inspect_member_links(const Observations& out, TSNode root);
-void inspect_cpp_calls(const Observations& out, TSNode root);
+void inspect_cpp_calls(const Observations& out, TSNode root, bool c_file, bool header);
 void inspect_kotlin(const Observations& out, TSNode node);
 void inspect_gradle(const Observations& out, TSNode node, std::string_view path);
 void inspect_gradle_catalog(const Observations& out, TSNode node);

@@ -25,13 +25,22 @@ bool yaml_pair(TSNode node) {
     return type == "block_mapping_pair" || type == "flow_pair";
 }
 
+TSNode yaml_content(TSNode wrapper) {
+    TSNode value{};
+    for (auto item = child(wrapper, 0); !ts_node_is_null(item); item = ts_node_next_named_sibling(item)) {
+        if (node_type(item) == "comment") continue;
+        if (!ts_node_is_null(value)) return {};
+        value = item;
+    }
+    return value;
+}
+
 TSNode unwrap_yaml(TSNode node) {
     for (unsigned depth = 0; depth < kPathDepthLimit; ++depth) {
         const auto type = node_type(node);
         if (type != "block_node" && type != "flow_node" && type != "block_sequence_item" && type != "document")
             return node;
-        if (ts_node_named_child_count(node) != 1) return {};
-        node = ts_node_named_child(node, 0);
+        node = yaml_content(node);
     }
     return {};
 }
@@ -50,6 +59,30 @@ TSNode yaml_entry(TSNode mapping, std::string_view key, std::string_view source)
 
 TSNode yaml_value(TSNode mapping, std::string_view key, std::string_view source) {
     return field(yaml_entry(mapping, key, source), "value");
+}
+
+void inspect_retool_workflow_ports(const Observations& out, TSNode root) {
+    const auto document = yaml_content(root);
+    if (node_type(document) != "document") return;
+    const auto id = yaml_value(document, "id", out.content);
+    const auto block = yaml_value(document, "blockData", out.content);
+    const auto uuid = yaml_value(block, "uuid", out.content);
+    const auto resource = yaml_value(document, "resourceName", out.content);
+    out.relation(SyntaxRelationDomain::retool_workflow_block, resource,
+                 literal(node_text(resource, out.content)), false, {}, "source-resource-binding");
+    const auto block_id = literal(node_text(id, out.content));
+    const auto own_uuid = literal(node_text(uuid, out.content));
+    if (block_id.empty() || own_uuid.empty()) return;
+    out.relation(SyntaxRelationDomain::retool_workflow_block, id, own_uuid, true, block_id);
+    const auto ports = unwrap_yaml(yaml_value(block, "incomingPorts", out.content));
+    if (node_type(ports) != "block_sequence" && node_type(ports) != "flow_sequence") return;
+    for (auto item = child(ports, 0); !ts_node_is_null(item) && !out.exhausted();
+         item = ts_node_next_named_sibling(item)) {
+        const auto predecessor = yaml_value(item, "blockId", out.content);
+        const auto target = literal(node_text(predecessor, out.content));
+        if (target != own_uuid)
+            out.relation(SyntaxRelationDomain::retool_workflow_block, predecessor, target, false);
+    }
 }
 
 std::string yaml_key_path(TSNode pair, std::string_view source) {
@@ -341,7 +374,15 @@ void inspect_csharp(const Observations& out, TSNode node) {
         type == "file_scoped_namespace_declaration") {
         const auto name = field(node, "name");
         const auto kind = type == "file_scoped_namespace_declaration" ? "namespace" : type.substr(0, type.find('_'));
+        const auto observed = out.facts.declarations.size();
         out.declaration(node, name, node_text(name, out.content), kind);
+        if (kind == "method" && out.facts.declarations.size() > observed) {
+            const auto owner = field(parent(parent(node)), "name");
+            if (!ts_node_is_null(owner)) {
+                auto& declaration = out.facts.declarations.back();
+                declaration.qualified_name = std::string(node_text(owner, out.content)) + "." + declaration.name;
+            }
+        }
     }
 }
 
@@ -422,10 +463,11 @@ void inspect_structure_node(SyntaxFacts& facts, TSNode node, std::string_view co
     else if (facts.language == "toml") inspect_gradle_catalog(out, node);
 }
 
-void inspect_structure_links(SyntaxFacts& facts, TSNode root, std::string_view content) {
+void inspect_structure_links(SyntaxFacts& facts, TSNode root, std::string_view content, std::string_view path) {
     const Observations out{facts, content};
     if (facts.language == "python") inspect_python_links(out, root);
     else if (facts.language == "dockerfile") inspect_docker_links(out, root);
+    else if (facts.language == "yaml" && retool_workflow_yaml(path)) inspect_retool_workflow_ports(out, root);
 }
 
 }  // namespace shin::context

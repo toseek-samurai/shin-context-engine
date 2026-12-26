@@ -285,7 +285,8 @@ void scan_retool_source_facts(const Profile& profile,
                               const std::vector<std::string>& lines,
                               std::vector<FactRow>& rows,
                               SourceRelationInputs& relations,
-                              const SourceMembership& selected_paths);
+                              const SourceMembership& selected_paths,
+                              const SyntaxFacts* workflow_syntax);
 void finalize_retool_source_facts(const Profile& profile, std::span<FactRow> rows);
 DiscoveryResult discover_project(const fs::path& root, const ProjectFiles* project = nullptr);
 

@@ -481,22 +481,32 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
     };
     double document_ms = 0, source_ms = 0, collection_ms = 0;
     if (request.command == "query") {
-        if (selected_only) {
-            result["document_context"] = {{"evidence", Json::array()}, {"answer_complete", false},
-                {"query_coverage", {{"state", "partial"}, {"scope", "source-only-during-refresh"}}}};
-        } else {
-            const auto query = core::make_command_query_request(state.options.profile, {"--", request.query}, 4, 2);
-            result["document_context"] = session.brief(query, core::BriefProjection::compact);
-            document_ms = core::elapsed_ms_since(retrieval_started);
-        }
-        const auto source_started = core::SteadyClock::now();
+        if (!selected_only && core::trim(request.query).empty())
+            core::throw_usage_error("missing-query", "A non-empty query is required.");
         if (!state.partial) {
+            const auto source_started = core::SteadyClock::now();
             if (!state.discovery) throw Error("service-method-denied", "Session preparation does not admit source queries.");
             source = selected_only ? state.discovery->selected_context_at_snapshot(state.options, request.query) :
                 state.discovery->context_at_snapshot(state.options, request.query);
             if (selected_only && source.at("context").at("bodies").empty()) return nullptr;
             collection_ms = source.at("collection_ms").get<double>();
+            source_ms = core::elapsed_ms_since(source_started);
+        }
+        if (selected_only) {
+            result["document_context"] = {{"evidence", Json::array()}, {"answer_complete", false},
+                {"query_coverage", {{"state", "partial"}, {"scope", "source-only-during-refresh"}}}};
+        } else if (!source.is_null() &&
+                   source.at("context").value("relation_scope", "") == "observed-static-call-path") {
+            result["document_context"] = {{"evidence", Json::array()}, {"answer_complete", false},
+                {"query_coverage", {{"scope", "verified-call-path"}}}};
         } else {
+            const auto document_started = core::SteadyClock::now();
+            const auto query = core::make_command_query_request(state.options.profile, {"--", request.query}, 4, 2);
+            result["document_context"] = session.brief(query, core::BriefProjection::compact);
+            document_ms = core::elapsed_ms_since(document_started);
+        }
+        if (state.partial) {
+            const auto source_started = core::SteadyClock::now();
             auto& evidence = result["document_context"]["evidence"];
             Json retained = Json::array();
             for (const auto& row : evidence) {
@@ -519,8 +529,8 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
                 document.erase(key);
             document["evidence_budget"]["returned_records"] = evidence.size();
             document["query_coverage"] = {{"state", "partial"}, {"scope", "verified-retained-evidence"}};
+            source_ms = core::elapsed_ms_since(source_started);
         }
-        source_ms = core::elapsed_ms_since(source_started);
         collect_paths(result.at("document_context"), state.sources, paths);
         collect_paths(source, state.sources, paths);
     } else if (request.command == "inspect" || request.command == "read") {

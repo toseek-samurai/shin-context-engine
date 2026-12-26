@@ -20,6 +20,6 @@ private:
     Json receipt_;
     std::size_t upstream_ = 0;
     bool readable_ = false;
-    Json jsx_usage_, call_usage_, function_usage_, call_path_;
+    Json jsx_usage_, call_usage_, function_usage_, call_path_, call_ambiguity_;
 };
 } // namespace shin::observer

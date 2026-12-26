@@ -4,6 +4,7 @@
 
 namespace shin::context {
 struct SourceGraph;
+struct CallPathRequest;
 enum class SourceContextScope { selected, with_relations };
 // Called only inside the source provider's publication lock and live checks.
 Json collect_source_context(const RuntimeOptions& options, const std::string& snapshot,
@@ -13,5 +14,6 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                             SourceContextScope scope = SourceContextScope::with_relations,
                             const SourceGraph* ranked_graph = nullptr,
                             QuestionIntent intent = QuestionIntent::lookup,
-                            const SourcePreference* preference = nullptr);
+                            const SourcePreference* preference = nullptr,
+                            const CallPathRequest* exact_path = nullptr);
 }

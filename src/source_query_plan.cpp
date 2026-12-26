@@ -176,10 +176,10 @@ std::vector<DeclarationTarget> named_source_targets(const SourceGraph& graph, st
     return result;
 }
 
-// Count sites for one explicitly named, resolved declaration. A more
-// popular homonym cannot break a tie. A qualified path may disambiguate it.
+// Keep homonymous declarations separate. Only a unique owner contributes
+// ranked source examples. The other groups are addresses for follow-up.
 std::vector<DeclarationTarget> incoming_sites(const SourceGraph& graph, std::string_view name,
-                                              UsageKind usage, const std::string& file) {
+                                              UsageKind usage, const std::string& file, CallAmbiguity* ambiguity) {
     if (name.empty()) return {};
     std::string_view owner;
     if (const auto dot = name.find('.'); dot != name.npos) {
@@ -187,15 +187,18 @@ std::vector<DeclarationTarget> incoming_sites(const SourceGraph& graph, std::str
         name.remove_prefix(dot + 1);
     }
     std::vector<DeclarationTarget> owners;
+    bool limited = false;
     // An explicit path also reduces work to the target's adjacency list.
     auto it = file.empty() ? graph.incoming.begin() : graph.incoming.find(file);
     for (; it != graph.incoming.end(); ++it) {
         const auto& [path, incoming] = *it;
         if (!file.empty() && file != path) break;
-        const GraphLink* first = nullptr;
-        std::size_t consumers = 0, sites = 0;
-        std::string_view previous;
-        int previous_line = 0;
+        struct Group {
+            std::size_t consumers = 0, sites = 0;
+            std::string_view previous;
+            int previous_line = 0;
+        };
+        std::map<std::pair<int, int>, Group> by_range;
         for (auto i : incoming) {
             const auto& edge = graph.links[i];
             if (edge.target != name || !edge.target_start_line ||
@@ -204,29 +207,37 @@ std::vector<DeclarationTarget> incoming_sites(const SourceGraph& graph, std::str
                 continue;
             if (edge.status != "resolved" || edge.target_range_origin != "syntax-declaration" ||
                 edge.target_end_line < edge.target_start_line) return {};
-            if (!first) first = &edge;
-            if (first->target_start_line != edge.target_start_line || first->target_end_line != edge.target_end_line)
-                return {};
-            if (previous != edge.path || previous_line != edge.line) ++sites;
-            if (previous != edge.path) ++consumers;
-            previous = edge.path;
-            previous_line = edge.line;
+            const auto range = std::pair{edge.target_start_line, edge.target_end_line};
+            if (owners.size() + by_range.size() == 4 && !by_range.contains(range)) {
+                limited = true;
+                continue;
+            }
+            auto& group = by_range[range];
+            if (group.previous != edge.path || group.previous_line != edge.line) ++group.sites;
+            if (group.previous != edge.path) ++group.consumers;
+            group.previous = edge.path;
+            group.previous_line = edge.line;
         }
-        if (!first) continue;
-        if (!owners.empty()) return {};
-        owners.push_back({path, std::string(name), first->target_start_line, first->target_end_line,
-                          consumers, sites, usage});
+        for (const auto& [range, group] : by_range)
+            owners.push_back({path, std::string(name), range.first, range.second, group.consumers, group.sites, usage});
+        if (!ambiguity && owners.size() > 1) return {};
+        if (limited) break;
+    }
+    if (owners.size() > 1) {
+        if (ambiguity) *ambiguity = {std::move(owners), limited};
+        return {};
     }
     return owners;
 }
 
 std::vector<DeclarationTarget> direct_call_targets(const SourceGraph& graph, const DependencyQuestion& request,
                                                   const std::optional<SourceVocabulary::Target>& spoken,
-                                                  const std::string& file) {
+                                                  const std::string& file, CallAmbiguity& ambiguity) {
     const auto name = spoken ? std::string_view(spoken->name) : request.subject;
     if (request.direction != QuestionIntent::callees) {
         const auto kind = request.direction == QuestionIntent::callback ? UsageKind::function_value : UsageKind::call;
-        auto targets = incoming_sites(graph, name, kind, file);
+        auto targets = incoming_sites(graph, name, kind, file,
+            kind == UsageKind::call && !spoken && !request.allows_non_call_usage ? &ambiguity : nullptr);
         if (targets.size() != 1 || (spoken && (spoken->path != targets.front().path ||
             spoken->line != targets.front().line))) return {};
         return targets;
@@ -282,7 +293,8 @@ QuestionIntent bind_relation(sqlite3* db, const DependencyQuestion& request,
     const bool spoken = request.subject.find_first_of(" \t\r\n") != request.subject.npos;
     const auto owner = spoken ? terms.spoken_declaration(db, request.subject, graph) : std::nullopt;
     if (!spoken || owner)
-        preference.declarations = direct_call_targets(graph, request, owner, preference.target_file);
+        preference.declarations = direct_call_targets(graph, request, owner, preference.target_file,
+                                                      preference.call_ambiguity);
     if (request.direction == QuestionIntent::callees) {
         input.incoming_terms.reset();
         if (!spoken && !preference.declarations.empty()) {

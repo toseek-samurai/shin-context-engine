@@ -138,6 +138,10 @@ std::optional<Json> StateStore::read_bound(const fs::path& path, const std::stri
     if (expected_identity.empty()) throw Error("directory-changed", "State directory identity is required.");
     return StateStore(path, false, expected_identity).load();
 }
+bool StateStore::matches_project_state(const fs::path& path, const std::string& identity, const Json& binding,
+                                       const std::string& config_identity, const std::optional<Json>& settings) {
+    return read_bound(path, identity) == binding && read_bound(path / "config", config_identity) == settings;
+}
 std::optional<Json> StateStore::load() const {
     for (int attempt = 0; attempt < 3; ++attempt) {
         try {

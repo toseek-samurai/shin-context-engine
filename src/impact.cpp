@@ -137,6 +137,75 @@ Json scope_json(const FactRow& row, const std::string& basis, const std::string&
             {"authority_level", row.authority_level}};
 }
 
+bool native_function(const FactRow& row) {
+    return row.record_type == "cpp-function" || row.record_type == "c-function";
+}
+
+// Pair only unique declarations in the same file. Overload sets, renames
+// and partial syntax stay in the ordinary scope review.
+void compare_declarations(Json& record, std::span<const FactRow> before, std::span<const FactRow> after) {
+    constexpr std::size_t max_facts = 256;
+    constexpr std::size_t max_changes = 4;
+    if (after.size() > max_facts) {
+        record["declaration_review_limited"] = true;
+        return;
+    }
+    using Key = std::pair<std::string_view, std::string_view>;
+    using Groups = std::map<Key, std::vector<const FactRow*>>;
+    const auto group = [](std::span<const FactRow> rows) {
+        Groups result;
+        for (const auto& row : rows) {
+            if (row.range_origin != "syntax" || row.span_hash.empty() || row.symbol_name.empty() ||
+                (!native_function(row) && row.record_type != "ts-function" && row.record_type != "ts-arrow-function"))
+                continue;
+            std::string_view name = row.symbol_name;
+            if (native_function(row)) {
+                for (const auto& term : row.identifier_terms)
+                    if (term.ends_with(name) && term.size() > name.size() &&
+                        term.substr(0, term.size() - name.size()).ends_with("::")) { name = term; break; }
+            }
+            result[{row.record_type, name}].push_back(&row);
+        }
+        return result;
+    };
+    const auto previous = group(before), current = group(after);
+    std::set<Key> keys;
+    for (const auto* groups : {&previous, &current})
+        for (const auto& [key, rows] : *groups) { (void)rows; keys.insert(key); }
+    Json changes = Json::array();
+    for (const auto& key : keys) {
+        const auto old = previous.find(key), now = current.find(key);
+        const auto* a = old == previous.end() ? nullptr : old->second.front();
+        const auto* b = now == current.end() ? nullptr : now->second.front();
+        if ((old != previous.end() && old->second.size() != 1) ||
+            (now != current.end() && now->second.size() != 1)) {
+            const auto hashes = [](const Groups& groups, const Key& key) {
+                std::multiset<std::string_view> result;
+                if (const auto rows = groups.find(key); rows != groups.end())
+                    for (const auto* row : rows->second) result.insert(row->span_hash);
+                return result;
+            };
+            if (hashes(previous, key) != hashes(current, key)) record["declaration_review_limited"] = true;
+            continue;
+        }
+        if (a && b && a->span_hash == b->span_hash) continue;
+        if (changes.size() == max_changes) { record["declaration_review_limited"] = true; break; }
+        const auto location = [](const FactRow* row, const char* basis) -> Json {
+            if (!row) return nullptr;
+            Json item{{"start_line", row->start_line}, {"end_line", row->end_line}, {"span_hash", row->span_hash},
+                      {"basis", basis}};
+            if (native_function(*row)) item["header_excerpt"] = truncate_text(row->summary, 200);
+            return item;
+        };
+        changes.push_back({{"symbol", truncate_text(std::string(key.second), 128)}, {"record_type", key.first},
+            {"change", !a ? "added" : !b ? "removed" : "span-changed"},
+            {"before", location(a, "published-snapshot")}, {"after", location(b, "observed-worktree")}});
+        if (a && b && native_function(*a) && a->summary != b->summary)
+            changes.back()["observed_header_changed"] = true;
+    }
+    if (!changes.empty()) record["declaration_changes"] = std::move(changes);
+}
+
 Json path_evidence(const RuntimeOptions& options, const std::string& path, const ImpactPath& candidate,
                    const SourceGraph& graph, const WorktreeInventory& inventory,
                    const std::map<std::string, std::string>& baseline, std::size_t& read_bytes,
@@ -169,6 +238,12 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
         }
     }
     const GeneratedPathProbe prior = probe_generated_path(options, path, 256);
+    const auto syntax_complete = [](const auto& facts) {
+        return std::none_of(facts.begin(), facts.end(), [](const FactRow& row) {
+            return row.record_type.ends_with("-syntax-incomplete");
+        });
+    };
+    const bool review_declarations = candidate.depth == 0 && (source_native_path(path) || source_script_path(path));
     std::set<std::string> previous_spans;
     for (const FactRow& row : prior.facts) {
         if (!row.span_hash.empty()) previous_spans.insert(row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash);
@@ -188,6 +263,9 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
         read_bytes += content.size();
         SourceRelationInputs unused_relations;
         inspect_source_fact_content(options.profile, options.root, path, content, rows, unused_relations, selected_paths, file_routing);
+        if (review_declarations && state != "unchanged" && prior.complete &&
+            syntax_complete(prior.facts) && syntax_complete(rows))
+            compare_declarations(record, prior.facts, rows);
         std::vector<FactRow> changed;
         for (FactRow& row : rows) {
             if (row.evidence_kind == "test-source") record["test_source"] = true;
@@ -219,9 +297,9 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
             ? (prior.sections.size() > 3 ? prior.sections.size() - 3 : 0)
             : (prior.facts.size() > 6 ? prior.facts.size() - 6 : 0);
         record["unlocalized_source_change"] = state != "unchanged";
-        record["syntax_observation_complete"] = std::none_of(prior.facts.begin(), prior.facts.end(), [](const FactRow& row) {
-            return row.record_type.ends_with("-syntax-incomplete");
-        });
+        record["syntax_observation_complete"] = syntax_complete(prior.facts);
+        if (review_declarations && state == "removed" && prior.complete && record.at("syntax_observation_complete") == true)
+            compare_declarations(record, prior.facts, {});
         const std::string basis = state == "unchanged" ? "current-published-source" : "historical-snapshot";
         for (std::size_t i = 0; i < std::min<std::size_t>(prior.facts.size(), 6); ++i) {
             record["scopes"].push_back(scope_json(prior.facts[i], basis, state));
@@ -243,14 +321,14 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
         Json chains = Json::array();
         std::set<std::pair<std::string, int>> seen;
         for (const auto& row : prior.facts) {
-            const bool cpp = row.record_type == "cpp-function";
-            if ((!cpp && !row.record_type.starts_with("ts-")) || row.range_origin != "syntax" ||
+            const bool native = native_function(row);
+            if ((!native && !row.record_type.starts_with("ts-")) || row.range_origin != "syntax" ||
                 row.symbol_name.empty() || row.span_hash.empty() ||
                 current_spans.contains(row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash) ||
                 !seen.emplace(row.symbol_name, row.line).second) continue;
             if (!chain_budget || chains.size() == 3) { record["chain_review_limited"] = true; break; }
-            const auto declaration = cpp ? row.start_line : row.line;
-            auto review = symbol_chains(graph, path, row.symbol_name, static_cast<unsigned>(depth), chain_budget, declaration);
+            const auto declaration = native ? row.start_line : row.line;
+            auto review = symbol_chains(graph, path, row.symbol_name, static_cast<unsigned>(depth), chain_budget, declaration, true);
             if (review.at("budget_exhausted") == true) record["chain_review_limited"] = true;
             if (review.at("distinct_owners_by_hop").at(0) == 0) continue;
             review["basis"] = "historical-snapshot";
@@ -324,6 +402,7 @@ Json evaluate_impact(const RuntimeOptions& input, const ImpactEvaluationOptions&
             if (bytes + size > command.evidence_bytes) { byte_limited = true; break; }
             bytes += size;
             evidence_complete = evidence_complete && !record.value("chain_review_limited", false) &&
+                !record.value("declaration_review_limited", false) &&
                 record.at("baseline_scope_probe_complete").get<bool>() &&
                 !record.at("current_reread_omitted").get<bool>() && record.at("syntax_observation_complete").get<bool>() &&
                 record.at("relations_omitted").get<std::size_t>() == 0 &&

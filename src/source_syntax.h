@@ -41,7 +41,8 @@ struct ScriptUse {
 enum class SyntaxRelationDomain {
     workflow, kubernetes_config, helm_template, helm_value, terraform,
     python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage, script_export,
-    script_method, typed_member, native_header, native_function, trigger_argument
+    script_method, typed_member, native_header, native_function, trigger_argument,
+    retool_workflow_block
 };
 
 struct SyntaxRelation {
@@ -53,12 +54,19 @@ struct SyntaxRelation {
     std::string qualifier{};
     std::string kind = "source-reference";
     int caller = 0;
+    int member_arity = 0; // Java or C# method, one plus the explicit argument or parameter count.
+    int csharp_type_flags = 0;
 };
 
 // One-based declaration slots, first in the syntax relations and then in
-// the file's bindings. A lambda has a location but no named caller.
+// the file's bindings. A lambda keeps its lexical owner but is a deferred site.
 struct JavaLocalCall {
     int target, caller, line;
+    int deferred = 0;
+};
+
+enum CSharpTypeFlag {
+    csharp_partial = 1, csharp_has_bases = 2, csharp_interface = 4, csharp_generic = 8, csharp_conditional_members = 16
 };
 
 // Only names and locations from the syntax tree. File membership
@@ -90,6 +98,11 @@ struct SyntaxFacts {
     std::vector<ScriptUse> method_calls;
     std::vector<CppSite> cpp;
 };
+
+inline bool retool_workflow_yaml(std::string_view path) {
+    return path.starts_with("workflows/") && (path.ends_with(".yml") || path.ends_with(".yaml")) &&
+        !path.ends_with("/workflow.yml");
+}
 
 // Use the project-relative path when a name or directory selects the grammar.
 std::string_view structure_language(std::string_view path, std::string_view content) noexcept;

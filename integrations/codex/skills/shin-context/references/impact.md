@@ -24,11 +24,19 @@ declarations; other supported languages retain explicitly lexical ranges.
 `span_hash` compares whole physical source-line bytes, not behavior or symbol
 identity. A moved unchanged span does not prove unchanged meaning.
 
-For a script change, use `--depth 2` to review `symbol_chains` when present.
+Check `declaration_changes` for bounded before/after locators for C, C++ and
+named JavaScript or TypeScript functions. Native entries can include an
+observed header excerpt. A missing side marks an addition or removal in this
+file. A moved span, a rename and an ambiguous overload set require source
+review. See `declaration_review_limited` for incomplete groups.
+
+Use `--depth 2` to review `symbol_chains` when present.
 These edges belong to the historical snapshot. Each example proceeds
 outward from the old declaration through named callers. Confirm current
 source lines before editing. Check `chain_review_limited` on the path and
 `budget_exhausted` on the chain. A function passed as a value may never run.
+Use `test_or_example_witnesses` to check selected static paths into test or
+example files. Their execution status is `not-run`.
 
 The graph contains explicit documentation links, recognized imports, physical
 includes and named structured references. It is not a compiler call graph.

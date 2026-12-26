@@ -5,6 +5,7 @@
 #include <mutex>
 #include <set>
 #include <algorithm>
+#include <array>
 #include "mcp_adapter_contract.h"
 #ifdef _WIN32
 #include "shin/windows/file.h"
@@ -22,13 +23,16 @@ constexpr std::size_t max_runtime_file = 128U * 1024 * 1024;
 void require_runtime(bool valid) {
     if (!valid) throw Error("mcp-runtime-invalid", "The installed MCP runtime could not be verified. Preserve the installation and review its update state.");
 }
-Json stamp(const fs::path& path) {
+using FileStamp = std::array<std::uintmax_t, 9>;
+
+FileStamp stamp(const fs::path& path) {
 #ifdef _WIN32
     shin::windows::ReadFile file(path);
     file.require_executable_owner();
     const auto value = file.stamp();
     require_runtime(value.links == 1);
-    return Json::array({value.volume,value.file,value.bytes,value.modified_ns,value.changed_ns,value.attributes});
+    return {value.volume, value.file, value.bytes, static_cast<std::uintmax_t>(value.modified_ns),
+            static_cast<std::uintmax_t>(value.changed_ns), value.attributes};
 #else
     struct stat value{};
     require_runtime(fs::canonical(path) == path && ::lstat(path.c_str(), &value) == 0 &&
@@ -39,22 +43,27 @@ Json stamp(const fs::path& path) {
 #else
     const auto modified = value.st_mtim, changed = value.st_ctim;
 #endif
-    return Json::array({value.st_dev,value.st_ino,value.st_size,modified.tv_sec,modified.tv_nsec,
-        changed.tv_sec,changed.tv_nsec,value.st_mode,value.st_uid});
+    return {static_cast<std::uintmax_t>(value.st_dev), value.st_ino, static_cast<std::uintmax_t>(value.st_size),
+            static_cast<std::uintmax_t>(modified.tv_sec), static_cast<std::uintmax_t>(modified.tv_nsec),
+            static_cast<std::uintmax_t>(changed.tv_sec), static_cast<std::uintmax_t>(changed.tv_nsec),
+            value.st_mode, value.st_uid};
 #endif
 }
 std::string runtime_file(const fs::path& path, std::size_t limit) {
     (void)stamp(path);
     return read_text(path,limit,false);
 }
-struct Runtime {
-    Json manifest, binding;
-    std::string fingerprint;
+struct RuntimeManifest {
+    std::string bytes;
+    Json document, binding;
+    std::set<std::string> files;
 };
-Runtime inspect(const fs::path& prefix) {
-    const auto text = runtime_file(prefix / runtime_path,kMaximumStateBytes);
-    Runtime result{parse_json(text),{{"protocol",protocol},{"runtime_sha256",digest(text)}}, {}};
-    const auto& manifest = result.manifest;
+
+RuntimeManifest parse_manifest(std::string bytes) {
+    auto document = parse_json(bytes);
+    Json binding{{"protocol", protocol}, {"runtime_sha256", digest(bytes)}};
+    RuntimeManifest result{std::move(bytes), std::move(document), std::move(binding), {}};
+    const auto& manifest = result.document;
     require_runtime(manifest.is_object() && manifest.size() == 5 &&
         manifest.contains("schema_version") && manifest.at("schema_version").is_string() &&
         manifest.contains("adapter_contract_sha256") && manifest.at("adapter_contract_sha256").is_string() &&
@@ -66,8 +75,6 @@ Runtime inspect(const fs::path& prefix) {
         !manifest.at("files").empty() && manifest.at("files").size() <= 128);
     if (manifest.value("schema_version","") != protocol || manifest.at("adapter_contract_sha256") != SHIN_MCP_ADAPTER_CONTRACT)
         throw Error("mcp-protocol-changed", "This update changed the MCP bridge contract. Reconnect only the Shin MCP integration to load its new tools and transport.");
-    std::set<std::string> names;
-    Json fingerprint = Json::array({directory_identity(prefix),stamp(prefix/runtime_path)});
     std::uint64_t total = 0;
     for (const auto& entry : manifest.at("files")) {
         require_runtime(entry.is_object() && entry.size() == 3 && entry.contains("path") && entry.at("path").is_string() &&
@@ -78,12 +85,11 @@ Runtime inspect(const fs::path& prefix) {
             name == path.generic_string() && name.size() <= 512 && name.find_first_of("\\:\r\n") == std::string::npos && name.find('\0') == std::string::npos &&
             std::none_of(path.begin(),path.end(),[](const auto& part){ return part == "." || part == ".." || part.empty() || part.string().back() == '.' || part.string().back() == ' '; }) &&
             (name.starts_with("bin/") || name == "share/shin-context/VERSION" || name == "share/shin-observer/VERSION") &&
-            names.insert(name).second && entry.at("size").get<std::uint64_t>() <= max_runtime_file);
+            result.files.insert(name).second && entry.at("size").get<std::uint64_t>() <= max_runtime_file);
         const auto hash = entry.at("sha256").get<std::string>();
         require_runtime(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string::npos);
         total += entry.at("size").get<std::uint64_t>();
         require_runtime(total <= 512U * 1024 * 1024);
-        fingerprint.push_back(Json::array({name,stamp(prefix/path)}));
     }
 #ifdef _WIN32
     constexpr auto suffix = ".exe";
@@ -91,19 +97,33 @@ Runtime inspect(const fs::path& prefix) {
     constexpr auto suffix = "";
 #endif
     for (const auto* name : {"shin-ce","shin-observer","shin-context","shin-mcp"})
-        require_runtime(names.contains(std::string("bin/")+name+suffix));
-    require_runtime(names.contains("share/shin-context/VERSION") && names.contains("share/shin-observer/VERSION"));
+        require_runtime(result.files.contains(std::string("bin/")+name+suffix));
+    require_runtime(result.files.contains("share/shin-context/VERSION") && result.files.contains("share/shin-observer/VERSION"));
+    return result;
+}
+
+struct RuntimeFingerprint {
+    std::string directory;
+    std::vector<FileStamp> files;
+    bool operator==(const RuntimeFingerprint&) const = default;
+};
+
+RuntimeFingerprint inspect(const fs::path& prefix, const RuntimeManifest& manifest) {
+    RuntimeFingerprint fingerprint{directory_identity(prefix), {}};
+    fingerprint.files.reserve(manifest.files.size() + 1);
+    fingerprint.files.push_back(stamp(prefix/runtime_path));
+    for (const auto& name : manifest.files) fingerprint.files.push_back(stamp(prefix/name));
     // Unlisted runtime libraries/executables must never join a verified cohort.
     for (const auto& entry : fs::recursive_directory_iterator(prefix/"bin"))
         if (!entry.is_directory()) {
             const auto name = entry.path().lexically_relative(prefix).generic_string();
-            require_runtime(names.contains(name) || name == "bin/shin-monitor"); // Homebrew's non-runtime launcher.
+            require_runtime(manifest.files.contains(name) || name == "bin/shin-monitor"); // Homebrew's non-runtime launcher.
         }
-    result.fingerprint = digest(fingerprint.dump());
-    return result;
+    return fingerprint;
 }
-void verify(const fs::path& prefix, const Runtime& runtime) {
-    for (const auto& entry : runtime.manifest.at("files")) {
+
+void verify(const fs::path& prefix, const RuntimeManifest& manifest, const RuntimeFingerprint& fingerprint) {
+    for (const auto& entry : manifest.document.at("files")) {
         const auto path = prefix / entry.at("path").get<std::string>();
         (void)stamp(path);
         const auto file = digest_file(path, max_runtime_file);
@@ -115,17 +135,23 @@ void verify(const fs::path& prefix, const Runtime& runtime) {
         else if (value.ends_with('\n')) value.pop_back();
         return value;
     };
-    require_runtime(version("share/shin-context/VERSION") == runtime.manifest.at("core_version").get<std::string>() &&
-        version("share/shin-observer/VERSION") == runtime.manifest.at("observer_version").get<std::string>() &&
-        inspect(prefix).fingerprint == runtime.fingerprint);
+    require_runtime(version("share/shin-context/VERSION") == manifest.document.at("core_version").get<std::string>() &&
+        version("share/shin-observer/VERSION") == manifest.document.at("observer_version").get<std::string>() &&
+        runtime_file(prefix/runtime_path,kMaximumStateBytes) == manifest.bytes &&
+        inspect(prefix, manifest) == fingerprint);
 }
+
+struct Runtime {
+    std::shared_ptr<const RuntimeManifest> manifest;
+    RuntimeFingerprint fingerprint;
+};
 }
 
 struct LocalMcpBridge::Impl {
     fs::path locator, home;
     std::string home_identity, owner_identity;
     bool packaged = false, native = false;
-    std::string verified_fingerprint;
+    std::shared_ptr<const Runtime> verified;
     std::mutex mutex;
     Impl(const fs::path& executable, const fs::path& data_home)
         : locator(homebrew_managed() ? fs::path(SHIN_OBSERVER_HOMEBREW_PREFIX) : package_payload_prefix(executable)),
@@ -135,25 +161,32 @@ struct LocalMcpBridge::Impl {
         native = fs::exists(prefix/".shin-installation.json");
         if (native) owner_identity = directory_identity(fs::path(parse_json(read_text(prefix/".shin-installation.json",kMaximumStateBytes,true)).at("control").get<std::string>()),true);
     }
-    Runtime current() {
+    std::shared_ptr<const Runtime> current() {
         require_runtime(directory_identity(home,true) == home_identity);
         const auto prefix = fs::canonical(locator);
         require_runtime(fs::exists(prefix/".shin-installation.json") == native);
+        auto runtime_bytes = runtime_file(prefix/runtime_path, kMaximumStateBytes);
+        // The raw document is read at both fences. Only the interpretation
+        // of an exactly identical, previously qualified document is reused.
+        auto manifest = verified && verified->manifest->bytes == runtime_bytes ? verified->manifest :
+            std::make_shared<const RuntimeManifest>(parse_manifest(std::move(runtime_bytes)));
         if (native) {
             const auto receipt = parse_json(read_text(prefix/".shin-installation.json",kMaximumStateBytes,true));
+            const auto kit_bytes = read_text(prefix/"shin-kit.json", kMaximumStateBytes, false);
             require_runtime(directory_identity(fs::path(receipt.at("control").get<std::string>()),true) == owner_identity &&
                 installed_local_home(prefix/"bin/shin-mcp") == home &&
-                digest(read_text(prefix/"shin-kit.json",kMaximumStateBytes,false)) == receipt.at("manifest_sha256").get<std::string>());
-            const auto kit = parse_json(read_text(prefix/"shin-kit.json",kMaximumStateBytes,false));
+                digest(kit_bytes) == receipt.at("manifest_sha256").get<std::string>());
+            const auto kit = parse_json(kit_bytes);
             const auto found = std::find_if(kit.at("files").begin(),kit.at("files").end(),[](const auto& file){ return file.at("path") == runtime_path; });
-            require_runtime(found != kit.at("files").end() && digest(runtime_file(prefix/runtime_path,kMaximumStateBytes)) == found->at("sha256").template get<std::string>());
+            require_runtime(found != kit.at("files").end() &&
+                            manifest->binding.at("runtime_sha256") == found->at("sha256"));
         }
-        auto result = inspect(prefix);
-        if (result.fingerprint != verified_fingerprint) {
-            verify(prefix,result);
-            verified_fingerprint = result.fingerprint;
+        auto fingerprint = inspect(prefix, *manifest);
+        if (!verified || manifest != verified->manifest || fingerprint != verified->fingerprint) {
+            verify(prefix, *manifest, fingerprint);
+            verified = std::make_shared<const Runtime>(Runtime{std::move(manifest), std::move(fingerprint)});
         }
-        return result;
+        return verified;
     }
 };
 
@@ -162,17 +195,19 @@ LocalMcpBridge::LocalMcpBridge(const fs::path& executable, const fs::path& home)
 LocalMcpBridge::~LocalMcpBridge() = default;
 Json LocalMcpBridge::request(const LocalProjectRequest& request, const std::function<bool()>& cancelled) {
     if (!impl_->packaged) return request_local_service(request,cancelled);
-    Runtime runtime;
+    std::shared_ptr<const Runtime> runtime;
     {
         const std::lock_guard lock(impl_->mutex);
         require_runtime(request.home == impl_->home);
         runtime = impl_->current();
     }
-    const VerifiedMcpRuntime identity(runtime.manifest.at("observer_version"),runtime.manifest.at("core_version"),runtime.binding);
+    const auto& manifest = *runtime->manifest;
+    const VerifiedMcpRuntime identity(manifest.document.at("observer_version"), manifest.document.at("core_version"), manifest.binding);
     auto result = request_verified_mcp_service(request,identity,cancelled);
     {
         const std::lock_guard lock(impl_->mutex);
-        if (impl_->current().fingerprint != runtime.fingerprint)
+        const auto current = impl_->current();
+        if (current != runtime && (current->manifest->bytes != manifest.bytes || current->fingerprint != runtime->fingerprint))
             throw Error("mcp-runtime-changed", "Shin changed during this request. The result was withheld; make a fresh useful request after the update. Check saved state before repeating a checkpoint write.");
     }
     return result;
@@ -180,10 +215,11 @@ Json LocalMcpBridge::request(const LocalProjectRequest& request, const std::func
 Json local_mcp_runtime_binding(const fs::path& executable) {
     const auto prefix = package_payload_prefix(executable);
     if (!fs::exists(prefix/runtime_path)) return nullptr;
-    const auto runtime = inspect(prefix);
-    verify(prefix,runtime);
-    require_runtime(runtime.manifest.at("observer_version") == SHIN_OBSERVER_VERSION && runtime.manifest.at("core_version") == SHIN_VERSION);
-    return runtime.binding;
+    const auto manifest = parse_manifest(runtime_file(prefix/runtime_path, kMaximumStateBytes));
+    verify(prefix, manifest, inspect(prefix, manifest));
+    require_runtime(manifest.document.at("observer_version") == SHIN_OBSERVER_VERSION &&
+                    manifest.document.at("core_version") == SHIN_VERSION);
+    return manifest.binding;
 }
 std::string local_mcp_adapter_contract() { return SHIN_MCP_ADAPTER_CONTRACT; }
 }

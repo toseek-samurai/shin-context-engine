@@ -24,6 +24,8 @@ struct SourceBinding {
     std::string range_origin{};
     std::string declared_name{};
     int function_value = 0;
+    int member_arity = 0;
+    int csharp_type_flags = 0;
 };
 
 struct SourceReference {
@@ -36,6 +38,7 @@ struct SourceReference {
     int source_start_line = 0;
     std::string target_class{};
     CallResolution call_resolution = CallResolution::direct;
+    int member_arity = 0;
 };
 
 struct SourceImportCandidates {
@@ -121,15 +124,31 @@ struct SourceGraph {
 };
 
 Json symbol_chains(const SourceGraph& graph, const std::string& path, const std::string& symbol,
-                   unsigned depth_limit, std::size_t& remaining, int declaration_line = 0);
+                   unsigned depth_limit, std::size_t& remaining, int declaration_line = 0,
+                   bool include_test_witnesses = false);
 struct CallPath {
     static constexpr unsigned max_hops = 4;
     static constexpr unsigned max_probes = 512;
     std::string status;
     std::vector<const GraphLink*> edges;
     Json candidates{};
+    Json from_candidates{};
+    Json to_candidates{};
 };
-CallPath static_call_path(const SourceGraph& graph, std::string_view question);
+struct CallEndpoint {
+    std::string symbol;
+    std::string path;
+    int declaration_line = 0;
+};
+struct CallPathRequest {
+    CallEndpoint from, to;
+};
+std::optional<CallPathRequest> call_path_request(std::string_view question);
+// A qualified spelling must be confirmed against a bound declaration.
+// nullopt means the declaration could not be verified within the budget.
+using CallQualifier = std::function<std::optional<bool>(const CallEndpoint&, const std::string&, int)>;
+CallPath static_call_path(const SourceGraph& graph, const CallPathRequest& request,
+                          const CallQualifier& qualify = {});
 SourceGraph load_source_graph(const RuntimeOptions& options);
 std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions& options);
 bool source_relation_kind(std::string_view kind) noexcept;

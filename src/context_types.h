@@ -316,9 +316,9 @@ struct SectionRow {
 
 // Optional provenance for a statically resolved call. Keep the default
 // implicit for existing direct calls, including non-script languages.
-enum class CallResolution : std::uint8_t { direct, inherited, super_call, factory, factory_inherited, assigned };
-inline constexpr std::array<std::string_view, 6> call_resolution_names{
-    "", "inherited", "super", "factory", "factory-inherited", "assigned-function"};
+enum class CallResolution : std::uint8_t { direct, inherited, super_call, factory, factory_inherited, assigned, declared_receiver };
+inline constexpr std::array<std::string_view, 7> call_resolution_names{
+    "", "inherited", "super", "factory", "factory-inherited", "assigned-function", "declared-receiver"};
 inline std::string_view call_resolution_name(CallResolution resolution) {
     return call_resolution_names.at(static_cast<std::size_t>(resolution));
 }

@@ -111,6 +111,11 @@ JSX prop does not prove invocation. In `relation_page.impact`, follow
 `chains.examples` outward by named owner and verify the use lines. Check
 `chains.budget_exhausted` and `relation_page.unresolved_in_file`. Treat
 `indirect_examples` as file review hints only.
+For an ambiguous caller question, use the exact file and declaration line
+from `context_result.call_ambiguity.groups`. A path question can qualify either
+endpoint, for example “Trace checkout in src/order.cpp:42 to stock::reserve in
+src/stock.cpp”. In `context_result.call_path`, check both endpoint groups
+if ambiguous and verify the SOURCE numbers for any observed route.
 An empty indexed set cannot prove absence. For HTTP comparisons, query
 each allowed project first. If advertised, pass `compare_http` with the
 peer project, path and scoped snapshot to a file inspection with an explicit

@@ -9,6 +9,43 @@ namespace {
 
 constexpr std::size_t kMaxRelationInputs = 200000;
 constexpr std::uintmax_t kMaxGraphBytes = 64U * 1024U * 1024U;
+constexpr std::string_view kCSharpMember = "member:cs:";
+constexpr std::string_view kCSharpReceiver = "member:cs-receiver:";
+
+struct CSharpType {
+    const SourceBinding* declaration;
+    int flags;
+    bool ambiguous = false;
+};
+using CSharpTypes = std::map<std::string_view, CSharpType, std::less<>>;
+
+const CSharpType* csharp_receiver(const CSharpTypes& types, std::string_view scope,
+                                 const std::vector<std::string>& imports) {
+    scope.remove_prefix(kCSharpReceiver.size());
+    const auto separator = scope.find(':');
+    const auto spelling = scope.substr(separator + 1);
+    auto enclosing = scope.substr(0, separator);
+    const CSharpType* result = nullptr;
+    bool ambiguous = false;
+    const auto consider = [&](std::string_view name) {
+        const auto found = types.find(name);
+        if (found == types.end() || result == &found->second) return;
+        ambiguous |= result != nullptr || found->second.ambiguous;
+        result = &found->second;
+    };
+    const auto qualified = [&](std::string_view ns) {
+        consider(ns.empty() ? std::string(spelling) : std::string(ns) + "." + std::string(spelling));
+    };
+    for (;;) {
+        qualified(enclosing);
+        if (enclosing.empty()) break;
+        const auto dot = enclosing.rfind('.');
+        enclosing = enclosing.substr(0, dot == enclosing.npos ? 0 : dot);
+    }
+    // First entry is the file namespace, handled with its enclosing scopes above.
+    for (std::size_t i = 1; !ambiguous && i < imports.size(); ++i) qualified(imports[i]);
+    return ambiguous ? nullptr : result;
+}
 
 bool relative_source_path(const std::string& path) {
     if (path.empty() || project_path_too_long(path) || path.find('\\') != std::string::npos ||
@@ -72,7 +109,7 @@ void append_local_calls(const std::vector<SourceRelationInputs>& inputs, std::si
             if (!indexed_paths.contains(path) || !target.scope.starts_with("member:java:") ||
                 target.range_origin != "syntax-declaration" || target.line < 1 || target.end_line < target.line)
                 throw std::logic_error("Invalid local Java declaration.");
-            LinkRow edge{path, "source-call", target.symbol, target.symbol, "resolved", path,
+            LinkRow edge{path, site.deferred ? "source-deferred-call" : "source-call", target.symbol, target.symbol, "resolved", path,
                          site.line, target.line, target.end_line, target.range_origin};
             edge.target_class = target.scope.substr(target.scope.find_last_of(":.") + 1);
             if (site.caller) {
@@ -105,14 +142,15 @@ bool function_reference_kind(std::string_view kind) noexcept {
 }
 
 bool script_site_kind(std::string_view kind) noexcept {
-    return kind == "source-call" || kind == "source-jsx" || kind == "source-construct" ||
+    return kind == "source-call" || kind == "source-deferred-call" || kind == "source-jsx" || kind == "source-construct" ||
         function_reference_kind(kind);
 }
 
 bool named_source_relation_kind(std::string_view kind) noexcept {
     return kind == "source-reference" || kind == "source-import" || script_site_kind(kind) ||
         kind == "source-module" || kind == "source-dependency" || kind == "source-implements" ||
-        kind == "source-handler" || kind == "source-member";
+        kind == "source-handler" || kind == "source-member" || kind == "source-workflow-predecessor" ||
+        kind == "source-resource-binding";
 }
 
 bool test_or_example(std::string_view path) {
@@ -134,13 +172,15 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                                              std::span<const LinkRow> documents) {
     using Key = std::pair<std::string, std::string>;
     std::map<Key, std::vector<const SourceBinding*>> bindings;
+    CSharpTypes csharp_types;
     std::map<std::string_view, std::string_view> namespaces;
     std::vector<LinkRow> links;
     std::size_t input_count = 0;
     std::set<std::pair<std::string_view, std::string_view>> imported_symbols;
+    std::set<std::string_view> csharp_receiver_members;
     const auto local_symbol = [](std::string_view scope) {
         return scope.starts_with(kPythonSymbolScope) || scope.starts_with(kScriptExportScope) || scope.starts_with(kScriptLocalScope) ||
-               scope.starts_with("member:");
+               scope.starts_with("member:") || scope.starts_with("retool-workflow-uuid:") || scope == "retool-resource-uuid";
     };
     for (const SourceRelationInputs& input : inputs) {
         input_count += input.direct.size() + input.references.size() + input.imports.size();
@@ -148,15 +188,29 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
         for (const auto& reference : input.references) {
             if (local_symbol(reference.scope))
                 imported_symbols.emplace(reference.scope, reference.target_symbol);
+            if (reference.scope.starts_with(kCSharpReceiver) && reference.member_arity)
+                csharp_receiver_members.insert(reference.target_symbol);
         }
     }
     links.reserve(input_count);
     for (const SourceRelationInputs& input : inputs) {
         for (const SourceBinding& binding : input.bindings) {
+            if (binding.scope == "csharp-type") {
+                require_relation_budget(++input_count);
+                if (!indexed_paths.contains(binding.declaration_path)) continue;
+                const auto [at, fresh] = csharp_types.try_emplace(binding.symbol,
+                    CSharpType{&binding, binding.csharp_type_flags});
+                if (!fresh) {
+                    at->second.ambiguous |= !(at->second.flags & binding.csharp_type_flags & csharp_partial);
+                    at->second.flags |= binding.csharp_type_flags;
+                }
+                continue;
+            }
             // Keep declaration facts for search. Only referenced module
             // exports need entries in the graph.
             if (local_symbol(binding.scope) &&
-                !imported_symbols.contains({binding.scope, binding.symbol})) continue;
+                !imported_symbols.contains({binding.scope, binding.symbol}) &&
+                !(binding.scope.starts_with(kCSharpMember) && csharp_receiver_members.contains(binding.symbol))) continue;
             require_relation_budget(++input_count);
             if (!binding.scope.empty() && !binding.symbol.empty() &&
                 indexed_paths.contains(binding.declaration_path)) {
@@ -177,20 +231,49 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
         }
     }
     for (const SourceRelationInputs& input : inputs) {
+        std::map<std::string_view, const CSharpType*> receiver_types;
         for (const SourceReference& reference : input.references) {
             if (!indexed_paths.contains(reference.path)) continue;
-            const auto found = bindings.find({reference.scope, reference.target_symbol});
+            const bool cs_receiver = reference.scope.starts_with(kCSharpReceiver);
+            const bool cs_method = reference.member_arity && (cs_receiver || reference.scope.starts_with(kCSharpMember));
+            std::string receiver_scope;
+            const CSharpType* cs_type = nullptr;
+            if (cs_receiver) {
+                const auto [entry, fresh] = receiver_types.try_emplace(reference.scope, nullptr);
+                if (fresh) entry->second = csharp_receiver(csharp_types, reference.scope, input.namespaces);
+                cs_type = entry->second;
+                if (!cs_type) continue;
+                if (reference.kind == "source-implements") {
+                    if (cs_type->flags & csharp_interface) {
+                        const auto& type = *cs_type->declaration;
+                        links.push_back({reference.path, reference.kind, reference.target_symbol, type.symbol,
+                            "resolved", type.declaration_path, reference.line, type.line, type.end_line, type.range_origin});
+                    }
+                    continue;
+                }
+                receiver_scope = std::string(kCSharpMember) + cs_type->declaration->symbol;
+            } else if (cs_method) {
+                const auto it = csharp_types.find(std::string_view(reference.scope).substr(kCSharpMember.size()));
+                if (it == csharp_types.end() || it->second.ambiguous) continue;
+                cs_type = &it->second;
+            }
+            // The indexed declaration is the static target. Inherited overload sets
+            // and constructed generic types need more evidence than a member name.
+            if (cs_type && (cs_type->flags & (csharp_has_bases | csharp_generic | csharp_conditional_members))) continue;
+            const auto found = bindings.find({cs_receiver ? receiver_scope : reference.scope, reference.target_symbol});
             // Dependency names can designate external packages. Only a
             // matching in-project declaration is evidence of a local edge.
             if (function_reference_kind(reference.kind) &&
                 (found == bindings.end() || found->second.size() != 1 || !found->second.front()->function_value))
                 continue;
             if (found == bindings.end() && (reference.scope.starts_with("member:") ||
-                reference.kind == "source-dependency" || reference.kind == "source-implements")) continue;
+                reference.kind == "source-dependency" || reference.kind == "source-implements" ||
+                reference.kind == "source-resource-binding")) continue;
             std::string target;
             std::string status = "unresolved";
             if (found != bindings.end() && found->second.size() == 1) {
                 const auto& binding = *found->second.front();
+                if (reference.member_arity && binding.member_arity != reference.member_arity) continue;
                 if (reference.kind == "source-member") {
                     const auto ns = namespaces.find(binding.declaration_path);
                     if (ns == namespaces.end() || std::find(input.namespaces.begin(), input.namespaces.end(),
@@ -218,11 +301,12 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                     links.back().target_range_origin = binding.range_origin;
                     links.back().source_symbol = reference.source_symbol;
                     links.back().target_class = reference.target_class;
-                    if (reference.kind == "source-call" && binding.scope.starts_with("member:java:")) {
+                    if ((reference.kind == "source-call" || reference.kind == "source-deferred-call") &&
+                        (binding.scope.starts_with("member:java:") || cs_method)) {
                         const auto& key = binding.scope;
                         links.back().target_class = key.substr(key.find_last_of(":.") + 1);
                     }
-                    links.back().call_resolution = reference.call_resolution;
+                    links.back().call_resolution = cs_receiver ? CallResolution::declared_receiver : reference.call_resolution;
                     links.back().source_start_line = reference.source_start_line;
                 }
             }
@@ -358,10 +442,14 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
     std::sort(graph.named_callers.begin(), graph.named_callers.end(), [&](auto a, auto b) {
         const auto& left = graph.links[a];
         const auto& right = graph.links[b];
-        return std::tie(left.resolved_path, left.target, a) < std::tie(right.resolved_path, right.target, b);
+        return std::tie(left.target, left.resolved_path, left.target_start_line, a) <
+               std::tie(right.target, right.resolved_path, right.target_start_line, b);
     });
     std::sort(graph.calls_by_owner.begin(), graph.calls_by_owner.end(), [&](auto a, auto b) {
-        return graph.links[a].source_symbol < graph.links[b].source_symbol;
+        const auto& left = graph.links[a];
+        const auto& right = graph.links[b];
+        return std::tie(left.source_symbol, left.path, left.source_start_line, a) <
+               std::tie(right.source_symbol, right.path, right.source_start_line, b);
     });
     return graph;
 }

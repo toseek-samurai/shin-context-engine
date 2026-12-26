@@ -333,7 +333,8 @@ LinkRow decode_generated_link_row(std::string_view line) {
     }
     if (row_field(object, "target_class")) {
         row.target_class = row_string(object, "target_class");
-        if (row.kind != "source-call" || row.target_range_origin != "syntax-declaration" ||
+        if ((row.kind != "source-call" && row.kind != "source-deferred-call") ||
+            row.target_range_origin != "syntax-declaration" ||
             row.target_class.empty() || row.target_class.size() > 128 ||
             std::any_of(row.target_class.begin(), row.target_class.end(), [](unsigned char c) {
                 return c < 128 && !is_ascii_alnum(c) && c != '_' && c != '$';
@@ -343,7 +344,8 @@ LinkRow decode_generated_link_row(std::string_view line) {
     if (row_field(object, "call_resolution")) {
         const auto name = row_string(object, "call_resolution");
         const auto it = std::find(call_resolution_names.begin() + 1, call_resolution_names.end(), name);
-        if (it == call_resolution_names.end() || row.kind != "source-call" ||
+        if (it == call_resolution_names.end() ||
+            (row.kind != "source-call" && !(row.kind == "source-deferred-call" && name == "declared-receiver")) ||
             row.target_range_origin != "syntax-declaration" ||
             ((name == "assigned-function") != row.target_class.empty()))
             throw_index_error("index-corrupt", "Generated source relation has invalid call provenance.");

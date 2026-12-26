@@ -130,6 +130,7 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
         const auto& entry = syntax.relations[i];
         std::string scope;
         switch (entry.domain) {
+            case SyntaxRelationDomain::retool_workflow_block: continue;
             case SyntaxRelationDomain::trigger_argument:
                 if (relations.retool_scope.empty()) continue;
                 scope = relations.retool_scope;
@@ -204,9 +205,12 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
         if (entry.definition) {
             relations.bindings.push_back({std::move(scope), entry.name, path, "", entry.line,
                                           entry.end_line, "syntax-declaration"});
+            relations.bindings.back().member_arity = entry.member_arity;
+            relations.bindings.back().csharp_type_flags = entry.csharp_type_flags;
             if (!slots.empty()) slots[i + 1] = static_cast<int>(relations.bindings.size());
         } else {
             relations.references.push_back({std::move(scope), path, entry.name, entry.line, entry.kind});
+            relations.references.back().member_arity = entry.member_arity;
             if (entry.caller) {
                 const auto& owner = syntax.relations.at(entry.caller - 1);
                 relations.references.back().source_symbol = owner.name;
@@ -215,7 +219,7 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
         }
     }
     for (const auto& site : syntax.java_calls)
-        relations.java_calls.push_back({slots.at(site.target), slots.at(site.caller), site.line});
+        relations.java_calls.push_back({slots.at(site.target), slots.at(site.caller), site.line, site.deferred});
 }
 
 }  // namespace

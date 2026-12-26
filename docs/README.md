@@ -8,10 +8,10 @@
 
 ## Current preview
 
-[Download preview dev.172](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.172)
-or read the [release notes](releases/v2.0.5-dev.172.md).
-The packages use Core **2.0.5-dev.56** and Observer, CLI and MCP **2.0.5-dev.172**.
-The desktop packages also include Monitor **2.0.5-dev.172**.
+[Download preview dev.175](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.175)
+or read the [release notes](releases/v2.0.5-dev.175.md).
+The packages use Core **2.0.5-dev.58** and Observer, CLI and MCP **2.0.5-dev.175**.
+The desktop packages also include Monitor **2.0.5-dev.175**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
 their platform's publication checks. Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
@@ -19,6 +19,14 @@ CI run, attempt and SHA-256 values.
 Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
+
+### Changes in dev.175
+
+[Trace a call by file and line](cli.md#follow-a-path-between-two-functions)
+or inspect caller counts for each matching declaration. Java and C# lambda
+sites appear separately. Retool workflow blocks link to predecessors and
+indexed resources. After updating, reconnect Shin in clients that keep an
+MCP process running. [Release notes](releases/v2.0.5-dev.175.md).
 
 ### Changes in dev.173
 

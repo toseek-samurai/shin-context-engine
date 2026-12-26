@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.172)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/51667998024)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.175)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/51936889900)
 
 **Local code and documentation context for coding agents.**
 
@@ -14,8 +14,8 @@ Two can run at once while two wait.
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-**[Download preview 2.0.5-dev.172](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.172)** ·
-[Release notes](docs/releases/v2.0.5-dev.172.md) · [Documentation](docs/README.md) ·
+**[Download preview 2.0.5-dev.175](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.175)** ·
+[Release notes](docs/releases/v2.0.5-dev.175.md) · [Documentation](docs/README.md) ·
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
@@ -26,6 +26,11 @@ inference API. Your coding agent keeps its own model and workflow.
 macOS Monitor in dev.167 with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
+
+[Preview dev.175](docs/releases/v2.0.5-dev.175.md) lets you trace a call
+between two functions by file and line. It also separates deferred calls
+from direct callers and links Retool blocks to their predecessors.
+[See an example](docs/cli.md#follow-a-path-between-two-functions).
 
 [Preview dev.173](docs/releases/v2.0.5-dev.173.md) improves call graphs and
 search in large projects. Inspect both sides of a Java or TypeScript call
@@ -50,7 +55,7 @@ a change touches. [See the CLI and MCP examples](docs/cli.md#inspect-exports-a-s
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.172/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.175/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 

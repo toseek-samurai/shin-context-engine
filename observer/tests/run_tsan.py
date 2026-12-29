@@ -22,6 +22,7 @@ CASES = (
     'test_inflight_query_retains_deadline_when_publication_retires_its_reader',
     'test_queued_read_never_bypasses_snapshot_freshness',
     'test_superseded_refresh_parks_reader_until_a_new_stale_observation',
+    'test_superseded_refresh_drains_a_dispatched_query_before_reselecting',
     'test_startup_reader_can_qualify_while_another_publication_is_locked',
     'test_reset_clients_cannot_stop_shared_service',
 )

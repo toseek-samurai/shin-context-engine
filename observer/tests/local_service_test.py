@@ -1148,6 +1148,94 @@ class LocalServiceTests(unittest.TestCase):
         self.assertEqual(self.raw('read', path='fixed.js', snapshot=snapshot)['error']['code'],
                          'source-snapshot-mismatch')
 
+    def test_superseded_refresh_drains_a_dispatched_query_before_reselecting(self):
+        self.superseded_with_dispatched_query(stalled=False)
+
+    def test_superseded_refresh_drains_paired_requests_without_rebinding_the_read(self):
+        self.superseded_with_dispatched_query(stalled=False, paired=True)
+
+    def test_superseded_refresh_cannot_pin_a_stalled_reader(self):
+        self.superseded_with_dispatched_query(stalled=True)
+
+    def superseded_with_dispatched_query(self, *, stalled, paired=False):
+        if paired:
+            (self.root / 'stable.js').write_text('export function stableLimit() { return 113; }\n')
+            self.init()
+        service = self.start()
+        initial = self.raw('query', query='readLimit')['result']['snapshot_id']
+        target = self.root / 'limits.js'
+
+        def project(status):
+            return status['telemetry']['project_states'][0]
+
+        def publishing(status):
+            return project(status).get('active_refresh_stage') == 'publication'
+
+        # Finish the initial reconciliation before forcing the race at
+        # publication. Otherwise the first save can supersede startup.
+        self.wait_service_state(lambda s: project(s)['ticks'] and project(s)['phase'] == 'current')
+        pid = self.hold_reader()
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            request_id = 'superseded-during-query'
+            request = self.frame('query', request_id=request_id, query='Where is readLimit defined?',
+                                 readiness_wait_ms=20000)
+            if paired:
+                client, peer = self.simultaneous(service, request, self.frame('read', request_id='stable-peer',
+                    path='stable.js', snapshot=initial))
+            else:
+                client = self.connect()
+                client.sendall((json.dumps(request) + '\n').encode())
+            count = 2 if paired else 1
+            self.wait_service_state(lambda s: s['query_workers'] == count)
+            target.write_text('export function readLimit() { return 228; }\n')
+            first = project(self.wait_service_state(publishing, timeout=10))
+            target.write_text('export function readLimit() { return 337; }\n')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            retry = self.wait_service_state(lambda s:
+                project(s)['superseded_refreshes'] > first['superseded_refreshes'], timeout=10)
+            self.assertFalse(retry['qualified_projects'])
+            self.assertEqual([r['pid'] for r in retry['resident_projects']], [pid])
+            self.assertFalse(retry['resident_projects'][0]['ready'])
+            self.assertEqual(retry['query_workers'], count)
+            self.assertEqual(retry['waiting_requests'], count)
+            self.assertFalse(select.select([client], [], [], 0)[0])
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if stalled:
+                # The worker owns the slot only while its reply can drain.
+                empty = self.wait_service_state(lambda s: not s['resident_projects'], timeout=3)
+                self.assertEqual(empty['query_workers'], 0)
+                self.assertEqual(empty['waiting_requests'], 1)
+                self.assertFalse(select.select([client], [], [], 0)[0])
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            else:
+                os.kill(pid, signal.SIGCONT)
+            reply = self.receive(client)
+            self.assertTrue(reply['ok'], reply.get('error'))
+            self.assertEqual(reply['request_id'], request_id)
+            answer = reply['result']
+            self.assertEqual(answer['local_ready'], stalled)
+            self.assertEqual(answer['snapshot_id'].startswith('edit-v1:'), not stalled)
+            self.assertIn('return 337;', answer['source_context'])
+            self.assertNotIn('return 228;', answer['source_context'])
+            self.assertNotIn('return 7;', answer['source_context'])
+            if paired:
+                other = self.receive(peer)
+                self.assertEqual(other['request_id'], 'stable-peer')
+                self.assertEqual(other['result']['snapshot_id'], initial)
+                self.assertIn('return 113;', other['result']['source_context'])
+            status = self.raw('service-status')['result']
+            self.assertEqual(status['query_workers'], 0)
+            self.assertEqual(status['waiting_requests'], 0)
+            if not stalled:
+                self.assertEqual(status['resident_projects'][0]['pid'], pid)
+                self.assertTrue(project(status)['verified_source_selection'])
+            metrics = status['telemetry']['request_metrics']['recent']
+            token = hashlib.sha256(request_id.encode()).hexdigest()
+            self.assertEqual(sum(r['request_id'] == token for r in metrics), 1)
+        self.wait_service_state(lambda s: any(p['snapshot_id'] != initial for p in s['qualified_projects']), timeout=15)
+        self.assertIn('return 337;', self.raw('query', query='readLimit')['result']['source_context'])
+
     def test_refresh_selection_rechecks_policy_and_bytes_before_every_read(self):
         path = self.root / 'fixed.js'
         # Equal-length markers cannot occur by chance inside a hex binding.

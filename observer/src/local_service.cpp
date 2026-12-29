@@ -597,15 +597,14 @@ public:
         if (phase != "checking" && phase != "current" && phase != "partial") {
             qualified.erase(root.string());
             const auto found = residents.find(root.string());
-            // A superseded refresh has no valid selection proof. Keep an
-            // idle automatic reader parked, with all dispatch withdrawn.
-            // Only a new successful stale observation of this same head
-            // can enable selected reads again. Retire in-flight work as usual.
+            // A superseded refresh has no valid selection proof. Only a new
+            // successful stale observation of this same head can enable
+            // selected reads again.
             if (source_race && last.value("phase", "") == "coalescing" && !last.value("ok", true) &&
                 state.value("refresh_authority", "") == "private-bootstrap" &&
-                found != residents.end() && found->second->ready && found->second->request_id.empty() &&
+                found != residents.end() && found->second->ready &&
                 !found->second->startup_revision && found->second->preparation.value("refresh_selection", false) &&
-                !enrollment_errors.contains(root.string())) {
+                !enrollment_errors.contains(root.string()) && park_for_observation(root.string(), *found->second)) {
                 found->second->scope = Resident::Scope::changed;
                 wake_admissions();
                 return;
@@ -708,7 +707,33 @@ private:
             reader->second->scope = Resident::Scope::changed;
     }
 
-    void discard_resident(const std::string& root, const std::string& code, const Json& diagnostic = nullptr) {
+    bool park_for_observation(const std::string& root, Resident& reader) {
+        if (reader.scope == Resident::Scope::replaced || reader.retiring_selection) return false;
+        if (reader.request_id.empty()) return true;
+        // Permit only dispatched, undelivered full reads. A selection,
+        // cancellation or exhausted retry still retires the reader.
+        const auto now = Clock::now();
+        auto until = now + execution_wait_limit;
+        std::size_t pending = 0;
+        for (const auto& client : connections) {
+            if (!client->resident_pending || client->root.string() != root) continue;
+            if (!reader.owns(client->request_id) || !client->can_select(reader.snapshot) ||
+                !client->executed || client->reader_retry != ReaderRetry::none ||
+                client->done || client->reply_sent || !client->output.empty()) return false;
+            until = std::min(until, client->readiness_deadline());
+            ++pending;
+        }
+        if (until <= now || pending != (reader.peer_id.empty() ? 1u : 2u) ||
+            waiting_requests() + pending > waiting_limit) return false;
+        // Detach clients before reading any replies. Keep the resident IDs
+        // and execution slots occupied until the old frames drain. No bytes
+        // from these frames can reach clients requeued for fresh admission.
+        withdraw_requests(root, "project-updating", nullptr);
+        reader.drain_until = std::min(reader.drain_until, until);
+        return true;
+    }
+
+    void withdraw_requests(const std::string& root, const std::string& code, const Json& diagnostic) {
         for (auto& client : connections) {
             if ((!client->resident_pending && !client->admission_pending && !client->session_worker) || client->root.string() != root) continue;
             // Session work owns an independent, fully fenced snapshot. A source
@@ -755,6 +780,10 @@ private:
             client->output = failure(client->request_id, code, "Project reader is unavailable.", diagnostic).dump() + '\n';
             record_result(*client, {{"error_code", code}});
         }
+    }
+
+    void discard_resident(const std::string& root, const std::string& code, const Json& diagnostic = nullptr) {
+        withdraw_requests(root, code, diagnostic);
         residents.erase(root);
         wake_admissions();
     }

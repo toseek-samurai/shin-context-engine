@@ -3072,9 +3072,14 @@ An unexplained mismatch, changed publication or lost authority still blocks
 the project. The failed attempt cannot qualify a generation.
 
 When a source edit supersedes a refresh, Observer withdraws readiness
-and access to selected fragments. It can keep an idle automatic reader
-in memory while waiting for the next observation. Only a successful
-stale observation of the same published head can restore selected reads.
+and access to selected fragments. An idle automatic reader can stay in
+memory. If it is processing an initial query or file read, Observer can
+requeue the undelivered request using its existing retry allowance. For
+a pair, both requests must qualify and fit in the waiting queue. The
+reader keeps its execution slots while the old replies drain. Observer
+discards those replies and retires the reader if draining takes more
+than 500 ms or reaches the earliest original readiness deadline.
+Only a successful stale observation of the same published head can restore selected reads.
 The reader checks the current rules and bytes for each such request.
 Publishing a new head invalidates requests bound to the previous one.
 

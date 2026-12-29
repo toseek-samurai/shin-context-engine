@@ -287,12 +287,27 @@ struct LocalQuerySession::Impl {
         return files;
     }
 
+    // Synchronous, on the owner of this inventory walk. The final guard
+    // would reject a different epoch even if every returned file matched.
+    auto inventory_checkpoint(std::uint64_t before, const std::function<void()>& progress) const {
+        return [this, before, &progress] {
+            if (!changes->healthy() || changes->sequence() != before)
+                core::throw_source_changed_during_verification("verify-source-metadata");
+            if (progress) progress();
+        };
+    }
+
     bool confirm_delivery(ReadWindow* read, LocalChanges::FlushTiming* wait,
                           [[maybe_unused]] const std::function<void()>& progress = {}) {
 #ifdef __APPLE__
         if (read && !qualified_inventory.empty() && (!read->selected_only || !read->selection_inventory.empty())) {
             const auto start = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
             const bool quiet = changes->flush_for_query(wait);
+            // A full request and a closing selection already have a fixed
+            // epoch. Only a new selection may open on a later one.
+            const auto before = changes->sequence();
+            if (!changes->healthy() || ((!read->selected_only || read->epoch) &&
+                before != read->epoch.value_or(epoch))) return false;
             const bool changed = !read->selected_only &&
                 !observe_directories(config.root, exclusions.directories, &directories, nullptr);
             if (quiet && !changed) return true;
@@ -300,16 +315,15 @@ struct LocalQuerySession::Impl {
             // A timeout or an earlier drain in flight grants nothing.
             // Re-enumerate every eligible path, document
             // role, exclusion and file stamp under the publication lock.
-            const auto before = changes->sequence();
             if (read->selected_only && !read->epoch) read->epoch = before;
-            if (before != read->epoch.value_or(epoch)) return false;
             const auto checking = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
             DirectoryStamps candidate;
             if (changed && !observe_directories(config.root, exclusions.directories, nullptr, &candidate)) return false;
             try {
                 // Even our own late flush may predate an edit to an
                 // unselected file. Finish both membership and stamp checks.
-                const auto observed = core::observe_interactive_worktree_metadata(options, progress, classifications.get());
+                const auto observed = core::observe_interactive_worktree_metadata(
+                    options, inventory_checkpoint(before, progress), classifications.get());
                 const auto expected = read->selected_only ? read->selection_inventory : std::string_view(qualified_inventory);
                 if (observed.payload.empty() || digest(observed.payload) != expected) return false;
                 if (!read->selected_only &&
@@ -715,7 +729,10 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
     std::uintmax_t bytes = 0;
     std::map<std::string, core::FileMetadata> observed;
     if (edit) {
-        try { state.edits.verify(state.options, observation, *edit, edit_progress, state.classifications.get()); }
+        try {
+            state.edits.verify(state.options, observation, *edit,
+                state.inventory_checkpoint(observation.epoch, edit_progress), state.classifications.get());
+        }
         catch (const core::CliError&) { return nullptr; }
         catch (const fs::filesystem_error&) { return nullptr; }
     }

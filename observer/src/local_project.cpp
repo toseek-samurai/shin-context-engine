@@ -2122,9 +2122,15 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         if (capture) current.stale_profile_hash = options.profile.config_hash;
         auto source_watch = capture ? watch_sources(options) : SourceWatch{};
         current.membership = source_watch.hint();
-        if (current.membership && !request.maintenance_worktree.empty() && !fresh_kit && !engine_changed &&
-            !unfinished_import && core::SourceReadBatch::supports_recheck())
-            current.candidate_reads = std::make_unique<core::CandidateReads>(digest);
+        if (current.membership && !fresh_kit && !engine_changed && !unfinished_import) {
+            // Poll only the native sequence between batches. A lost stream
+            // still takes the ordinary complete verification path.
+            current.source_event = [source_watch] {
+                return source_watch.changes->healthy() && source_watch.changes->sequence() != source_watch.epoch;
+            };
+            if (!request.maintenance_worktree.empty() && core::SourceReadBatch::supports_recheck())
+                current.candidate_reads = std::make_unique<core::CandidateReads>(digest);
+        }
         auto observation = capture ?
             sample_for_qualification(config, root_identity, current, request.maintenance_progress) :
             sample_worktree(config, root_identity, fresh_kit, request.maintenance_progress);

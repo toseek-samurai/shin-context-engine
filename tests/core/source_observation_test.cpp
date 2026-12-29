@@ -259,6 +259,52 @@ void fingerprint_classification(const fs::path& parent) {
            capped.source_facts.contains("aaa"), "capping retained a provisional selection");
 }
 
+void interrupted_inventory(const fs::path& parent) {
+    Fixture fixture(parent);
+    RuntimeOptions options;
+    options.root = fixture.root / "audit";
+    fs::create_directory(options.root);
+    options.profile.automatic_project_files = true;
+    options.profile.source_fact_roots = {"."};
+    options.profile.source_fact_max_files = 10;
+    options.profile.source_fact_max_file_bytes = 1024 * 1024;
+    // One file per visitor batch, independent of directory order.
+    const std::vector<std::string> names{"a.cpp", "b.cpp", "c.cpp"};
+    const auto fill = [&](char value) {
+        for (const auto& name : names) {
+            const auto path = options.root / name;
+            std::ofstream(path, std::ios::binary) << std::string(ProjectFiles::text_batch_bytes, value);
+            fs::last_write_time(path, fs::file_time_type::clock::now() - std::chrono::seconds(10 * (value - 'a')));
+        }
+    };
+    fill('a');
+    const auto original = observe_worktree(options);
+    unsigned signals = 0;
+    DoctorSourceAudit audit;
+    const auto delayed = observe_worktree(options, &audit, [] { return false; }, nullptr, nullptr,
+                                          [&] { ++signals; return true; });
+    expect(signals == 1 && audit.scanned_files == names.size() && delayed.source_facts == original.source_facts,
+           "a late notification cancelled the audit or kept requesting extra checks");
+
+    audit = {};
+    bool closed = false, stopped = false;
+    try {
+        (void)observe_worktree(options, &audit, [&] { closed = true; return false; }, nullptr, nullptr, [&] {
+            fill('b');
+            return true;
+        });
+    } catch (const CliError& error) { stopped = error.code() == "file-changed-during-verification"; }
+    expect(stopped && !closed && audit.scanned_files == 1, "continued reading after a confirmed edit");
+
+    // A harmless early signal must not mask a later, undelivered change.
+    audit = {};
+    stopped = false;
+    try {
+        (void)observe_worktree(options, &audit, [&] { fill('c'); return true; }, nullptr, nullptr, [] { return true; });
+    } catch (const CliError& error) { stopped = error.code() == "file-changed-during-verification"; }
+    expect(stopped && audit.scanned_files == names.size(), "early probe replaced the final live stamp check");
+}
+
 void automatic_membership_and_exclusion_fences(const fs::path& parent) {
     Fixture fixture(parent);
     const auto& root = fixture.root;
@@ -1006,6 +1052,7 @@ int main(int argc, char** argv) {
         shin::context::inventory_path_guards();
         shin::context::text_classification_boundaries(argv[1]);
         shin::context::fingerprint_classification(argv[1]);
+        shin::context::interrupted_inventory(argv[1]);
         shin::context::manifest_order_and_edit_coverage(argv[1]);
         shin::context::automatic_membership_and_exclusion_fences(argv[1]);
         shin::context::layered_project_ignore_rules(argv[1]);

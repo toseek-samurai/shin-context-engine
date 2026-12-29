@@ -2344,6 +2344,14 @@ stream can recover during that read. Each later gate must obtain fresh
 evidence before sharing the audit. An unavailable stream or a changed
 sequence cannot supply that evidence.
 
+During a background source audit, the first native change notification can
+request one early check of the stamps of files already read. The owner does
+this between batches, after the readers join. A confirmed mismatch ends the
+superseded attempt. A delayed notification with matching stamps leaves the
+ordinary closing checks in place. A reader with a fixed epoch can stop a
+metadata walk as soon as that epoch is lost. The request cannot deliver
+evidence from the interrupted walk. Retry delays and queue limits still apply.
+
 If the source subscription could not start, the publisher compares the
 live inventory with the staged inputs before each validation gate. A
 confirmed source change during a gate also stops the attempt, even if

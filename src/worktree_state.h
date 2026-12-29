@@ -96,10 +96,13 @@ struct VerifiedSnapshot;
 class ProjectFileClassifications;
 // A cold audit can borrow names for directory lookups. It must still
 // discover the live selection and read the content of every selected file.
+// A source event can only request an early check of the stamps already
+// collected. It cannot certify the inventory or replace a closing check.
 WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
                                    const std::function<bool()>& unchanged_source_membership = {},
                                    const VerifiedSnapshot* name_hints = nullptr,
-                                   CandidateReads* candidate = nullptr);
+                                   CandidateReads* candidate = nullptr,
+                                   const std::function<bool()>& source_event = {});
 void require_worktree_stable(const RuntimeOptions& options, const WorktreeInventory& inventory);
 void require_worktree_metadata_stable(const RuntimeOptions& options, const WorktreeInventory& inventory);
 std::string worktree_metadata_payload(const WorktreeInventory& inventory);

@@ -262,9 +262,11 @@ void verify_inventory_stable(const RuntimeOptions& options, const CurrentInvento
 
 CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit,
                                         const std::function<bool()>& unchanged_source_membership,
-                                        const VerifiedSnapshot* name_hints, CandidateCapture& capture) {
+                                        const VerifiedSnapshot* name_hints, CandidateCapture& capture,
+                                        const std::function<bool()>& source_event) {
     CurrentInventory inventory;
     ProjectFiles::TextVisitor visit;
+    bool probed = false;
     if (options.profile.automatic_project_files) {
         visit = [&](std::span<const ProjectFiles::VerifiedText> batch) {
             for (const auto& item : batch) {
@@ -272,6 +274,13 @@ CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSou
                 if (audit && capture.output) capture.add(item);
                 inventory.source_facts.emplace(item.path, SourceState{item.path, "scanned",
                     item.content_hash, item.metadata.byte_count, item.metadata, true});
+            }
+            // The batch readers have joined. An event can be late or cover
+            // ignored files. Require a live mismatch before stopping, and
+            // never let a burst turn this linear walk into repeated scans.
+            if (audit && !probed && source_event && source_event()) {
+                probed = true;
+                verify_file_stamps(options, inventory);
             }
         };
     }
@@ -476,9 +485,10 @@ void WorktreeInventory::require_selection(const std::vector<std::string>& select
 
 WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit,
                                   const std::function<bool()>& unchanged_source_membership,
-                                  const VerifiedSnapshot* name_hints, CandidateReads* candidate) {
+                                  const VerifiedSnapshot* name_hints, CandidateReads* candidate,
+                                  const std::function<bool()>& source_event) {
     CandidateCapture capture(candidate);
-    auto inventory = load_current_inventory(options, audit, unchanged_source_membership, name_hints, capture);
+    auto inventory = load_current_inventory(options, audit, unchanged_source_membership, name_hints, capture, source_event);
     capture.finish(options.root, inventory);
     return inventory;
 }

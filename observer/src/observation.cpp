@@ -39,7 +39,7 @@ struct OpeningAudit {
             started = true;
             refresh_progress(progress, "observation-inventory");
             try { inventory = core::observe_worktree(options, &findings, current.membership, nullptr,
-                                                     candidate_reads.get()); }
+                                                     candidate_reads.get(), current.source_event); }
             catch (...) { failure = std::current_exception(); }
         };
     }
@@ -136,7 +136,7 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
             inventory = std::move(transfer->read.sources->inventory);
         } else if (!opening.started) {
             inventory = audit ? core::observe_worktree(options, &findings, current->membership, &*snapshot,
-                                                       opening.candidate_reads.get()) :
+                                                       opening.candidate_reads.get(), current->source_event) :
                                 core::observe_worktree(options);
         }
         refresh_progress(progress, "observation-comparison");

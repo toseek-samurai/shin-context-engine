@@ -37,6 +37,7 @@ struct CurrentObservation {
     std::unique_ptr<shin::context::AuditedWorktree> sources;
     std::unique_ptr<shin::context::CandidateReads> candidate_reads;
     std::function<bool()> membership;
+    std::function<bool()> source_event;
 };
 Json sample_for_qualification(const Config& config, const std::string& root_identity,
                               CurrentObservation& current, const std::function<void(const std::string&)>& progress = {});

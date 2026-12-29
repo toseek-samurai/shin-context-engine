@@ -4,6 +4,7 @@
 #include "shin/observer/local_rpc.h"
 #include "../src/local_refresh_deadline.h"
 #include "../src/local_refresh_pool.h"
+#include "resident_metric.h"
 #include <fstream>
 #include <iostream>
 #include <cmath>
@@ -125,18 +126,27 @@ void resident_frame_checks() {
         const auto frame = LocalResidentFrame::reply(rpc, reusable, Clock::now());
         check(frame.payload.find('\n') == std::string::npos, "worker emitted an embedded newline");
         const auto value = parse_json(frame.payload);
-        const auto& response = value.at("response");
-        const auto& metric = value.at("metric");
         check(frame.reusable == reusable && value.at("reusable") == reusable &&
               value.at("kind") == "response" && value.size() == 4, "worker frame shape changed");
-        check(metric.at("response_bytes") == response.dump().size() + 1 &&
-              metric.at("ok") == response.at("ok"), "metric did not describe the transmitted RPC");
+        check(test::valid_resident_metric(value), "invalid/private resident metric");
         return value;
     };
     auto rpc = local_rpc::reply("frame");
     rpc["ok"] = true;
     rpc["result"] = {{"ok", true}, {"phase_ms", {{"source", 0.25}}},
                      {"text", "quote \" and \\ and \n},\"reusable\":false – 世界"}};
+    const Json waits{{"index_lock", 0.125}, {"notifications", 0}, {"source_check", 1.5}};
+    auto timed = parse_json(LocalResidentFrame::reply(rpc, true, Clock::now(), waits).payload);
+    check(test::valid_resident_metric(timed) && timed.at("metric").at("reader_wait_ms") == waits,
+          "valid reader timings were lost");
+    auto& metric = timed.at("metric");
+    metric["reader_wait_ms"]["source_check"] = "private";
+    check(!test::valid_resident_metric(timed), "reader timing exposed text");
+    metric["reader_wait_ms"] = {{"path", 0.5}};
+    check(!test::valid_resident_metric(timed), "unknown reader timing accepted");
+    metric.erase("reader_wait_ms");
+    metric["query"] = "private";
+    check(!test::valid_resident_metric(timed), "unknown top-level metric accepted");
     auto& text = rpc.at("result").at("text").get_ref<std::string&>();
     text.push_back('\0');
     text.append(128 * 1024 - 1 - rpc.dump().size(), 'x');
@@ -393,8 +403,8 @@ void scenario() {
         for (int i = 1; i <= 3; ++i) {
             resident.send(query(first), deadline());
             const auto response = resident.receive(deadline());
-            check(response.at("metric").at("response_bytes") == response.at("response").dump().size() + 1,
-                  "resident response size includes wrapper or misses terminator");
+            check(test::valid_resident_metric(response) && response.at("metric").contains("reader_wait_ms"),
+                  "invalid/private resident query metric");
             const auto& work = response.at("response").at("result").at("work_performed");
             check(work.at("full_generations") == 0 && work.at("resident_hit") == true && work.at("request_sequence") == i,
                 "shared process lost resident session");

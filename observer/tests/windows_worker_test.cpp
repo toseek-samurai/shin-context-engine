@@ -2,6 +2,7 @@
 #include "shin/observer/local_service.h"
 #include "shin/observer/local_rpc.h"
 #include "shin/windows/transport.h"
+#include "resident_metric.h"
 #include "../../tests/core/windows_private_acl.h"
 #include <windows.h>
 #include <fstream>
@@ -71,10 +72,7 @@ Json resident_frame(native::Worker& process, const LocalProjectRequest& request,
 Json resident_exchange(native::Worker& process, const LocalProjectRequest& request) {
     const auto result = resident_frame(process, request, false);
     check(result.at("kind") == "response", "resident reply kind");
-    const auto& metric = result.at("metric");
-    check(metric.size() == (metric.contains("phase_ms") ? 6 : 5) &&
-        metric.at("response_bytes") == result.at("response").dump().size() + 1 &&
-        metric.at("ok") == result.at("response").at("ok"), "invalid/private resident metric");
+    check(test::valid_resident_metric(result), "invalid/private resident metric");
     return result;
 }
 void close_resident(native::Worker& process) {

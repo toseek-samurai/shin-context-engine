@@ -605,8 +605,8 @@ LocalResidentFrame LocalResidentWorker::run(const std::string& frame, Clock::tim
                 return notice("selection-busy");
         }
         response = local_rpc::reply(id);
-        // Only a long edited-file audit can ask once about new peers. A
-        // yield unwinds the entire selection, including its publication lock.
+        // Admission and edited-file verification share one check for new
+        // peers. A yield unwinds the selection and its publication lock.
         std::function<void()> edit_progress;
         if (check_waiters && checkpoint) {
             edit_progress = [&] {

@@ -123,6 +123,7 @@ struct ReadWindow {
     bool selected_only = false;
     std::optional<std::uint64_t> epoch;
     std::string_view selection_inventory;
+    const std::function<void()>& edit_progress;
 };
 
 void collect_paths(const Json& value, const SourceBindings& sources, std::set<std::string>& selected) {
@@ -286,7 +287,8 @@ struct LocalQuerySession::Impl {
         return files;
     }
 
-    bool confirm_delivery(ReadWindow* read, LocalChanges::FlushTiming* wait) {
+    bool confirm_delivery(ReadWindow* read, LocalChanges::FlushTiming* wait,
+                          [[maybe_unused]] const std::function<void()>& progress = {}) {
 #ifdef __APPLE__
         if (read && !qualified_inventory.empty() && (!read->selected_only || !read->selection_inventory.empty())) {
             const auto start = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
@@ -307,7 +309,7 @@ struct LocalQuerySession::Impl {
             try {
                 // Even our own late flush may predate an edit to an
                 // unselected file. Finish both membership and stamp checks.
-                const auto observed = core::observe_interactive_worktree_metadata(options, {}, classifications.get());
+                const auto observed = core::observe_interactive_worktree_metadata(options, progress, classifications.get());
                 const auto expected = read->selected_only ? read->selection_inventory : std::string_view(qualified_inventory);
                 if (observed.payload.empty() || digest(observed.payload) != expected) return false;
                 if (!read->selected_only &&
@@ -345,7 +347,10 @@ struct LocalQuerySession::Impl {
         // guard, and never replace the qualified epoch of this reader.
         const bool opening = read && read->selected_only && !read->epoch;
         if (opening) {
-            if (!confirm_delivery(read, wait))
+            // A delayed event can force a full walk before the edit lookup.
+            // Share its single scheduling checkpoint with the edit audit.
+            // A yield unwinds this request. Closing fences never yield.
+            if (!confirm_delivery(read, wait, read->edit_progress))
                 throw Error("project-updating", "Cannot establish a stable source selection.");
             if (!read->epoch) read->epoch = changes->sequence();
         }
@@ -476,9 +481,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         throw Error("selection-publication-busy", "The publication lock is busy. No selection was attempted.");
     // The published epoch is never advanced. Fence a single selection with
     // a fresh watch token while keeping all authority and artifact checks.
-    ReadWindow window;
-    window.selected_only = selected_only;
-    window.selection_inventory = selection_inventory;
+    ReadWindow window{selected_only, {}, selection_inventory, edit_progress};
     // A status probe occupies the same worker as a search. On macOS a
     // synchronous event drain can outlast the whole admission queue. Use
     // the same bounded drain and verified inventory fallback at both fences.

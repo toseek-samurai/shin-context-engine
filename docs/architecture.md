@@ -2642,10 +2642,14 @@ background validation and publication continue in full.
 When the observer first admits a selection, the service records the last
 arrival ticket. Among requests already waiting, the reader checks for
 matches on unchanged sources before committing to an edited file audit.
-An edited match can yield at most once. If no peer was queued initially,
+An edit selection can yield at most once. If no peer was queued initially,
 a slow inventory check can ask the service once about peers that joined
-while it was running. After one third of the contention budget, the next
-progress checkpoint can freeze a group of eligible waiters. An earlier
+while it was running. On macOS, a delayed notification can force this walk
+at admission, before the reader looks up a declaration. That walk and the
+edited-file audit share a single scheduling decision. The closing check
+always runs without a scheduling callback. After one third of the
+contention budget, the next progress checkpoint can freeze a group
+of eligible waiters. An earlier
 deferral prevents a new group from taking priority. The private exchange
 contains only a request ID and a scheduling decision. The reader releases
 its slot only after discarding the unfinished selection and its lock.
@@ -3087,8 +3091,10 @@ lock. A pending event flush cannot interrupt that walk. If an excluded
 file caused the change, the reader may refresh the directory stamps only
 after confirming an identical inventory and stable directory metadata.
 
-If the wait expires, or a drain is already in flight, the reader completes
-an independent walk of the live project under the publication lock.
+If the wait expires, or a drain is already in flight, the reader must
+complete an independent walk of the live project under the publication
+lock before serving an answer. A selection that yields during admission
+discards the walk and starts over on its next turn.
 A late flush may predate an edit to a file outside the returned excerpts.
 It cannot certify a partial walk, even for the request that started it.
 The walk can use the verified APFS directory checks described in

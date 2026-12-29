@@ -1042,10 +1042,39 @@ void delayed_first_selection(const fs::path& base, const fs::path& profiles) {
         {"selection_edits", digest(Json::array({Json::array({"quota.cpp", core::fnv1a64(fresh)})}).dump())}});
     const auto send = [&] { return parse_json(reader.execute(query.dump(), std::chrono::steady_clock::now()).payload); };
     const auto early = send();
+    // The edited-file event has not reached the reader yet. A scheduling
+    // checkpoint here can only come from the admission inventory, before
+    // looking up the edited declaration. Simulate elapsed time without a
+    // slow fixture or a longer execution deadline.
+    auto queued = query;
+    queued["check_edit_waiters"] = true;
+    unsigned admission_checks = 0;
+    const auto waiting = reader.execute(queued.dump(), std::chrono::steady_clock::now() - 1s,
+        [&](const Json& notice, auto) {
+            ++admission_checks;
+            check(notice == Json{{"kind", "edit-checkpoint"}, {"request_id", "edit-test"}},
+                  "admission checkpoint disclosed selection data");
+            return Json{{"request_id", "edit-test"}, {"yield", true}};
+        });
+    // A pending drain still requires a complete new comparison when the
+    // service declines the yield. A scheduling reply cannot verify a tree.
+    queued["selection_inventory"] = std::string(64, '0');
+    unsigned resumed_checks = 0;
+    const auto mismatched = reader.execute(queued.dump(), std::chrono::steady_clock::now() - 1s,
+        [&](const Json&, auto) {
+            ++resumed_checks;
+            return Json{{"request_id", "edit-test"}, {"yield", false}};
+        });
     resume.set_value();
     blocker.flush();
     check(early.at("kind") == "selection-busy" && !early.contains("response"),
           "delayed notification spent the only selection attempt before admission");
+    check(admission_checks == 1 && waiting.reusable && parse_json(waiting.payload) ==
+          Json{{"kind", "selection-deferred"}, {"request_id", "edit-test"}, {"reusable", true}},
+          "a slow admission inventory held the reader past a waiting peer");
+    check(resumed_checks == 1 && mismatched.reusable && parse_json(mismatched.payload) ==
+          Json{{"kind", "selection-pending"}, {"request_id", "edit-test"}, {"reusable", true}},
+          "a scheduling decision replaced the admission inventory check");
     const auto response = send();
     check(response.at("kind") == "response" && response.at("response").at("ok") == true &&
           response.at("response").at("result").at("source_context").get<std::string>().find("return 82;") != std::string::npos,

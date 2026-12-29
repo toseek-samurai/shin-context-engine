@@ -706,9 +706,11 @@ request duration. An absent field means no measurable interval was reported.
 During refresh, a request waiting for the new snapshot keeps its place.
 When several requests are already queued at the first confirmed change,
 the reader can serve verified unchanged sources before starting the more
-expensive audit of an edited file. A long audit can also yield once to
-requests that arrived during its first part. The reader discards the
-unfinished selection and checks the edit again from scratch. Arrival
+expensive audit of an edited file. A long check can also yield once to
+requests that arrive while it runs. On macOS this can happen as early
+as the initial inventory check if filesystem notifications are delayed.
+Both checks share the same opportunity to yield. The reader discards
+the unfinished selection and checks it again from scratch. Arrival
 order is preserved within each group. Further arrivals cannot jump ahead
 of a deferred edit. The service counts all intervals
 waiting for a busy reader or execution slot against the same 500 ms. Waiting

@@ -14,12 +14,24 @@
 namespace shin::context {
 ExpectedFile::ExpectedFile(std::string bytes, bool compact)
     : size_(bytes.size()), bytes_(std::move(bytes)), packed_(build_scratch_storage()) {
-    if (!compact || size_ < 1024 * 1024) return;
-    try { pack(); }
-    catch (const std::bad_alloc&) {
-        // The original representation stays usable if the optional
-        // reservation or scratch allocation cannot be satisfied.
-    }
+    if (compact) try_pack();
+}
+
+void ExpectedFile::try_pack(std::string* hash) {
+#ifdef SHIN_APPLE_COMPRESSION
+    if (size_ < 1024 * 1024 || !packed_.empty()) return;
+    const auto attempt = [&] {
+        try { pack(); }
+        catch (const std::bad_alloc&) {
+            // The original bytes stay available if optional storage fails.
+        }
+    };
+    if (hash) *hash = hash_snapshot_artifact(bytes_, attempt);
+    else attempt();
+    if (!packed_.empty()) std::string{}.swap(bytes_);
+#else
+    (void)hash;
+#endif
 }
 
 void ExpectedFile::pack() {
@@ -44,7 +56,6 @@ void ExpectedFile::pack() {
     }
     packed_.swap(packed);
     offsets_.swap(offsets);
-    std::string{}.swap(bytes_);
 #endif
 }
 
@@ -72,11 +83,31 @@ bool ExpectedFile::matches(std::size_t offset, std::string_view block) const {
 #endif
 }
 
+static bool may_pack(const std::string& path) {
+    static const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    static const auto links = (kGeneratedDir / "links.jsonl").generic_string();
+    return path != manifest && path != links;
+}
+
 ValidationOutput::ValidationOutput(GeneratedOutput output, bool compact) : GeneratedCounts(output) {
-    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
-    const auto links = (kGeneratedDir / "links.jsonl").generic_string();
     for (auto& [path, bytes] : output.files)
-        files.try_emplace(path, std::move(bytes), compact && path != manifest && path != links);
+        files.try_emplace(path, std::move(bytes), compact && may_pack(path));
+}
+
+std::string ValidationOutput::append(std::string path, std::string bytes, bool incremental) {
+    constexpr long long threshold = 32 * 1024 * 1024;
+    const auto total = generated_bytes + static_cast<long long>(bytes.size());
+    if (incremental && generated_bytes < threshold && total >= threshold) {
+        for (auto& [name, file] : files)
+            if (may_pack(name)) file.try_pack();
+    }
+    const bool compact = incremental && total >= threshold && may_pack(path);
+    auto [entry, inserted] = files.try_emplace(std::move(path), std::move(bytes), false);
+    if (!inserted) throw std::logic_error("Duplicate validation artifact");
+    std::string hash;
+    if (compact) entry->second.try_pack(&hash);
+    generated_bytes = total;
+    return hash.empty() ? fnv1a64(entry->second.plain()) : hash;
 }
 
 namespace {
@@ -127,15 +158,10 @@ std::string ValidationGeneration::open(const RuntimeOptions& options, const Work
         sources = std::make_unique<AuditedWorktree>();
         auto output = generate_opening(options, *expected, *sources);
         if (static_cast<std::uintmax_t>(output.generated_bytes) <= maximum_bytes_) {
-            // Both passes have finished rendering. Release the prior inputs
-            // before packing the independent expectation. Over-budget opens
-            // may still need those inputs for ordinary uncached generation.
+            // An over-budget opening still needs its prior inputs for
+            // ordinary uncached generation.
             if (options.incremental_sources) options.incremental_sources->release_segments();
-            const auto storing = SteadyClock::now();
-            const bool compact = options.incremental_sources && output.generated_bytes >= 32 * 1024 * 1024;
-            opening = std::make_shared<const ValidationOutput>(std::move(output), compact);
-            input_timings_["input_render_ms"] = input_timings_.at("input_render_ms").get<double>() +
-                elapsed_ms_since(storing);
+            opening = std::make_shared<const ValidationOutput>(std::move(output));
         }
     }
     // Admission checks the complete observed inventory against the original,

@@ -49,7 +49,11 @@ public:
     // owner and all remaining consumers' inputs through the global merge.
     void project_sealed_facts(std::size_t index, const std::string& path,
                               std::vector<FactRow>& rows);
-    void seal_segments(const std::string& facts, const std::string& terms);
+    // The lexical buffer can be released before retained facts are joined.
+    // Do not install either seal until the complete fact layout is checked.
+    struct TermSeal { std::size_t bytes; std::string hash; };
+    TermSeal seal_terms(const std::string& terms) const;
+    void seal_segments(const std::string& facts, TermSeal terms);
     void load_segments(const fs::path& root, std::size_t fact_bytes, std::size_t term_bytes,
                        const std::string& fact_hash, const std::string& term_hash);
     // Under the old publication lock, replace verified heap buffers with

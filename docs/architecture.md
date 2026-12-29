@@ -2359,6 +2359,16 @@ the notification has yet to arrive. The worker discards the provisional
 expectation and checks authority before reporting the edit. Standalone
 validation still regenerates independently for diagnostics.
 
+During `candidate-build` the worker sends each completed file to a private
+staging directory as soon as its offsets and segment identities are known.
+It enforces the file and cumulative byte limits before each write. When
+cloning is available, the worker holds a shared publication lock while
+copying and patching that file. Each clone must match the new rendering
+block by block, including its final length. The manifest comes last and
+lists the original bytes in path order. Failed preparation discards the
+stage. The active index still requires the full validation and publication
+checks. Standalone generation keeps its ordinary in-memory output.
+
 For a staged automatic update the independent generation runs during
 `candidate-inputs`. The opening audit uses its fresh file reads, including
 the reads of files whose extraction was reusable. Each read checks the
@@ -2377,8 +2387,16 @@ The original byte count determines eligibility and all limits. For an
 independent output of at least 32 MiB, files of at least 1 MiB qualify
 when the encoded payload saves at least a quarter of their size. The
 manifest and link rows stay directly readable. The storage is private to
-one validation attempt. A failed reservation or an unsuitable file keeps
+one validation attempt. As soon as the cumulative size reaches the threshold,
+the worker also considers earlier files for compression. It can then release
+the plain lexical dictionary before joining the fact ranges. A failed
+reservation or an unsuitable file keeps
 the ordinary bytes. Other platforms use the same comparisons on plain bytes.
+
+For a file of at least 8 MiB, a second worker can hash the same immutable
+bytes during staging or compression. The caller waits for both operations
+before releasing the buffer or accepting the result. A one-worker limit
+keeps both operations on the caller.
 
 Each comparison reads the actual file again and checks every matching
 64 KiB block against the decoded expectation, including the length of the

@@ -74,6 +74,43 @@ void staged_blocks(const fs::path& base) {
            "missing clone source did not fall back to writing expected bytes");
 }
 
+void streamed_candidate(const RuntimeOptions& options, const GeneratedOutput& expected, const fs::path& candidate) {
+    namespace io = shin::generated_io;
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    const std::map<std::string, std::string> previous{{manifest, "original"}};
+    io::publish_snapshot(candidate, kGeneratedDir, previous);
+    fs::path prepared;
+    std::vector<std::string> order;
+    const auto stage = [&](std::size_t fail_at) {
+        order.clear();
+        io::publish_staged_snapshot(candidate, kGeneratedDir, [&](const fs::path& directory) {
+            prepared = directory;
+            generate_candidate_files(options.profile, options.root, nullptr, {},
+                [&](const std::string& path, const std::string& content) {
+                    expect(read_file(candidate / manifest) == "original", "partial output escaped the private stage");
+                    expect(expected.files.at(path) == content, "streamed bytes differ from ordinary generation");
+                    if (order.size() == fail_at) throw std::length_error("test output budget");
+                    io::stage_generated_file(directory, kGeneratedDir, path, content, candidate);
+                    order.push_back(path);
+                });
+        });
+    };
+    for (const auto limit : {std::size_t{2}, expected.files.size() - 1}) {
+        bool refused = false;
+        try { stage(limit); }
+        catch (const std::length_error&) { refused = true; }
+        expect(refused && !fs::exists(prepared) && order.size() == limit &&
+               !io::publication_in_progress(candidate) && read_file(candidate / manifest) == "original",
+               "interrupted streaming left a partial index or lost its previous head");
+    }
+    stage(expected.files.size());
+    expect(order.size() == expected.files.size() && order.back() == manifest &&
+           std::set<std::string>(order.begin(), order.end()).size() == order.size(),
+           "stream did not finish with one manifest after each distinct file");
+    for (const auto& [path, content] : expected.files)
+        expect(read_file(candidate / path) == content, "streamed candidate changed after staging");
+}
+
 #ifdef __APPLE__
 void closing_directory(const fs::path& base, const fs::path& registry) {
     RuntimeOptions options;
@@ -993,6 +1030,7 @@ void test(const fs::path& base, const fs::path& registry) {
     check_fact_prefix(options);
     check_metadata_batches(options, base / "metadata");
     const auto output = generate_outputs(options.profile, options.root);
+    streamed_candidate(options, output, base / "streamed-candidate");
     streamed_link_checks(options, base / "streamed-links", output.files);
     doctor_streams(options, base / "doctor-streams", output);
     refresh_snapshot_checks(options, base / "large-index", output.files);

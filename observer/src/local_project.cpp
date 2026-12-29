@@ -302,7 +302,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
     std::size_t saved_reads = 0;
     unsigned staging_probes = 0;
     {
-        const auto generated = prepare_with_source_fence(verify_authority, source_fence, [&] {
+        prepare_with_source_fence(verify_authority, source_fence, [&] {
             core::CandidateReadProvider supply;
             if (candidate_reads && incremental && source_watch.unchanged()) {
                 supply = stage_candidate_reads(*candidate_reads, *source_watch.changes, source_watch.epoch,
@@ -312,22 +312,26 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                     });
             }
             if (!supply) candidate_reads.reset();
-            return core::generate_outputs(options.profile, options.root, nullptr, options.incremental_sources.get(), supply);
+            // Only the private candidate can see incomplete output. Each
+            // clone is patched against this rendering in full. Never keep
+            // the active publication locked during extraction or encoding.
+            shin::generated_io::publish_staged_snapshot(candidate.path, core::kGeneratedDir, [&](const fs::path& stage) {
+                std::uintmax_t total = 0;
+                core::generate_candidate_files(options.profile, options.root, options.incremental_sources.get(), supply,
+                    [&](const std::string& path, const std::string& bytes) {
+                        if (bytes.size() > config.max_file_bytes || bytes.size() > config.max_snapshot_bytes - total)
+                            throw Error("refresh-output-budget", "Candidate exceeds the local publication budget.");
+                        total += bytes.size();
+                        const auto lock = incremental ? core::lock_index_for_read(options.out_root) : nullptr;
+                        const auto matched = shin::generated_io::stage_generated_file(
+                            stage, core::kGeneratedDir, path, bytes, incremental ? options.out_root : fs::path{});
+                        staged.bytes += matched.bytes;
+                        staged.files += matched.files;
+                    });
+            });
         });
         if (candidate_reads) saved_reads = candidate_reads->reused_files;
         candidate_reads.reset();
-        std::uintmax_t generated_bytes = 0;
-        for (const auto& [path, content] : generated.files) {
-            (void)path;
-            if (content.size() > config.max_file_bytes || content.size() > config.max_snapshot_bytes - generated_bytes)
-                throw Error("refresh-output-budget", "Candidate exceeds the local publication budget.");
-            generated_bytes += content.size();
-        }
-        if (incremental) {
-            const auto lock = core::lock_index_for_read(options.out_root);
-            staged = shin::generated_io::publish_snapshot_delta(candidate.path, core::kGeneratedDir,
-                                                                generated.files, options.out_root);
-        } else shin::generated_io::publish_snapshot(candidate.path, core::kGeneratedDir, generated.files);
     }
     // Keep the subscription and its original epoch across staging, never the
     // observation lock or its verdict. The opening audit still reads all inputs.

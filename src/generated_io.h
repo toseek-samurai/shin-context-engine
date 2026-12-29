@@ -69,6 +69,11 @@ void publish_snapshot(const std::filesystem::path& out_root,
 struct StagingReuse {
     std::uintmax_t files = 0, bytes = 0;
 };
+// Only inside the private directory supplied by publish_staged_snapshot.
+StagingReuse stage_generated_file(const std::filesystem::path& stage,
+                                  const std::filesystem::path& generated_relative_root,
+                                  const std::string& path, const std::string& content,
+                                  const std::filesystem::path& previous);
 StagingReuse publish_snapshot_delta(const std::filesystem::path& out_root,
                                     const std::filesystem::path& generated_relative_root,
                                     const std::map<std::string, std::string>& files,

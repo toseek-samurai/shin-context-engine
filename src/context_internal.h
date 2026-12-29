@@ -295,6 +295,11 @@ DiscoveryResult discover_project(const fs::path& root, const ProjectFiles* proje
 // Called synchronously, at most once, after live discovery and document
 // parsing. A declined handoff leaves the ordinary pinned reads in place.
 using CandidateReadProvider = std::function<CandidateReads*()>;
+// Synchronous handoff to a private stage only. A rendered file is not a
+// qualified publication. The manifest follows all its dependencies.
+using GeneratedFileConsumer = std::function<void(const std::string&, const std::string&)>;
+void generate_candidate_files(const Profile& profile, const fs::path& root, IncrementalSources* reuse,
+                               const CandidateReadProvider& candidate, const GeneratedFileConsumer& consume);
 GeneratedOutput generate_outputs(const Profile& profile,
                                  const fs::path& root,
                                  BuildPhaseTimings* timings = nullptr, IncrementalSources* reuse = nullptr,

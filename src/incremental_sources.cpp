@@ -616,15 +616,19 @@ std::string FactPublicationPlan::join(std::string fresh) const {
     return joined;
 }
 
-void IncrementalSources::seal_segments(const std::string& facts, const std::string& terms) {
-    if (facts.empty() || facts.size() > max_segment_bytes || terms.size() > max_segment_bytes - facts.size()) return;
+IncrementalSources::TermSeal IncrementalSources::seal_terms(const std::string& terms) const {
+    return {terms.size(), terms.size() <= max_segment_bytes ? digest(terms) : std::string{}};
+}
+
+void IncrementalSources::seal_segments(const std::string& facts, TermSeal terms) {
+    if (facts.empty() || facts.size() > max_segment_bytes || terms.bytes > max_segment_bytes - facts.size()) return;
     std::size_t bytes = 0;
     for (const auto& [path, file] : next) { (void)path; bytes += file.facts.bytes; }
     if (bytes != facts.size()) return;
     fact_bytes = facts.size();
-    term_bytes = terms.size();
+    term_bytes = terms.bytes;
     facts_sha256 = digest(facts);
-    terms_sha256 = digest(terms);
+    terms_sha256 = std::move(terms.hash);
 }
 
 void IncrementalSources::document(const Profile& profile, const SourceDoc& doc,

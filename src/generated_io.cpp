@@ -618,24 +618,28 @@ bool clone_staged_file(const fs::path& source, const fs::path& target) {
     return false;
 }
 
+StagingReuse stage_generated_file(const fs::path& stage, const fs::path& generated_relative_root,
+                                 const std::string& path, const std::string& content, const fs::path& previous) {
+    const auto relative = generated_file_relative_path(generated_relative_root, path);
+    const auto target = stage / relative;
+    if (!previous.empty()) {
+        fs::create_directories(target.parent_path());
+        if (clone_staged_file(previous / generated_relative_root / relative, target))
+            return patch_clone(target, content);
+    }
+    write_private_file(target, content);
+    return {};
+}
+
 StagingReuse publish_snapshot_delta(const fs::path& out_root, const fs::path& generated_relative_root,
                                     const std::map<std::string, std::string>& files, const fs::path& previous) {
     if (files.empty()) throw std::runtime_error("Generated snapshot has no files");
     StagingReuse reused;
     publish_staged_snapshot(out_root, generated_relative_root, [&](const fs::path& stage) {
         for (const auto& [path, content] : files) {
-            const auto relative = generated_file_relative_path(generated_relative_root, path);
-            const auto target = stage / relative;
-            if (!previous.empty()) {
-                fs::create_directories(target.parent_path());
-                if (clone_staged_file(previous / generated_relative_root / relative, target)) {
-                    const auto matched = patch_clone(target, content);
-                    reused.bytes += matched.bytes;
-                    reused.files += matched.files;
-                    continue;
-                }
-            }
-            write_private_file(target, content);
+            const auto matched = stage_generated_file(stage, generated_relative_root, path, content, previous);
+            reused.bytes += matched.bytes;
+            reused.files += matched.files;
         }
     });
     return reused;

@@ -2,6 +2,7 @@
 
 #include "context_types.h"
 #include "worktree_state.h"
+#include <memory_resource>
 #include <mutex>
 
 namespace shin::context {
@@ -9,8 +10,8 @@ namespace shin::context {
 struct AuditedWorktree;
 struct PublicationObservation;
 
-// A comparison can hold an exact, lossless private copy in blocks. The
-// publisher always requires a GeneratedOutput with ordinary file bodies.
+// A comparison can hold an exact, lossless private copy in blocks.
+// Neither publication route can consume this representation.
 class ExpectedFile {
 public:
     static constexpr std::size_t block_size = 64 * 1024;
@@ -20,6 +21,8 @@ public:
     std::string_view plain() const;
     bool matches(std::size_t offset, std::string_view block) const;
 private:
+    friend struct ValidationOutput;
+    void try_pack(std::string* hash = nullptr);
     void pack();
     std::size_t size_;
     std::string bytes_;
@@ -28,7 +31,11 @@ private:
 };
 
 struct ValidationOutput : GeneratedCounts {
+    ValidationOutput() = default;
     explicit ValidationOutput(GeneratedOutput output, bool compact = false);
+    // Hand off each artifact after its last consumer. The threshold uses
+    // completed logical bytes, never a prediction or the staged manifest.
+    std::string append(std::string path, std::string bytes, bool incremental);
     std::map<std::string, ExpectedFile> files;
 };
 
@@ -71,7 +78,7 @@ public:
     std::shared_ptr<const ValidationOutput> acquire(const RuntimeOptions& options);
     Json metrics() const;
 private:
-    GeneratedOutput generate_opening(const RuntimeOptions& options, const WorktreeInventory& expected,
+    ValidationOutput generate_opening(const RuntimeOptions& options, const WorktreeInventory& expected,
                                      AuditedWorktree& observation);
     std::string open(const RuntimeOptions& options, const WorktreeInventory* expected,
                      PublicationObservation* observation);

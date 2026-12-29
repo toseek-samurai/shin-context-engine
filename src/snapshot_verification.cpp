@@ -232,6 +232,18 @@ void hash_snapshot_artifacts(const std::vector<std::uintmax_t>& sizes,
     parallel_for_indices(order.size(), [&](auto i) { hash_one(order[i]); }, kRefreshSnapshotReaders);
 }
 
+std::string hash_snapshot_artifact(std::string_view bytes, const std::function<void()>& consume) {
+    if (bytes.size() < kConcurrentSnapshotBytes || worker_count_for_items(2) < 2) {
+        consume();
+        return fnv1a64(bytes);
+    }
+    // The future joins even when the writer throws. Neither task owns
+    // another file, and the digest always covers the complete rendering.
+    auto hash = std::async([bytes] { return fnv1a64(bytes); });
+    consume();
+    return hash.get();
+}
+
 FileFingerprint stream_snapshot_file(const fs::path& path, std::uintmax_t expected_bytes,
                                      const std::function<void(std::string_view)>& consume) {
     const auto metadata = file_metadata(path);

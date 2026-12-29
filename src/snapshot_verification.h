@@ -54,6 +54,8 @@ inline constexpr std::uintmax_t kConcurrentSnapshotBytes = 8 * 1024 * 1024;
 // order, irrespective of the order in which large artifacts were hashed.
 void hash_snapshot_artifacts(const std::vector<std::uintmax_t>& sizes,
                              const std::function<void(std::size_t)>& hash_one);
+// The caller keeps the bytes immutable until both readers have returned.
+std::string hash_snapshot_artifact(std::string_view bytes, const std::function<void()>& consume);
 // A large refresh may lend two of its four reader slots to independent
 // source work on the caller's thread. If the callback did not run, the
 // caller must still do that work. No unverified artifact is exposed.

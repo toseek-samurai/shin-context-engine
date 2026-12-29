@@ -102,6 +102,53 @@ void comparison_blocks(const fs::path& base) {
     expect(compare().current(false), "comparison retained the previous drift result");
 }
 
+void progressive_comparison() {
+    constexpr auto mib = 1024U * 1024U;
+    const std::string before(mib, 'a'), later(kConcurrentSnapshotBytes + 1, 'z');
+    const auto links = (kGeneratedDir / "links.jsonl").generic_string();
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    ValidationOutput expected;
+    expect(expected.append("first", before, true) == fnv1a64(before), "wrong digest below the packing threshold");
+    expected.append(links, std::string(31 * mib - 1, 'b'), true);
+    const auto& first = expected.files.at("first");
+    expect(first.plain() == before && expected.generated_bytes == 32 * mib - 1,
+           "a small comparison was packed before the logical threshold");
+    expected.append("edge", "x", true);
+    expect(expected.generated_bytes == 32 * mib && expected.files.at(links).plain().size() == 31 * mib - 1,
+           "packing changed logical bytes or hid link dependencies");
+    expect(expected.append("last", later, true) == fnv1a64(later), "packed digest differs from the plain bytes");
+    expected.append(manifest, before, true);
+    const auto& last = expected.files.at("last");
+    expect(first.matches(0, std::string_view(before).substr(0, ExpectedFile::block_size)) &&
+           last.matches(0, std::string_view(later).substr(0, ExpectedFile::block_size)) &&
+           expected.files.at(manifest).plain() == before &&
+           expected.generated_bytes == 33 * mib + static_cast<long long>(later.size()),
+           "progressive comparison lost plain integrity or the manifest");
+#ifdef SHIN_APPLE_COMPRESSION
+    expect(first.retained() < mib && last.retained() < mib,
+           "files before and after the threshold must both be compacted");
+#else
+    expect(first.plain() == before && last.plain() == later, "portable comparison lost a complete file");
+#endif
+    expect(last.matches(later.size() - 1, "z") && !last.matches(later.size() - 1, "x"),
+           "the final one-byte validation block was not compared");
+    for (const auto workers : {1u, 2u}) {
+        const ScopedWorkerLimit limit(workers);
+        unsigned calls = 0;
+        const auto owner = std::this_thread::get_id();
+        const auto hash = hash_snapshot_artifact(later, [&] {
+            ++calls;
+            expect(std::this_thread::get_id() == owner, "staging callback left its owner");
+        });
+        expect(calls == 1 && hash == fnv1a64(later), "staging repeated the write or changed the digest");
+        bool failed = false;
+        try {
+            (void)hash_snapshot_artifact(later, [] { throw std::length_error("private stage refused"); });
+        } catch (const std::length_error&) { failed = true; }
+        expect(failed, "a successful hash hid the failed write");
+    }
+}
+
 void staged_profile_check(RuntimeOptions staged, std::size_t count) {
     staged.validation_checkpoint = [] {};
     unsigned checks = 0;
@@ -154,6 +201,7 @@ void staged_profile_check(RuntimeOptions staged, std::size_t count) {
 void test(const fs::path& base, const fs::path& registry) {
     comparison_order(base);
     comparison_blocks(base);
+    progressive_comparison();
     RuntimeOptions options;
     options.root = base / "root"; options.out_root = base / "index"; options.profile_dir = base / "profiles";
     auto profile = parse_json_text(read_file(registry / "generic-source.json"), "profile");

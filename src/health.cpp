@@ -865,7 +865,10 @@ static ProfileCheckResult check_profile(const RuntimeOptions& options, bool stri
 }
 
 ProfileCheckResult validate_profile(const RuntimeOptions& options, bool strict) {
-    return check_profile(options, strict, false);
+    const bool verified_nonempty = strict && options.profile.automatic_project_files &&
+        !options.generation_admission && !options.generated_snapshot && options.validation_generation &&
+        options.validation_generation->confirm_profile_sources(options);
+    return check_profile(options, strict, verified_nonempty);
 }
 
 ProfileCheckResult validate_profile_at_close(const RuntimeOptions& options, const WorktreeInventory& inventory) {

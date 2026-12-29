@@ -2302,6 +2302,13 @@ rules and link dependencies. Lost or dirty observations restore complete
 checks. A closing pass always rechecks the full selection and source bytes
 before admission, even if the event stream missed a change.
 
+During a staged automatic refresh, strict profile validation needs to know
+whether at least one eligible source exists. It can use a nonempty count
+from the independent opening read after rechecking all selected file
+identities and exclusion rules between two successful observation drains.
+If either drain fails, the profile check scans the current selection.
+This evidence cannot admit a reader or replace the closing byte check.
+Standalone checks and cold qualification do not use this shortcut.
 
 On macOS an optional membership check waits up to 20 ms for a synchronous
 event drain on a separate queue. Each shared stream allows one pending

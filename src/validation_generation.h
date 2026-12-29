@@ -41,6 +41,9 @@ public:
     // inventory after generation. The caller retains the same read lock.
     std::string start_qualification(const RuntimeOptions& options, PublicationObservation observation);
     std::unique_ptr<AuditedWorktree> finish_refresh(const RuntimeOptions& options);
+    // Only answers the strict profile's nonempty-source question. The
+    // expected output remains private until acquire checks its dependencies.
+    bool confirm_profile_sources(const RuntimeOptions& options);
     const DoctorSourceAudit* refresh_audit(const RuntimeOptions& options);
     std::shared_ptr<const GeneratedOutput> acquire(const RuntimeOptions& options);
     Json metrics() const;
@@ -49,6 +52,8 @@ private:
                                      AuditedWorktree& observation);
     std::string open(const RuntimeOptions& options, const WorktreeInventory* expected,
                      PublicationObservation* observation);
+    void verify_inventory(const RuntimeOptions& options, bool complete);
+    bool verify_watched_inputs(const RuntimeOptions& options);
     void verify_inputs(const RuntimeOptions& options, bool closing = false);
     std::function<bool()> unchanged_membership_;
     std::optional<DoctorSourceAudit> audit_;

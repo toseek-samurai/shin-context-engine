@@ -54,6 +54,55 @@ void comparison_order(const fs::path& base) {
     expect(previous.empty() && missing.missing_files == std::vector<std::string>{"b", manifest},
            "a missing manifest inherited an earlier identity");
 }
+void staged_profile_check(RuntimeOptions staged, std::size_t count) {
+    staged.validation_checkpoint = [] {};
+    unsigned checks = 0;
+    const auto check = [&] { return capture([&] { return run_profile_check(staged, {"--strict"}); }); };
+    staged.validation_generation = ValidationGeneration::for_refresh(staged, [&] { ++checks; return true; });
+    const auto ordinary = check();
+    expect(!checks && !ordinary.first, "profile consulted a watch before the opening audit");
+    auto& validation = *staged.validation_generation;
+    validation.start_refresh(staged, observe_worktree(staged));
+    (void)validate_profile(staged, false);
+    expect(!checks, "non-strict profile consulted the staged audit");
+    expect(check() == ordinary && checks == 2 && validation.metrics().at("metadata_only_files") == count,
+           "strict profile repeated discovery instead of checking the live opening audit");
+    expect(!validation.refresh_audit(staged) && validation.metrics().at("full_passes") == 0,
+           "profile check prematurely admitted the expected generation");
+    expect(validation.acquire(staged) && validation.finish_refresh(staged) &&
+           validation.metrics().at("verified_source_files") == count,
+           "profile evidence replaced final verification");
+    const auto previous = checks;
+    expect(check() == ordinary && checks == previous, "completed validation supplied a later profile check");
+
+    // If either drain fails, the fallback must see the current selection,
+    // including changes between the metadata check and the second drain.
+    for (unsigned lost : {1u, 2u}) {
+        checks = 0;
+        staged.validation_generation = ValidationGeneration::for_refresh(staged, [&] {
+            if (++checks != lost) return true;
+            write(staged.root / ".shinignore", "*\n");
+            return false;
+        });
+        staged.validation_generation->start_refresh(staged, observe_worktree(staged));
+        const auto fallback = check();
+        expect(checks == lost && staged.validation_generation->metrics().at("metadata_only_files") == 0,
+               "an uncertain watch supplied profile evidence");
+        staged.validation_generation.reset();
+        expect(fallback.first && fallback == check() && fallback.second.dump().find("no-indexable-source-files") !=
+               std::string::npos, "lost watch bypassed ordinary source selection");
+        fs::remove(staged.root / ".shinignore");
+    }
+    staged.validation_generation = ValidationGeneration::for_refresh(staged, [] { return true; });
+    staged.validation_generation->start_refresh(staged, observe_worktree(staged));
+    write(staged.root / "src/.gitignore", "absent.js\n");
+    bool stopped = false;
+    try { (void)check(); }
+    catch (const CliError& error) { stopped = error.code() == "file-changed-during-verification"; }
+    fs::remove(staged.root / "src/.gitignore");
+    expect(stopped, "a quiet watch hid a changed rule with unchanged selection");
+}
+
 void test(const fs::path& base, const fs::path& registry) {
     comparison_order(base);
     RuntimeOptions options;
@@ -118,6 +167,7 @@ void test(const fs::path& base, const fs::path& registry) {
     write(options.root / "src/.gitignore", "absent.js\n");
     expect(rejects_opening(prior), "opening accepted different rules with unchanged selection");
     fs::remove(options.root / "src/.gitignore");
+    staged_profile_check(options, count);
     auto shared = refresh();
     const auto started = generation_execution_count();
     const auto baseline = observe_worktree(options);

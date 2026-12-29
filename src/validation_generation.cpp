@@ -92,6 +92,16 @@ std::unique_ptr<AuditedWorktree> ValidationGeneration::finish_refresh(const Runt
     return std::make_unique<AuditedWorktree>(std::move(sources_), std::move(*audit_));
 }
 
+bool ValidationGeneration::confirm_profile_sources(const RuntimeOptions& options) {
+    const std::lock_guard guard(mutex_);
+    if (!opening_ || !opened_ || disabled_ || !options.validation_checkpoint ||
+        !options.profile.bootstrap_only || !audit_ || !audit_->scanned_files ||
+        audit_->scanned_files != sources_.source_facts.size()) return false;
+    // start_refresh independently compared the complete selection, including
+    // content, caps and roles. A cold qualification has no staged opening.
+    return verify_watched_inputs(options);
+}
+
 const DoctorSourceAudit* ValidationGeneration::refresh_audit(const RuntimeOptions& options) {
     const std::lock_guard guard(mutex_);
     if (!generated_ || disabled_ || !audit_ ||
@@ -100,30 +110,34 @@ const DoctorSourceAudit* ValidationGeneration::refresh_audit(const RuntimeOption
     return &*audit_;
 }
 
-void ValidationGeneration::verify_inputs(const RuntimeOptions& options, bool closing) {
-    const auto started = SteadyClock::now();
-    const auto fence = [&](bool complete = true) {
-        verify_binding(options);
-        ++inventory_checks_;
-        if (complete) require_worktree_stable(options, sources_);
-        else require_worktree_metadata_stable(options, sources_);
-        for (const auto& [path, exists] : links_)
-            if (observed_link_exists(options.profile.automatic_project_files, root_, path) != exists) changed();
-        if (retool_ && retool_generation_environment(root_, fact_paths_) != retool_environment_) changed();
-    };
+void ValidationGeneration::verify_inventory(const RuntimeOptions& options, bool complete) {
+    verify_binding(options);
+    ++inventory_checks_;
+    if (complete) require_worktree_stable(options, sources_);
+    else require_worktree_metadata_stable(options, sources_);
+    for (const auto& [path, exists] : links_)
+        if (observed_link_exists(options.profile.automatic_project_files, root_, path) != exists) changed();
+    if (retool_ && retool_generation_environment(root_, fact_paths_) != retool_environment_) changed();
+}
+
+bool ValidationGeneration::verify_watched_inputs(const RuntimeOptions& options) {
     // A quiet stream is only a hint between the complete opening and
     // closing scans. Check every selected identity, exclusion and dependency
     // even here. An event or an unhealthy stream restores full verification.
-    if (!closing && unchanged_membership_ && unchanged_membership_()) {
-        fence(false);
-        if (unchanged_membership_()) {
-            rechecked_metadata_files_ += sources_.source_facts.size();
-            needs_close_ = true;
-            verification_ms_ += elapsed_ms_since(started);
-            return;
-        }
-    }
-    fence();
+    const auto started = SteadyClock::now();
+    if (!unchanged_membership_ || !unchanged_membership_()) return false;
+    verify_inventory(options, false);
+    if (!unchanged_membership_()) return false;
+    rechecked_metadata_files_ += sources_.source_facts.size();
+    needs_close_ = true;
+    verification_ms_ += elapsed_ms_since(started);
+    return true;
+}
+
+void ValidationGeneration::verify_inputs(const RuntimeOptions& options, bool closing) {
+    const auto started = SteadyClock::now();
+    if (!closing && verify_watched_inputs(options)) return;
+    verify_inventory(options, true);
     const auto checked = SteadyClock::now();
     // Both inventories stay immutable under mutex_ through the worker join.
     // Merge in path order without copying all path names, hashes and stamps.
@@ -145,7 +159,7 @@ void ValidationGeneration::verify_inputs(const RuntimeOptions& options, bool clo
     hash_files_ += selected.size();
     for (const auto* entry : selected) hash_bytes_ += entry->second.metadata.byte_count;
     const auto hashed = SteadyClock::now();
-    fence();
+    verify_inventory(options, true);
     const auto ended = SteadyClock::now();
     const auto ms = [](auto span) { return std::chrono::duration<double, std::milli>(span).count(); };
     verification_ms_ += ms(ended - started);

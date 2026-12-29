@@ -122,6 +122,10 @@ shin-ce mcp-config --client rider --root /path/to/project --text
 
 ## After an upgrade
 
+When upgrading from dev.175 to dev.178, reconnect Shin once in each running
+MCP client to load the new adapter. If you see `mcp-protocol-changed`,
+reconnect and repeat the query. Your enrolled folders and agent grants carry over.
+
 1. **Check indexing.** Shin rebuilds indexes in the background. The installer
    records how many projects were pending when it finished. Open **Projects**
    or run `shin-ce service-status --text` for live progress. A `current` project
@@ -491,7 +495,7 @@ inspection steps as for JSX, using the declaration file and exact name.
 `sites_shown` counts the explicit examples that reached the agent. Use the
 same snapshot to read any missing range.
 
-In dev.175, `context_result.call_ambiguity.groups` separates
+`context_result.call_ambiguity.groups` separates
 observed calls by declaration. Use a group's exact file and line to inspect it.
 For a route, ask “Trace checkout in src/order.cpp:42 to stock::reserve in
 src/stock.cpp”. `context_result.call_path` gives the observed steps, any
@@ -517,7 +521,7 @@ graph. Read the relevant method before drawing conclusions from a zero
 count. The file remains searchable. A named TypeScript arrow field such
 as `Queue.save` can also be inspected with `view=context`.
 
-In dev.175, Java and C# lambda sites are listed as `deferred` with their
+Java and C# lambda sites are listed as `deferred` with their
 enclosing method. C# `declared-receiver` sites point to the method declared on
 the receiver type. Inspect the type's file to find explicit interface
 implementations. Use each declaration and its source line to distinguish
@@ -548,8 +552,11 @@ failures by reason for that file. `no-indexed-sites` leaves dynamic or unsupport
 `symbol-analysis-unsupported` means file inspection or a direct source
 search is needed. The end of paging only covers indexed links.
 
-To compare a client with a service or OpenAPI definition, first query
-each authorized project separately. In a multi-project MCP connection
+### Compare contracts across projects
+
+Query each authorized project separately. Keep the project handle and
+`mcp_snapshot` from each reply. To compare a client with a service or
+OpenAPI definition on a multi-project MCP connection,
 use `shin_inspect` with both explicit snapshot handles and the file paths
 from those queries. Omit `symbol` and `cursor`.
 

@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.175)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/51936889900)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.178)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52604849164)
 
 **Local code and documentation context for coding agents.**
 
@@ -14,8 +14,8 @@ Two can run at once while two wait.
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-**[Download preview 2.0.5-dev.175](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.175)** ·
-[Release notes](docs/releases/v2.0.5-dev.175.md) · [Documentation](docs/README.md) ·
+**[Download preview 2.0.5-dev.178](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.178)** ·
+[Release notes](docs/releases/v2.0.5-dev.178.md) · [Documentation](docs/README.md) ·
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
@@ -27,23 +27,14 @@ macOS Monitor in dev.167 with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
-[Preview dev.175](docs/releases/v2.0.5-dev.175.md) lets you trace a call
-between two functions by file and line. It also separates deferred calls
-from direct callers and links Retool blocks to their predecessors.
-[See an example](docs/cli.md#follow-a-path-between-two-functions).
+### What's new in dev.178
 
-[Preview dev.173](docs/releases/v2.0.5-dev.173.md) improves call graphs and
-search in large projects. Inspect both sides of a Java or TypeScript call
-and see when the graph covers only part of a file.
-
-[Preview dev.172](docs/releases/v2.0.5-dev.172.md) improves background
-refresh when filesystem events arrive late. Changes in `bin/` and `.mvn/`
-can now wake an idle project.
-
-[Preview dev.171](docs/releases/v2.0.5-dev.171.md) adds three ways to
-inspect code before a refactor. Explore the exports of an entry point,
-follow a symbol to its callers and tests, or check which declarations
-a change touches. [See the CLI and MCP examples](docs/cli.md#inspect-exports-a-symbol-or-a-change).
+- **Find a definition after a save.** Ask “Where is calculateTotal defined?”
+  while Shin updates the index. It can [verify the edited declaration](docs/native-client-setup.md#queries-during-preparation-and-refresh)
+  and return it before the full index is ready.
+- **Follow a contract across projects.** [Compare a client and a service](docs/native-client-setup.md#compare-contracts-across-projects)
+  to find matching HTTP routes, Spring Kafka topics or JMS destinations.
+  Shin can also match SQL references to definitions and Retool queries to resources.
 
 > [!IMPORTANT]
 > **Before upgrading to dev.171 or later**, review your project exclusions. Shin
@@ -55,7 +46,7 @@ a change touches. [See the CLI and MCP examples](docs/cli.md#inspect-exports-a-s
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.175/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -137,10 +128,10 @@ root `.shinignore`. Keep credentials out of checkpoints and execution reports.
 After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
 in running MCP clients to load the updated adapter.
 
-During indexing, agents can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
-when the previous reader is available. The [dev.178 source candidate](docs/releases/v2.0.5-dev.178.md)
-can also return some edited definitions. Shin marks these results as partial.
-New files, edits and callers may be missing until indexing finishes.
+During a refresh, **Verified files** means Shin can return partial results.
+An agent can read a verified edit with the temporary snapshot for that file.
+[Query again after indexing](docs/native-client-setup.md#queries-during-preparation-and-refresh)
+to check callers, newly added files and project-wide impact.
 
 [Setup, startup and recovery](docs/local-kit.md) · [Inspect and read evidence](docs/cli.md#inspect-evidence).
 
@@ -154,6 +145,10 @@ messages in the original language. You can chat with your agent in any language.
 | “Where is ItemGrid used?” | Compare JSX usage lines with the examples shown. If two of five are visible, [list all five locations](docs/native-client-setup.md#find-jsx-usages). |
 | “Who calls saveEntry in src/orders.ts?” | Scope the lookup to one declaration. [Follow incoming calls](docs/native-client-setup.md#review-change-impact) to see which code may be affected. |
 | “Where is saveEntry passed as a callback?” | Find code that passes the function to another API. Check the receiving code to see when it runs. |
+
+[Trace a call between two functions](docs/cli.md#follow-a-path-between-two-functions)
+or [inspect exports, a symbol or a change](docs/cli.md#inspect-exports-a-symbol-or-a-change)
+when planning a refactor.
 
 If a result lists a SOURCE number without its text, your agent can
 [read up to four fragments by number](docs/cli.md#read-numbered-fragments)

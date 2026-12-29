@@ -159,7 +159,7 @@ active queries, and request counters for the current run. Omit `--text` for JSON
 | What you see | What to do |
 | --- | --- |
 | **Ready**, reader on standby | Send the query. Shin loads the reader on demand. |
-| **Verified files** | Use the returned unchanged lines. Search again after refresh before concluding a caller is missing. |
+| **Verified files** | Use the verified excerpts. A temporary snapshot for an edited definition covers just that file. Search again after refresh before concluding a caller is missing. |
 | `state=preparing` and `query_available=true` | Submit one useful `shin_query`. Let it wait for readiness. |
 | `service-busy` | Let the active calls finish. Retry a useful read once if it is still needed. |
 | `refresh-timeout` | Background verification ran out of time. Shin retries. Follow the [recovery guidance](native-client-setup.md#queries-during-preparation-and-refresh). |
@@ -427,8 +427,9 @@ start from the first page.
 
 ### Inspect exports, a symbol or a change
 
-These views require dev.171 or later. Check that the connected
-`shin_inspect` advertises `view` before using them. Start with a query and
+The `surface`, `context` and `impact` views require dev.171 or later.
+The `contracts` view is available on all platforms in dev.178.
+Check which views the connected `shin_inspect` advertises. Start with a query and
 reuse its project and snapshot. The CLI accepts the native snapshot ID.
 Multi-project MCP uses the corresponding `mcp_snapshot`.
 
@@ -446,6 +447,9 @@ shin-ce inspect src/orders.ts --snapshot SNAPSHOT_ID --view impact \
 | `contracts` | When advertised, inspect literal HTTP routes, Spring Kafka/JMS destinations, SQL objects or Retool resource IDs. Check the role, line and any hint. A matching name alone cannot establish runtime connectivity. |
 | `context` | The exact definition first, then available outgoing links, direct references and test or example sites. For multiple candidates, repeat with the declaration name's `--line N`. Use `shin_read` on the reported file and inclusive lines if `text_status` indicates a prefix or missing text. |
 | `impact` | Supply 1–16 current inclusive ranges for one file. Inspect changed declarations, direct sites and possible indirect callers separately. A deleted-only hunk has no current lines. Mark it with `{"deleted":true}` and review the previous revision separately. Shin does not run Git or recover deleted code. |
+
+To match a route or resource across two projects, use the
+[MCP contract comparison](native-client-setup.md#compare-contracts-across-projects).
 
 Read `source_inventory.analysis` in MCP and `shin-ce`, or `analysis` in
 Core CLI output. Use `next_cursor` as `--cursor` with **all** original

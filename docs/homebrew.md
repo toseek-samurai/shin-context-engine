@@ -19,6 +19,12 @@ to check the installed kit.
 | [Search during checkpoint and resume](cli.md#save-and-resume-a-task) | dev.169 |
 | [Inspect exports, a symbol or a change](cli.md#inspect-exports-a-symbol-or-a-change) | dev.171 |
 
+For [edited definitions during refresh](native-client-setup.md#queries-during-preparation-and-refresh)
+and [cross-project contract comparisons](native-client-setup.md#compare-contracts-across-projects)
+on macOS, look for dev.178 or later in `brew info`. If the tap still offers
+an earlier version, keep your installation and run [the upgrade](#upgrade)
+once the new formula is available.
+
 Before upgrading to dev.171 or later, check your [project exclusions](local-kit.md#project-text-and-exclusions).
 Included source text reaches authorized agents without credential masking.
 Keep sensitive values out of task notes and execution reports.

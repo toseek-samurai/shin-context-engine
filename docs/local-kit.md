@@ -22,19 +22,20 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-Use the assets attached to [preview dev.175](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.175).
-The release contains the kit and independent Updater ZIPs, their SHA-256 files,
-and `install.sh`.
-Public release downloads do not require a GitHub account.
+The [dev.178 release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.178)
+includes the [Apple Silicon kit](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-local-2.0.5-dev.178-macos-arm64.zip),
+[its SHA-256 checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-local-2.0.5-dev.178-macos-arm64.zip.sha256)
+and the independent Updater. You can [inspect the installer](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/install.sh)
+before running it. Public downloads require no GitHub account.
 
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.175/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/install.sh | sh
 ```
 
-You can download `install.sh`, inspect it, then run it with `sh install.sh` instead.
-It uses macOS tools, checks the archive checksum, and delegates to the same native
+If you downloaded the script separately, run `sh install.sh`.
+It uses macOS tools, verifies the archive checksum and delegates to the same native
 `install`/`update` commands documented below. No build tools, Python or Homebrew
 are needed. It retains macOS security settings and does not remove quarantine
 attributes. Existing manual installations require explicit adoption; follow the
@@ -528,8 +529,10 @@ attempt and hashes. Appending a platform revalidates existing assets against
 their original CI artifacts, including a previous successful attempt. Unknown,
 changed or incomplete proven assets are preserved for review, never replaced.
 Retain those CI artifacts while another platform is pending (currently 14 days).
-The macOS kit ZIP is uploaded after its updater, installer and checksums so an
-already public Windows/Linux release cannot expose an incomplete macOS offer.
+The publisher confirms the installer, both ZIPs and the kit checksum before
+uploading the Updater checksum. This keeps Monitor from offering an incomplete
+update when another platform has already made the release public.
+The macOS receipt follows last.
 
 "Do not wait for CI" means the maintainer can finish after pushing the tag. The
 workflow completes publication when qualification succeeds. It does not permit
@@ -635,10 +638,15 @@ architectures or macOS versions. Stable distribution still needs Developer ID si
 first-launch check on a clean machine; an ad-hoc signature alone does not
 establish that experience.
 
-Exact-archive qualification tests the current candidate against the published
-previous-generator kit pinned in
-`.github/fixtures/macos-previous-generator.json` (currently dev.66 / Core dev.11,
-generator v23). To repeat that check with a complete current kit archive:
+Exact-archive qualification checks upgrades from three pinned macOS kits.
+For dev.178, `previous_release_test.py` used dev.175 for automatic enrollment,
+exclusions, MCP handoff and recovery, and dev.89 for external profiles.
+The [release guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/releasing.md#check-the-previous-macos-kit)
+explains how to select the previous published kit.
+
+The separate retired-generator check uses dev.66 (Core dev.11, generator v23)
+from `.github/fixtures/macos-previous-generator.json`. To repeat just that
+check, pass the complete kit archive to the test script.
 
 ```sh
 python3 -B observer/installer/previous_generator_test.py \

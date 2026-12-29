@@ -8,25 +8,31 @@
 
 ## Current preview
 
-[Download preview dev.175](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.175)
-or read the [release notes](releases/v2.0.5-dev.175.md).
-The packages use Core **2.0.5-dev.58** and Observer, CLI and MCP **2.0.5-dev.175**.
-The desktop packages also include Monitor **2.0.5-dev.175**.
+[Download preview dev.178](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.178)
+or read the [release notes](releases/v2.0.5-dev.178.md).
+The packages use Core **2.0.5-dev.60** and Observer, CLI and MCP **2.0.5-dev.178**.
+The desktop packages also include Monitor **2.0.5-dev.178**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
-their platform's publication checks. Each download group has a
+their [platform publication checks](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52604849164).
+Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
 CI run, attempt and SHA-256 values.
-Core and Observer are versioned independently; `shin-context --version` reports
+Core and Observer are versioned independently. `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-### Next preview in source
+### Changes in dev.178
 
-The [dev.178 candidate](releases/v2.0.5-dev.178.md) can return verified
-definitions during indexing and compare static contracts across projects.
-It also reduces the delay after an edit interrupts a check. The links above
-stay on dev.175, the last complete preview. Only Linux packages were
-published for dev.176 and dev.177.
+- [Find a definition during a refresh](native-client-setup.md#queries-during-preparation-and-refresh).
+  Shin can verify a declaration in an edited file before the full index is
+  ready. A waiting query or file read can also bring forward the next check
+  after an edit interrupts verification.
+- [Compare contracts across projects](native-client-setup.md#compare-contracts-across-projects).
+  Match HTTP routes, Spring Kafka topics, JMS destinations, SQL objects or
+  Retool resources using a snapshot from each project. The matches describe
+  connections visible in source code. Check the runtime configuration separately.
+- [Reconnect Shin after upgrading from dev.175](native-client-setup.md#after-an-upgrade)
+  to load the new MCP adapter. The [Homebrew tap](homebrew.md) updates independently.
 
 ### Changes in dev.175
 
@@ -98,8 +104,9 @@ A ready project can load its reader on demand.
   response lists more source locations than it can show. One MCP call can
   retrieve up to four excerpts from the same query.
 - [Keep working during indexing](native-client-setup.md#queries-during-preparation-and-refresh).
-  **Verified files** means an agent can search unchanged source files that
-  Shin has checked again. A first build still needs a qualified index.
+  **Verified files** means an agent can search verified unchanged files
+  and may also find a definition in an edited file. A first build still
+  needs a qualified index.
   **Retrying check** means verification timed out. Shin retries automatically.
 - [Search across projects](cli.md#parallel-mcp-searches) with up to four
   `shin_query` calls per connection. Two can run while two wait for a slot.
@@ -123,11 +130,9 @@ A ready project can load its reader on demand.
   [Page through the locations in the CLI](cli.md#list-jsx-usages) or use MCP.
 - [Inspect exports, a definition or changed lines](cli.md#inspect-exports-a-symbol-or-a-change)
   starting with dev.171. These optional views reuse the current query snapshot.
-- [Incremental indexing](architecture.md#incremental-indexing) reuses verified
-  work from unchanged files within the same kit. A new kit rebuilds derived
-  indexes. During refresh, [partial results](architecture.md#source-access-during-an-automatic-refresh)
-  can show verified code, including some edited definitions
-  in the dev.178 source candidate.
+- For project-wide callers or impact, repeat the search once the index is
+  ready. A [partial result](architecture.md#source-access-during-an-automatic-refresh)
+  can confirm a definition without showing all its callers.
 
 ### Setup and coverage
 

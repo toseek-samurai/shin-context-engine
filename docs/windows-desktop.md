@@ -16,10 +16,10 @@ Before upgrading to dev.171 or later, [review your exclusions](local-kit.md#proj
 Shin no longer masks credentials in included files or checks values in
 task notes and execution reports.
 
-Choose a Windows x64 package from [preview dev.175](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.175).
+Choose a Windows x64 package from [preview dev.178](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.178).
 
-- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.175/shin-desktop-2.0.5-dev.175-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.175/shin-desktop-2.0.5-dev.175-windows-AMD64.msi.sha256)
-- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.175/shin-desktop-2.0.5-dev.175-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.175/shin-desktop-2.0.5-dev.175-windows-AMD64.zip.sha256)
+- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-desktop-2.0.5-dev.178-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-desktop-2.0.5-dev.178-windows-AMD64.msi.sha256)
+- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-desktop-2.0.5-dev.178-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-desktop-2.0.5-dev.178-windows-AMD64.zip.sha256)
 
 In PowerShell, compare `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package`
 with the matching checksum before use. After upgrading,
@@ -75,8 +75,10 @@ and keyboard tests complement the render checks; they do not substitute for
 interactive accessibility and multiple-display verification.
 
 **Ready** means Shin can accept queries, including when the reader loads on demand.
-**Verified files** means the service can search unchanged sources during
-indexing. See [what is available during refresh](native-client-setup.md#queries-during-preparation-and-refresh).
+**Verified files** means the service can search unchanged files during
+a refresh. It can also verify a definition in an edited file. Check
+[what a partial result covers](native-client-setup.md#queries-during-preparation-and-refresh)
+before relying on a list of callers.
 
 ### Windows Monitor screenshots
 

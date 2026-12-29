@@ -81,7 +81,7 @@ void bound_refresh_work(Json& work, const std::string& last_stage) {
             "candidate_drain_retried",
             "reused_binding_segments",
             "retained_source_descriptors", "retained_source_segments", "validation_freshness_ms",
-            "source_persist_ms", "source_transfer_ms",
+            "source_persist_ms", "source_transfer_ms", "source_transfer_joint_bytes",
             "source_transfer_verify_ms", "source_transfer_inputs_ms", "source_transfer_snapshot_ms",
             "source_transfer_before_ms", "source_transfer_after_ms", "source_transfer_load_ms", "source_transfer_bind_ms",
             "source_transfer_source_read_ms", "source_transfer_artifact_read_ms", "source_transfer_mixed_read_ms",
@@ -480,7 +480,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
             if (std::isfinite(number) && number >= 0.0 && number <= 1.0e15) work[key] = value;
         };
         for (const auto* key : work_fields) number_field(key);
-        for (const auto* key : {"retained_term_records", "retained_term_bytes"}) {
+        for (const auto* key : {"retained_term_records", "retained_term_bytes", "source_transfer_joint_bytes"}) {
             const auto value = supplied_work.find(key);
             if (value != supplied_work.end() && value->is_number_integer()) number_field(key);
         }

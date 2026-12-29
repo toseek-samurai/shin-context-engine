@@ -2483,12 +2483,23 @@ needs a second full in-memory copy for admission.
 
 The worker loads the published snapshot within the configured size limits.
 It verifies both output trees and their common inputs before and after
-saving the search image under its new binding. For a destination bound
-directly to the candidate under both locks, the first joint verification
-also performs the input and output checks for admission. Independent
-destinations still need separate admission. Each joint byte pass opens
-and closes with a complete input inventory. A document indexed as source
-code too must match both expected identities on every pass.
+saving the search image under its new binding. Each byte pass opens and
+closes with a complete input inventory. A document indexed as source code
+too must match both expected identities on every pass.
+
+For an automatic project with separate source, candidate and destination
+trees, the first pass starts before the destination load. One worker reads
+the published copy under both publication locks. It verifies the layout,
+manifest, sizes, file identities and contents, then builds the provisional
+binding from that observation. The other work in this pass covers the
+candidate and the sources. The caller joins the workers, compares the
+dependency sets and checks both bindings, both output trees and the
+complete live inventory before writing. No previous load, receipt or event
+hint can supply this observation. Overlapping trees, explicit profiles and
+previously bound destinations keep the independent verification path.
+
+After the write the worker reads the sources and both output trees again.
+Only a successful closing check can return the admission and observation.
 For automatic projects with separate output trees, workers borrow the
 ordered source entries until they join. Each worker constructs the absolute
 path when it opens the file. Overlapping trees and explicit profiles use
@@ -2640,9 +2651,13 @@ The worker's `source-cache-transfer` stage also covers loading and binding
 the destination and recording the publication before qualification.
 On incremental updates, `source_transfer_load_ms` measures the bounded
 load and identity check of the published copy. `source_transfer_bind_ms`
-measures its admission against the candidate. These intervals precede
-`source_transfer_ms`, which measures the checked cache write, including
-both verification passes. Use `source_persist_ms` for the write itself.
+measures construction of its provisional admission. Both intervals are
+inside `source_transfer_before_ms` and can overlap source reads. The
+`source_transfer_joint_bytes` counter gives the logical size of the
+destination verified by that load without a second pre-write read. It is
+zero when the two operations ran separately. It does not measure disk I/O.
+`source_transfer_ms` includes both verification passes and the checked
+cache write. Use `source_persist_ms` for the write itself.
 The reader can run `preload-sources` concurrently. Adding that duration to
 the worker's stage time would count the overlap twice.
 

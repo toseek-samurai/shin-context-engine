@@ -482,7 +482,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         work["remapped_fact_postings"] = segments->remapped_postings;
     }
     for (const auto* key : {"freshness_ms", "membership_ms", "membership_walks", "inputs_ms", "outputs_ms", "terminology_ms", "routing_ms",
-                            "transfer_ms", "transfer_load_ms", "transfer_bind_ms",
+                            "transfer_ms", "transfer_load_ms", "transfer_bind_ms", "transfer_joint_bytes",
                             "transfer_verify_ms", "transfer_before_ms", "transfer_after_ms",
                             "transfer_snapshot_ms", "transfer_inputs_ms", "transfer_walks",
                             "transfer_source_read_ms", "transfer_artifact_read_ms", "transfer_mixed_read_ms"})

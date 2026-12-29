@@ -1996,9 +1996,7 @@ struct SourceDiscoveryIndex::Impl {
     std::vector<std::string> contract_paths(const Json& keys, bool& truncated);
     Json query(const RuntimeOptions& binding, const std::vector<std::string>& queries,
                std::optional<SourceContextScope> scope = {}, bool at_snapshot = false);
-    void persist_published_cache(const RuntimeOptions& destination, const fs::path& cache_directory,
-                                 PublicationObservation* closing_read = nullptr,
-                                 double load_ms = 0, double bind_ms = 0);
+    void persist_published_cache(const RuntimeOptions& destination, const fs::path& cache_directory);
     void persist_prepared_cache(const fs::path& cache_directory, SnapshotLoadLimits limits);
     void persist_checked_cache(const RuntimeOptions& destination, const fs::path& cache_directory,
                                const std::function<void()>& verify_before, const std::function<void()>& verify_after);
@@ -3102,53 +3100,25 @@ void SourceDiscoveryIndex::Impl::persist_prepared_cache(const fs::path& cache_di
 }
 
 void SourceDiscoveryIndex::Impl::persist_published_cache(const RuntimeOptions& destination,
-                                                          const fs::path& cache_directory,
-                                                          PublicationObservation* closing_read,
-                                                          double load_ms, double bind_ms) {
+                                                          const fs::path& cache_directory) {
+    require(destination.generation_admission != nullptr, "source-discovery-binding-mismatch");
     persist_checked_cache(destination, cache_directory, [&] {
-        // Publish the caller's preflight timings only under the same lock as
-        // the rest of this transfer. They precede the checked write interval.
-        transfer_load_ms = load_ms;
-        transfer_bind_ms = bind_ms;
-        const auto& candidate = *options.generation_admission;
+        validate_current();
         const auto& published = *destination.generation_admission;
-        if (!closing_read) {
-            validate_current();
-            require(published.assess(destination).snapshot_id == snapshot_id,
-                    "source-discovery-snapshot-changed");
-        }
-        const auto verification_started = SteadyClock::now();
-        try {
-            if (closing_read) {
-                // The destination was bound to this candidate under both
-                // publication locks. The joint check opens with both bindings,
-                // a complete shared inventory and both output trees.
-                check_profile();
-                require(candidate.snapshot_ == snapshot_id && published.snapshot_ == snapshot_id,
-                        "source-discovery-snapshot-changed");
-            }
-            candidate.verify_content_together(options, published, destination, nullptr, &transfer_checks);
-            if (closing_read) check_profile();
-        } catch (...) {
-            if (closing_read) invalidated = true;
-            throw;
-        }
-        transfer_before_ms = elapsed_ms_since(verification_started);
-        const auto snapshot_started = SteadyClock::now();
-        if (closing_read) {
-            // Both checks independently hash both copies. This manifest
-            // comes from the bounded load that bound the destination.
-            require_snapshot_binding(destination, closing_read->snapshot);
-        } else {
-            RetrievalSession session(destination, RetrievalSessionOpenMode::verified_snapshot);
-            require(session.freshness().snapshot_id == snapshot_id, "source-discovery-snapshot-changed");
-            require(source_bindings(destination.profile, session.manifest()) == sources,
-                    "source-discovery-binding-mismatch");
-        }
-        transfer_snapshot_ms = elapsed_ms_since(snapshot_started);
+        require(published.assess(destination).snapshot_id == snapshot_id,
+                "source-discovery-snapshot-changed");
+        const auto started = SteadyClock::now();
+        options.generation_admission->verify_content_together(options, published, destination, nullptr, &transfer_checks);
+        transfer_before_ms = elapsed_ms_since(started);
+        const auto binding = SteadyClock::now();
+        RetrievalSession session(destination, RetrievalSessionOpenMode::verified_snapshot);
+        require(session.freshness().snapshot_id == snapshot_id, "source-discovery-snapshot-changed");
+        require(source_bindings(destination.profile, session.manifest()) == sources,
+                "source-discovery-binding-mismatch");
+        transfer_snapshot_ms = elapsed_ms_since(binding);
     }, [&] {
         options.generation_admission->verify_content_together(options, *destination.generation_admission, destination,
-            closing_read ? &closing_read->sources : nullptr, &transfer_checks);
+                                                              nullptr, &transfer_checks);
     });
 }
 
@@ -3158,8 +3128,7 @@ void SourceDiscoveryIndex::Impl::persist_checked_cache(const RuntimeOptions& des
     require(request_lock.owns_lock(), "source-discovery-busy");
     require(!invalidated, "source-discovery-invalidated");
     require(!persisted_cache, "source-cache-already-persisted");
-    require(options.generation_admission && destination.generation_admission &&
-            options.root == destination.root && options.root.is_absolute() &&
+    require(options.generation_admission && options.root == destination.root && options.root.is_absolute() &&
             options.root.lexically_normal() == options.root && options.out_root.is_absolute() &&
             options.out_root.lexically_normal() == options.out_root && destination.out_root.is_absolute() &&
             destination.out_root.lexically_normal() == destination.out_root &&
@@ -3175,6 +3144,9 @@ void SourceDiscoveryIndex::Impl::persist_checked_cache(const RuntimeOptions& des
     bool invalidate_on_failure = &destination == &options;
     try {
         verify_before();
+        // A new published copy must acquire its admission during the
+        // opening byte pass. No cache state exists before that succeeds.
+        require(destination.generation_admission != nullptr, "source-discovery-binding-mismatch");
         check_time("pre-write verification");
         const auto binding = source_cache_binding(destination, profile_hash, snapshot_id);
         SourceCache cache(cache_directory, fnv1a64(source_cache_identity(destination).dump()).substr(8));
@@ -3214,6 +3186,7 @@ Json SourceDiscoveryIndex::Impl::preparation_metrics() const {
             {"sql_index_ms", sql_index_ms}, {"persist_ms", persist_ms},
             {"preparation_ms", preparation_ms}, {"transfer_ms", transfer_ms},
             {"transfer_load_ms", transfer_load_ms}, {"transfer_bind_ms", transfer_bind_ms},
+            {"transfer_joint_bytes", transfer_checks.destination_load_bytes},
             {"transfer_inputs_ms", transfer_checks.inputs_ms}, {"transfer_walks", transfer_checks.membership_walks},
             {"transfer_source_read_ms", transfer_checks.source_read_ms},
             {"transfer_artifact_read_ms", transfer_checks.artifact_read_ms},
@@ -3625,15 +3598,36 @@ std::shared_ptr<const GenerationAdmission> SourceDiscoveryIndex::persist_publish
     const auto& candidate = impl_->options;
     require(candidate.generation_admission && !destination.generated_snapshot && generated_index_available(destination),
             "source-discovery-binding-mismatch");
+    require(expected_snapshot == impl_->snapshot_id, "source-discovery-snapshot-changed");
+    destination.generation_admission.reset();
     PublicationObservation observed;
-    const auto loading = SteadyClock::now();
-    observed.snapshot = load_refresh_snapshot(destination.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes);
-    require(observed.snapshot.snapshot_id == expected_snapshot, "source-discovery-snapshot-changed");
-    const auto load_ms = elapsed_ms_since(loading);
-    const auto binding = SteadyClock::now();
-    destination.generation_admission = candidate.generation_admission->bind_published_copy(
-        candidate, destination, observed.snapshot);
-    impl_->persist_published_cache(destination, cache_directory, &observed, load_ms, elapsed_ms_since(binding));
+    impl_->persist_checked_cache(destination, cache_directory, [&] {
+        const auto started = SteadyClock::now();
+        try {
+            impl_->check_profile();
+            require(candidate.generation_admission->snapshot_ == expected_snapshot, "source-discovery-snapshot-changed");
+            destination.generation_admission = candidate.generation_admission->verify_published_copy(
+                candidate, destination, [&] {
+                    const auto loading = SteadyClock::now();
+                    auto snapshot = load_refresh_snapshot(destination.out_root, limits.maximum_payload_bytes,
+                                                          limits.maximum_file_bytes);
+                    require(snapshot.snapshot_id == expected_snapshot, "source-discovery-snapshot-changed");
+                    impl_->transfer_load_ms = elapsed_ms_since(loading);
+                    return snapshot;
+                }, observed.snapshot, impl_->transfer_checks, impl_->transfer_bind_ms);
+            impl_->check_profile();
+        } catch (...) {
+            impl_->invalidated = true;
+            throw;
+        }
+        impl_->transfer_before_ms = elapsed_ms_since(started);
+        const auto binding = SteadyClock::now();
+        impl_->require_snapshot_binding(destination, observed.snapshot);
+        impl_->transfer_snapshot_ms = elapsed_ms_since(binding);
+    }, [&] {
+        candidate.generation_admission->verify_content_together(candidate, *destination.generation_admission,
+                                                                destination, &observed.sources, &impl_->transfer_checks);
+    });
     closing_read = std::move(observed);
     return destination.generation_admission;
 }

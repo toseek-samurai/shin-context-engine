@@ -31,6 +31,8 @@ struct AdmissionTimings {
     double source_read_ms = 0;
     double artifact_read_ms = 0;
     double mixed_read_ms = 0;
+    // Only the private, freshly bound route can populate this value.
+    std::uintmax_t destination_load_bytes = 0;
 };
 
 // A process-local checkpoint for idle reconciliation under uninterrupted native
@@ -145,8 +147,18 @@ private:
     // No observer from this check is retained by either admission.
     IndexFreshness assess_candidate(const RuntimeOptions& options, AdmissionTimings& timings,
                                     const std::function<bool()>& membership) const;
-    std::shared_ptr<const GenerationAdmission> bind_published_copy(
-        const RuntimeOptions& source, const RuntimeOptions& destination, const VerifiedSnapshot& snapshot) const;
+    // The destination load is part of the first byte pass. No saved
+    // snapshot or caller-provided fingerprint can stand in for that load.
+    std::shared_ptr<const GenerationAdmission> verify_published_copy(
+        const RuntimeOptions& source, const RuntimeOptions& destination,
+        const std::function<VerifiedSnapshot()>& load, VerifiedSnapshot& snapshot,
+        AdmissionTimings& timings, double& bind_ms) const;
+    void require_common_inputs(const GenerationAdmission& other) const;
+    void verify_joint_fence(const RuntimeOptions& options, const GenerationAdmission& other,
+                            const RuntimeOptions& other_options, AdmissionTimings* timings) const;
+    std::size_t verify_transfer_files(const RuntimeOptions& options,
+        std::map<fs::path, FileFingerprint> files, std::unique_ptr<AuditedWorktree>* capture,
+        AdmissionTimings* timings, const std::function<void()>& load = {}) const;
     void verify_unchanged(const RuntimeOptions& options, bool complete_inventory = false) const;
     void verify_with_membership(const RuntimeOptions& options, const std::function<bool()>& membership,
                                 AdmissionTimings* timings) const;

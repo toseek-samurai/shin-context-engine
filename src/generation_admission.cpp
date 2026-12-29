@@ -260,7 +260,10 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
     if (observed_snapshot && !options.generated_snapshot &&
         (options.incremental_sources || (audit_automatic_sources && options.profile.automatic_project_files)))
         refresh_manifest_ = observed_snapshot->manifest_bytes;
-    verify_unchanged(options);
+    // A transferred inventory is private to verify_published_copy. Its
+    // mandatory joint fence checks all sources, dependencies and outputs
+    // after every reader has joined. Never run a watch on the load worker.
+    if (!transferred) verify_unchanged(options);
 }
 
 std::string generation_fingerprint(const RuntimeOptions& options, const WorktreeInventory* expected_sources) {
@@ -389,12 +392,50 @@ std::size_t GenerationAdmission::publish_staged_copy(const RuntimeOptions& candi
     return cloned;
 }
 
-std::shared_ptr<const GenerationAdmission> GenerationAdmission::bind_published_copy(
-    const RuntimeOptions& source, const RuntimeOptions& destination, const VerifiedSnapshot& snapshot) const {
+std::shared_ptr<const GenerationAdmission> GenerationAdmission::verify_published_copy(
+    const RuntimeOptions& source, const RuntimeOptions& destination,
+    const std::function<VerifiedSnapshot()>& load, VerifiedSnapshot& snapshot,
+    AdmissionTimings& timings, double& bind_ms) const {
     verify_binding(source);
-    auto published = std::shared_ptr<const GenerationAdmission>(new GenerationAdmission(
-        destination, &snapshot, false, nullptr, unchanged_source_membership_, nullptr, &sources_));
-    if (published->portable_fingerprint_ != portable_fingerprint_ || !worktree_observation_complete(sources_)) changed();
+    verify_generation_binding(destination, root_, destination.out_root, profile_hash_);
+    if (!worktree_observation_complete(sources_)) changed();
+    // Only distinct output trees outside an automatic project can be
+    // streamed separately. Mixed trees need the ordinary collision table.
+    const auto separate = [](const fs::path& a, const fs::path& b) {
+        const auto [i, j] = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
+        return i != a.end() && j != b.end();
+    };
+    const bool joint = source.profile.automatic_project_files && separate(root_, out_root_) &&
+        separate(root_, destination.out_root) && separate(out_root_, destination.out_root);
+    VerifiedSnapshot observed;
+    std::shared_ptr<const GenerationAdmission> published;
+    const auto load_and_bind = [&] {
+        observed = load();
+        const auto started = SteadyClock::now();
+        published.reset(new GenerationAdmission(destination, &observed, false, nullptr,
+                                                unchanged_source_membership_, nullptr, &sources_));
+        bind_ms = elapsed_ms_since(started);
+    };
+    if (joint) {
+        // Both read locks span this operation. Open the source fence before
+        // either tree is read. The bounded loader checks the destination's
+        // layout, manifest, sizes, identities and every artifact byte.
+        verify_sources(source, {}, &timings);
+        verify_outputs(source);
+        OutputFiles files;
+        append_output_files(files);
+        verify_transfer_files(source, std::move(files), nullptr, &timings, [&] {
+            const ScopedWorkerLimit single(1);
+            load_and_bind();
+        });
+        require_common_inputs(*published);
+        verify_joint_fence(source, *published, destination, &timings);
+        timings.destination_load_bytes = published->reused_output_bytes_;
+    } else {
+        load_and_bind();
+        verify_content_together(source, *published, destination, nullptr, &timings);
+    }
+    snapshot = std::move(observed);
     return published;
 }
 
@@ -651,10 +692,7 @@ VerifiedSnapshot GenerationAdmission::verify_and_load_snapshot(
     return snapshot;
 }
 
-std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& options,
-    const GenerationAdmission& other, const RuntimeOptions& other_options,
-    std::unique_ptr<AuditedWorktree>* capture, AdmissionTimings* timings) const {
-    if (capture) capture->reset();
+void GenerationAdmission::require_common_inputs(const GenerationAdmission& other) const {
     // Sharing a live inventory walk requires equal observations, including
     // metadata and external dependencies, not just the portable content digest.
     if (root_ != other.root_ || profile_hash_ != other.profile_hash_ ||
@@ -662,21 +700,40 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
         !same_inventory(sources_, other.sources_) ||
         links_ != other.links_ || retool_ != other.retool_ || retool_environment_ != other.retool_environment_ ||
         !worktree_observation_complete(sources_) || !worktree_observation_complete(other.sources_)) changed();
-    const auto verify_both = [&] {
-        verify_binding(options);
-        other.verify_binding(other_options);
-        verify_sources(options, {}, timings);
-        verify_outputs(options);
-        other.verify_outputs(other_options);
-    };
-    verify_both();
-    std::map<fs::path, FileFingerprint> files;
+}
+
+void GenerationAdmission::verify_joint_fence(const RuntimeOptions& options,
+    const GenerationAdmission& other, const RuntimeOptions& other_options, AdmissionTimings* timings) const {
+    verify_binding(options);
+    other.verify_binding(other_options);
+    verify_sources(options, {}, timings);
+    verify_outputs(options);
+    other.verify_outputs(other_options);
+}
+
+std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& options,
+    const GenerationAdmission& other, const RuntimeOptions& other_options,
+    std::unique_ptr<AuditedWorktree>* capture, AdmissionTimings* timings) const {
+    if (capture) capture->reset();
+    require_common_inputs(other);
+    verify_joint_fence(options, other, other_options, timings);
+    OutputFiles files;
+    append_output_files(files);
+    other.append_output_files(files);
+    std::unique_ptr<AuditedWorktree> live;
+    const auto count = verify_transfer_files(options, std::move(files), capture ? &live : nullptr, timings);
+    // A lost subscription or a failed closing walk invalidates the audit.
+    verify_joint_fence(options, other, other_options, timings);
+    if (live && unchanged_source_membership_()) *capture = std::move(live);
+    return count;
+}
+
+std::size_t GenerationAdmission::verify_transfer_files(const RuntimeOptions& options, OutputFiles files,
+    std::unique_ptr<AuditedWorktree>* capture, AdmissionTimings* timings, const std::function<void()>& load) const {
     // Each source path occurs once. The two output trees must each be
     // checked against their own stamps and bytes, even on clone-capable disks.
     const bool audit_sources = capture && options.profile.automatic_project_files &&
         unchanged_source_membership_ && unchanged_source_membership_();
-    append_output_files(files);
-    other.append_output_files(files);
     const auto* sources = audit_sources ? nullptr : prepare_sources(options, files);
     // The closing text audit always runs on its owner thread, with up to
     // two independent streams hashing the largest artifacts of each copy.
@@ -694,9 +751,9 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
         if (sources) output_readers = 1;
     }
 #endif
-    const auto verify_artifacts = [&files, output_readers] {
+    const auto verify_artifacts = [&files, &load, output_readers] {
         const auto start = SteadyClock::now();
-        const auto count = verify_files(files, {}, nullptr, {}, output_readers);
+        const auto count = verify_files(files, {}, nullptr, load, output_readers);
         return std::pair{count, elapsed_ms_since(start)};
     };
     std::future<std::pair<std::size_t, double>> outputs;
@@ -724,16 +781,13 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
         if (timings) timings->artifact_read_ms += elapsed;
     } else {
         const auto queued = SteadyClock::now();
-        verified_files += verify_files(files, root_, sources, {}, readers);
+        verified_files += verify_files(files, root_, sources, load, readers);
         if (timings) {
             auto& duration = audit_sources ? timings->artifact_read_ms : timings->mixed_read_ms;
             duration += elapsed_ms_since(queued);
         }
     }
-    // Close the source audit and both output reads together. This full
-    // inventory checks the rules and every stamp again after the last hash.
-    verify_both();
-    if (live && unchanged_source_membership_()) *capture = std::move(live);
+    if (live) *capture = std::move(live);
     return verified_files;
 }
 

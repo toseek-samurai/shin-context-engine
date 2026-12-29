@@ -7377,7 +7377,91 @@ void prepared_cache_checks(const fs::path& parent) {
     }
 }
 
+void automatic_copy_checks(const fs::path& parent) {
+    for (const std::string change : {"current", "serial", "unwatched", "size", "file-size", "candidate",
+                                    "destination", "membership", "ignore", "dependency", "source",
+                                    "during-write", "late-output", "late-source"}) {
+        Fixture f(parent);
+        auto& target = f.options;
+        target.profile_dir = fs::absolute(f.base / "profiles");
+        fs::create_directories(target.profile_dir);
+        {
+            std::ofstream stream(target.profile_dir / "auto-transfer.json");
+            stream << Json{{"schemaVersion", "shin.profile.v1"}, {"id", "auto-transfer"},
+                {"sourceLabel", "Automatic transfer"}, {"automaticProjectFiles", true}, {"bootstrapOnly", true},
+                {"sourceFactRoots", {"."}}, {"sourceFactExtractors", {"language"}},
+                {"sourceFactMaxFiles", 100}, {"sourceFactMaxFileBytes", 65536}}.dump();
+        }
+        target.profile = make_profile("auto-transfer", target.profile_dir);
+        f.write("README.md", "# Transfer\n\n[asset](asset.bin)\n");
+        f.write("asset.bin", std::string(8, '\0'));
+        f.write("value.cpp", "int transferExample() { return 17; }\n");
+        f.publish();
+        auto source = target;
+        source.out_root = fs::absolute(f.base / "candidate");
+        const auto rendered = generate_outputs(source.profile, source.root);
+        shin::generated_io::publish_snapshot(source.out_root, kGeneratedDir, rendered.files);
+        const auto left = lock_index_for_read(source.out_root);
+        const auto right = lock_index_for_read(target.out_root);
+        const auto cache = fs::absolute(f.base / "private-cache");
+        const auto replace_byte = [](const fs::path& path) {
+            auto bytes = read_file(path);
+            const auto stamp = fs::last_write_time(path);
+            bytes.at(0) ^= 1;
+            { std::ofstream out(path, std::ios::binary); out << bytes; }
+            fs::last_write_time(path, stamp);
+        };
+        const bool late = change == "during-write" || change == "late-output" || change == "late-source";
+        bool injected = false;
+        const auto watch = [&] {
+            if (late && !injected && fs::exists(cache)) {
+                for (const auto& entry : fs::directory_iterator(cache)) {
+                    if (entry.path().extension() != ".sqlite") continue;
+                    if (change == "late-output") replace_byte(target.out_root / kGeneratedDir / "documents.jsonl");
+                    else if (change == "late-source") replace_byte(target.root / "value.cpp");
+                    else f.write("added.cpp", "int lateMember();\n");
+                    injected = true;
+                    break;
+                }
+            }
+            return change != "unwatched";
+        };
+        source.generation_admission = GenerationAdmission::reuse(source, generation_fingerprint(source), nullptr, watch);
+        SourceDiscoveryIndex prepared(source);
+        const auto id = fnv1a64(rendered.files.at((kGeneratedDir / "manifest.json").generic_string()));
+        if (change == "candidate") replace_byte(source.out_root / kGeneratedDir / "documents.jsonl");
+        if (change == "destination") replace_byte(target.out_root / kGeneratedDir / "facts.jsonl");
+        if (change == "membership") f.write("added.cpp", "int added();\n");
+        if (change == "ignore") f.write(".shinignore", "not-present.cpp\n");
+        if (change == "dependency") fs::remove(target.root / "asset.bin");
+        if (change == "source") replace_byte(target.root / "value.cpp");
+        SnapshotLoadLimits limits;
+        if (change == "size") limits.maximum_payload_bytes = rendered.generated_bytes - 1;
+        if (change == "file-size") limits.maximum_file_bytes = 8;
+        PublicationObservation observation;
+        const ScopedWorkerLimit workers(change == "serial" ? 1 : 4);
+        const auto transfer = [&] {
+            return prepared.persist_published_copy(target, id, limits, cache, observation);
+        };
+        if (change == "current" || change == "serial" || change == "unwatched") {
+            const auto proof = transfer();
+            const auto metrics = prepared.preparation_metrics();
+            expect(proof && observation.snapshot.snapshot_id == id && metrics.at("transfer_walks") == 4 &&
+                   metrics.at("transfer_joint_bytes") == rendered.generated_bytes &&
+                   metrics.at("transfer_load_ms") <= metrics.at("transfer_before_ms") &&
+                   metrics.at("transfer_bind_ms") <= metrics.at("transfer_before_ms") &&
+                   bool(observation.sources) == (change != "unwatched"), "incorrect joined publication proof");
+            proof->verify_content(target);
+        } else {
+            rejected(transfer);
+            expect(injected == late && (late || !fs::exists(cache)) && !observation.sources &&
+                   observation.snapshot.snapshot_id.empty(), "failed transfer exposed a partial publication proof");
+        }
+    }
+}
+
 void published_cache_transfer_checks(const fs::path& parent) {
+    automatic_copy_checks(parent);
     const auto configure_admission_profile = [](Fixture& fixture) {
         fixture.options.profile_dir = fs::absolute(fixture.base / "profiles");
         fs::create_directories(fixture.options.profile_dir);
@@ -7455,7 +7539,8 @@ void published_cache_transfer_checks(const fs::path& parent) {
                "cache write or unrelated work entered verification timings");
     };
     check_transfer_phases(transferred);
-    expect(transferred.at("transfer_load_ms") == 0 && transferred.at("transfer_bind_ms") == 0,
+    expect(transferred.at("transfer_load_ms") == 0 && transferred.at("transfer_bind_ms") == 0 &&
+           transferred.at("transfer_joint_bytes") == 0,
            "a previously bound destination inherited transfer setup work");
     expect(transferred.at("transfer_walks") == 4 &&
            transferred.at("transfer_inputs_ms") <= transferred.at("transfer_verify_ms"),
@@ -7489,7 +7574,7 @@ void published_cache_transfer_checks(const fs::path& parent) {
         check_transfer_phases(metrics);
         expect(metrics.at("transfer_load_ms").get<double>() > 0 && metrics.at("transfer_bind_ms").get<double>() > 0,
                "bound transfer did not measure the destination load and admission separately");
-        expect(proof && closing.snapshot.snapshot_id == snapshot(generated) &&
+        expect(proof && closing.snapshot.snapshot_id == snapshot(generated) && metrics.at("transfer_joint_bytes") == 0 &&
                metrics.at("transfer_walks") == 4 &&
                metrics.at("transfer_inputs_ms") <= metrics.at("transfer_verify_ms"),
                "bound transfer lost a full input inventory");

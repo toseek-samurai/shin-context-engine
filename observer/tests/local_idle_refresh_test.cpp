@@ -785,6 +785,9 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
                   "unsealed input enabled incremental validation or publication");
         }
         const auto expected = core::generate_outputs(options.profile, options.root);
+        check(work.at("source_transfer_walks") == 4 &&
+              work.at("source_transfer_joint_bytes") == (full ? 0 : expected.generated_bytes),
+              "cache transfer skipped a fence or accounted a different destination");
         for (const auto& [path, bytes] : expected.files)
             check(read_text(options.out_root / path, 256U * 1024 * 1024, false) == bytes,
                   "incremental artifact differs from a clean generation");

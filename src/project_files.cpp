@@ -281,6 +281,12 @@ public:
     static constexpr std::size_t batch_limit = 48;
     static constexpr std::size_t listing_budget = batch_limit * 16;
     static constexpr std::size_t named_limit = 64;
+    struct PendingDirectory {
+        std::string path;
+        ProjectExclusions::Decision decision;
+        apfs::DirectoryState opening{};
+    };
+
     struct DirectoryListing {
         fs::path directory;
         apfs::DirectoryState before{};
@@ -291,9 +297,11 @@ public:
         // Only the owner may update the classification cache. Borrow its
         // current keys until both readers finish, including on early exit.
         bool probe(const Classifications& known, const VerifiedSnapshot* hints, const fs::path& root,
-                   const std::string& path, dev_t device, std::vector<apfs::Entry>& entries) {
+                   const PendingDirectory& pending, dev_t device, std::vector<apfs::Entry>& entries) {
+            const auto& path = pending.path;
             directory = path.empty() ? root : root / path;
-            if (!before.read(directory, device) || before.count > 32768 ||
+            before = pending.opening;
+            if ((!before.generation && !before.read(directory, device)) || before.count > 32768 ||
                 ::faccessat(AT_FDCWD, directory.c_str(), R_OK | X_OK, AT_EACCESS)) return false;
             complete = false;
             offset = entries.size();
@@ -343,8 +351,8 @@ public:
                 const auto name = std::string_view(*key).substr(prefix.size(), end - prefix.size());
                 const bool child_dir = end < key->size();
                 const auto lookup = [&](const std::string& full) {
-                    return apfs::named_entry(full, name, before.device, entries.emplace_back()) &&
-                        entries.back().directory == child_dir;
+                    return apfs::named_entry(full, name, before.device, entries.emplace_back(), child_dir) &&
+                        entries.back().directory() == child_dir;
                 };
                 if constexpr (std::is_same_v<Names, Classifications>) {
                     if (child_dir) {
@@ -361,7 +369,6 @@ public:
         }
     };
 
-    struct PendingDirectory { std::string path; ProjectExclusions::Decision decision; };
     struct Probe { PendingDirectory directory; DirectoryListing listing; };
 
     // Overlap small, named lookups only for directories already admitted
@@ -400,7 +407,7 @@ public:
                 }
                 result = std::async([&] {
                     for (auto& probe : pending)
-                        if (!probe.listing.probe(known, hints, root, probe.directory.path, device, pending_entries))
+                        if (!probe.listing.probe(known, hints, root, probe.directory, device, pending_entries))
                             return false;
                     return true;
                 });
@@ -416,7 +423,7 @@ public:
                 auto next = std::move(directories.back());
                 directories.pop_back();
                 local_entries.clear();
-                if (!local.probe(known, hints, root, next.path, device, local_entries) ||
+                if (!local.probe(known, hints, root, next, device, local_entries) ||
                     !consume(next, local, local_entries, directories, count)) return false;
             }
             if (count && !result.get()) return false;
@@ -448,7 +455,7 @@ public:
             // A scheduling callback can abort the walk. It observes no
             // entries and runs only on the owner, never in a helper.
             if (progress && visited++ % 64 == 0) progress();
-            const auto& [relative, parent] = pending_dir;
+            const auto& relative = pending_dir.path;
             const auto& directory = item.directory;
             const auto& before = item.before;
             // Only the owner opens a directory stream. Share one buffer
@@ -465,7 +472,7 @@ public:
                 path.resize(relative_prefix);
                 path += row.name;
                 const Entry* classified = nullptr;
-                if (!row.directory && !hints) {
+                if (!row.directory() && !hints) {
                     // Sibling names normally occur in the same order in
                     // the classification map. Validate the full key even
                     // when the next entry looks like a match.
@@ -477,21 +484,21 @@ public:
                         ++next;
                     }
                 }
-                const auto decision = select(rules, row.name, path, parent, row.directory, false, classified);
+                const auto decision = select(rules, row.name, path, pending_dir.decision, row.directory(), false, classified);
                 if (!decision) continue;
-                if (row.directory) {
+                if (const auto* opening = row.opening()) {
                     if (directories.size() + in_flight >= 4096) return false;
-                    directories.push_back({path, *decision});
-                } else if (row.file.byte_count > limit) {
+                    directories.push_back({path, *decision, *opening});
+                } else if (row.file().byte_count > limit) {
                     ++inventory.omissions.oversized_files;
                 } else {
-                    const bool matched = classified && classified->file == row.file;
+                    const bool matched = classified && classified->file == row.file();
                     if (matched && (!read_known_text || !classified->text))
-                        accept(path, row.file, classified->text);
+                        accept(path, row.file(), classified->text);
                     else {
                         path_bytes += path.size();
                         if (reads.size() == 65536 || path_bytes > 4 * 1024 * 1024) return false;
-                        reads.push_back({path, row.file, matched});
+                        reads.push_back({path, row.file(), matched});
                     }
                 }
             }

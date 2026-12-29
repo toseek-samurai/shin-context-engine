@@ -155,12 +155,33 @@ void directory_attributes(const fs::path& base, const fs::path& registry) {
     for (const auto& entry : entries) {
         const auto absolute = root / entry.name;
         apfs::Entry named;
-        expect(apfs::named_entry(absolute.native(), entry.name, *device, named) && named.directory == entry.directory,
+        expect(apfs::named_entry(absolute.native(), entry.name, *device, named, entry.directory()) &&
+                   named.directory() == entry.directory(),
                "APFS entry name or type disagrees");
-        if (entry.directory) {
+        if (entry.directory()) {
             expect(entry.name == "nested", "wrong APFS folder");
+            expect(!entry.opening()->generation, "a bulk row supplied a named opening");
+            const auto& captured = *named.opening();
+            apfs::DirectoryState current{};
+            expect(captured.generation && current.read(absolute, *device) &&
+                   std::memcmp(&captured, &current, sizeof current) == 0,
+                   "named child stamp differs from direct lookup");
+            write(absolute / "later", "changed");
+            expect(current.read(absolute, *device) && std::memcmp(&captured, &current, sizeof current) != 0,
+                   "a new child did not invalidate the opening stamp");
+            fs::remove(absolute / "later");
+            fs::rename(absolute, root / "old-folder");
+            fs::create_directory(absolute);
+            expect(current.read(absolute, *device) && current.count == captured.count &&
+                   current.file != captured.file, "same-count replacement kept the opening identity");
+            fs::remove(absolute);
+            fs::rename(root / "old-folder", absolute);
+            apfs::Entry rejected;
+            expect(!apfs::named_entry(absolute.native(), "Nested", *device, rejected, true) &&
+                   !apfs::named_entry(target.native(), "target.cc", *device, rejected, true),
+                   "a different spelling or file supplied a directory opening");
         } else {
-            expect(named.file == entry.file && entry.file == file_metadata(absolute), "APFS file stamp differs from stat");
+            expect(named.file() == entry.file() && entry.file() == file_metadata(absolute), "APFS file stamp differs from stat");
         }
     }
     updating.close();

@@ -1830,6 +1830,17 @@ and incomplete predictions use [batched enumeration](https://github.com/apple-os
 The reader checks every record, rejects duplicate names and requires the
 exact entry count and end of the directory stream.
 
+For a predicted child directory, one named lookup checks the spelling,
+type, device and mount status and captures its identity, generation,
+timestamps and entry count. These fields can open that child's visit
+during the same walk. The root and children from a bulk listing always
+get a separate opening lookup. Every visit checks effective access,
+applies the current rules and verifies all entries. A fresh directory
+lookup must match the opening after the visit. An incomplete prediction
+falls back to enumeration. A failed directory check discards the walk
+before delivering any file to a visitor. No opening survives into a
+later walk or replaces a source read or a closing file check.
+
 During a cold text audit on local APFS, a reader or refresh worker can
 borrow the sorted source names from a snapshot it has just verified. This
 applies to snapshots with 512 to 65,536 source entries when there are no

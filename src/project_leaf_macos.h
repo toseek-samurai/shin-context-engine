@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace shin::context::apfs {
 
@@ -38,8 +39,6 @@ inline constexpr auto flags = FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY |
                               FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED;
 #pragma pack(push, 4)
 struct DirectoryState {
-    std::uint32_t length;
-    attribute_set_t fields;
     dev_t device;
     std::uint32_t type;
     timespec modified, changed;
@@ -48,14 +47,23 @@ struct DirectoryState {
     std::uint32_t count;
 
     bool read(const std::filesystem::path& path, dev_t expected_device) {
+        struct Record {
+            std::uint32_t length;
+            attribute_set_t fields;
+            DirectoryState state;
+        } record{};
         attrlist request{};
         request.bitmapcount = ATTR_BIT_MAP_COUNT;
         request.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
             ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_GEN_COUNT | ATTR_CMN_FILEID;
         request.dirattr = ATTR_DIR_ENTRYCOUNT;
-        return ::getattrlist(path.c_str(), &request, this, sizeof *this, flags) == 0 &&
-            length == sizeof *this && fields.commonattr == request.commonattr &&
-            fields.dirattr == request.dirattr && device == expected_device && type == VDIR && generation != 0;
+        if (::getattrlist(path.c_str(), &request, &record, sizeof record, flags) ||
+            record.length != sizeof record || record.fields.commonattr != request.commonattr ||
+            record.fields.dirattr != request.dirattr || record.fields.volattr || record.fields.fileattr ||
+            record.fields.forkattr || record.state.device != expected_device ||
+            record.state.type != VDIR || !record.state.generation) return false;
+        *this = record.state;
+        return true;
     }
 };
 
@@ -70,53 +78,79 @@ struct Common {
     std::uint32_t type;
     timespec modified, changed;
     std::uint32_t flags;
+};
+struct NamedDirectoryFields {
+    std::uint32_t generation;
     std::uint64_t file;
+    std::uint32_t count, mount;
 };
 #pragma pack(pop)
 
-inline attrlist entry_attributes() {
+inline attrlist entry_attributes(bool directory = false) {
     attrlist request{};
     request.bitmapcount = ATTR_BIT_MAP_COUNT;
     request.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME | ATTR_CMN_DEVID |
         ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID;
     request.dirattr = ATTR_DIR_MOUNTSTATUS;
-    request.fileattr = ATTR_FILE_DATALENGTH;
+    if (directory) {
+        request.commonattr |= ATTR_CMN_GEN_COUNT;
+        request.dirattr |= ATTR_DIR_ENTRYCOUNT;
+    } else request.fileattr = ATTR_FILE_DATALENGTH;
     return request;
 }
 
+// A named child can supply the opening stamp for its own visit in this
+// walk. Bulk enumeration and the root always require a fresh opening read.
+// No stamp survives a walk or replaces the independent closing observation.
 struct Entry {
     std::string name;
-    bool directory = false;
-    FileMetadata file;
+    std::variant<FileMetadata, DirectoryState> value;
+    const DirectoryState* opening() const { return std::get_if<DirectoryState>(&value); }
+    bool directory() const { return opening() != nullptr; }
+    const FileMetadata& file() const { return std::get<FileMetadata>(value); }
 };
 
-inline std::size_t decode(std::span<const char> buffer, dev_t device, Entry& entry) {
+inline std::size_t decode(std::span<const char> buffer, dev_t device, Entry& entry, bool directory = false) {
     Common row;
     if (buffer.size() < sizeof row) return 0;
     std::memcpy(&row, buffer.data(), sizeof row);
-    const auto request = entry_attributes();
+    const auto request = entry_attributes(directory);
     if (row.length < sizeof row || row.length > buffer.size() ||
         row.fields.commonattr != request.commonattr || row.error || row.device != device ||
         (row.flags & SF_FIRMLINK) || row.name.attr_dataoffset < 0 || row.name.attr_length < 2) return 0;
     const auto offset = offsetof(Common, name) + static_cast<std::size_t>(row.name.attr_dataoffset);
     if (offset > row.length || row.name.attr_length > row.length - offset) return 0;
     const auto* value = buffer.data() + sizeof row;
-    if (row.type == VREG && row.fields.fileattr == request.fileattr && offset >= sizeof row + sizeof(off_t)) {
-        off_t bytes;
-        std::memcpy(&bytes, value, sizeof bytes);
-        if (bytes < 0) return 0;
-        const auto ticks = [](timespec stamp) {
-            return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::seconds(stamp.tv_sec)).count() + stamp.tv_nsec;
-        };
-        entry.file = {static_cast<std::uintmax_t>(bytes), ticks(row.modified), ticks(row.changed),
-                      static_cast<std::uint64_t>(row.device), row.file};
-    } else if (row.type == VDIR && row.fields.dirattr == request.dirattr && offset >= sizeof row + sizeof(std::uint32_t)) {
-        std::uint32_t mount;
-        std::memcpy(&mount, value, sizeof mount);
-        if (mount) return 0;
-    } else return 0;
-    entry.directory = row.type == VDIR;
+    if (directory) {
+        if (row.type != VDIR || row.fields.dirattr != request.dirattr || row.fields.fileattr ||
+            offset < sizeof row + sizeof(NamedDirectoryFields)) return 0;
+        NamedDirectoryFields info;
+        std::memcpy(&info, value, sizeof info);
+        if (!info.generation || info.mount) return 0;
+        entry.value = DirectoryState{device, VDIR, row.modified, row.changed, info.generation, info.file, info.count};
+    } else {
+        std::uint64_t file;
+        if (offset < sizeof row + sizeof file) return 0;
+        std::memcpy(&file, value, sizeof file);
+        value += sizeof file;
+        const auto available = offset - sizeof row - sizeof file;
+        if (row.type == VREG && row.fields.fileattr == request.fileattr && available >= sizeof(off_t)) {
+            off_t bytes;
+            std::memcpy(&bytes, value, sizeof bytes);
+            if (bytes < 0) return 0;
+            const auto ticks = [](timespec stamp) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::seconds(stamp.tv_sec)).count() + stamp.tv_nsec;
+            };
+            entry.value = FileMetadata{static_cast<std::uintmax_t>(bytes), ticks(row.modified), ticks(row.changed),
+                                       static_cast<std::uint64_t>(row.device), file};
+        } else if (row.type == VDIR && row.fields.dirattr == request.dirattr && available >= sizeof(std::uint32_t)) {
+            std::uint32_t mount;
+            std::memcpy(&mount, value, sizeof mount);
+            if (mount) return 0;
+            entry.value = DirectoryState{};
+        } else return 0;
+    }
     const auto* bytes = buffer.data() + offset;
     const std::string_view name(bytes, row.name.attr_length - 1);
     if (bytes[name.size()] || name.find('\0') != name.npos || name.find('/') != name.npos ||
@@ -127,11 +161,12 @@ inline std::size_t decode(std::span<const char> buffer, dev_t device, Entry& ent
 
 // A lookup by an old spelling can succeed after a case-only rename.
 // Match the actual name, even when all identity fields are unchanged.
-inline bool named_entry(const std::string& absolute, std::string_view name, dev_t device, Entry& entry) {
-    std::array<char, sizeof(Common) + 1032> buffer;
-    auto request = entry_attributes();
+inline bool named_entry(const std::string& absolute, std::string_view name, dev_t device, Entry& entry,
+                        bool directory = false) {
+    std::array<char, sizeof(Common) + sizeof(NamedDirectoryFields) + 1024> buffer;
+    auto request = entry_attributes(directory);
     return !::getattrlist(absolute.c_str(), &request, buffer.data(), buffer.size(), flags) &&
-           decode(buffer, device, entry) && entry.name == name;
+           decode(buffer, device, entry, directory) && entry.name == name;
 }
 
 // Bulk records have eight-byte aligned starts. Require a complete response,
@@ -189,7 +224,7 @@ public:
         remaining_ = remaining_.subspan(1);
         const auto pos = index_++;
         if (entries_.empty()) return {};
-        return entries_[pos].file;
+        return entries_[pos].file();
     }
 
 private:
@@ -220,7 +255,7 @@ private:
             std::memcmp(&before, &after, sizeof before) != 0) return false;
         for (std::size_t i = 0; i < count_; ++i) {
             const std::string_view expected = remaining_[i];
-            if (entries_[i].directory || entries_[i].name != expected.substr(prefix.size()) ||
+            if (entries_[i].directory() || entries_[i].name != expected.substr(prefix.size()) ||
                 root_.native().size() + 1 + expected.size() >= PATH_MAX) return false;
         }
         return true;

@@ -1,4 +1,5 @@
 #include "incremental_index.h"
+#include "source_cache_sqlite.h"
 #include "source_routing.h"
 
 namespace shin::context {
@@ -12,7 +13,7 @@ Statement statement(sqlite3* db, const char* sql) {
     sqlite3_stmt* data = nullptr;
     const auto rc = sqlite3_prepare_v2(db, sql, -1, &data, nullptr);
     Statement result(data, sqlite3_finalize);
-    check(rc == SQLITE_OK);
+    check(source_sql_result(rc, "incremental index") == SQLITE_OK);
     return result;
 }
 std::string_view bytes(sqlite3_stmt* stmt, int column) {
@@ -37,12 +38,12 @@ static_assert(3 * IncrementalSources::max_file / block_size + 1 < kSourceIndexRo
 void erase_segment(sqlite3_stmt* stmt, std::int64_t first) {
     check(sqlite3_bind_int64(stmt, 1, first) == SQLITE_OK &&
           sqlite3_bind_int64(stmt, 2, first + static_cast<std::int64_t>(kSourceIndexRows)) == SQLITE_OK &&
-          sqlite3_step(stmt) == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK);
+          source_sql_step(stmt, "incremental index") == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK);
 }
 void insert(sqlite3_stmt* stmt, std::int64_t id, std::string_view value) {
     check(sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK &&
           sqlite3_bind_blob(stmt, 2, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) == SQLITE_OK &&
-          sqlite3_step(stmt) == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK);
+          source_sql_step(stmt, "incremental index") == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK);
 }
 template<class Visit>
 void visit_descriptors(sqlite3* db, Visit visit) {
@@ -50,7 +51,7 @@ void visit_descriptors(sqlite3* db, Visit visit) {
     std::int64_t prior = 0;
     std::size_t total = 0;
     int rc;
-    while ((rc = sqlite3_step(query.get())) == SQLITE_ROW) {
+    while ((rc = source_sql_step(query.get(), "incremental index")) == SQLITE_ROW) {
         const auto row = Json::parse(bytes(query.get(), 1));
         check(row.is_array() && row.size() == 14);
         const auto first = row.at(3).get<std::int64_t>();
@@ -120,7 +121,8 @@ void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path&
             record->reserve(length);
             while (length) {
                 if (buffer.empty()) {
-                    check(sqlite3_step(blocks.get()) == SQLITE_ROW && sqlite3_column_int64(blocks.get(), 0) == id++);
+                    check(source_sql_step(blocks.get(), "incremental index") == SQLITE_ROW &&
+                          sqlite3_column_int64(blocks.get(), 0) == id++);
                     buffer = bytes(blocks.get(), 1);
                 }
                 const auto n = std::min(length, buffer.size());
@@ -135,9 +137,9 @@ void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path&
         load(file.bindings, 13);
         check(buffer.empty() && (!file.bindings || file.extraction));
     });
-    check(sqlite3_step(blocks.get()) == SQLITE_DONE);
+    check(source_sql_step(blocks.get(), "incremental index") == SQLITE_DONE);
     auto layout = statement(db, "SELECT payload FROM cache_meta WHERE id=-1");
-    check(sqlite3_step(layout.get()) == SQLITE_ROW);
+    check(source_sql_step(layout.get(), "incremental index") == SQLITE_ROW);
     const auto header = Json::parse(bytes(layout.get(), 0));
     delta.prior_environment = header.at(6).get<std::string>();
     check(delta.prior_environment.empty() || delta.prior_environment.size() == 64);
@@ -147,10 +149,10 @@ void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path&
 
 std::optional<bool> source_record_mode(sqlite3* db) {
     auto marker = statement(db, "SELECT payload FROM cache_meta WHERE id=-1");
-    const auto rc = sqlite3_step(marker.get());
+    const auto rc = source_sql_step(marker.get(), "incremental index");
     if (rc == SQLITE_DONE) {
         auto negative = statement(db, "SELECT 1 FROM cache_meta WHERE id<0 LIMIT 1");
-        check(sqlite3_step(negative.get()) == SQLITE_DONE);
+        check(source_sql_step(negative.get(), "incremental index") == SQLITE_DONE);
         return std::nullopt;
     }
     check(rc == SQLITE_ROW);
@@ -170,7 +172,7 @@ void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, co
     std::string buffer;
     const auto pages_in = [&](const char* pragma) {
         auto query = statement(db, pragma);
-        check(sqlite3_step(query.get()) == SQLITE_ROW);
+        check(source_sql_step(query.get(), "incremental index") == SQLITE_ROW);
         return static_cast<std::size_t>(sqlite3_column_int64(query.get(), 0));
     };
     // Optional memoization must leave space for the index and its integrity
@@ -185,7 +187,7 @@ void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, co
             for (const auto* file : plan.removed) {
                 erase_segment(erase.get(), file->first);
                 check(sqlite3_bind_int64(drop.get(), 1, -file->first) == SQLITE_OK &&
-                      sqlite3_step(drop.get()) == SQLITE_DONE && sqlite3_changes(db) == 1 &&
+                      source_sql_step(drop.get(), "incremental index") == SQLITE_DONE && sqlite3_changes(db) == 1 &&
                       sqlite3_reset(drop.get()) == SQLITE_OK);
             }
         }
@@ -308,7 +310,7 @@ void remove_changed_rows(sqlite3* db, const SourceIndexPlan& plan) {
         for (auto* stmt : {erase.get(), meta.get()}) {
             check(sqlite3_bind_int64(stmt, 1, file.first) == SQLITE_OK &&
                   sqlite3_bind_int64(stmt, 2, file.first + static_cast<std::int64_t>(file.count)) == SQLITE_OK &&
-                  sqlite3_step(stmt) == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK &&
+                  source_sql_step(stmt, "incremental index") == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK &&
                   static_cast<std::size_t>(sqlite3_changes(db)) == file.count);
         }
     };

@@ -3,9 +3,23 @@
 #include "source_cache.h"
 #include "incremental_sources.h"
 
-struct sqlite3;
+#include <sqlite3.h>
 
 namespace shin::context {
+[[noreturn]] void source_discovery_timeout(const char* stage);
+
+// These private connections are interrupted only by the deadline handler.
+// Classify the return code before an integrity or binding check can turn a
+// timeout into a cache miss, a corrupt row or a generic SQLite failure.
+inline int source_sql_result(int rc, const char* stage) {
+    if (rc == SQLITE_INTERRUPT) source_discovery_timeout(stage);
+    return rc;
+}
+
+inline int source_sql_step(sqlite3_stmt* statement, const char* stage) {
+    return source_sql_result(sqlite3_step(statement), stage);
+}
+
 enum class SourceCacheCopy { missing, invalid, copied };
 
 // Copies from a pinned private file into SQLite's temporary database. SQLite

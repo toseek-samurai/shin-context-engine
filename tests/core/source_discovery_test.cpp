@@ -7141,6 +7141,25 @@ void streamed_cache_checks(const fs::path& parent) {
     rejected([&] { slot.save_image(4, [](const auto& write) { write("ab"); write("cde"); }); });
     rejected([&] { slot.save_image(SourceCache::maximum_bytes + 1, [](const auto&) {}); });
     rejected([&] { save_source_cache(raw, slot, SteadyClock::now(), &hash); }, "source-discovery-timeout");
+    // A real missing table is a cache error. Only interruption by the
+    // private progress handler should become a timeout.
+    rejected([&] { source_record_mode(raw); }, "source-cache-records");
+    expect(sqlite3_exec(raw, "CREATE TEMP TABLE cache_meta(id INTEGER PRIMARY KEY, payload BLOB)",
+                        nullptr, nullptr, nullptr) == SQLITE_OK, "interruptible cache metadata");
+    sqlite3_stmt* insert = nullptr;
+    const auto prepared = sqlite3_prepare_v2(raw, "INSERT INTO cache_meta VALUES(1, NULL)", -1, &insert, nullptr);
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> row(insert, sqlite3_finalize);
+    expect(prepared == SQLITE_OK, "interruptible cache insert");
+    sqlite3_progress_handler(raw, 1, [](void*) { return 1; }, nullptr);
+    rejected([&] { source_sql_step(row.get(), "source indexing"); }, "source-discovery-timeout");
+    rejected([&] { source_record_mode(raw); }, "source-discovery-timeout");
+    rejected([&] { save_source_cache(raw, slot, deadline, &hash); }, "source-discovery-timeout");
+    sqlite3_progress_handler(raw, 0, nullptr, nullptr);
+    expect(sqlite3_reset(row.get()) == SQLITE_INTERRUPT && !source_record_mode(raw) && slot.load() == expected,
+           "interruption changed the committed source image");
+    expect(source_sql_step(row.get(), "source indexing") == SQLITE_DONE && sqlite3_reset(row.get()) == SQLITE_OK &&
+           source_sql_step(row.get(), "source indexing") == SQLITE_CONSTRAINT, "SQL constraint hidden by timeout");
+    row.reset();
     const IncrementalSources::Hash fail_second = [calls = 0](const std::string& b) mutable {
         if (++calls == 2) throw CliError("seal-interrupted", "test", "Interrupted digest", 1, false, "Retry.");
         return fnv1a64(b);

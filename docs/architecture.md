@@ -2551,9 +2551,12 @@ those walks. Verification uses at most eight readers, including the snapshot
 streams. When at least eight hardware threads are available and a single
 output reaches 8 MiB, the combined check reserves four of those slots for
 the snapshot. Other combined checks reserve one slot. Index preparation
-and cache persistence each retain a 30-second
-deadline. Transferring a candidate between distinct output trees still
-requires independent checks of both trees.
+and cache persistence each retain a 30-second deadline. On private SQLite
+connections a deadline interrupt reports `source-discovery-timeout` and
+the current stage. A timed-out restore stops there. Only a recoverable
+cache failure can trigger a rebuild within the remaining budget.
+Transferring a candidate between distinct output trees still requires
+independent checks of both trees.
 
 During a cache transfer on macOS, the publisher can open the same source
 tree concurrently with a resident reader. For automatic projects with at

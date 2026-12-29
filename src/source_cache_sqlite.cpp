@@ -7,6 +7,12 @@
 #include <sqlite3.h>
 
 namespace shin::context {
+[[noreturn]] void source_discovery_timeout(const char* stage) {
+    throw CliError("source-discovery-timeout", "source-discovery",
+                   std::string("Source discovery exceeded its time limit during ") + stage + ".",
+                   1, false, "Check system load and retry the operation.");
+}
+
 namespace {
 constexpr char cache_name[] = "/shin-source-cache";
 
@@ -154,10 +160,7 @@ SourceCacheCopy copy_source_cache(const SourceCache& cache, sqlite3* destination
 std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock::time_point deadline,
                               const IncrementalSources::Hash* digest) {
     const auto check = [&](bool ok) {
-        if (SteadyClock::now() >= deadline)
-            throw CliError("source-discovery-timeout", "source-discovery",
-                           "Source discovery exceeded its time limit during cache serialization.",
-                           1, false, "Check system load and retry the operation.");
+        if (SteadyClock::now() >= deadline) source_discovery_timeout("cache serialization");
         if (!ok) throw CliError("source-cache-size", "source-discovery",
                                 "The private source image is incomplete or exceeds its bound.",
                                 1, false, "Check the source cache and retry.");
@@ -166,7 +169,7 @@ std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock
         sqlite3_stmt* raw = nullptr;
         const auto rc = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
         std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
-        check(rc == SQLITE_OK && sqlite3_stmt_readonly(raw));
+        check(source_sql_result(rc, "cache serialization") == SQLITE_OK && sqlite3_stmt_readonly(raw));
         return stmt;
     };
     int defensive = 0;
@@ -176,7 +179,7 @@ std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock
     // dirty pages still in SQLite memory. Never open its temporary pathname.
     constexpr std::size_t page = 4096;
     auto count = query("PRAGMA main.page_count");
-    check(sqlite3_step(count.get()) == SQLITE_ROW);
+    check(source_sql_step(count.get(), "cache serialization") == SQLITE_ROW);
     const auto pages = sqlite3_column_int64(count.get(), 0);
     check(pages > 0 && pages <= static_cast<sqlite3_int64>(SourceCache::maximum_bytes / page));
     const auto size = static_cast<std::size_t>(pages) * page;
@@ -187,7 +190,7 @@ std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock
         const auto transfer = [&](std::size_t offset, std::span<char> buffer) {
             check(position == offset && buffer.size() % page == 0 && buffer.size() <= size - position);
             for (std::size_t i = 0; i < buffer.size(); i += page) {
-                check(sqlite3_step(source.get()) == SQLITE_ROW &&
+                check(source_sql_step(source.get(), "cache serialization") == SQLITE_ROW &&
                       sqlite3_column_int64(source.get(), 0) == static_cast<sqlite3_int64>(position / page + 1) &&
                       sqlite3_column_type(source.get(), 1) == SQLITE_BLOB &&
                       sqlite3_column_bytes(source.get(), 1) == static_cast<int>(page));
@@ -203,7 +206,8 @@ std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock
             std::string block(std::min<std::size_t>(size, 1024 * 1024), '\0');
             while (position < size) transfer(position, std::span(block).first(std::min(size - position, block.size())));
         }
-        check(position == size && sqlite3_step(source.get()) == SQLITE_DONE && sqlite3_step(count.get()) == SQLITE_DONE);
+        check(position == size && source_sql_step(source.get(), "cache serialization") == SQLITE_DONE &&
+              source_sql_step(count.get(), "cache serialization") == SQLITE_DONE);
     });
     return seal;
 }

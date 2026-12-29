@@ -924,19 +924,24 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
     write(request.root / "factory.ts", "export class A { run() {} }\nexport class B { run() {} }\n"
                                        "export function make() { return new B(); }\n");
     check(compare().at("reused_binding_segments") == 0, "a changed factory kept a previous dispatch target");
-    // A formerly visible line must also disappear from the old FTS postings.
+    // Replace the same row across multiple FTS5 runs. A restored image
+    // must agree with a clean build even before a full compaction.
     const auto token = "sk-" + std::string(64, 'Q');
     const auto style = request.root / "colors.css";
-    write(style, "/* quotaLimit */\n.removedMarker { color: inherit; }\n");
-    compare();
-    write(style, "/* quotaLimit */\n.currentMarker { content: \"" + token + "\"; }\n");
-    compare();
-    {
-        core::SourceDiscoveryIndex cached(options, cache);
-        const auto result = cached.query(options, {"removedMarker", "currentMarker"});
-        check(result.at("results")[0].at("candidates").empty() &&
-              result.at("results")[1].at("candidates").at(0).at("path") == "colors.css",
-              "incremental index did not replace the old CSS line");
+    const std::vector<std::string> colors{"removedMarker", "ocherwash", "pinewash", "skywash", "currentMarker"};
+    for (const auto& color : colors) {
+        const auto rule = color == colors.back() ? "content: \"" + token + "\"" : "color: inherit";
+        write(style, "/* quotaLimit */\n." + color + " { " + rule + "; }\n");
+        compare();
+        core::SourceDiscoveryIndex cached(options, cache), clean(options);
+        const auto got = cached.query(options, colors), wanted = clean.query(options, colors);
+        check(got.at("cache").at("status") == "restored", "multi-run index needed a rebuild");
+        for (std::size_t n = 0; n < colors.size(); ++n) {
+            const auto& hits = got.at("results")[n].at("candidates");
+            check(hits == wanted.at("results")[n].at("candidates") &&
+                  (colors[n] == color ? !hits.empty() && hits.front().at("path") == "colors.css" : hits.empty()),
+                  "incremental postings lost a replacement or retained an old revision");
+        }
     }
     // Change SQLite's user_version without damaging the database. A valid
     // SQLite file with the wrong digest must never supply extraction results.

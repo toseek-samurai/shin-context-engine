@@ -2375,9 +2375,12 @@ void SourceDiscoveryIndex::Impl::build_index(sqlite3* raw, const SourceIndexPlan
     if (partitioned) {
         row_ids = source_row_order(raw, sources);
         require(row_ids.size() == chunks, "source-cache-records");
-        // Finish the optional layout while we can still discard this private
-        // copy. Leave headroom for the binding and the final integrity gate.
-        execute(raw, "INSERT INTO chunks(chunks) VALUES('optimize'); INSERT INTO chunks(chunks) VALUES('integrity-check');");
+        // Compact a fresh index once. A positive FTS5 merge budget folds
+        // eligible runs without forcing a rewrite of the entire base on
+        // each edit. Check the private copy before committing to this layout.
+        execute(raw, incremental ? "INSERT INTO chunks(chunks,rank) VALUES('merge',64)"
+                                 : "INSERT INTO chunks(chunks) VALUES('optimize')");
+        execute(raw, "INSERT INTO chunks(chunks) VALUES('integrity-check')");
         auto pages = prepare(raw, "PRAGMA page_count");
         require(sqlite3_step(pages.get()) == SQLITE_ROW && sqlite3_column_int64(pages.get(), 0) < 61440,
                 "source-cache-space");

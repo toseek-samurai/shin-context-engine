@@ -2144,6 +2144,14 @@ within the existing 256 MiB search-image limit. The macOS build also
 compresses records with the system Compression library. A record outside
 the budget is parsed again. No extra cache directory is required.
 
+Fresh builds compact the FTS5 index once. After an incremental edit the
+writer requests one [FTS5 merge](https://www.sqlite.org/fts5.html#the_merge_command)
+with a positive target of 64 pages. This lets SQLite combine eligible
+segments without forcing the entire index into one tree for each edit.
+The target applies to explicit merge work only. Secure deletion, the
+integrity checks before and after binding, the image size limit and the
+fallback to a clean build remain in force.
+
 The writer joins the two ordered file directories once per search build.
 Its in-memory change journal holds a pair of file references per current
 path and a list of removals. The same plan assigns row ranges, drops

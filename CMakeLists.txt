@@ -217,7 +217,8 @@ target_link_libraries(shin-context-core PRIVATE re2::re2 absl::inlined_vector)
 if(APPLE AND SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
     # Optional representation of private same-kit records, never a public format.
     target_link_libraries(shin-context-core PRIVATE "-lcompression")
-    set_property(SOURCE src/incremental_sources.cpp APPEND PROPERTY COMPILE_DEFINITIONS SHIN_APPLE_COMPRESSION=1)
+    set_property(SOURCE src/incremental_sources.cpp src/validation_generation.cpp tests/core/validation_generation_test.cpp
+                 APPEND PROPERTY COMPILE_DEFINITIONS SHIN_APPLE_COMPRESSION=1)
 endif()
 target_compile_options(shin-context-core PRIVATE ${SHIN_CXX_WARNINGS})
 include(shared/cmake/CoreAllocator.cmake)

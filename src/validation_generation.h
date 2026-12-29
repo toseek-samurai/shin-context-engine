@@ -9,6 +9,29 @@ namespace shin::context {
 struct AuditedWorktree;
 struct PublicationObservation;
 
+// A comparison can hold an exact, lossless private copy in blocks. The
+// publisher always requires a GeneratedOutput with ordinary file bodies.
+class ExpectedFile {
+public:
+    static constexpr std::size_t block_size = 64 * 1024;
+    ExpectedFile(std::string bytes, bool compact);
+    std::size_t size() const { return size_; }
+    std::size_t retained() const { return bytes_.size() + packed_.size(); }
+    std::string_view plain() const;
+    bool matches(std::size_t offset, std::string_view block) const;
+private:
+    void pack();
+    std::size_t size_;
+    std::string bytes_;
+    std::pmr::string packed_;
+    std::vector<std::size_t> offsets_;
+};
+
+struct ValidationOutput : GeneratedCounts {
+    explicit ValidationOutput(GeneratedOutput output, bool compact = false);
+    std::map<std::string, ExpectedFile> files;
+};
+
 struct GeneratedDrift {
     std::vector<std::string> missing_files;
     std::vector<std::string> stale_files;
@@ -22,7 +45,7 @@ struct GeneratedDrift {
 
 // The caller owns layout and publication checks. Every invocation compares
 // the actual bytes again. Request the observed manifest ID for exact freshness.
-GeneratedDrift compare_generated_files(const RuntimeOptions& options, const GeneratedOutput& generated,
+GeneratedDrift compare_generated_files(const RuntimeOptions& options, const ValidationOutput& generated,
                                        std::string* observed_id = nullptr);
 
 // One validate invocation may share the expected output of an independent
@@ -45,7 +68,7 @@ public:
     // expected output remains private until acquire checks its dependencies.
     bool confirm_profile_sources(const RuntimeOptions& options);
     const DoctorSourceAudit* refresh_audit(const RuntimeOptions& options);
-    std::shared_ptr<const GeneratedOutput> acquire(const RuntimeOptions& options);
+    std::shared_ptr<const ValidationOutput> acquire(const RuntimeOptions& options);
     Json metrics() const;
 private:
     GeneratedOutput generate_opening(const RuntimeOptions& options, const WorktreeInventory& expected,
@@ -71,9 +94,9 @@ private:
     std::vector<std::string> fact_paths_;
     Json retool_environment_;
     bool retool_ = false, disabled_ = false;
-    std::shared_ptr<const GeneratedOutput> generated_;
+    std::shared_ptr<const ValidationOutput> generated_;
     // Not available to a gate until acquire() checks its dependencies.
-    std::shared_ptr<const GeneratedOutput> opening_;
+    std::shared_ptr<const ValidationOutput> opening_;
     Json input_timings_;
     Json closing_timings_;
     std::uint64_t reuses_ = 0, invalidations_ = 0, inventory_checks_ = 0, hash_files_ = 0, hash_bytes_ = 0;
@@ -81,7 +104,7 @@ private:
     std::string fallback_reason_;
 };
 
-std::shared_ptr<const GeneratedOutput> validation_generated_output(
+std::shared_ptr<const ValidationOutput> validation_generated_output(
     const RuntimeOptions& options);
 
 } // namespace shin::context

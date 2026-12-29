@@ -738,7 +738,9 @@ void incremental_refresh(const fs::path& base, const fs::path& profiles) {
               prior.facts_sha256 == facts_hash && prior.terms_sha256 == terms_hash,
               "opening kept the previous segments or lost its new seal");
         const auto expected = validation->acquire(validating);
-        check(expected && expected->files == clean.files && validation->finish_refresh(validating),
+        check(expected && std::ranges::equal(expected->files, clean.files, [](const auto& a, const auto& b) {
+                  return a.first == b.first && a.second.plain() == b.second;
+              }) && validation->finish_refresh(validating),
               "early segment release changed validation or lost the closing audit");
         probe(std::string(64, '0'), terms_hash, false);
         probe(facts_hash, std::string(64, '0'), false);
@@ -1104,6 +1106,19 @@ void delayed_first_selection(const fs::path& base, const fs::path& profiles) {
     const auto deferred = slow(true);
     check(deferred.at("kind") == "selection-deferred" && !deferred.contains("response"),
           "a deferred audit delivered provisional evidence");
+    // Deliver a second edit while the reader is inside its inventory walk.
+    // Refusing to yield cannot authorize the bytes from the preceding epoch.
+    unsigned interrupted = 0;
+    const auto changed = reader.execute(query.dump(), std::chrono::steady_clock::now() - 1s,
+        [&](const Json&, auto) {
+            ++interrupted;
+            write(request.root / "quota.cpp", "int quotaLimit() { return 84; }\n");
+            blocker.flush();
+            return Json{{"request_id", "edit-test"}, {"yield", false}};
+        });
+    const auto pending = parse_json(changed.payload);
+    check(interrupted == 1 && changed.reusable && pending.at("kind") == "selection-pending" &&
+          !pending.contains("response"), "an edit during selection disclosed the previous file");
     query.erase("check_edit_waiters");
     write(request.root / "quota.cpp", "int quotaLimit() { return 83; }\n");
     check(send().at("kind") == "selection-pending", "a resumed audit trusted the old edited bytes");

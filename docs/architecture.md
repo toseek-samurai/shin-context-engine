@@ -2371,6 +2371,20 @@ independently rendered output fits the retention budget, the previous
 segments can be released. An oversized expectation still has the original
 inputs available for its uncached pass.
 
+With source discovery enabled on macOS, an automatic update can store
+large comparison files in lossless LZ4 blocks between validation gates.
+The original byte count determines eligibility and all limits. For an
+independent output of at least 32 MiB, files of at least 1 MiB qualify
+when the encoded payload saves at least a quarter of their size. The
+manifest and link rows stay directly readable. The storage is private to
+one validation attempt. A failed reservation or an unsuitable file keeps
+the ordinary bytes. Other platforms use the same comparisons on plain bytes.
+
+Each comparison reads the actual file again and checks every matching
+64 KiB block against the decoded expectation, including the length of the
+last block. A difference marks the file stale. The compact representation
+cannot be published, written by vacuum or transferred to a reader.
+
 During `validation-freshness`, Core compares every expected artifact with
 the staged bytes. It streams the actual manifest to compute its snapshot
 ID even on a mismatch. Automatic validation uses the same comparison

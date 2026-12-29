@@ -5,6 +5,7 @@
 #include "generated_io.h"
 #include "snapshot_verification.h"
 #include <chrono>
+#include <random>
 
 namespace {
 using namespace shin::context;
@@ -19,6 +20,11 @@ template<class Action> std::pair<int, Json> capture(Action action) {
     try { code = action(); } catch (...) { std::cout.rdbuf(previous); throw; }
     std::cout.rdbuf(previous);
     return {code, parse_json_text(out.str(), "command result")};
+}
+bool same_output(const ValidationOutput& actual, const GeneratedOutput& expected) {
+    return std::ranges::equal(actual.files, expected.files, [](const auto& a, const auto& b) {
+        return a.first == b.first && a.second.plain() == b.second;
+    });
 }
 void comparison_order(const fs::path& base) {
     RuntimeOptions options;
@@ -37,23 +43,65 @@ void comparison_order(const fs::path& base) {
     write(options.out_root / "m", "ok");
     write(options.out_root / "z", expected.files.at("z"));
     write(options.out_root / manifest, changed);
+    const ValidationOutput comparison(std::move(expected), true);
     for (unsigned workers : {1u, 2u, 4u}) {
         const ScopedWorkerLimit limit(workers);
         std::string id;
-        const auto drift = compare_generated_files(options, expected, &id);
+        const auto drift = compare_generated_files(options, comparison, &id);
         expect(drift.missing_files == std::vector<std::string>{"b"} &&
                drift.stale_files == std::vector<std::string>{"a", manifest} && id == fnv1a64(changed),
                "parallel comparison changed the manifest digest or diagnostic order");
-        const auto check = compare_generated_files(options, expected);
+        const auto check = compare_generated_files(options, comparison);
         expect(check.stale_files == drift.stale_files && check.missing_files == drift.missing_files,
                "check and exact freshness disagree");
     }
     fs::remove(options.out_root / manifest);
     std::string previous = "stale";
-    const auto missing = compare_generated_files(options, expected, &previous);
+    const auto missing = compare_generated_files(options, comparison, &previous);
     expect(previous.empty() && missing.missing_files == std::vector<std::string>{"b", manifest},
            "a missing manifest inherited an earlier identity");
 }
+void comparison_blocks(const fs::path& base) {
+    RuntimeOptions options;
+    options.out_root = base / "blocks";
+    options.profile.automatic_project_files = true;
+    options.validation_generation = std::make_shared<ValidationGeneration>(options);
+    constexpr auto block = ExpectedFile::block_size;
+    std::string text(16 * block + 7, 'a');
+    for (std::size_t pos = 0; pos < text.size(); pos += block)
+        text[pos] = static_cast<char>(pos / block);
+    auto random = text;
+    std::mt19937 engine(17);
+    for (auto& c : random) c = static_cast<char>(engine() & 255);
+    GeneratedOutput output;
+    output.files = {{"aligned", text.substr(0, 16 * block)}, {"partial", text}, {"random", random}, {"empty", ""}};
+    for (const auto& [path, body] : output.files) write(options.out_root / path, body);
+    const ValidationOutput expected(std::move(output), true);
+    const auto& partial = expected.files.at("partial");
+    expect(partial.size() == text.size() && expected.files.at("random").plain() == random,
+           "packing changed the logical size or retained an unprofitable representation");
+#ifdef SHIN_APPLE_COMPRESSION
+    expect(partial.retained() < text.size() / 2, "compressible validation data stayed resident in full");
+#else
+    expect(partial.plain() == text, "portable comparisons changed their source bytes");
+#endif
+    const auto compare = [&] { return compare_generated_files(options, expected); };
+    expect(compare().current(false), "identical full and partial comparison blocks differ");
+    auto changed = text;
+    for (const std::size_t pos : {std::size_t{0}, block - 1, block, text.size() - 1}) {
+        changed[pos] ^= 1;
+        write(options.out_root / "partial", changed);
+        expect(compare().stale_files == std::vector<std::string>{"partial"}, "single-byte drift went undetected");
+        changed[pos] ^= 1;
+    }
+    for (const auto& wrong : {text.substr(0, text.size() - 1), text + "x"}) {
+        write(options.out_root / "partial", wrong);
+        expect(compare().stale_files == std::vector<std::string>{"partial"}, "trailing length drift went undetected");
+    }
+    write(options.out_root / "partial", text);
+    expect(compare().current(false), "comparison retained the previous drift result");
+}
+
 void staged_profile_check(RuntimeOptions staged, std::size_t count) {
     staged.validation_checkpoint = [] {};
     unsigned checks = 0;
@@ -105,6 +153,7 @@ void staged_profile_check(RuntimeOptions staged, std::size_t count) {
 
 void test(const fs::path& base, const fs::path& registry) {
     comparison_order(base);
+    comparison_blocks(base);
     RuntimeOptions options;
     options.root = base / "root"; options.out_root = base / "index"; options.profile_dir = base / "profiles";
     auto profile = parse_json_text(read_file(registry / "generic-source.json"), "profile");
@@ -122,7 +171,7 @@ void test(const fs::path& base, const fs::path& registry) {
     auto cache = std::make_shared<ValidationGeneration>(options);
     auto before = generation_execution_count();
     auto first = cache->acquire(options);
-    expect(first && first->files == expected.files, "fresh expectation differs");
+    expect(first && same_output(*first, expected), "fresh expectation differs");
     expect(cache->acquire(options) == first, "unchanged inputs not shared");
     expect(generation_execution_count() == before + 1 && cache->metrics().at("reuses") == 1,
            "shared preparation regenerated");
@@ -186,7 +235,7 @@ void test(const fs::path& base, const fs::path& registry) {
     expect(opening == generation_fingerprint(options) && generation_execution_count() == started + 1,
            "opening must derive a fresh independent expectation with the same fingerprint");
     const auto generation = shared->acquire(options);
-    expect(generation && generation->files == expected.files && shared->acquire(options) == generation &&
+    expect(generation && same_output(*generation, expected) && shared->acquire(options) == generation &&
            generation_execution_count() == started + 1 && shared->refresh_audit(options) &&
            shared->metrics().at("metadata_only_files") == 3 * count &&
            shared->metrics().at("verified_source_files") == 0, "intermediate gates repeated full reads");
@@ -207,7 +256,7 @@ void test(const fs::path& base, const fs::path& registry) {
     expect(shared->metrics().at("full_passes") == 1 && shared->metrics().at("verified_source_files") == count &&
            !shared->acquire(options),
            "refresh did not finish with one independent byte check");
-    expect(shared->metrics().at("retained_bytes") == 0 && generation->files == expected.files,
+    expect(shared->metrics().at("retained_bytes") == 0 && same_output(*generation, expected),
            "closing retained the cache or invalidated a caller's expectation");
     // The earlier expectation is provisional. Reject a change before the
     // first gate even with a quiet event stream. The closing check is also
@@ -226,7 +275,7 @@ void test(const fs::path& base, const fs::path& registry) {
         publisher.validation_generation = refresh();
         auto& staged_validation = *publisher.validation_generation;
         staged_validation.start_refresh(publisher, observe_worktree(publisher));
-        if (!first_gate) expect(validation_generated_output(publisher)->files == expected.files,
+        if (!first_gate) expect(same_output(*validation_generated_output(publisher), expected),
                                 "initial publisher gate failed");
         const auto path = options.root / "src/value.js";
         const auto stamp = fs::last_write_time(path);
@@ -247,7 +296,7 @@ void test(const fs::path& base, const fs::path& registry) {
     }
     shared = refresh();
     shared->start_refresh(options, observe_worktree(options));
-    const std::weak_ptr<const GeneratedOutput> staged = shared->acquire(options);
+    const std::weak_ptr<const ValidationOutput> staged = shared->acquire(options);
     expect(!staged.expired(), "missing staged expectation");
     write(options.root / "later.js", "export const arrived = true;\n");
     mismatch = false;
@@ -346,7 +395,7 @@ void test(const fs::path& base, const fs::path& registry) {
         expect(!current->acquire(options) && current->metrics().at("invalidations") == 1,
                "changed dependencies reused old generation");
         auto fallback = options; fallback.validation_generation = current;
-        expect(validation_generated_output(fallback)->files == generate_outputs(options.profile, options.root).files,
+        expect(same_output(*validation_generated_output(fallback), generate_outputs(options.profile, options.root)),
                "fallback diverged from independent generation");
         restore();
     };

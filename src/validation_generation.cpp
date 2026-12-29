@@ -1,12 +1,84 @@
 #include "project_files.h"
 #include "validation_generation.h"
+#include "build_storage.h"
 #include "generation_admission.h"
 #include "incremental_sources.h"
 #include "context_internal.h"
 #include "generated_row_decoder.h"
+#include <array>
 #include <exception>
+#ifdef SHIN_APPLE_COMPRESSION
+#include <compression.h>
+#endif
 
 namespace shin::context {
+ExpectedFile::ExpectedFile(std::string bytes, bool compact)
+    : size_(bytes.size()), bytes_(std::move(bytes)), packed_(build_scratch_storage()) {
+    if (!compact || size_ < 1024 * 1024) return;
+    try { pack(); }
+    catch (const std::bad_alloc&) {
+        // The original representation stays usable if the optional
+        // reservation or scratch allocation cannot be satisfied.
+    }
+}
+
+void ExpectedFile::pack() {
+#ifdef SHIN_APPLE_COMPRESSION
+    // One private reservation per file. Only the encoded prefix is touched.
+    // Abandon the optimization unless it saves at least a quarter.
+    const auto limit = size_ - size_ / 4;
+    std::pmr::string packed(build_scratch_storage());
+    packed.reserve(limit);
+    std::vector<std::size_t> offsets{0};
+    offsets.reserve(2 + (size_ - 1) / block_size);
+    std::vector<std::uint8_t> scratch(compression_encode_scratch_buffer_size(COMPRESSION_LZ4_RAW));
+    std::vector<std::uint8_t> buffer(block_size + 512);
+    for (std::size_t pos = 0; pos < size_; pos += block_size) {
+        const auto count = std::min(block_size, size_ - pos);
+        const auto length = compression_encode_buffer(buffer.data(), buffer.size(),
+            reinterpret_cast<const std::uint8_t*>(bytes_.data() + pos), count,
+            scratch.data(), COMPRESSION_LZ4_RAW);
+        if (!length || length > limit - packed.size()) return;
+        packed.append(reinterpret_cast<const char*>(buffer.data()), length);
+        offsets.push_back(packed.size());
+    }
+    packed_.swap(packed);
+    offsets_.swap(offsets);
+    std::string{}.swap(bytes_);
+#endif
+}
+
+std::string_view ExpectedFile::plain() const {
+    if (!packed_.empty()) throw std::logic_error("Expected a directly readable validation artifact");
+    return bytes_;
+}
+
+bool ExpectedFile::matches(std::size_t offset, std::string_view block) const {
+    if (offset > size_ || block.size() > size_ - offset) return false;
+    if (packed_.empty()) return std::string_view(bytes_).substr(offset, block.size()) == block;
+#ifdef SHIN_APPLE_COMPRESSION
+    if (offset % block_size || block.size() != std::min(block_size, size_ - offset) || block.empty())
+        return false;
+    const auto index = offset / block_size;
+    const auto begin = offsets_.at(index);
+    const auto length = offsets_.at(index + 1) - begin;
+    std::array<std::uint8_t, block_size + 1> decoded;
+    const auto count = compression_decode_buffer(decoded.data(), decoded.size(),
+        reinterpret_cast<const std::uint8_t*>(packed_.data() + begin), length, nullptr, COMPRESSION_LZ4_RAW);
+    if (count != block.size()) throw_index_error("validation-inputs-changed", "Invalid validation block.");
+    return std::string_view(reinterpret_cast<const char*>(decoded.data()), count) == block;
+#else
+    return false;
+#endif
+}
+
+ValidationOutput::ValidationOutput(GeneratedOutput output, bool compact) : GeneratedCounts(output) {
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    const auto links = (kGeneratedDir / "links.jsonl").generic_string();
+    for (auto& [path, bytes] : output.files)
+        files.try_emplace(path, std::move(bytes), compact && path != manifest && path != links);
+}
+
 namespace {
 void changed() {
     throw_index_error("validation-inputs-changed", "Validation generation inputs changed.");
@@ -50,14 +122,21 @@ std::string ValidationGeneration::open(const RuntimeOptions& options, const Work
     if (opened_ || generated_ || disabled_ || !audit_) changed();
     input_timings_ = nullptr;
     auto sources = observation ? std::move(observation->sources) : nullptr;
-    std::shared_ptr<const GeneratedOutput> opening;
+    std::shared_ptr<const ValidationOutput> opening;
     if (expected && worktree_observation_complete(*expected)) {
         sources = std::make_unique<AuditedWorktree>();
-        opening = std::make_shared<const GeneratedOutput>(generate_opening(options, *expected, *sources));
-        if (static_cast<std::uintmax_t>(opening->generated_bytes) > maximum_bytes_) opening.reset();
-        // Both passes have finished rendering. Keep the old segments only
-        // when acquire() still needs to build an uncached expectation.
-        else if (options.incremental_sources) options.incremental_sources->release_segments();
+        auto output = generate_opening(options, *expected, *sources);
+        if (static_cast<std::uintmax_t>(output.generated_bytes) <= maximum_bytes_) {
+            // Both passes have finished rendering. Release the prior inputs
+            // before packing the independent expectation. Over-budget opens
+            // may still need those inputs for ordinary uncached generation.
+            if (options.incremental_sources) options.incremental_sources->release_segments();
+            const auto storing = SteadyClock::now();
+            const bool compact = options.incremental_sources && output.generated_bytes >= 32 * 1024 * 1024;
+            opening = std::make_shared<const ValidationOutput>(std::move(output), compact);
+            input_timings_["input_render_ms"] = input_timings_.at("input_render_ms").get<double>() +
+                elapsed_ms_since(storing);
+        }
     }
     // Admission checks the complete observed inventory against the original,
     // hashes the staged artifacts and closes with another full inventory.
@@ -168,7 +247,7 @@ void ValidationGeneration::verify_inputs(const RuntimeOptions& options, bool clo
                             {"after", ms(ended - hashed)}};
 }
 
-std::shared_ptr<const GeneratedOutput> ValidationGeneration::acquire(const RuntimeOptions& options) {
+std::shared_ptr<const ValidationOutput> ValidationGeneration::acquire(const RuntimeOptions& options) {
     const std::lock_guard guard(mutex_);
     if (disabled_) return {};
     std::exception_ptr superseded;
@@ -195,13 +274,13 @@ std::shared_ptr<const GeneratedOutput> ValidationGeneration::acquire(const Runti
             retool_environment_ = retool_generation_environment(root_, fact_paths_);
         }
         auto generated = std::move(opening_);
-        if (!generated) generated = std::make_shared<const GeneratedOutput>(
+        if (!generated) generated = std::make_shared<const ValidationOutput>(
             generate_outputs(options.profile, root_, nullptr, options.incremental_sources.get()));
         // Dependencies come from the newly computed expectation, never from a
         // possibly stale/forged index. A previously broken target matters too.
         const auto found = generated->files.find((kGeneratedDir / "links.jsonl").generic_string());
         if (found != generated->files.end()) {
-            std::string_view remaining = found->second;
+            std::string_view remaining = found->second.plain();
             while (!remaining.empty()) {
                 const auto end = remaining.find('\n');
                 const auto link = decode_generated_link_row(remaining.substr(0, end));
@@ -253,9 +332,9 @@ Json ValidationGeneration::metrics() const {
     return result;
 }
 
-std::shared_ptr<const GeneratedOutput> validation_generated_output(const RuntimeOptions& options) {
+std::shared_ptr<const ValidationOutput> validation_generated_output(const RuntimeOptions& options) {
     if (options.validation_generation)
         if (auto generated = options.validation_generation->acquire(options)) return generated;
-    return std::make_shared<const GeneratedOutput>(generate_outputs(options.profile, options.root));
+    return std::make_shared<const ValidationOutput>(generate_outputs(options.profile, options.root));
 }
 } // namespace shin::context

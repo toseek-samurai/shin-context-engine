@@ -478,8 +478,7 @@ struct SourceFactPathResult {
     std::uintmax_t text_bytes = 0;
 };
 
-struct GeneratedOutput {
-    std::map<std::string, std::string> files;
+struct GeneratedCounts {
     long long generated_bytes = 0;
     int document_count = 0;
     int section_count = 0;
@@ -497,6 +496,10 @@ struct GeneratedOutput {
     StructuredDataCounts structured_data;
     int broken_local_link_count = 0;
     int term_posting_workers = 1;
+};
+
+struct GeneratedOutput : GeneratedCounts {
+    std::map<std::string, std::string> files;
 };
 
 struct GeneratedRows {

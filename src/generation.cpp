@@ -1345,7 +1345,7 @@ static void write_generated_output_files(const RuntimeOptions& options, const Ge
     prepare_freshness_cache(options);
 }
 
-static Json generated_counts_json(const GeneratedOutput& generated) {
+static Json generated_counts_json(const GeneratedCounts& generated) {
     return {
         {"documents", generated.document_count},
         {"sections", generated.section_count},
@@ -1371,16 +1371,24 @@ struct GeneratedFileComparison {
     std::uintmax_t bytes = 0;
 };
 
-static GeneratedFileComparison compare_generated_file(const fs::path& path, std::string_view expected) {
+static bool matches_block(std::string_view expected, std::size_t offset, std::string_view block) {
+    return offset <= expected.size() && block.size() <= expected.size() - offset &&
+           expected.substr(offset, block.size()) == block;
+}
+
+static bool matches_block(const ExpectedFile& expected, std::size_t offset, std::string_view block) {
+    return expected.matches(offset, block);
+}
+
+static GeneratedFileComparison compare_generated_file(const fs::path& path, const auto& expected) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("Cannot read " + path.string());
-    std::array<char, 65536> buffer{};
+    std::array<char, ExpectedFile::block_size> buffer{};
     GeneratedFileComparison result;
     while (input) {
         input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const auto count = static_cast<std::size_t>(input.gcount());
-        if (result.equal && (result.bytes > expected.size() || count > expected.size() - result.bytes ||
-            std::string_view(buffer.data(), count) != expected.substr(static_cast<std::size_t>(result.bytes), count)))
+        if (count && result.equal && !matches_block(expected, result.bytes, {buffer.data(), count}))
             result.equal = false;
         result.bytes += count;
     }
@@ -1393,12 +1401,12 @@ bool generated_file_matches(const fs::path& path, std::string_view expected) {
     return compare_generated_file(path, expected).equal;
 }
 
-GeneratedDrift compare_generated_files(const RuntimeOptions& options, const GeneratedOutput& generated,
+GeneratedDrift compare_generated_files(const RuntimeOptions& options, const ValidationOutput& generated,
                                        std::string* observed_id) {
     enum class Status { equal, missing, stale };
     struct Check {
         const std::string& path;
-        const std::string& bytes;
+        const ExpectedFile& bytes;
         Status status = Status::equal;
     };
     std::vector<Check> checks;
@@ -1422,7 +1430,7 @@ GeneratedDrift compare_generated_files(const RuntimeOptions& options, const Gene
         if (observed_id && path == manifest) {
             // This unique entry owns the ID. Even after drift, consume the
             // entire observed stream, including a mismatching tail.
-            std::string_view remaining = expected;
+            std::string_view remaining = expected.plain();
             bool equal = size == expected.size();
             const auto actual = stream_snapshot_file(file, size, [&](std::string_view block) {
                 if (!equal) return;
@@ -1431,7 +1439,7 @@ GeneratedDrift compare_generated_files(const RuntimeOptions& options, const Gene
             });
             *observed_id = actual.content_hash;
             if (!equal || !remaining.empty()) status = Status::stale;
-        } else if (size != expected.size() || !generated_file_matches(file, expected)) {
+        } else if (size != expected.size() || !compare_generated_file(file, expected).equal) {
             status = Status::stale;
         }
     };
@@ -1452,7 +1460,7 @@ GeneratedDrift compare_generated_files(const RuntimeOptions& options, const Gene
     return drift;
 }
 
-static GeneratedDrift inspect_generated_output_drift(const RuntimeOptions& options, const GeneratedOutput& generated) {
+static GeneratedDrift inspect_generated_output_drift(const RuntimeOptions& options, const ValidationOutput& generated) {
     std::set<std::string> expected_files;
     for (const auto& [path, content] : generated.files) {
         (void)content;
@@ -1488,7 +1496,7 @@ static void emit_build_result(const RuntimeOptions& options, const GeneratedOutp
 }
 
 static void emit_check_result(const RuntimeOptions& options,
-                       const GeneratedOutput& generated,
+                       const GeneratedCounts& generated,
                        const GeneratedDrift& drift) {
     const bool diagnostic_broken_links = options.profile.bootstrap_only;
     const bool current = drift.current(diagnostic_broken_links);
@@ -1683,7 +1691,7 @@ static void rewrite_stale_generated_file(VacuumResult& result,
 static void inspect_expected_generated_file(const RuntimeOptions& options,
                                      VacuumResult& result,
                                      const std::string& path,
-                                     const std::string& expected) {
+                                     const auto& expected) {
     const fs::path full_path = options.out_root / path;
     const long long expected_size = static_cast<long long>(expected.size());
     std::error_code status_ec;
@@ -1714,7 +1722,7 @@ static void inspect_expected_generated_file(const RuntimeOptions& options,
 
 static std::set<std::string> inspect_expected_generated_files(const RuntimeOptions& options,
                                                        VacuumResult& result,
-                                                       const GeneratedOutput& generated) {
+                                                       const auto& generated) {
     std::set<std::string> expected_paths;
     for (const auto& [path, expected] : generated.files) {
         expected_paths.insert(path);
@@ -1755,7 +1763,7 @@ static void inspect_orphan_generated_entries(VacuumResult& result, const std::se
 
 static VacuumResult inspect_generated_vacuum(const RuntimeOptions& options,
                                       const VacuumRequest& request,
-                                      const GeneratedOutput& generated) {
+                                      const auto& generated) {
     VacuumResult result;
     result.request = request;
     result.generated_root = options.out_root / kGeneratedDir;
@@ -1824,14 +1832,13 @@ int run_vacuum(const RuntimeOptions& options, const std::vector<std::string>& ar
             shin::generated_io::LockTarget::writer);
         shin::generated_io::recover_snapshot(options.out_root, kGeneratedDir);
     }
-    const auto expected_generation = request.apply
-        ? std::make_shared<const GeneratedOutput>(generate_outputs(options.profile, options.root))
-        : validation_generated_output(options);
-    const auto& generated = *expected_generation;
-    VacuumResult result = inspect_generated_vacuum(options, request, generated);
-    if (vacuum_can_publish(result) && result.summary.changes_needed) {
-        write_generated_output_files(options, generated);
-    }
+    VacuumResult result;
+    if (request.apply) {
+        const auto generated = generate_outputs(options.profile, options.root);
+        result = inspect_generated_vacuum(options, request, generated);
+        if (vacuum_can_publish(result) && result.summary.changes_needed)
+            write_generated_output_files(options, generated);
+    } else result = inspect_generated_vacuum(options, request, *validation_generated_output(options));
     emit_vacuum_result_json(options, result);
     const bool strict_failure = result.request.strict && !vacuum_result_ok(result);
     return strict_failure ? 1 : 0;

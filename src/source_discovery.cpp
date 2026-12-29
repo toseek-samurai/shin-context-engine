@@ -1997,7 +1997,8 @@ struct SourceDiscoveryIndex::Impl {
     Json query(const RuntimeOptions& binding, const std::vector<std::string>& queries,
                std::optional<SourceContextScope> scope = {}, bool at_snapshot = false);
     void persist_published_cache(const RuntimeOptions& destination, const fs::path& cache_directory,
-                                 PublicationObservation* closing_read = nullptr);
+                                 PublicationObservation* closing_read = nullptr,
+                                 double load_ms = 0, double bind_ms = 0);
     void persist_prepared_cache(const fs::path& cache_directory, SnapshotLoadLimits limits);
     void persist_checked_cache(const RuntimeOptions& destination, const fs::path& cache_directory,
                                const std::function<void()>& verify_before, const std::function<void()>& verify_after);
@@ -2084,6 +2085,7 @@ struct SourceDiscoveryIndex::Impl {
     AdmissionTimings freshness_checks;
     AdmissionTimings transfer_checks;
     double transfer_ms = 0, transfer_snapshot_ms = 0;
+    double transfer_load_ms = 0, transfer_bind_ms = 0;
     double transfer_before_ms = 0, transfer_after_ms = 0;
     bool invalidated = false;
     bool persisted_cache = false;
@@ -3101,8 +3103,13 @@ void SourceDiscoveryIndex::Impl::persist_prepared_cache(const fs::path& cache_di
 
 void SourceDiscoveryIndex::Impl::persist_published_cache(const RuntimeOptions& destination,
                                                           const fs::path& cache_directory,
-                                                          PublicationObservation* closing_read) {
+                                                          PublicationObservation* closing_read,
+                                                          double load_ms, double bind_ms) {
     persist_checked_cache(destination, cache_directory, [&] {
+        // Publish the caller's preflight timings only under the same lock as
+        // the rest of this transfer. They precede the checked write interval.
+        transfer_load_ms = load_ms;
+        transfer_bind_ms = bind_ms;
         const auto& candidate = *options.generation_admission;
         const auto& published = *destination.generation_admission;
         if (!closing_read) {
@@ -3160,6 +3167,7 @@ void SourceDiscoveryIndex::Impl::persist_checked_cache(const RuntimeOptions& des
             "source-discovery-binding-mismatch");
     deadline = SteadyClock::now() + std::chrono::seconds(30);
     transfer_ms = transfer_before_ms = transfer_after_ms = transfer_snapshot_ms = 0;
+    transfer_load_ms = transfer_bind_ms = 0;
     transfer_checks = {};
     const auto transfer_started = SteadyClock::now();
     // A failed bootstrap check concerns this index itself. A refusal of a
@@ -3205,6 +3213,7 @@ Json SourceDiscoveryIndex::Impl::preparation_metrics() const {
             {"outputs_ms", freshness_checks.outputs_ms},
             {"sql_index_ms", sql_index_ms}, {"persist_ms", persist_ms},
             {"preparation_ms", preparation_ms}, {"transfer_ms", transfer_ms},
+            {"transfer_load_ms", transfer_load_ms}, {"transfer_bind_ms", transfer_bind_ms},
             {"transfer_inputs_ms", transfer_checks.inputs_ms}, {"transfer_walks", transfer_checks.membership_walks},
             {"transfer_source_read_ms", transfer_checks.source_read_ms},
             {"transfer_artifact_read_ms", transfer_checks.artifact_read_ms},
@@ -3617,11 +3626,14 @@ std::shared_ptr<const GenerationAdmission> SourceDiscoveryIndex::persist_publish
     require(candidate.generation_admission && !destination.generated_snapshot && generated_index_available(destination),
             "source-discovery-binding-mismatch");
     PublicationObservation observed;
+    const auto loading = SteadyClock::now();
     observed.snapshot = load_refresh_snapshot(destination.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes);
     require(observed.snapshot.snapshot_id == expected_snapshot, "source-discovery-snapshot-changed");
+    const auto load_ms = elapsed_ms_since(loading);
+    const auto binding = SteadyClock::now();
     destination.generation_admission = candidate.generation_admission->bind_published_copy(
         candidate, destination, observed.snapshot);
-    impl_->persist_published_cache(destination, cache_directory, &observed);
+    impl_->persist_published_cache(destination, cache_directory, &observed, load_ms, elapsed_ms_since(binding));
     closing_read = std::move(observed);
     return destination.generation_admission;
 }

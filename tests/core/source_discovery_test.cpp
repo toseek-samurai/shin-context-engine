@@ -7455,6 +7455,8 @@ void published_cache_transfer_checks(const fs::path& parent) {
                "cache write or unrelated work entered verification timings");
     };
     check_transfer_phases(transferred);
+    expect(transferred.at("transfer_load_ms") == 0 && transferred.at("transfer_bind_ms") == 0,
+           "a previously bound destination inherited transfer setup work");
     expect(transferred.at("transfer_walks") == 4 &&
            transferred.at("transfer_inputs_ms") <= transferred.at("transfer_verify_ms"),
            "both byte passes require opening and closing input checks");
@@ -7485,6 +7487,8 @@ void published_cache_transfer_checks(const fs::path& parent) {
         const auto proof = staged.persist_published_copy(f.options, snapshot(generated), {}, directory, closing);
         const auto metrics = staged.preparation_metrics();
         check_transfer_phases(metrics);
+        expect(metrics.at("transfer_load_ms").get<double>() > 0 && metrics.at("transfer_bind_ms").get<double>() > 0,
+               "bound transfer did not measure the destination load and admission separately");
         expect(proof && closing.snapshot.snapshot_id == snapshot(generated) &&
                metrics.at("transfer_walks") == 4 &&
                metrics.at("transfer_inputs_ms") <= metrics.at("transfer_verify_ms"),

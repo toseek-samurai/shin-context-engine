@@ -2637,8 +2637,11 @@ means that route did no measured work. Adding these counters can double
 count time. Use `source_transfer_verify_ms` for elapsed verification time.
 
 The worker's `source-cache-transfer` stage also covers loading and binding
-the destination and recording the publication before qualification. Within
-that stage, `source_transfer_ms` measures the checked cache write, including
+the destination and recording the publication before qualification.
+On incremental updates, `source_transfer_load_ms` measures the bounded
+load and identity check of the published copy. `source_transfer_bind_ms`
+measures its admission against the candidate. These intervals precede
+`source_transfer_ms`, which measures the checked cache write, including
 both verification passes. Use `source_persist_ms` for the write itself.
 The reader can run `preload-sources` concurrently. Adding that duration to
 the worker's stage time would count the overlap twice.

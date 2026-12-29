@@ -547,6 +547,7 @@ int telemetry_scenario() {
                     {"validation_watch_reused", true}, {"qualification_freshness_ms", 2.0},
                     {"source_transfer_ms", 111.123456789}, {"source_transfer_verify_ms", 22.123456789},
                     {"source_transfer_before_ms", 12.25}, {"source_transfer_after_ms", 9.873456789},
+                    {"source_transfer_load_ms", 5.25}, {"source_transfer_bind_ms", 3.25},
                     {"source_transfer_inputs_ms", 10.5}, {"source_transfer_walks", 4u},
                     {"source_transfer_source_read_ms", 6.25}, {"source_transfer_artifact_read_ms", 5.5},
                     {"source_transfer_mixed_read_ms", 3.0},
@@ -594,6 +595,7 @@ int telemetry_scenario() {
                           {"source_membership_walks", 65536u}, {"source_transfer_walks", 0.5},
                           {"source_transfer_inputs_ms", -1.0}, {"metadata_open_ms", -1},
                           {"source_transfer_before_ms", -1.0}, {"source_transfer_after_ms", "/private"},
+                          {"source_transfer_load_ms", -1.0}, {"source_transfer_bind_ms", "/private"},
                           {"source_transfer_source_read_ms", -1}, {"source_transfer_artifact_read_ms", "/private"},
                           {"source_transfer_mixed_read_ms", false},
                           {"validation_freshness_ms", {{"bytes", -1}, {"checkpoint", "private"},
@@ -653,7 +655,9 @@ int telemetry_scenario() {
                 !current[0]["active_ms"].is_null() || !current[0]["sleep_ms"].is_null() ||
                 current[3]["active_ms"] != 90.0 || current[3]["sleep_ms"] != 60000.0 ||
                 current[0]["work"] != Json{{"idle_checkpoint_miss", "observation-unavailable"}} ||
-                current[3]["work"].size() != 54 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"].size() != 56 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"]["source_transfer_load_ms"] != 5.25 ||
+                current[3]["work"]["source_transfer_bind_ms"] != 3.25 ||
                 current[3]["work"]["source_transfer_source_read_ms"] != 6.25 ||
                 current[3]["work"]["source_transfer_artifact_read_ms"] != 5.5 ||
                 current[3]["work"]["source_transfer_mixed_read_ms"] != 3.0 ||

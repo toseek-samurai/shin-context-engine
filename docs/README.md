@@ -22,10 +22,11 @@ There is no stable public release yet.
 
 ### Next preview in source
 
-The [dev.177 candidate](releases/v2.0.5-dev.177.md) adds verified answers
-for some edited definitions during indexing and compares static contracts
-between two selected projects. It also fixes the Windows desktop build from
-dev.176. The downloads above still point to dev.175.
+The [dev.178 candidate](releases/v2.0.5-dev.178.md) can return verified
+definitions during indexing and compare static contracts across projects.
+It also reduces the delay after an edit interrupts a check. The links above
+stay on dev.175, the last complete preview. Only Linux packages were
+published for dev.176 and dev.177.
 
 ### Changes in dev.175
 
@@ -126,7 +127,7 @@ A ready project can load its reader on demand.
   work from unchanged files within the same kit. A new kit rebuilds derived
   indexes. During refresh, [partial results](architecture.md#source-access-during-an-automatic-refresh)
   can show verified code, including some edited definitions
-  in the dev.177 source candidate.
+  in the dev.178 source candidate.
 
 ### Setup and coverage
 

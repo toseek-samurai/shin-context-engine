@@ -138,7 +138,7 @@ After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgr
 in running MCP clients to load the updated adapter.
 
 During indexing, agents can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
-when the previous reader is available. The [dev.177 source candidate](docs/releases/v2.0.5-dev.177.md)
+when the previous reader is available. The [dev.178 source candidate](docs/releases/v2.0.5-dev.178.md)
 can also return some edited definitions. Shin marks these results as partial.
 New files, edits and callers may be missing until indexing finishes.
 

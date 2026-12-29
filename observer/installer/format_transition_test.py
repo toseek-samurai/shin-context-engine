@@ -26,10 +26,13 @@ parser.add_argument('--candidate-kit', required=True, type=Path)
 parser.add_argument('--report', required=True, type=Path)
 parser.add_argument('--scenario', choices=['forward', 'rollback', 'rollback-resume', 'interrupted', 'missing-profile', 'edited-marker'], default='forward')
 parser.add_argument('--with-marker', action='store_true')
+parser.add_argument('--managed', action='store_true', help='enroll both folders with plain init')
 parser.add_argument('--fresh-updater', action='store_true', help='exercise the independent updater entry for the forward transition')
 args = parser.parse_args()
 if args.fresh_updater and args.scenario != 'forward':
     parser.error('--fresh-updater requires the forward scenario')
+if args.managed and (args.with_marker or args.scenario in ('missing-profile', 'edited-marker')):
+    parser.error('Profile and marker fixtures require the legacy enrollment path')
 old, candidate = args.previous_kit.resolve(), args.candidate_kit.resolve()
 old_manifest = json.loads((old / 'shin-kit.json').read_text())
 new_manifest = json.loads((candidate / 'shin-kit.json').read_text())
@@ -37,7 +40,7 @@ old_identity = json.loads(subprocess.check_output([str(old / 'bin/shin-context')
 new_identity = json.loads(subprocess.check_output([str(candidate / 'bin/shin-context'), '--version'], text=True))
 assert old_identity['version'] == old_manifest['core_version'] and new_identity['version'] == new_manifest['core_version']
 evidence = {'previous': old_manifest['version'], 'candidate': new_manifest['version'],
-            'scenario': args.scenario, 'live_installation_changed': False}
+            'scenario': args.scenario, 'managed': args.managed, 'live_installation_changed': False}
 
 with tempfile.TemporaryDirectory(prefix='shin-format-update-', dir=Path.home() if args.fresh_updater else '/tmp') as temporary:
     work = Path(temporary).resolve()
@@ -71,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix='shin-format-update-', dir=Path.home() i
     (bootstrap / 'limit.cpp').write_text('int readLimit() { return 17; }\n')
     roots = [f.root, bootstrap]
     workspaces = [home / 'projects' / hashlib.sha256(str(root).encode()).hexdigest() for root in roots]
-    outputs = [f.out, workspaces[1] / 'index']
+    outputs = [workspaces[0] / 'index' if args.managed else f.out, workspaces[1] / 'index']
 
     def call(tool, *words, error=None):
         result = subprocess.run([str(tool), *map(str, words)], cwd=work, env=env,
@@ -92,10 +95,15 @@ with tempfile.TemporaryDirectory(prefix='shin-format-update-', dir=Path.home() i
     child = None
     try:
         call(old / 'bin/shin-ce', 'install', '--prefix', prefix, '--bin-dir', commands, '--home', home)
-        call(prefix / 'bin/shin-context', '--root', f.root, '--profile', 'observer-fixture',
-             '--profile-dir', f.profiles, '--out-dir', f.out, 'build')
-        call(prefix / 'bin/shin-observer', 'sample', '--config', f.config)
-        ce('init', '--root', f.root, '--observer-config', f.config, '--manage-index')
+        if args.managed:
+            (f.root / '.shinignore').write_text('excluded.cpp\n')
+            (f.root / 'excluded.cpp').write_text('int excludedLimit() { return 33; }\n')
+            ce('init', '--root', f.root)
+        else:
+            call(prefix / 'bin/shin-context', '--root', f.root, '--profile', 'observer-fixture',
+                 '--profile-dir', f.profiles, '--out-dir', f.out, 'build')
+            call(prefix / 'bin/shin-observer', 'sample', '--config', f.config)
+            ce('init', '--root', f.root, '--observer-config', f.config, '--manage-index')
         ce('init', '--root', bootstrap)
         ce('service-start')
         for root in roots:
@@ -110,7 +118,13 @@ with tempfile.TemporaryDirectory(prefix='shin-format-update-', dir=Path.home() i
             marker_permissions = stat.S_IMODE(marker.stat().st_mode)
             protected[f.root / 'AGENTS.md'] = (f.root / 'AGENTS.md').read_bytes()
         grant_path = workspaces[0] / 'publication/state.json'
-        grant = grant_path.read_bytes()
+        if args.managed:
+            assert not grant_path.exists()
+            assert all(b['source_selection'] == 'automatic-project-files' for b in bindings)
+            for path in (f.root / '.shinignore', f.root / 'excluded.cpp'):
+                protected[path] = path.read_bytes()
+        else:
+            grant = grant_path.read_bytes()
         history = home / 'service/history/telemetry.sqlite'; inode = history.stat().st_ino
         history_deadline = time.monotonic() + 5
         while True:
@@ -228,7 +242,14 @@ with tempfile.TemporaryDirectory(prefix='shin-format-update-', dir=Path.home() i
             assert marker.read_bytes() == protected[marker]
             assert stat.S_IMODE(marker.stat().st_mode) == marker_permissions
             evidence['marker_preserved'] = True
-        assert grant_path.read_bytes() == grant
+        if args.managed:
+            assert not grant_path.exists()
+            active = json.loads((selected[0] / 'docs/kb/generated/manifest.json').read_text())
+            paths = {row['path'] for row in active['source_fact_sources']}
+            assert 'src/limit.cpp' in paths and 'excluded.cpp' not in paths
+            evidence['exclusions_preserved'] = True
+        else:
+            assert grant_path.read_bytes() == grant
         if args.scenario == 'missing-profile': assert not f.profile_path.exists()
         assert all(p.read_bytes() == content for p, content in protected.items())
         assert history.stat().st_ino == inode

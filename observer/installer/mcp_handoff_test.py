@@ -23,6 +23,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--previous-kit', type=Path, required=True)
 parser.add_argument('--candidate-kit', type=Path, required=True)
 parser.add_argument('--report', type=Path, required=True)
+parser.add_argument('--managed', action='store_true', help='use current automatic project enrollment')
 args = parser.parse_args()
 old, candidate = args.previous_kit.resolve(), args.candidate_kit.resolve()
 previous = json.loads((old/'shin-kit.json').read_text())
@@ -35,7 +36,7 @@ def contract(kit):
 
 mode = 'legacy-reconnect' if not contract(old) else 'automatic' if contract(old) == contract(candidate) else 'contract-reconnect'
 report = {'previous_version': previous['version'], 'candidate_version': target['version'],
-          'mode': mode, 'live_installation_changed': False}
+          'mode': mode, 'managed': args.managed, 'live_installation_changed': False}
 with tempfile.TemporaryDirectory(prefix='shin-mcp-up-', dir='/tmp') as directory:
     work = Path(directory).resolve()
     user = work/'user'; user.mkdir(mode=0o700)
@@ -101,18 +102,25 @@ with tempfile.TemporaryDirectory(prefix='shin-mcp-up-', dir='/tmp') as directory
 
     try:
         call(old/'bin/shin-ce','install','--prefix',prefix,'--bin-dir',commands,'--home',home)
-        call(prefix/'bin/shin-context','--root',root,'--profile','observer-fixture','--profile-dir',fixture.profiles,
-             '--out-dir',fixture.out,'build')
-        call(prefix/'bin/shin-observer','sample','--config',fixture.config)
-        call(prefix/'bin/shin-ce','init','--root',root,'--home',home,'--observer-config',fixture.config,'--manage-index')
+        if args.managed:
+            fixture.profile_path.unlink()
+            call(prefix/'bin/shin-ce','init','--root',root,'--home',home)
+            index = home/'projects'/hashlib.sha256(str(root).encode()).hexdigest()/'index'
+        else:
+            call(prefix/'bin/shin-context','--root',root,'--profile','observer-fixture','--profile-dir',fixture.profiles,
+                 '--out-dir',fixture.out,'build')
+            call(prefix/'bin/shin-observer','sample','--config',fixture.config)
+            call(prefix/'bin/shin-ce','init','--root',root,'--home',home,'--observer-config',fixture.config,'--manage-index')
+            index = fixture.out
         setup = call(prefix/'bin/shin-ce','mcp-config','--client','generic','--root',root,'--home',home)
         selected_settings.write_text(setup['configuration'])
         protected = {path:path.read_bytes() for path in (selected_settings,other_settings,home/'registry/state.json',
-            home/'identity/state.json',fixture.out/'docs/kb/generated/manifest.json')}
+            home/'identity/state.json',index/'docs/kb/generated/manifest.json', root/'quota.cpp', root/'release.rules')}
         child=adapter(); original_pid=child.pid
         first=tool(child,'shin_query',{'query':'updateQuota','diagnostic':True})
         assert first.get('ok'),first
-        fixture.profile_path.unlink()
+        if not args.managed:
+            fixture.profile_path.unlink()
         updated=call(candidate/'bin/shin-ce','update','--prefix',prefix)
         assert updated['version']==target['version'],updated
         assert child.poll() is None and child.pid==original_pid

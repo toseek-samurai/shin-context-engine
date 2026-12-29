@@ -43,6 +43,18 @@ the job and test step for the selected run and attempt. A failed or missing
 check blocks publication. Inspect the job diagnostics and rerun failed jobs
 for an infrastructure failure. Source fixes need a new preview.
 
+## Check the previous macOS kit
+
+Before the next tag, compare `.github/fixtures/macos-previous-release.json`
+with the latest preview that actually shipped the macOS kit and Updater.
+Verify the archive size and SHA-256 against the release assets and the
+component versions against the extracted manifest. A Linux-only release
+does not advance this macOS baseline. The test enrolls folders with plain
+`shin-ce init` and checks exclusions, queries, history, MCP handoff and
+recovery after an interrupted rollback. Keep `macos-profile-release.json`
+and `macos-previous-generator.json` pinned separately. Those fixtures cover
+external profile enrollments and retired generators on the same archive.
+
 ## After publication
 
 1. Match the tag, commit, run and attempts to the signed platform receipts.

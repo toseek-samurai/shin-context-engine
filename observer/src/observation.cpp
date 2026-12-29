@@ -163,8 +163,8 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
                     summary.at("total_changes") == summary.at("source_facts_changed") &&
                     !comparison.at("details").empty()) {
                     Json entries = Json::array();
-                    for (const auto& detail : comparison.at("details"))
-                        entries.push_back(Json::array({detail.at("path"), detail.at("worktree").at("content_hash")}));
+                    for (const auto& edit : comparison.at("details"))
+                        entries.push_back(Json::array({edit.at("path"), edit.at("worktree").at("content_hash")}));
                     selection_edits = digest(entries.dump());
                 }
             }

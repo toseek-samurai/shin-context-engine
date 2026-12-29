@@ -490,11 +490,11 @@ int telemetry_scenario() {
             LocalTelemetry pending;
             pending.request_result("/project", "status", {{"stage", "admission"},
                 {"error_code", "project-updating"}, {"readiness_pending", true}});
-            const auto state = pending.snapshot().at("request_metrics");
-            if (state.at("readiness_pending") != 1 || state.at("rpc_admission_rejections") != 0 ||
-                state.at("response_errors") != 0 || state.at("unobserved") != 0 ||
-                state.at("recent").back().at("outcome") != "readiness-pending" ||
-                state.at("recent").back().at("error_code") != "") return 48;
+            const auto pending_metrics = pending.snapshot().at("request_metrics");
+            if (pending_metrics.at("readiness_pending") != 1 || pending_metrics.at("rpc_admission_rejections") != 0 ||
+                pending_metrics.at("response_errors") != 0 || pending_metrics.at("unobserved") != 0 ||
+                pending_metrics.at("recent").back().at("outcome") != "readiness-pending" ||
+                pending_metrics.at("recent").back().at("error_code") != "") return 48;
             // A real bounded wait expiring remains an admission refusal.
             pending.request_result("/project", "query", {{"stage", "admission"},
                 {"error_code", "project-updating"}, {"wait_ms", 20000.0}});
@@ -614,12 +614,12 @@ int telemetry_scenario() {
                 {"work", {{"validation_freshness_ms",noisy}}}});
             if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") !=
                 Json{{"validation_freshness_ms",timings}}) return 110;
-            for (const Json& deferred : {Json{{"idle_checkpoint_miss", "observation-deferred"}},
-                                         Json{{"idle_checkpoint_miss", "observation-unavailable"},
-                                              {"idle_observation_failure", "native-start-deferred"}}}) {
+            for (const Json& deferred_work : {Json{{"idle_checkpoint_miss", "observation-deferred"}},
+                                              Json{{"idle_checkpoint_miss", "observation-unavailable"},
+                                                   {"idle_observation_failure", "native-start-deferred"}}}) {
                 over_bound.refresh_result("/private/project", {{"outcome", "success"},
-                    {"phase", "coalescing"}, {"work", deferred}});
-                if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != deferred) return 102;
+                    {"phase", "coalescing"}, {"work", deferred_work}});
+                if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != deferred_work) return 102;
             }
             const Json idle_work{{"idle_checkpoint_hit", true}, {"metadata_reconciliation_ms", 8.0},
                 {"metadata_open_ms", 0.5}, {"metadata_verify_ms", 5.25}, {"metadata_close_ms", 1.75}};
@@ -635,13 +635,13 @@ int telemetry_scenario() {
             extra["metadata_close_detail"]["native_ms"] = 8;
             over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", extra}});
             if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != delivery) return 111;
-            for (const auto* state : {"pending", "unavailable", "timed-out", "completed"}) {
-                const Json unsafe{{"metadata_open_detail", {{"state", state}, {"waiting_on", "/private"},
+            for (const auto* delivery_state : {"pending", "unavailable", "timed-out", "completed"}) {
+                const Json unsafe{{"metadata_open_detail", {{"state", delivery_state}, {"waiting_on", "/private"},
                     {"callbacks_ms", true}, {"native_ms", -5}, {"serialization_ms", 604800001.0}}},
                     {"metadata_close_detail", {{"state", "/private"}}}};
                 over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", unsafe}});
                 if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") !=
-                    Json{{"metadata_open_detail", {{"state", state}}}}) return 112;
+                    Json{{"metadata_open_detail", {{"state", delivery_state}}}}) return 112;
             }
             const auto current = diagnostics.snapshot().at("refresh_diagnostics");
             if (current.size() != 4 || current[0]["error_code"] != current[1]["error_code"] ||

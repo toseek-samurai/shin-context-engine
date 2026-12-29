@@ -405,8 +405,8 @@ void LocalTelemetry::request_result(const fs::path& root, const std::string& met
     };
     row["service_duration_ms"] = bounded_ms(metadata.value("service_duration_ms", Json()));
     row["wait_ms"] = bounded_ms(metadata.value("wait_ms", Json()));
-    if (auto events = wait_events(metadata.value("wait_events_ms", Json())); !events.empty())
-        row["wait_events_ms"] = std::move(events);
+    if (auto waits = wait_events(metadata.value("wait_events_ms", Json())); !waits.empty())
+        row["wait_events_ms"] = std::move(waits);
     const auto retries = metadata.value("admission_retries", Json());
     row["admission_retries"] = retries.is_number_unsigned() && retries.get<std::uint64_t>() <= 1000 ? retries : Json(0);
     if (followed) ++observed_follow_ups;

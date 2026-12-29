@@ -5,5 +5,14 @@
   "version": "v0.23.5",
   "commit": "94703d5a6bed02b98e438d7cad1136c01a60ba2c",
   "license": "MIT",
-  "vendoredPaths": ["src"]
+  "vendoredPaths": ["src"],
+  "localChanges": [
+    {
+      "description": "Allow scoped_type_identifier in record_pattern, including nested record types in instanceof and switch patterns.",
+      "reference": "https://github.com/tree-sitter/tree-sitter-java/pull/231",
+      "credit": "Akash Daga",
+      "generator": "tree-sitter 0.27.3 generate --abi 14 -o src src/grammar.json",
+      "regenerated": ["src/node-types.json", "src/parser.c", "src/tree_sitter/parser.h"]
+    }
+  ]
 }

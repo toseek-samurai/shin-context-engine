@@ -283,6 +283,16 @@ the compact layout intentionally shortens text while retaining the full report.
 
 ### Shared refresh regressions
 
+`shin-local-admission-retry` covers the early retry for a waiting reader
+after a source change interrupts observation. It checks cancellation before
+the timer fires and while capacity is unavailable. A retained scheduling
+hint and a second interruption must preserve the ordinary delay. The Windows
+desktop smoke preset includes this test.
+
+On macOS, `shin-context-source-observation` reserves four CTest slots for
+its wide-directory scans. The 30-second deadline and the serial and
+parallel comparisons are the same when running the test in isolation.
+
 `shin-local-idle-refresh` exercises the shared process-local background
 checkpoint: unchanged passes, independent project scopes and bounded eviction,
 persistent worker reuse, executable-hash invalidation,

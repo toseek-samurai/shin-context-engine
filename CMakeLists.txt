@@ -700,6 +700,12 @@ if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)
     add_test(NAME shin-context-source-observation
         COMMAND $<TARGET_FILE:shin-source-observation-tests> ${CMAKE_CURRENT_BINARY_DIR})
     set_tests_properties(shin-context-source-observation PROPERTIES TIMEOUT 30)
+    if(APPLE)
+        # The Darwin reconciliation cases repeatedly scan a wide tree with
+        # serial and parallel readers. Keep the four-slot qualification run
+        # from scheduling other filesystem-heavy fixtures alongside them.
+        set_tests_properties(shin-context-source-observation PROPERTIES PROCESSORS 4)
+    endif()
     add_test(NAME shin-context-source-read-cli
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_source_read_cli.py
                 $<TARGET_FILE:shin-context>)

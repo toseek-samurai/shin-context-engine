@@ -1,6 +1,7 @@
 #include "context_internal.h"
 #include "field_payload.h"
 #include "profile_quality.h"
+#include "request_scoring.h"
 #include "row_batch_experiment.h"
 
 #include <algorithm>
@@ -113,7 +114,7 @@ QueryRequest make_request(const Profile& profile, const EvalCase& item, const st
     return request;
 }
 
-void add_store_members(QueryStage& query, Store store, const std::set<int>& ids) {
+void add_store_members(QueryStage& query, Store store, const CandidateIds& ids) {
     for (int id : ids) query.members.emplace(store, id);
 }
 void validate_candidates(const QueryStage& query) {
@@ -181,11 +182,11 @@ CandidateRows union_candidates(const std::vector<QueryStage>& queries,
     out.term_index_coverage_complete = true;
     for (auto index : indexes) {
         const auto& c = queries[index].candidates;
-        out.sections.insert(c.sections.begin(), c.sections.end());
-        out.facts.insert(c.facts.begin(), c.facts.end());
-        out.decisions.insert(c.decisions.begin(), c.decisions.end());
-        out.contracts.insert(c.contracts.begin(), c.contracts.end());
-        out.runbooks.insert(c.runbooks.begin(), c.runbooks.end());
+        out.sections.merge_sorted(c.sections.begin(), c.sections.end());
+        out.facts.merge_sorted(c.facts.begin(), c.facts.end());
+        out.decisions.merge_sorted(c.decisions.begin(), c.decisions.end());
+        out.contracts.merge_sorted(c.contracts.begin(), c.contracts.end());
+        out.runbooks.merge_sorted(c.runbooks.begin(), c.runbooks.end());
     }
     out.discovered_row_count = out.sections.size() + out.facts.size() + out.decisions.size() +
         out.contracts.size() + out.runbooks.size();
@@ -197,7 +198,7 @@ void fetch_store(const RuntimeOptions& options, const CandidateRows& all, Store 
     CandidateRows one;
     one.from_terms_index = true;
     one.term_index_coverage_complete = true;
-    const std::set<int>* ids = nullptr;
+    const CandidateIds* ids = nullptr;
     switch (store) {
         case Store::section: ids = &all.sections; one.sections = *ids; break;
         case Store::fact: ids = &all.facts; one.facts = *ids; break;
@@ -268,9 +269,9 @@ std::vector<BatchData> make_batches(const std::vector<QueryStage>& queries,
             window.candidates.term_index_coverage_complete = true;
         };
         initialize();
-        auto append = [&](Store store, const std::set<int>& ids) {
+        auto append = [&](Store store, const CandidateIds& ids) {
             for (const int id : ids) {
-                std::set<int>* target = nullptr;
+                CandidateIds* target = nullptr;
                 switch (store) {
                     case Store::section: target = &window.candidates.sections; break;
                     case Store::fact: target = &window.candidates.facts; break;
@@ -436,6 +437,26 @@ void verify_scopes() {
     { PreparedRowScope empty; id_baseline = score_fact_match(id_row, id_groups, 1); }
     { PreparedRowScope scope(id_row); id_candidate = score_fact_match(id_row, id_groups, 1); }
     require(score_json(id_baseline) == score_json(id_candidate), "synthetic identifier scorer parity failed");
+
+    // Sharing a decoded row must not bypass or cross-contaminate either
+    // request's projected vocabulary and field comparison cache.
+    const auto alpha = groups({{"alpha"}});
+    const auto beta = groups({{"beta"}});
+    RequestScoring first(alpha), second(beta);
+    for (int i = 0; i < 4; ++i) {
+        FactRow row;
+        row.id = std::to_string(i);
+        row.path = "src/alpha.cpp";
+        row.summary = "beta";
+        const auto a = score_fact_match(row, alpha, 1);
+        const auto b = score_fact_match(row, beta, 1);
+        PreparedRowScope shared(row);
+        require(score_json(a) == score_json(score_fact_match(row, alpha, 1, nullptr, &first)) &&
+                score_json(b) == score_json(score_fact_match(row, beta, 1, nullptr, &second)),
+                "a batch field projection leaked between requests");
+    }
+    require(first.metrics().at("field_score_reuses") > 0 && second.metrics().at("field_score_reuses") == 0,
+            "batch scoring lost the per-request field cache");
 
     // Exercise actual window partitioning across stores and the stage boundary.
     std::vector<QueryStage> window_queries(9);

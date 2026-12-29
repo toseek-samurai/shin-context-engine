@@ -1,9 +1,10 @@
 {
   "compactLexicalCandidate": {
     "version": "2.0.5-dev.1",
-    "generator": "shin-generator-v31-block-lexical",
+    "generator": "shin-generator-v32-compact-rows",
     "format": "shin.lexical.v2",
     "contract": "docs/machine/lexical-retrieval-v1.json",
+    "scope": "This candidate describes terms.lex only. See sourceEvidenceRows in the linked contract for current facts and links.",
     "evidenceRowsChanged": false,
     "installed": false,
     "compatibility": "current generator only; older indexes require rebuilding"

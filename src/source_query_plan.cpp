@@ -151,6 +151,54 @@ std::string_view source_subject(std::string_view query, QuestionIntent intent) {
     return result;
 }
 
+// Only round-trip an entire definition subject. Additional constraints
+// and questions about callers stay with the lexical planner.
+std::string_view definition_subject(std::string_view clause) {
+    if (clause.size() > 256) return {};
+    static const re2::RE2 form(
+        R"((?i:\s*(?:(?:where\s+(?:is|was))\s+(.+?)\s+(?:defined|implemented)|(?:which\s+(?:source\s+)?file\s+implements|(?:(?:show|find|locate)\s+(?:the\s+)?)?definition\s+of)\s+(.+?))\s*[?.]?\s*))");
+    re2::StringPiece left, right;
+    if (!re2::RE2::FullMatch(clause, form, &left, &right)) return {};
+    std::string_view subject = left.empty() ? right : left;
+    if (subject.size() >= 2 && subject.front() == '\x60' && subject.back() == '\x60') {
+        subject.remove_prefix(1);
+        subject.remove_suffix(1);
+    }
+    if (subject.ends_with("()")) subject.remove_suffix(2);
+    static const re2::RE2 words(R"([A-Za-z_][A-Za-z0-9_]*(?:(?: [A-Za-z0-9]+){0,7}|(?:::[A-Za-z_][A-Za-z0-9_]*){1,7}))");
+    return re2::RE2::FullMatch(subject, words) ? subject : std::string_view{};
+}
+
+// A short method may have no glossary posting, or hundreds of namesakes.
+// The ordinary term index already covers qualified C++ identifiers. Use
+// only its complete intersection and never start a full fact scan here.
+std::vector<DeclarationTarget> qualified_native_targets(const RuntimeOptions& options, std::string_view file,
+                                                         std::string_view subject) {
+    const auto separator = subject.rfind("::");
+    if (separator == subject.npos || subject.size() > 128) return {};
+    const std::string name(subject.substr(separator + 2));
+    const auto groups = prepare_term_groups({{std::string(subject.substr(0, separator))}, {name}});
+    auto candidates = load_generated_query_candidates(options, groups, 2);
+    if (!candidates.from_terms_index || !candidates.term_index_coverage_complete ||
+        candidates.facts.empty() || candidates.facts.size() > 512) return {};
+    candidates.decisions.clear();
+    candidates.contracts.clear();
+    candidates.runbooks.clear();
+    std::vector<DeclarationTarget> result;
+    const auto suffix = "::" + std::string(subject);
+    for_each_generated_fact_candidate(options, candidates, [&](const FactRow& row, SnapshotFactRef) {
+        if (result.size() > 4 || row.record_type != "cpp-function" || row.symbol_name != name ||
+            row.range_origin != "syntax" || row.status != "active" || row.verification_level != "source-observed" ||
+            row.start_line < 1 || row.end_line < row.start_line || (!file.empty() && file != row.path)) return;
+        if (std::none_of(row.identifier_terms.begin(), row.identifier_terms.end(), [&](const auto& term) {
+                return term == subject || term.ends_with(suffix);
+            })) return;
+        result.push_back({row.path, std::string(subject), row.start_line, row.end_line, 0, 0, UsageKind::native_start});
+    });
+    if (result.size() > 4) return {};
+    return result;
+}
+
 // A definition question can show several distinct declarations. Counts
 // and call examples below require a single owner instead.
 std::vector<DeclarationTarget> named_source_targets(const SourceGraph& graph, std::string_view file,
@@ -202,10 +250,10 @@ std::vector<DeclarationTarget> incoming_sites(const SourceGraph& graph, std::str
         for (auto i : incoming) {
             const auto& edge = graph.links[i];
             if (edge.target != name || !edge.target_start_line ||
-                (!owner.empty() && edge.target_class != owner)) continue;
+                (!owner.empty() && edge.resolution.target_class != owner)) continue;
             if (usage == UsageKind::function_value ? !function_reference_kind(edge.kind) : edge.kind != "source-call")
                 continue;
-            if (edge.status != "resolved" || edge.target_range_origin != "syntax-declaration" ||
+            if (edge.status != "resolved" || edge.resolution.range_origin != "syntax-declaration" ||
                 edge.target_end_line < edge.target_start_line) return {};
             const auto range = std::pair{edge.target_start_line, edge.target_end_line};
             if (owners.size() + by_range.size() == 4 && !by_range.contains(range)) {
@@ -244,7 +292,7 @@ std::vector<DeclarationTarget> direct_call_targets(const SourceGraph& graph, con
     }
     const auto fits = [&](const GraphLink& edge) {
         return edge.kind == "source-call" && edge.status == "resolved" &&
-               edge.target_range_origin == "syntax-declaration" && edge.target_start_line > 0 &&
+               edge.resolution.range_origin == "syntax-declaration" && edge.target_start_line > 0 &&
                edge.target_end_line >= edge.target_start_line;
     };
     const auto& ids = graph.calls_by_owner;
@@ -318,7 +366,14 @@ std::string source_query_file_constraint(std::string_view query) {
     return ScopedQuestion(query).file;
 }
 
-SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQuery parsed,
+std::string source_definition_identifier(std::string_view query) {
+    const ScopedQuestion question(query);
+    const auto subject = definition_subject(question.file.empty() ? query : std::string_view(question.clause));
+    if (subject.size() > 128 || subject.find_first_of(" :") != subject.npos) return {};
+    return std::string(subject);
+}
+
+SourceQueryPlan::SourceQueryPlan(const RuntimeOptions& options, sqlite3* raw, const std::string& query, SourceQuery parsed,
                                  const SourceTerminology& terminology, const Graph& current_graph,
                                  bool allow_graph, bool has_jsx)
     : input(std::move(parsed)), preference{input.focus, {}}, context_intent(input.intent) {
@@ -328,7 +383,9 @@ SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQ
     const auto clause = question.file.empty() ? std::string_view(query) : std::string_view(question.clause);
     const bool mixed = eligible && clause.size() <= 512 && mixed_relation(clause);
     const auto request = eligible ? dependency_question(clause, intent, mixed) : std::nullopt;
-    const auto subject = request ? std::string_view{} : source_subject(clause, intent);
+    // Never shorten a qualified definition to a script or Python namesake.
+    const bool qualified = intent == QuestionIntent::definition && clause.find("::") != clause.npos;
+    const auto subject = request || qualified ? std::string_view{} : source_subject(clause, intent);
     if (eligible) {
         preference.target_file = question.file;
         allow_call_example = intent != QuestionIntent::literal && !mixed;
@@ -360,6 +417,15 @@ SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQ
             // from a lexical symbol or a separately ranked JSX declaration.
             context_intent = QuestionIntent::literal;
             incoming_terms.reset();
+        }
+        if (intent == QuestionIntent::definition && !request && !mixed && preference.declarations.empty()) {
+            const auto name = definition_subject(clause);
+            if (qualified) preference.declarations = qualified_native_targets(options, question.file, name);
+            else if (!name.empty()) {
+                for (const auto& hint : terminology.native_candidates(raw, name, question.file))
+                    preference.declarations.push_back({hint.path, hint.name, hint.line, std::max(hint.line, hint.end_line),
+                                                        0, 0, UsageKind::native_start});
+            }
         }
         // Only a general lookup or a usage question can be served by JSX.
         const bool allow_jsx = context_intent == QuestionIntent::callers ||
@@ -393,15 +459,72 @@ SourceQueryPlan::SourceQueryPlan(sqlite3* raw, const std::string& query, SourceQ
     }
     deferred_condition = eligible && !request && !incoming_terms && intent == QuestionIntent::condition &&
                          focus == SourceFocus::lexical && preference.declarations.empty();
+    // A compound question can still ask for code even when it cannot
+    // authorize a single graph direction. Only diversify lexical results.
+    if (eligible && preference.target_file.empty() && clause.size() <= 512 && terms.size() >= 2 &&
+        (intent == QuestionIntent::implementation || intent == QuestionIntent::definition ||
+         intent == QuestionIntent::callers || intent == QuestionIntent::callees || intent == QuestionIntent::condition)) {
+        static const re2::RE2 other_focus(
+            R"((?i)\b(docs?|documentation|documented|guides?|examples?|samples?|tutorials?|tests?|specs?|mocks?|fixtures?|changelog|release notes|without|excluding|except|never|not|avoid|cannot)\b|n't)");
+        preference.balance_code = !re2::RE2::PartialMatch(query, other_focus);
+    }
+    if (eligible && !subject.empty() && intent == QuestionIntent::implementation &&
+        preference.target_file.empty() && preference.declarations.empty() && !incoming_terms)
+        preference.unbound_name = subject;
+}
+
+void SourceQueryPlan::prepare_condition(sqlite3* raw, const std::string& query) {
+    std::string_view clause = query;
+    if (!deferred_condition) {
+        // A leading source identifier is a constraint, not part of the
+        // question. Keep the original lookup and its file order intact.
+        // A PascalCase identifier can also be the name of a function.
+        // Keep any resolved component or relation on its existing route.
+        if (input.intent != QuestionIntent::lookup || context_intent != input.intent || input.incoming_terms ||
+            input.operation || input.workspace_configuration || !preference.declarations.empty() ||
+            (input.focus != SourceFocus::lexical && input.focus != SourceFocus::named)) return;
+        static const re2::RE2 prefix(R"(^\s*([a-zA-Z_]\w{1,79}):\s+((?i:when)\s+.+)$)");
+        std::string_view name;
+        if (!re2::RE2::FullMatch(query, prefix, &name, &clause)) return;
+        SourceTokenizer tokenizer(raw, SourceTokenizer::Mode::literal);
+        std::vector<std::string> tokens;
+        tokenizer.each(clause, [&](auto word, auto, auto) { tokens.emplace_back(word); });
+        if (source_question_intent(tokens) != QuestionIntent::condition) return;
+        preference.branches.requested_owner = name;
+    }
+    passage_query.emplace(raw, clause, true, false);
+    if (passage_query->concepts().active() && passage_query->seeks_guard()) {
+        preference.condition = &*passage_query;
+        preference.branches.complement = true;
+    }
 }
 
 void SourceQueryPlan::prepare_context(sqlite3* raw, const std::string& query, const SourceTerminology& terminology) {
+    // The explicit label can locate a short definition even if the
+    // comparison uses only local names. Never change the lexical route.
+    if (preference.condition && !preference.branches.requested_owner.empty())
+        preference.branches.exact_owner = terminology.exact_declaration(raw, preference.branches.requested_owner);
+    // A mixed-case token can describe a protocol or data format. Without
+    // a bound declaration keep its literal ranking, but let an overlapping
+    // implementation supply missing context for a question about a check.
+    if (!preference.unbound_name.empty() && query.size() <= 512) {
+        SourcePassageQuery description(raw, query, true, false);
+        if (description.seeks_guard()) passage_query.emplace(std::move(description));
+    }
     if (context_intent == QuestionIntent::implementation && passage_query && preference.declarations.empty() &&
         preference.target_file.empty() && passage_query->multi_operation(query))
         preference.operations = &*passage_query;
+    // A named definition bypasses lexical ranking. Its implementation
+    // still needs the original operands when choosing a second excerpt.
+    if (context_intent == QuestionIntent::implementation && !input.incoming_terms &&
+        !input.operation && !input.workspace_configuration && !preference.prefers_files()) {
+        if (!passage_query) passage_query.emplace(raw, query, false, false);
+        preference.passages = &*passage_query;
+        preference.owner_index = &terminology;
+    }
     // Preserve the lexical shortlist for a condition far from its declaration.
     if (!deferred_condition) return;
-    passage_query.emplace(raw, query, true, false);
+    if (!passage_query) passage_query.emplace(raw, query, true, false);
     if (passage_query->concepts().active()) {
         preference.passages = &*passage_query;
         preference.owner_index = &terminology;

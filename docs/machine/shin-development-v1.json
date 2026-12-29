@@ -32,7 +32,7 @@
       "releaseApproved": false,
       "qualification": "A candidate requires the complete closure defined by shin-release-closure-v1."
     },
-    "coreGenerator": "shin-generator-v31-block-lexical",
+    "coreGenerator": "shin-generator-v32-compact-rows",
     "contractBaselineVersion": "2.0.4",
     "contractBaselineGenerator": "shin-generator-v21-cpp-syntax",
     "contractBaselinePolicy": "Historical compatibility baseline identity only; it is not current release evidence.",

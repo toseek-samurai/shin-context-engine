@@ -29,7 +29,7 @@ constexpr std::int64_t layout_id = -1;
 constexpr auto descriptors =
     "SELECT id,payload FROM cache_meta WHERE id< -1 ORDER BY id DESC";
 constexpr std::size_t block_size = 8192;
-static_assert(2 * IncrementalSources::max_file / block_size + 1 < kSourceIndexRows);
+static_assert(3 * IncrementalSources::max_file / block_size + 1 < kSourceIndexRows);
 
 // Each file owns the same stable numeric range in both tables. Its
 // descriptor uses the negative first row ID, its payload starts at first.
@@ -52,7 +52,7 @@ void visit_descriptors(sqlite3* db, Visit visit) {
     int rc;
     while ((rc = sqlite3_step(query.get())) == SQLITE_ROW) {
         const auto row = Json::parse(bytes(query.get(), 1));
-        check(row.is_array() && row.size() == 13);
+        check(row.is_array() && row.size() == 14);
         const auto first = row.at(3).get<std::int64_t>();
         const auto count = row.at(4).get<std::size_t>();
         check(first > prior && first <= last && count <= kSourceIndexRows - total &&
@@ -111,11 +111,10 @@ void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path&
               file.fallback <= count);
         auto id = first;
         std::string_view buffer;
-        std::size_t field = 8;
-        for (auto* data : {&file.extraction, &file.document}) {
-            auto length = row.at(field++).get<std::size_t>();
+        const auto load = [&](std::shared_ptr<const std::string>& data, std::size_t field) {
+            auto length = row.at(field).get<std::size_t>();
             check(length <= capacity && length <= IncrementalSources::max_file);
-            if (!length) continue;
+            if (!length) return;
             capacity -= length;
             auto record = std::make_shared<std::string>();
             record->reserve(length);
@@ -129,14 +128,19 @@ void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path&
                 buffer.remove_prefix(n);
                 length -= n;
             }
-            *data = std::move(record);
-        }
-        check(buffer.empty());
+            data = std::move(record);
+        };
+        load(file.extraction, 8);
+        load(file.document, 9);
+        load(file.bindings, 13);
+        check(buffer.empty() && (!file.bindings || file.extraction));
     });
     check(sqlite3_step(blocks.get()) == SQLITE_DONE);
     auto layout = statement(db, "SELECT payload FROM cache_meta WHERE id=-1");
     check(sqlite3_step(layout.get()) == SQLITE_ROW);
     const auto header = Json::parse(bytes(layout.get(), 0));
+    delta.prior_environment = header.at(6).get<std::string>();
+    check(delta.prior_environment.empty() || delta.prior_environment.size() == 64);
     delta.load_segments(root, header.at(2).get<std::size_t>(), header.at(3).get<std::size_t>(),
                         header.at(4).get<std::string>(), header.at(5).get<std::string>());
 }
@@ -151,17 +155,17 @@ std::optional<bool> source_record_mode(sqlite3* db) {
     }
     check(rc == SQLITE_ROW);
     const auto layout = Json::parse(bytes(marker.get(), 0));
-    check(layout.is_array() && layout.size() == 6 && layout.at(0) == "shin.incremental.v2");
+    check(layout.is_array() && layout.size() == 7 && layout.at(0) == "shin.incremental.v4");
     return layout.at(1).get<bool>();
 }
 
-void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, bool update) {
+void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, const SourceIndexPlan& plan) {
     auto write = statement(db, "INSERT INTO cache_meta(id,payload) VALUES (?,?) "
         "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE cache_meta.payload IS NOT excluded.payload");
     auto put = statement(db, "INSERT INTO source_segments(id,payload) VALUES (?,?)");
     auto erase = statement(db, "DELETE FROM source_segments WHERE id>=? AND id<?");
-    insert(write.get(), layout_id, Json::array({"shin.incremental.v2", routed, delta.fact_bytes, delta.term_bytes,
-        delta.facts_sha256, delta.terms_sha256}).dump());
+    insert(write.get(), layout_id, Json::array({"shin.incremental.v4", routed, delta.fact_bytes, delta.term_bytes,
+        delta.facts_sha256, delta.terms_sha256, delta.binding_environment}).dump());
     delta.retained_segments = 0;
     std::string buffer;
     const auto pages_in = [&](const char* pragma) {
@@ -175,19 +179,24 @@ void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, bo
     // Existing payload pages already count against page_count. Budget only
     // additional growth, without shrinking optional coverage on every edit.
     std::size_t existing = 0;
-    if (update) {
-        for (const auto& [path, file] : delta.previous) {
-            if (!delta.next.contains(path)) {
-                erase_segment(erase.get(), file.first);
-                auto drop = statement(db, "DELETE FROM cache_meta WHERE id=?");
-                check(sqlite3_bind_int64(drop.get(), 1, -file.first) == SQLITE_OK &&
-                      sqlite3_step(drop.get()) == SQLITE_DONE && sqlite3_changes(db) == 1);
-                continue;
+    if (plan.incremental) {
+        if (!plan.removed.empty()) {
+            auto drop = statement(db, "DELETE FROM cache_meta WHERE id=?");
+            for (const auto* file : plan.removed) {
+                erase_segment(erase.get(), file->first);
+                check(sqlite3_bind_int64(drop.get(), 1, -file->first) == SQLITE_OK &&
+                      sqlite3_step(drop.get()) == SQLITE_DONE && sqlite3_changes(db) == 1 &&
+                      sqlite3_reset(drop.get()) == SQLITE_OK);
             }
-            if (file.extraction) existing += file.extraction->size();
-            if (file.document) existing += file.document->size();
+        }
+        for (auto [_, input] : plan.files) {
+            if (!input) continue;
+            if (input->extraction) existing += input->extraction->size();
+            if (input->document) existing += input->document->size();
+            if (input->bindings) existing += input->bindings->size();
         }
     }
+    std::size_t index = 0;
     auto left = std::min(IncrementalSources::max_extractions,
         existing + (pages < 49152 ? (49152 - pages) * 2048U : std::size_t{0}));
     for (const auto& [path, file] : delta.next) {
@@ -197,26 +206,38 @@ void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, bo
             return *record;
         };
         const auto extraction = take(file.extraction), document = take(file.document);
-        insert(write.get(), -file.first, Json::array({path, file.content_hash, file.sha256, file.first,
-            file.count, file.bytes, file.indexed, file.fallback, extraction.size(), document.size(),
-            file.facts.count, file.facts.bytes, file.facts.identity}).dump());
-        if (update) {
-            const auto old = delta.previous.find(path);
-            if (old != delta.previous.end()) {
-                const auto& input = old->second;
-                check(input.first == file.first);
-                // Reuse immutable prior objects only. A changed dependency,
-                // extraction or budget decision can replace even a matching path.
-                if (input.extraction == (extraction.empty() ? nullptr : file.extraction) &&
-                    input.document == (document.empty() ? nullptr : file.document)) {
-                    if (!extraction.empty() || !document.empty()) ++delta.retained_segments;
+        const auto bindings = extraction.empty() ? std::string_view{} : take(file.bindings);
+        bool retained = false;
+        const auto& entry = plan.files.at(index++);
+        check(entry.output == &file);
+        if (entry.prior) {
+            const auto& input = *entry.prior;
+            check(input.first == file.first);
+            // Reuse immutable prior objects only. A changed dependency,
+            // extraction or budget decision can replace even a matching path.
+            if (input.extraction == (extraction.empty() ? nullptr : file.extraction) &&
+                input.document == (document.empty() ? nullptr : file.document) &&
+                input.bindings == (bindings.empty() ? nullptr : file.bindings)) {
+                retained = true;
+                if (!extraction.empty() || !document.empty()) ++delta.retained_segments;
+                // A stable numeric range and identical payloads are not
+                // enough. Rebased facts or new file routing still need
+                // a new descriptor. Compare every serialized field.
+                if (entry.unchanged() && input.count == file.count &&
+                    input.bytes == file.bytes && input.indexed == file.indexed &&
+                    input.fallback == file.fallback && input.facts.count == file.facts.count &&
+                    input.facts.bytes == file.facts.bytes && input.facts.identity == file.facts.identity) {
+                    ++delta.retained_descriptors;
                     continue;
                 }
-                erase_segment(erase.get(), file.first);
-            }
+            } else erase_segment(erase.get(), file.first);
         }
+        insert(write.get(), -file.first, Json::array({path, file.content_hash, file.sha256, file.first,
+            file.count, file.bytes, file.indexed, file.fallback, extraction.size(), document.size(),
+            file.facts.count, file.facts.bytes, file.facts.identity, bindings.size()}).dump());
+        if (retained) continue;
         auto id = file.first;
-        for (auto data : {extraction, document}) {
+        for (auto data : {extraction, document, bindings}) {
             while (!data.empty()) {
                 const auto n = std::min(block_size - buffer.size(), data.size());
                 buffer.append(data.substr(0, n)); data.remove_prefix(n);
@@ -229,50 +250,70 @@ void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, bo
     }
 }
 
-bool assign_source_ranges(IncrementalSources& delta, bool use_prior) {
-    // Leave room between paths for new files. A range always fits the entire
-    // chunk budget, even when one file grows after a tiny change.
+bool SourceIndexPlan::Entry::unchanged() const {
+    return prior && prior->sha256 == output->sha256 && prior->content_hash == output->content_hash;
+}
+
+SourceIndexPlan::SourceIndexPlan(IncrementalSources& delta, bool use_seed) {
+    files.reserve(delta.next.size());
+    auto prior = delta.previous.cbegin();
+    const auto end = delta.previous.cend();
+    for (auto& [path, file] : delta.next) {
+        const File* match = nullptr;
+        if (use_seed) {
+            while (prior != end && prior->first < path) removed.push_back(&(prior++)->second);
+            if (prior != end && prior->first == path) match = &(prior++)->second;
+        }
+        files.push_back({&file, match});
+    }
+    if (use_seed) {
+        while (prior != end) removed.push_back(&(prior++)->second);
+        if (assign_ranges()) {
+            incremental = true;
+            return;
+        }
+        // Gap exhaustion discards the ENTIRE seed, including deletions.
+        // Rebalance in a fresh database before touching a single SQLite row.
+        removed.clear();
+        for (auto& entry : files) entry.prior = nullptr;
+    }
+    check(assign_ranges());
+}
+
+bool SourceIndexPlan::assign_ranges() {
+    // Leave enough room for one complete chunk budget between file IDs.
     std::int64_t left = 0;
-    for (auto it = delta.next.begin(); it != delta.next.end();) {
-        auto end = it;
-        std::int64_t count = 0, right = 0;
-        for (; end != delta.next.end(); ++end) {
-            const auto old = delta.previous.find(end->first);
-            if (use_prior && old != delta.previous.end()) { right = old->second.first; break; }
-            ++count;
-        }
-        if (!right) right = left + std::min(last - left, stride * (count + 1));
-        const auto step = (right - left) / (count + 1);
+    for (std::size_t i = 0; i < files.size();) {
+        auto end = i;
+        while (end < files.size() && !files[end].prior) ++end;
+        const auto slots = static_cast<std::int64_t>(end - i) + 1;
+        const auto right = end < files.size() ? files[end].prior->first :
+            left + std::min(last - left, stride * slots);
+        if (right <= left || right > last) return false;
+        const auto step = (right - left) / slots;
         if (step <= static_cast<std::int64_t>(kSourceIndexRows)) return false;
-        while (it != end) {
+        while (i < end) {
             left += step;
-            it->second.first = left;
-            ++it;
+            files[i++].output->first = left;
         }
-        if (it != delta.next.end()) {
-            it->second.first = left = right;
-            ++it;
-        }
+        if (i < files.size()) files[i++].output->first = left = right;
     }
     return true;
 }
 
-bool same_source_projection(const IncrementalSources::File& a, const IncrementalSources::File& b) {
-    return a.sha256 == b.sha256 && a.content_hash == b.content_hash;
-}
-
-void remove_changed_rows(sqlite3* db, const IncrementalSources& delta) {
+void remove_changed_rows(sqlite3* db, const SourceIndexPlan& plan) {
     auto erase = statement(db, "DELETE FROM chunks WHERE rowid>=? AND rowid<?");
     auto meta = statement(db, "DELETE FROM cache_meta WHERE id>=? AND id<?");
-    for (const auto& [path, file] : delta.previous) {
-        const auto found = delta.next.find(path);
-        if (found != delta.next.end() && same_source_projection(found->second, file)) continue;
+    const auto drop = [&](const auto& file) {
         for (auto* stmt : {erase.get(), meta.get()}) {
             check(sqlite3_bind_int64(stmt, 1, file.first) == SQLITE_OK &&
                   sqlite3_bind_int64(stmt, 2, file.first + static_cast<std::int64_t>(file.count)) == SQLITE_OK &&
                   sqlite3_step(stmt) == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK &&
                   static_cast<std::size_t>(sqlite3_changes(db)) == file.count);
         }
-    }
+    };
+    for (const auto* file : plan.removed) drop(*file);
+    for (const auto& entry : plan.files)
+        if (entry.prior && !entry.unchanged()) drop(*entry.prior);
 }
 }

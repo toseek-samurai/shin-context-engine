@@ -98,18 +98,8 @@ public:
         if (exhausted || ts_node_is_null(node)) return;
         if (depth > kPathDepthLimit || ++visited > 200000) { exhausted = true; return; }
         const auto type = node_type(node);
-        if (type == "ERROR" || ts_node_is_missing(node)) {
-            // The grammar inserts a zero-width type at an empty default
-            // initializer in a lambda. Never forgive a missing name or body.
-            const auto literal = parent(node);
-            const auto offset = out.content.find_first_not_of(" \t", ts_node_start_byte(node));
-            if (!ts_node_is_missing(node) || type != "type_identifier" || node_type(literal) != "compound_literal_expression" ||
-                node_type(parent(literal)) != "optional_parameter_declaration" ||
-                offset == out.content.npos || out.content.substr(offset, 2) != "{}" ||
-                offset + 2 != ts_node_end_byte(literal)) exhausted = true;
-            else ++default_gaps;
-            return;
-        }
+        // The complete syntax pass already rejected every other gap.
+        if (ts_node_is_missing(node)) return;
         if (type == "class_specifier" || type == "struct_specifier" || type == "union_specifier" ||
             type == "enum_specifier" || type == "linkage_specification") return;
         if (type == "preproc_def" || type == "preproc_function_def") {
@@ -228,7 +218,7 @@ public:
     }
 
     void commit() {
-        if (exhausted || default_gaps != out.facts.error_nodes) return;
+        if (exhausted) return;
         std::erase_if(sites, [&](const auto& site) { return macros.contains(site.name) || macros.contains(site.owner); });
         if (c_file || header) {
             std::vector<CppSite> guards;
@@ -295,7 +285,7 @@ private:
     bool c_file, header;
     std::vector<CppSite> sites;
     std::set<std::string_view> macros;
-    unsigned visited = 0, count = 0, anonymous = 0, default_gaps = 0;
+    unsigned visited = 0, count = 0, anonymous = 0;
     bool exhausted = false, conditional = false;
 };
 } // namespace
@@ -310,7 +300,7 @@ void inspect_cpp_calls(const Observations& out, TSNode root, bool c_file, bool h
 // Join over the current generation, including reused files. An external
 // definition requires a common, explicitly resolved prototype header.
 void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
-                    std::vector<SourceRelationInputs>& inputs) {
+                    std::vector<SourceRelationInputs>& inputs, std::span<const unsigned char> retained) {
     using Key = std::pair<std::string_view, std::string_view>;
     using Site = std::pair<std::size_t, const CppSite*>;
     using NameLine = std::pair<std::string_view, int>;
@@ -369,7 +359,7 @@ void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::s
     };
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         auto& in = inputs[i];
-        if (in.cpp.empty() || !indexed.contains(paths[i])) continue;
+        if (in.cpp.empty() || (!retained.empty() && retained[i]) || !indexed.contains(paths[i])) continue;
         const bool c_file = c_translation_unit(paths[i]);
         std::set<std::string_view> hidden;
         if (c_file && !c_hidden_names(i, hidden)) continue;

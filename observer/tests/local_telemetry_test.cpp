@@ -348,6 +348,17 @@ int telemetry_scenario() {
         state["phase"] = "current";
         telemetry.record("/project/one", state);
         if (telemetry.snapshot().at("project_states").at(0).at("recovering") != false) return 17;
+        state.update({{"phase", "blocked"}, {"retry_after_ms", 2000},
+            {"last_result", {{"ok", false}, {"error", {{"code", "refresh-not-current"}}}}}});
+        telemetry.record("/project/one", state);
+        project = telemetry.snapshot().at("project_states").at(0);
+        if (!project.at("active_issue").get<bool>() || !project.at("recovering").get<bool>() ||
+            project.at("next_action") != "wait-for-background-refresh") return 89;
+        state.update({{"phase", "current"}, {"last_result", {{"ok", true}}}});
+        telemetry.record("/project/one", state);
+        project = telemetry.snapshot().at("project_states").at(0);
+        if (project.at("recovering") != false || project.at("last_error_code") != "refresh-not-current" ||
+            project.at("error_code") != "") return 103;
         for (int i = 1; i <= 200; ++i) {
             state["publications"] = i;
             telemetry.record("/project/one", state);
@@ -369,6 +380,9 @@ int telemetry_scenario() {
         Json report{{"schema_version", "shin.worker-metric.v1"}, {"ok", true}, {"duration_ms", 20.0},
             {"response_bytes", std::uint64_t{1024}}, {"error_code", ""}, {"query", "DO-NOT-EXPORT"}};
         report["service_duration_ms"] = 80.0;
+        report["wait_events_ms"] = {{"reader", 37.1251}, {"source_index", 0.037}, {"project", -1},
+                                    {"capacity", 60001}, {"publication", "DO-NOT-EXPORT"},
+                                    {"source_check", 0.0001}, {"DO-NOT-EXPORT", 25}};
         report["reader_state"] = "cold";
         report["purpose"] = "diagnostic";
         report["phase_ms"] = {{"source", 12.0}, {"documents", -1}, {"admission", "DO-NOT-EXPORT"},
@@ -405,6 +419,7 @@ int telemetry_scenario() {
         }
         telemetry.request_result("/project/one", "query", report);
         const auto first = telemetry.snapshot().at("request_metrics").at("recent").back();
+        if (first.at("wait_events_ms") != Json{{"reader",37.125},{"source_index",0.037}}) return 100;
         if (first.at("service_duration_ms") != 80.0 || first.at("reader_state") != "cold" ||
             first.at("purpose") != "diagnostic" || first.at("phase_ms").at("source") != 12.0 ||
             !first.at("phase_ms").at("documents").is_null() || !first.at("phase_ms").at("admission").is_null() ||
@@ -531,8 +546,12 @@ int telemetry_scenario() {
                     {"source_membership_ms", 1.0}, {"source_inputs_ms", 6.0}, {"source_outputs_ms", 3.0},
                     {"validation_watch_reused", true}, {"qualification_freshness_ms", 2.0},
                     {"source_transfer_ms", 111.123456789}, {"source_transfer_verify_ms", 22.123456789},
+                    {"source_transfer_before_ms", 12.25}, {"source_transfer_after_ms", 9.873456789},
                     {"source_transfer_inputs_ms", 10.5}, {"source_transfer_walks", 4u},
+                    {"source_transfer_source_read_ms", 6.25}, {"source_transfer_artifact_read_ms", 5.5},
+                    {"source_transfer_mixed_read_ms", 3.0},
                     {"source_transfer_snapshot_ms", 33.123456789}, {"validation_generation_runs", 1},
+                    {"retained_term_records", 1200000u}, {"retained_term_bytes", 51123345u},
                     {"validation_reuses", 3}, {"validation_verified_source_files", 99999},
                     {"validation_verified_source_bytes", 999999999},
                     {"qualification_reused_output_bytes", 123456789}, {"qualification_reused_output_files", 16},
@@ -567,14 +586,34 @@ int telemetry_scenario() {
                           {"queue_ms", -1}, {"watch_write_ms", "/private"}, {"cpu_busy_pct", 101},
                           {"parallelism_limit", 999u}, {"validation_full_passes", -1},
                           {"validation_drain_timeouts", 0.5}, {"validation_drain_pending", 65536u},
+                          {"candidate_drain_retried", 1u},
                           {"validation_peer_checks", "yes"}, {"validation_source_events", "/private"},
                           {"validation_peer_busy", -1}, {"validation_peer_changed", "event"},
                           {"source_peer_busy", true}, {"source_peer_changed", 65536u},
                           {"validation_watch_unavailable", true}, {"source_peer_checks", -1},
                           {"source_membership_walks", 65536u}, {"source_transfer_walks", 0.5},
                           {"source_transfer_inputs_ms", -1.0}, {"metadata_open_ms", -1},
+                          {"source_transfer_before_ms", -1.0}, {"source_transfer_after_ms", "/private"},
+                          {"source_transfer_source_read_ms", -1}, {"source_transfer_artifact_read_ms", "/private"},
+                          {"source_transfer_mixed_read_ms", false},
+                          {"validation_freshness_ms", {{"bytes", -1}, {"checkpoint", "private"},
+                              {"after", 604800001.0}, {"before", true}, {"private", 10},
+                              {"comparison", std::numeric_limits<double>::infinity()}}},
+                          {"retained_term_records", 1.25}, {"retained_term_bytes", -1},
+                          {"input_extract_ms", -1.0}, {"input_render_ms", "/private"},
+                          {"input_system_ms", std::numeric_limits<double>::infinity()},
+                          {"input_user_ms", true}, {"input_select_ms", 1.1e15},
                           {"metadata_verify_ms", "/private"}, {"metadata_close_ms", true}}}});
             if (!over_bound.snapshot().at("refresh_diagnostics").back().at("work").empty()) return 47;
+            const Json timings{{"checkpoint",0.012},{"comparison",8.5},{"release",0.2},
+                                {"before",20.75},{"bytes",32.5},{"after",16.25}};
+            auto noisy = timings;
+            noisy["private"] = 7;
+            noisy["checkpoint"] = 0.01234;
+            over_bound.refresh_result("/private/project", {{"outcome","success"},
+                {"work", {{"validation_freshness_ms",noisy}}}});
+            if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") !=
+                Json{{"validation_freshness_ms",timings}}) return 110;
             for (const Json& deferred : {Json{{"idle_checkpoint_miss", "observation-deferred"}},
                                          Json{{"idle_checkpoint_miss", "observation-unavailable"},
                                               {"idle_observation_failure", "native-start-deferred"}}}) {
@@ -587,6 +626,23 @@ int telemetry_scenario() {
             over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"phase", "current"},
                 {"work", idle_work}});
             if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != idle_work) return 101;
+            const Json delivery{{"metadata_open_detail", {{"state", "completed"}, {"serialization_ms", 1.25},
+                                                   {"native_ms", 2.5}, {"callbacks_ms", 3.75}}},
+                                {"metadata_close_detail", {{"state", "timed-out"}, {"waiting_on", "callbacks"}}}};
+            auto extra = delivery;
+            extra["metadata_open_detail"]["private"] = "/private";
+            extra["metadata_open_detail"]["serialization_ms"] = 1.25001;
+            extra["metadata_close_detail"]["native_ms"] = 8;
+            over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", extra}});
+            if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != delivery) return 111;
+            for (const auto* state : {"pending", "unavailable", "timed-out", "completed"}) {
+                const Json unsafe{{"metadata_open_detail", {{"state", state}, {"waiting_on", "/private"},
+                    {"callbacks_ms", true}, {"native_ms", -5}, {"serialization_ms", 604800001.0}}},
+                    {"metadata_close_detail", {{"state", "/private"}}}};
+                over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", unsafe}});
+                if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") !=
+                    Json{{"metadata_open_detail", {{"state", state}}}}) return 112;
+            }
             const auto current = diagnostics.snapshot().at("refresh_diagnostics");
             if (current.size() != 4 || current[0]["error_code"] != current[1]["error_code"] ||
                 current[2]["last_stage"] != "qualification-doctor" ||
@@ -597,7 +653,14 @@ int telemetry_scenario() {
                 !current[0]["active_ms"].is_null() || !current[0]["sleep_ms"].is_null() ||
                 current[3]["active_ms"] != 90.0 || current[3]["sleep_ms"] != 60000.0 ||
                 current[0]["work"] != Json{{"idle_checkpoint_miss", "observation-unavailable"}} ||
-                current[3]["work"].size() != 47 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"].size() != 54 || current[3]["work"].dump().size() <= 512 ||
+                current[3]["work"]["source_transfer_source_read_ms"] != 6.25 ||
+                current[3]["work"]["source_transfer_artifact_read_ms"] != 5.5 ||
+                current[3]["work"]["source_transfer_mixed_read_ms"] != 3.0 ||
+                current[3]["work"]["source_transfer_before_ms"] != 12.25 ||
+                current[3]["work"]["source_transfer_after_ms"] != 9.873456789 ||
+                current[3]["work"]["retained_term_records"] != 1200000u ||
+                current[3]["work"]["retained_term_bytes"] != 51123345u ||
                 current[3]["work"]["source_transfer_inputs_ms"] != 10.5 ||
                 current[3]["work"]["source_transfer_walks"] != 4u ||
                 current[3]["work"]["source_membership_ms"] != 1.0 || current[3]["work"]["source_inputs_ms"] != 6.0 ||
@@ -619,6 +682,10 @@ int telemetry_scenario() {
                 return 44;
             }
             auto large = current[3].at("work");
+            const Json inputs{{"input_select_ms", 133.0}, {"input_extract_ms", 25.5}, {"input_assemble_ms", 123.5},
+                {"input_fence_ms", 789.5}, {"input_render_ms", 999.5}, {"input_admit_ms", 567.5},
+                {"input_user_ms", 1125.0}, {"input_system_ms", 2802.0}};
+            large.update(inputs);
             auto& peaks = large["worker_rss_peak_bytes"];
             for (const auto& gate : many_gates.items()) peaks[gate.key()] = std::uint64_t{12345678901234};
             peaks["observation-snapshot"] = std::uint64_t{99999999999999};
@@ -628,6 +695,15 @@ int telemetry_scenario() {
             large["trigger"] = "change";
             large["temporary_worker"] = true;
             large["parallelism_limit"] = 4u;
+            large["preload_decision"] = "recent-read";
+            large["preload_cpu_pct"] = 37.5;
+            large["raw_path"] = "/private/secret";
+            large["source_cache_builds"] = 0;
+            large["source_reused_files"] = 9899;
+            large["candidate_saved_reads"] = 9012;
+            large["candidate_drain_retried"] = true;
+            large["reused_binding_segments"] = 1359;
+            large["retained_source_descriptors"] = 9899;
             large["validation_full_passes"] = 2u;
             large["validation_drain_timeouts"] = 1u;
             large["validation_drain_pending"] = 3u;
@@ -645,9 +721,16 @@ int telemetry_scenario() {
             over_bound.refresh_result("/private/project", {{"outcome", "error"}, {"work", large},
                 {"last_stage", "observation-inventory"}, {"error_code", "refresh-timeout"}});
             const auto trimmed = over_bound.snapshot().at("refresh_diagnostics").back().at("work");
+            for (const auto& [key, value] : inputs.items())
+                if (trimmed.at(key) != value) return 103;
             if (trimmed.dump().size() > kRefreshWorkLimitBytes || !trimmed.value("truncated", false) ||
                 trimmed.at("trigger") != "change" || !trimmed.at("temporary_worker").get<bool>() ||
                 trimmed.at("parallelism_limit") != 4u ||
+                trimmed.at("preload_decision") != "recent-read" || trimmed.at("preload_cpu_pct") != 37.5 ||
+                trimmed.at("validation_generation_runs") != 1 || trimmed.at("source_cache_builds") != 0 ||
+                trimmed.at("reused_binding_segments") != 1359 || trimmed.at("retained_source_descriptors") != 9899 ||
+                trimmed.at("source_reused_files") != 9899 || trimmed.at("candidate_saved_reads") != 9012 ||
+                trimmed.at("candidate_drain_retried") != true ||
                 trimmed.at("validation_full_passes") != 2u || trimmed.at("validation_drain_timeouts") != 1u ||
                 trimmed.at("validation_drain_pending") != 3u || trimmed.at("validation_peer_checks") != 2u ||
                 trimmed.at("validation_peer_busy") != 3u || trimmed.at("validation_peer_changed") != 1u ||
@@ -658,6 +741,22 @@ int telemetry_scenario() {
                 trimmed.at("worker_rss_peak_bytes").at("observation-inventory") != peaks.at("observation-inventory") ||
                 trimmed.at("worker_rss_peak_bytes").at("observation-snapshot") != peaks.at("observation-snapshot"))
                 return 99;
+            // Filter untrusted fields first. Even a long report can keep
+            // additional diagnostics that fit beside the required counters.
+            if (trimmed.at("retained_term_records") != large.at("retained_term_records") ||
+                trimmed.at("retained_term_bytes") != large.at("retained_term_bytes") ||
+                trimmed.at("source_transfer_before_ms") != 12.25 || trimmed.at("source_transfer_after_ms") != 9.873 ||
+                !trimmed.contains("qualification_doctor_ms") || trimmed.contains("raw_path")) return 104;
+            large["preload_decision"] = "pressure-cleared";
+            over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", large}});
+            const auto recovered = over_bound.snapshot().at("refresh_diagnostics").back().at("work");
+            if (recovered.at("preload_decision") != "pressure-cleared" ||
+                recovered.dump().size() > kRefreshWorkLimitBytes || recovered.contains("raw_path")) return 105;
+            large["preload_decision"] = "qualification-retry";
+            over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", large}});
+            const auto late = over_bound.snapshot().at("refresh_diagnostics").back().at("work");
+            if (late.at("preload_decision") != "qualification-retry" ||
+                late.dump().size() > kRefreshWorkLimitBytes || late.contains("raw_path")) return 106;
             Json persisted;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
             do {

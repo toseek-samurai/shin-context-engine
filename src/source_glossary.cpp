@@ -7,6 +7,13 @@
 #include <re2/re2.h>
 
 namespace shin::context {
+bool glossary_declaration(const FactRow& fact) {
+    const auto& kind = fact.record_type;
+    return fact.range_origin == "syntax" && fact.status == "active" &&
+        fact.verification_level == "source-observed" &&
+        (kind.ends_with("-function") || kind.ends_with("-method") || kind.ends_with("-component"));
+}
+
 namespace {
 using Phrases = std::map<std::string, std::string, std::less<>>;
 constexpr std::size_t max_definitions = 4096;
@@ -24,7 +31,7 @@ std::string normalized(std::string_view text) {
         if (is_query_stop_word(word)) continue;
         if (!terms.empty()) terms += ' ';
         terms += word;
-        if (terms.size() > 160) return {};
+        if (terms.size() > kDescriptionBytes) return {};
     }
     return terms;
 }
@@ -37,13 +44,6 @@ bool current(std::string_view status) {
 bool explanation(std::string_view line) {
     static const re2::RE2 retired(R"((?i:\b(?:deprecated|obsolete|superseded|retired|formerly|historical|no longer|do not|example|legacy|replaced|todo|fixme)\b))");
     return line.size() >= 10 && line.size() <= 320 && !re2::RE2::PartialMatch(line, retired);
-}
-
-bool callable(const FactRow& fact) {
-    const auto& kind = fact.record_type;
-    return fact.range_origin == "syntax" && fact.status == "active" &&
-        fact.verification_level == "source-observed" &&
-        (kind.ends_with("-function") || kind.ends_with("-method") || kind.ends_with("-component"));
 }
 
 struct Glossary {
@@ -85,7 +85,7 @@ struct Glossary {
 // per callable. Keep the complete file's string/comment state while masking.
 // Never assign one declaration's behavior to another on the same line.
 void observe_bodies(SourceFactSource& source, std::string_view text, const std::vector<FactRow>& rows) {
-    if (std::none_of(rows.begin(), rows.end(), callable)) return;
+    if (std::none_of(rows.begin(), rows.end(), glossary_declaration)) return;
     std::vector<std::size_t> starts{0};
     for (std::size_t i = 0; i < text.size(); ++i)
         if (text[i] == '\n') starts.push_back(i + 1);
@@ -93,7 +93,7 @@ void observe_bodies(SourceFactSource& source, std::string_view text, const std::
     const auto code = behavior_code(text);
     auto& observations = source.behaviors;
     for (const auto& fact : rows) {
-        if (!callable(fact) || fact.start_line < 1 || fact.end_line < fact.start_line ||
+        if (!glossary_declaration(fact) || fact.start_line < 1 || fact.end_line < fact.start_line ||
             static_cast<std::size_t>(fact.end_line) >= starts.size()) continue;
         const auto begin = starts[fact.start_line-1];
         std::size_t length = starts[fact.end_line] - begin;
@@ -174,7 +174,7 @@ Examples bind_test_descriptions(const GeneratedRows& rows) {
 
 void collect_source_descriptions(SourceFactSource& source, std::string_view masked,
                                  const std::vector<FactRow>& declarations) {
-    constexpr std::size_t per_file = 16;
+    constexpr auto per_file = kDescriptionsPerFile;
     if (test_source_path(source.path)) {
         if (masked.find("it(") == masked.npos && masked.find("test(") == masked.npos) return;
         static const re2::RE2 title(R"rx((?m)^[ \t]*((?:it|test)\()[ \t]*(?:"([^"\n]{10,200})"|'([^'\n]{10,200})'))rx");
@@ -202,7 +202,7 @@ void collect_source_descriptions(SourceFactSource& source, std::string_view mask
     observe_bodies(source, masked, declarations);
     if (masked.find("//") == masked.npos && masked.find('#') == masked.npos) return;
     std::set<int> lines;
-    for (const auto& fact : declarations) if (callable(fact) && fact.start_line > 1) lines.insert(fact.start_line);
+    for (const auto& fact : declarations) if (glossary_declaration(fact) && fact.start_line > 1) lines.insert(fact.start_line);
     if (lines.empty()) return;
     static const re2::RE2 comment(R"(^\s*(?://[/!]?|#)\s+(.+)$)");
     int number = 1;
@@ -251,7 +251,7 @@ std::string source_glossary(const GeneratedRows& rows) {
     std::string result, locations;
     std::size_t count = 0, anchors = 0;
     for (const auto& fact : rows.facts) {
-        if (!callable(fact)) continue;
+        if (!glossary_declaration(fact)) continue;
         const auto& name = fact.symbol_name;
         if (name.empty() || name.size() > 80 ||
             name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != name.npos) continue;
@@ -320,8 +320,24 @@ std::string source_glossary(const GeneratedRows& rows) {
             for (const auto text : tests->second) if (!emit(text)) return {};
         } else if ((flags || compound || !explanation.empty() || !expansions.empty()) && !emit(explanation)) return {};
     }
-    if (anchors + count <= kGlossaryNames && locations.size() + result.size() <= kGlossaryBytes)
-        result += locations;
+    if (anchors + count > kGlossaryNames || locations.size() + result.size() > kGlossaryBytes)
+        return result;
+    result += locations;
+    // These rows cannot nominate a declaration, supply a searchable
+    // spelling or displace vocabulary. Never retain a prefix on overflow.
+    const auto before = result.size();
+    for (const auto& file : files) {
+        if (file.native_bodies.empty() || file.status != "scanned" || test_source_path(file.path)) continue;
+        for (const auto& body : file.native_bodies) {
+            result += "~" + std::to_string(&file - files.data()) + '\t' + std::to_string(body.begin) + '\t' +
+                std::to_string(body.name) + '\t' + std::to_string(body.name_end) + '\t' +
+                std::to_string(body.open) + '\t' + std::to_string(body.end) + '\t' + body.span_hash + '\n';
+            if (++count + anchors > kGlossaryNames || result.size() > kGlossaryBytes) {
+                result.resize(before);
+                return result;
+            }
+        }
+    }
     return result;
 }
 } // namespace shin::context

@@ -25,15 +25,39 @@ struct CurrentObservation {
     };
     std::unique_ptr<Transfer> transfer;
     bool transferred = false;
+    // Only the private automatic refresh path can request this joint check.
+    std::string stale_profile_hash;
+    std::optional<bool> stale_profile_valid;
+    // Private proof of the complete bounded edit set. Never journal paths.
+    std::string selection_edits;
     std::unique_ptr<shin::generated_io::IndexLock> lock;
     std::optional<shin::context::VerifiedSnapshot> snapshot;
     std::shared_ptr<const shin::context::GeneratedSnapshot> reader;
+    std::optional<shin::context::GenerationAdmission::PendingReader> pending_reader;
     std::unique_ptr<shin::context::AuditedWorktree> sources;
+    std::unique_ptr<shin::context::CandidateReads> candidate_reads;
     std::function<bool()> membership;
 };
 Json sample_for_qualification(const Config& config, const std::string& root_identity,
                               CurrentObservation& current, const std::function<void(const std::string&)>& progress = {});
 Json record_for_qualification(const Config& config, CurrentObservation& current);
+
+// The first drain runs before staging. Only an inconclusive result can
+// defer the decision until after discovery and document parsing. The
+// provider is local to this generation and is called before any workers.
+template<class Probe>
+std::function<shin::context::CandidateReads*()> stage_candidate_reads(
+        shin::context::CandidateReads& reads, const LocalChanges& source, std::uint64_t epoch, Probe probe) {
+    using Membership = LocalChanges::Membership;
+    const auto first = probe(LocalChanges::DrainBudget::half);
+    if (first != Membership::quiet && first != Membership::pending && first != Membership::timed_out) return {};
+    return [&, first, epoch, probe]() -> shin::context::CandidateReads* {
+        if (!source.healthy() || source.sequence() != epoch) return nullptr;
+        if (first != Membership::quiet && probe(LocalChanges::DrainBudget::half) != Membership::quiet)
+            return nullptr;
+        return source.healthy() && source.sequence() == epoch ? &reads : nullptr;
+    };
+}
 
 // Stay within the payload storage for 8192 old map rows, before allocator or
 // node overhead. The new accounting includes checkpoint dependencies and reply.
@@ -106,10 +130,39 @@ inline std::vector<fs::path> local_refresh_monitor_roots(std::vector<fs::path> r
 // never serialized, accepted from RPC, or used as request/source-read authority.
 class LocalRefreshSession {
 public:
+    struct CheckpointTimings {
+        std::optional<LocalChanges::FlushTiming> open, close;
+        std::optional<double> verify;
+        void append_to(Json& work, [[maybe_unused]] bool detailed) const {
+            if (open) work["metadata_open_ms"] = open->total_ms;
+            if (verify) work["metadata_verify_ms"] = *verify;
+            if (close) work["metadata_close_ms"] = close->total_ms;
+#ifdef __APPLE__
+            if (!detailed) return;
+            const auto describe = [](const LocalChanges::FlushTiming& wait) -> Json {
+                using Status = LocalChanges::Membership;
+                if (wait.delivery == Status::pending) return {{"state", "pending"}};
+                if (wait.delivery == Status::timed_out) {
+                    Json result{{"state", "timed-out"}};
+                    if (wait.waiting_on) result["waiting_on"] = wait.waiting_on;
+                    return result;
+                }
+                if (wait.delivery != Status::quiet) return {{"state", "unavailable"}};
+                return {{"state", "completed"}, {"serialization_ms", wait.serialized_ms},
+                        {"native_ms", wait.native_ms}, {"callbacks_ms", wait.callbacks_ms}};
+            };
+            if (open) work["metadata_open_detail"] = describe(*open);
+            if (close) work["metadata_close_detail"] = describe(*close);
+#endif
+        }
+    };
+    CheckpointTimings take_timings() { return std::exchange(timings_, {}); }
+
     bool reuse(const shin::context::RuntimeOptions& options, const fs::path& workspace, const std::string& key,
-               Json& result, const fs::path& data = {}) {
+               Json& result, const fs::path& data = {}, bool change_pending = false) {
         namespace core = shin::context;
         const auto start = std::chrono::steady_clock::now();
+        timings_ = {};
         miss_reason_ = "no-checkpoint";
         observation_failure_.clear();
         dropped_ = nullptr;
@@ -197,9 +250,10 @@ public:
             }
             return false;
         }
-        // Reusing an existing checkpoint still requires both delivery fences.
-        LocalChanges::FlushTiming opening, closing;
-        changes_->flush(&opening);
+        // A change can veto the shortcut, never certify it. Normal idle
+        // reconciliation and explicit retries keep their synchronous waits.
+        const bool bounded = change_pending && checkpoint_ != nullptr;
+        if (!deliver(timings_.open.emplace(), bounded)) return false;
         attempt_epoch_ = changes_->sequence();
         if (!checkpoint_ || !changes_->healthy() || attempt_epoch_ != qualified_epoch_) {
             if (!changes_->healthy()) observation_unavailable();
@@ -213,7 +267,8 @@ public:
             const auto verifying = std::chrono::steady_clock::now();
             checkpoint_->verify(options);
             const auto verified = std::chrono::steady_clock::now();
-            changes_->flush(&closing);
+            timings_.verify = std::chrono::duration<double, std::milli>(verified - verifying).count();
+            if (!deliver(timings_.close.emplace(), bounded)) return false;
             if (!changes_->healthy() || changes_->sequence() != qualified_epoch_ ||
                 receipt_stamp(receipt) != receipt_stamp_) {
                 if (!changes_->healthy()) observation_unavailable();
@@ -241,12 +296,7 @@ public:
             }
             // Never let optional timings crowd out the worker diagnostics
             // or turn a valid checkpoint into a full qualification.
-            if (bytes + 512 <= 65536) {
-                auto& work = result["refresh_work"];
-                work["metadata_open_ms"] = opening.total_ms;
-                work["metadata_verify_ms"] = std::chrono::duration<double, std::milli>(verified - verifying).count();
-                work["metadata_close_ms"] = closing.total_ms;
-            }
+            if (bytes + 512 <= 65536) timings_.append_to(result["refresh_work"], bytes + 1024 <= 65536);
             return true;
         } catch (const std::exception&) {
             // The ordinary full path owns recovery and the exact refusal. A
@@ -289,12 +339,16 @@ public:
             reset_checkpoint();
         }
     }
-    void release_for_descriptor_pressure() {
+    void reset_for_reconciliation() {
         // Retain only the binding for the next reconciliation. No watcher,
         // source membership witness or cached reply survives the eviction.
         changes_.reset();
         source_changed_.store(true, std::memory_order_release);
         reset_checkpoint();
+        receipt_stamp_.reset();
+        attempt_epoch_ = qualified_epoch_ = 0;
+        timings_ = {};
+        dropped_ = nullptr;
     }
     std::size_t weight() const {
         return checkpoint_ ? sizeof(*this) + checkpoint_->retained_bytes() + result_.capacity() + key_.capacity() + 2 : 0;
@@ -303,6 +357,23 @@ public:
     std::string take_observation_failure() { return std::exchange(observation_failure_, {}); }
     const char* dropped() const { return dropped_; }
 private:
+    bool deliver(LocalChanges::FlushTiming& timing, [[maybe_unused]] bool bounded) {
+#ifdef __APPLE__
+        if (bounded) {
+            if (changes_->flush_for_change(timing)) return true;
+            if (timing.delivery == LocalChanges::Membership::unavailable) observation_unavailable();
+            else miss_reason_ = "observation-deferred";
+            // A delayed drain cannot serve as a peer witness for the new
+            // full read, or seed a later checkpoint via remember().
+            reset_checkpoint();
+            changes_.reset();
+            source_changed_.store(true, std::memory_order_release);
+            return false;
+        }
+#endif
+        changes_->flush(&timing);
+        return true;
+    }
     static std::optional<shin::context::FileMetadata> receipt_stamp(const fs::path& path) {
         try {
             if (fs::is_directory(fs::symlink_status(path.parent_path())) &&
@@ -330,6 +401,7 @@ private:
     std::string key_;
     std::string observation_failure_;
     std::uint64_t attempt_epoch_ = 0, qualified_epoch_ = 0;
+    CheckpointTimings timings_;
     const char* miss_reason_ = "not-eligible";
     const char* dropped_ = nullptr;
 };

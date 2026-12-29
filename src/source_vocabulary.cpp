@@ -126,7 +126,7 @@ std::optional<SourceVocabulary::Target> SourceVocabulary::target(const SourcePre
         } else if (link.line != site.line) continue;
         // A different call on the same line is not the asserted subject.
         if (!site.caller && (site.imported.empty() ? site.name : site.imported) != link.target) continue;
-        if (link.status != "resolved" || link.target_range_origin != "syntax-declaration" ||
+        if (link.status != "resolved" || link.resolution.range_origin != "syntax-declaration" ||
             link.target_start_line < 1 || link.target_end_line < link.target_start_line ||
             !source_implementation_candidate(link.resolved_path) || link.target.empty() || link.target.size() > 80)
             return {};

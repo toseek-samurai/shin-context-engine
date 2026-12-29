@@ -9,8 +9,14 @@ namespace shin::context {
 std::vector<std::string> relative_script_modules(const std::map<std::string, const Json*>& files,
                                                  const std::string& path, const std::string& module);
 bool module_configuration(std::string_view path);
+// These entries can change the interpretation of uses in other files.
+inline bool script_dispatch_metadata(const ScriptUse& use) {
+    return use.kind == "extends" || use.kind == "factory" || use.kind == "block-static" ||
+           use.kind == "block-instance" || use.kind == "block-own";
+}
 void bind_script_modules(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
                          const std::vector<std::string>& configurations,
-                         std::vector<SourceRelationInputs>& inputs, const std::set<std::string>& partial);
+                         std::vector<SourceRelationInputs>& inputs, const std::set<std::string>& partial,
+                         std::span<const unsigned char> retained = {});
 
 } // namespace shin::context

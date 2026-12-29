@@ -3,6 +3,7 @@
 #include "context_types.h"
 
 #include <bit>
+#include <memory_resource>
 
 namespace shin::context {
 
@@ -56,37 +57,62 @@ public:
 
     CandidateStrategy strategy() const { return strategy_; }
 
-    void execute(std::set<int>& result) const {
+    void execute(CandidateIds& result) const {
         switch (strategy_) {
         case CandidateStrategy::empty: return;
         case CandidateStrategy::single:
-            result.insert(lists_.front()->begin(), lists_.front()->end());
+            result.merge_sorted(lists_.front()->begin(), lists_.front()->end());
             return;
         case CandidateStrategy::probe:
-            for (std::size_t i = 0; i <= lists_.size() - required_; ++i)
-                for (int row : *lists_[i])
-                    if (matches(row)) result.insert(row);
+            if (lists_.size() == required_) {
+                for (int row : *lists_.front()) if (matches(row)) result.insert(row);
+            } else {
+                merge_votes(result, lists_.size() - required_ + 1, true);
+            }
             return;
         case CandidateStrategy::dense: {
             std::vector<std::uint8_t> counts(width_);
             for (const auto* rows : lists_)
                 for (int id : *rows) ++counts[static_cast<std::size_t>(id - first_)];
             for (std::size_t i = 0; i < width_; ++i)
-                if (counts[i] >= required_) result.insert(result.end(), first_ + static_cast<int>(i));
+                if (counts[i] >= required_) result.insert(first_ + static_cast<int>(i));
             return;
         }
         case CandidateStrategy::sparse: {
-            std::unordered_map<int, std::size_t> counts;
-            for (const auto* rows : lists_)
-                for (int row : *rows) ++counts[row];
-            for (const auto& [row, count] : counts)
-                if (count >= required_) result.insert(row);
+            merge_votes(result, lists_.size(), false);
             return;
         }
         }
     }
 
 private:
+    // One cursor per list, independent of the largest row ID and the
+    // number of distinct candidates. Only selected rows escape the arena.
+    void merge_votes(CandidateIds& result, std::size_t count, bool probe) const {
+        using Iterator = decltype(lists_.front()->begin());
+        struct Cursor { Iterator it, end; };
+        alignas(std::max_align_t) std::byte buffer[1024];
+        std::pmr::monotonic_buffer_resource arena(buffer, sizeof buffer);
+        std::pmr::vector<Cursor> heap(&arena);
+        heap.reserve(count);
+        const auto later = [](const Cursor& a, const Cursor& b) { return *a.it > *b.it; };
+        for (std::size_t i = 0; i < count; ++i)
+            heap.push_back({lists_[i]->begin(), lists_[i]->end()});
+        std::make_heap(heap.begin(), heap.end(), later);
+        while (!heap.empty()) {
+            const int row = *heap.front().it;
+            std::size_t votes = 0;
+            do {
+                ++votes;
+                std::pop_heap(heap.begin(), heap.end(), later);
+                auto& cursor = heap.back();
+                if (++cursor.it == cursor.end) heap.pop_back();
+                else std::push_heap(heap.begin(), heap.end(), later);
+            } while (!heap.empty() && *heap.front().it == row);
+            if (probe ? matches(row) : votes >= required_) result.insert(row);
+        }
+    }
+
     bool matches(int id) const {
         std::size_t hits = 0, misses = 0;
         for (const auto* rows : lists_) {
@@ -99,7 +125,7 @@ private:
     static bool contains(const std::vector<int>& rows, int id) {
         return std::binary_search(rows.begin(), rows.end(), id);
     }
-    static bool contains(const std::set<int>& rows, int id) { return rows.contains(id); }
+    static bool contains(const auto& rows, int id) { return rows.contains(id); }
 
     std::vector<const Rows*> lists_;
     std::size_t required_;

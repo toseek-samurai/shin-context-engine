@@ -8,12 +8,18 @@ import sys
 
 CASES = (
     'test_search_admitted_while_same_project_session_is_running',
+    'test_shared_generation_preserves_requests_and_releases_both_slots',
+    'test_shared_generation_has_independent_query_cursors',
+    'test_shared_generation_does_not_rebind_a_retired_snapshot',
     'test_session_refresh_preserves_active_search',
     'test_queued_selection_keeps_original_preparation_wait',
     'test_publication_wait_is_not_execution_contention',
     'test_unchanged_policy_event_retains_one_query_and_snapshot',
     'test_unchanged_sources_during_automatic_refresh',
+    'test_edited_definition_is_partial_and_cannot_survive_a_policy_change',
+    'test_refresh_batch_checks_existing_sources_before_edited_files',
     'test_verified_reads_progress_while_earlier_requests_need_the_new_generation',
+    'test_inflight_query_retains_deadline_when_publication_retires_its_reader',
     'test_queued_read_never_bypasses_snapshot_freshness',
     'test_superseded_refresh_parks_reader_until_a_new_stale_observation',
     'test_startup_reader_can_qualify_while_another_publication_is_locked',

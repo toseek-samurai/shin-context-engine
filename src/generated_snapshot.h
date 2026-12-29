@@ -7,6 +7,7 @@ namespace shin::context {
 
 struct VerifiedSnapshot;
 struct SourceGraph;
+class ScannedSourceDirectory;
 
 struct SnapshotLoadLimits {
     std::uintmax_t maximum_payload_bytes = 256ULL * 1024ULL * 1024ULL;
@@ -34,13 +35,14 @@ public:
     // Only the declared directory list and digest are immutable. Callers
     // must still check the current rules at each access boundary.
     const ProjectIgnoreBinding& declared_exclusions() const;
+    const ScannedSourceDirectory& scanned_sources() const;
     IndexFreshness unassessed_freshness() const;
     const std::string& id() const noexcept { return id_; }
     std::uintmax_t payload_bytes() const noexcept { return payload_bytes_; }
     std::string_view file(const fs::path& path) const;
     bool contains(const fs::path& path) const;
     std::optional<std::vector<RowOffset>> row_offsets(const fs::path& path,
-                                                      const std::set<int>& ids) const;
+                                                      const CandidateIds& ids) const;
     // The graph is an interpretation of this immutable publication only.
     // No current-file observations, grants or verification results are cached.
     friend std::shared_ptr<const SourceGraph> reader_source_graph(const RuntimeOptions&);
@@ -63,6 +65,8 @@ private:
     mutable ProjectIgnoreBinding exclusions_;
     mutable std::once_flag graph_once_;
     mutable std::shared_ptr<const SourceGraph> graph_;
+    mutable std::once_flag scanned_once_;
+    mutable std::shared_ptr<const ScannedSourceDirectory> scanned_;
 };
 
 // An independent cursor over either the CLI file stream or shared immutable bytes.

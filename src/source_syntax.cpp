@@ -503,6 +503,23 @@ bool optional_type_gap(TSNode node, std::string_view content) {
            node_type(parent(call)) == "variable_declarator";
 }
 
+// tree-sitter-cpp may insert a zero-width type into a valid "= {}".
+// Classify it on the full tree, including class bodies and prototypes
+// deliberately skipped by the free-function call collector.
+bool cpp_default_gap(TSNode node, std::string_view content) {
+    using namespace structure;
+    if (!ts_node_is_missing(node) || node_type(node) != "type_identifier" ||
+        ts_node_start_byte(node) != ts_node_end_byte(node)) return false;
+    const auto literal = parent(node);
+    if (node_type(literal) != "compound_literal_expression" ||
+        node_type(parent(literal)) != "optional_parameter_declaration") return false;
+    const auto brace = content.find_first_not_of(" \t\r\n", ts_node_start_byte(node));
+    if (brace == content.npos || content.substr(brace, 2) != "{}" ||
+        brace + 2 != ts_node_end_byte(literal)) return false;
+    const auto equal = content.substr(0, brace).find_last_not_of(" \t\r\n");
+    return equal != content.npos && content[equal] == '=' && equal >= ts_node_start_byte(parent(literal));
+}
+
 void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::string_view content,
                 std::string_view path, std::size_t& visited, std::size_t& optional_gaps) {
     TreeCursor cursor(ts_tree_root_node(tree));
@@ -517,6 +534,7 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
             ++facts.error_nodes;
             if ((language == SyntaxLanguage::Tsx || language == SyntaxLanguage::TypeScript) &&
                 optional_type_gap(node, content)) ++optional_gaps;
+            if (language == SyntaxLanguage::Cpp && cpp_default_gap(node, content)) ++optional_gaps;
         }
 
         if (language == SyntaxLanguage::Java) {
@@ -527,6 +545,11 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
                    language == SyntaxLanguage::ObjCpp) {
             inspect_cpp_declaration(facts, node, content);
             if (language == SyntaxLanguage::C || language == SyntaxLanguage::Cpp) {
+                if (type == "function_definition" && ts_node_has_error(node) &&
+                    facts.native_bodies.size() <= NativeBody::per_file) {
+                    auto body = structure::native_body(node, content);
+                    if (body.valid()) facts.native_bodies.push_back(std::move(body));
+                }
                 const structure::Observations out{facts, content};
                 if (type == "preproc_include") {
                     const auto file = structure::field(node, "path");
@@ -661,6 +684,47 @@ bool source_native_path(std::string_view path) {
            language == SyntaxLanguage::ObjCpp || language == SyntaxLanguage::ObjC;
 }
 
+// The glossary identifies the start of a syntactic declaration, which
+// can also be a prototype. Require a complete function, its own declarator
+// and a real body in the bound source. Never search ahead for a brace.
+std::optional<NativeLead> native_definition_lead(std::string_view prefix, std::string_view path,
+                                                 std::string_view name) {
+    const auto language = syntax_language(syntax_extension(path));
+    if ((language != SyntaxLanguage::Cpp && language != SyntaxLanguage::C) ||
+        prefix.empty() || prefix.size() > NativeLead::max_bytes || name.empty()) return {};
+    ParseInput input{prefix};
+    const auto tree = parse_syntax_tree(input, tree_sitter_language(language));
+    if (!tree || input.cancelled) return {};
+    auto node = ts_node_named_child(ts_tree_root_node(tree.get()), 0);
+    if (ts_node_is_null(node) || ts_node_start_point(node).row || ts_node_has_error(node)) return {};
+    for (int depth = 0; depth < 8 && structure::node_type(node) == "template_declaration"; ++depth) {
+        const auto children = ts_node_named_child_count(node);
+        if (!children) return {};
+        node = ts_node_named_child(node, children - 1);
+    }
+    if (structure::node_type(node) != "function_definition") return {};
+    const auto body = structure::field(node, "body");
+    if (structure::node_type(body) != "compound_statement" || ts_node_child_count(body) < 2 ||
+        ts_node_is_missing(body) || !byte_range_valid(body, prefix)) return {};
+    SyntaxFacts facts;
+    inspect_cpp_declaration(facts, node, prefix);
+    if (facts.declarations.size() != 1) return {};
+    const auto& declaration = facts.declarations.front();
+    const auto separator = name.rfind("::");
+    if (separator == name.npos) {
+        if (declaration.name != name) return {};
+    } else {
+        // Only explicitly written scope components can be confirmed by
+        // this prefix. An argument, return type or containing file cannot
+        // establish ownership, even if the same spelling appears there.
+        const std::string_view spelling = declaration.qualified_name;
+        if (language != SyntaxLanguage::Cpp || declaration.name != name.substr(separator + 2) ||
+            !spelling.ends_with(name) || (spelling.size() != name.size() &&
+                !spelling.substr(0, spelling.size() - name.size()).ends_with("::"))) return {};
+    }
+    return NativeLead{ts_node_start_byte(body), source_end_line(ts_node_end_point(node))};
+}
+
 bool source_script_path(std::string_view path) {
     const auto language = syntax_language(syntax_extension(path));
     return language == SyntaxLanguage::TypeScript || language == SyntaxLanguage::Tsx;
@@ -688,11 +752,11 @@ struct ParsedSource {
                                    parse_syntax_tree(input, structure_grammar(structure));
     }
 
-    SyntaxFacts facts(std::string_view path) const;
+    SyntaxFacts facts(std::string_view path, bool contracts = false) const;
     SyntaxChunking partition(std::size_t max_bytes, std::size_t max_chunks) const;
 };
 
-SyntaxFacts ParsedSource::facts(std::string_view path) const {
+SyntaxFacts ParsedSource::facts(std::string_view path, bool contracts) const {
     SyntaxFacts facts;
     if (language == SyntaxLanguage::Unsupported) return facts;
     facts.supported = true;
@@ -703,13 +767,16 @@ SyntaxFacts ParsedSource::facts(std::string_view path) const {
     auto visited = input.syntax_nodes;
     std::size_t optional_gaps = 0;
     visit_tree(facts, tree.get(), language, content, path, visited, optional_gaps);
+    if (!facts.complete || facts.native_bodies.size() > NativeBody::per_file)
+        facts.native_bodies.clear();
     const bool only_optional_gaps = facts.complete && optional_gaps && optional_gaps == facts.error_nodes;
-    if ((language == SyntaxLanguage::Cpp || language == SyntaxLanguage::C) && facts.complete)
+    if ((language == SyntaxLanguage::Cpp || language == SyntaxLanguage::C) && facts.complete &&
+        (facts.error_nodes == 0 || only_optional_gaps))
         structure::inspect_cpp_calls({facts, content}, ts_tree_root_node(tree.get()),
                                      language == SyntaxLanguage::C, path.ends_with(".h") || path.ends_with(".H"));
     if (facts.error_nodes != 0) facts.complete = false;
     if ((language == SyntaxLanguage::Java || facts.language == "csharp") && facts.complete)
-        structure::inspect_member_links({facts, content}, ts_tree_root_node(tree.get()));
+        structure::inspect_member_links({facts, content}, ts_tree_root_node(tree.get()), contracts);
     if ((language == SyntaxLanguage::Tsx || language == SyntaxLanguage::TypeScript) && (facts.complete || only_optional_gaps))
         structure::inspect_script_links({facts, content}, ts_tree_root_node(tree.get()));
     if (language == SyntaxLanguage::Structure && facts.complete)
@@ -848,6 +915,555 @@ SyntaxFacts inspection_declarations(std::string_view content, std::string_view p
     return facts;
 }
 
+namespace {
+// Follow the predicate itself. A comparison used to form an argument,
+// a lambda or a subscript is not the operation that controls this branch.
+TSNode unwrap_condition(TSNode node) {
+    for (unsigned depth = 0; depth < 8; ++depth) {
+        const auto type = structure::node_type(node);
+        if (type != "condition_clause" && type != "parenthesized_expression") break;
+        node = structure::child(node, 0);
+    }
+    return node;
+}
+
+unsigned branch_comparisons(TSNode node, unsigned depth = 0) {
+    if (depth == 8 || ts_node_is_null(node)) return 0;
+    node = unwrap_condition(node);
+    const auto type = structure::node_type(node);
+    if (type == "comparison_operator") return 1;
+    if (type != "binary_expression" && type != "boolean_operator") return 0;
+    const auto op = structure::node_type(structure::field(node, "operator"));
+    if (op == "||" || op == "&&" || op == "or" || op == "and")
+        return branch_comparisons(structure::field(node, "left"), depth + 1) +
+               branch_comparisons(structure::field(node, "right"), depth + 1);
+    return op == "<" || op == ">" || op == "<=" || op == ">=" ||
+           op == "!=" || op == "==" || op == "!==" || op == "===";
+}
+
+// Only exact lvalues. Equal leaf names on two objects do not establish
+// a relationship. A call, branch or an unsupported write ends the walk.
+std::string_view comparison_name(TSNode node, std::string_view code) {
+    const auto kind = structure::node_type(node);
+    if (kind != "identifier" && kind != "field_expression" && kind != "member_expression" &&
+        kind != "member_access_expression" && kind != "attribute") return {};
+    const auto text = structure::node_text(node, code);
+    if (text.size() > 128 || text.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$.->") != text.npos) return {};
+    return text;
+}
+
+void guard_inputs(SyntaxGuard& guard, TSNode statement, TSNode condition, std::string_view code) {
+    const auto scope = structure::node_type(structure::parent(statement));
+    if (scope != "compound_statement" && scope != "statement_block" && scope != "block") return;
+    condition = unwrap_condition(condition);
+    if (structure::node_type(condition) != "binary_expression") return;
+    const auto left = comparison_name(structure::field(condition, "left"), code);
+    const auto right = comparison_name(structure::field(condition, "right"), code);
+    if (left == right) return;
+    auto prior = statement;
+    for (int n = 0; n < 3; ++n) {
+        prior = ts_node_prev_named_sibling(prior);
+        if (structure::node_type(prior) != "expression_statement") break;
+        const auto expression = structure::child(prior, 0);
+        const auto kind = structure::node_type(expression);
+        if (kind == "update_expression") {
+            const auto name = comparison_name(structure::field(expression, "argument"), code);
+            if (name.empty() || name == left || name == right) break;
+            continue;
+        }
+        if (kind != "assignment_expression" && kind != "assignment") break;
+        const auto name = comparison_name(structure::field(expression, "left"), code);
+        if (name.empty() || (name != left && name != right) ||
+            structure::node_type(ts_node_child(expression, 1)) != "=") break;
+        auto& input = guard.inputs[name == left ? 0 : 1];
+        if (input.end) break;
+        input = {ts_node_start_byte(prior), ts_node_end_byte(prior)};
+        if (guard.inputs[0].end && guard.inputs[1].end) break;
+    }
+}
+
+// Only follow the straight-line success path of a small function. Never
+// search descendants for a convenient allocation or a receiver spelling.
+namespace outcome {
+using structure::child;
+using structure::field;
+using structure::node_type;
+
+TSNode uncast(TSNode value) {
+    return node_type(value) == "cast_expression" &&
+        node_type(field(field(value, "type"), "declarator")) == "abstract_pointer_declarator"
+        ? field(value, "value") : value;
+}
+
+std::string_view identifier(TSNode node, std::string_view source) {
+    return node_type(node) == "identifier" ? structure::node_text(node, source) : std::string_view{};
+}
+
+bool creates(TSNode value, std::string_view source) {
+    const auto type = node_type(value);
+    if (type == "new_expression") return ts_node_is_null(field(value, "placement"));
+    if (type == "object_creation_expression") return true;
+    if (type != "call_expression") return false;
+    const auto fn = field(value, "function");
+    const auto name = identifier(fn, source);
+    if (name == "malloc" || name == "calloc" || name.ends_with("_malloc") || name.ends_with("_calloc"))
+        return true;
+    if (node_type(fn) != "qualified_identifier" || structure::node_text(field(fn, "scope"), source) != "std")
+        return false;
+    const auto factory = field(fn, "name");
+    if (node_type(factory) != "template_function") return false;
+    const auto leaf = identifier(field(factory, "name"), source);
+    return leaf == "make_unique" || leaf == "make_shared";
+}
+
+struct Local {
+    std::string_view name;
+    TSNode value;
+};
+
+Local binding(TSNode statement, std::string_view source) {
+    const auto kind = node_type(statement);
+    auto decl = field(statement, "declarator");
+    if (kind == "lexical_declaration" || kind == "variable_declaration") decl = child(statement, 0);
+    if (node_type(decl) == "variable_declarator" && ts_node_is_null(ts_node_next_named_sibling(decl)))
+        return {identifier(field(decl, "name"), source), uncast(field(decl, "value"))};
+    if (node_type(decl) != "init_declarator" || !ts_node_is_null(ts_node_next_named_sibling(decl))) return {};
+    auto name = field(decl, "declarator");
+    if (node_type(name) == "pointer_declarator") name = field(name, "declarator");
+    return {identifier(name, source), uncast(field(decl, "value"))};
+}
+
+bool parameter(TSNode owner, std::string_view name, std::string_view source) {
+    if (name.empty()) return false;
+    auto params = field(owner, "parameters");
+    for (int i = 0; i < 3 && ts_node_is_null(params); ++i) {
+        owner = field(owner, "declarator");
+        params = field(owner, "parameters");
+    }
+    if (ts_node_is_null(params) || ts_node_named_child_count(params) > 16) return false;
+    for (unsigned i = 0; i < ts_node_named_child_count(params); ++i) {
+        const auto item = child(params, i);
+        auto id = field(item, "name");
+        if (node_type(item) == "identifier") id = item;
+        if (node_type(item) == "required_parameter") id = field(item, "pattern");
+        if (node_type(item) == "parameter_declaration") {
+            id = field(item, "declarator");
+            if (node_type(id) == "pointer_declarator") id = field(id, "declarator");
+        }
+        if (identifier(id, source) == name) return true;
+    }
+    return false;
+}
+
+std::string_view written_receiver(TSNode statement, std::string_view source) {
+    if (node_type(statement) != "expression_statement") return {};
+    const auto assign = child(statement, 0);
+    if ((node_type(assign) != "assignment_expression" && node_type(assign) != "assignment") ||
+        node_type(ts_node_child(assign, 1)) != "=") return {};
+    const auto left = field(assign, "left");
+    const auto kind = node_type(left);
+    if (kind == "pointer_expression" && node_type(ts_node_child(left, 0)) == "*")
+        return identifier(field(left, "argument"), source);
+    if (kind == "field_expression" && node_type(field(left, "operator")) == "->")
+        return identifier(field(left, "argument"), source);
+    if (kind == "member_expression" || kind == "field_access" || kind == "attribute")
+        return identifier(field(left, "object"), source);
+    if (kind == "member_access_expression") return identifier(field(left, "expression"), source);
+    return {};
+}
+
+SyntaxGuard::Operand origin(TSNode node, TSNode owner, std::string_view source,
+                            std::string_view receiver, std::string_view argument) {
+    TSNode member{};
+    for (unsigned depth = 0; depth < 4; ++depth) {
+        const auto type = node_type(node);
+        if (type != "field_expression" && type != "field_access" && type != "member_expression" &&
+            type != "member_access_expression" && type != "attribute") break;
+        if (ts_node_named_child_count(node) != 2) return {};
+        member = child(node, 1);
+        node = child(node, 0);
+    }
+    const auto base = identifier(node, source);
+    const bool own = base == receiver || base == argument;
+    if (!own && !parameter(owner, base, source)) return {};
+    const auto name = own ? member : node;
+    if (ts_node_is_null(name) || ts_node_end_byte(name) > UINT16_MAX) return {};
+    return {static_cast<std::uint16_t>(ts_node_start_byte(name)),
+            static_cast<std::uint16_t>(ts_node_end_byte(name)), own};
+}
+
+GuardEffect after_exit(TSNode owner, TSNode check, TSNode action, std::string_view source,
+                       std::array<SyntaxGuard::Operand, 2>& operands) {
+    constexpr auto none = GuardEffect::none;
+    if (!ts_node_eq(structure::parent(check), field(owner, "body")) ||
+        !ts_node_is_null(field(check, "alternative"))) return none;
+    if (node_type(action) == "return_statement") {
+        const auto result = structure::node_text(child(action, 0), source);
+        if (!result.empty() && result != "false" && result != "null" && result != "nullptr" &&
+            result != "NULL" && result != "None" && result != "0") return none;
+    } else if (node_type(action) != "throw_statement" && node_type(action) != "raise_statement") return none;
+    auto next = ts_node_next_named_sibling(check);
+    if (node_type(next) == "return_statement")
+        return creates(uncast(child(next, 0)), source) ? GuardEffect::return_new : none;
+    const auto local = binding(next, source);
+    if (!local.name.empty() && creates(local.value, source)) {
+        next = ts_node_next_named_sibling(next);
+        if (written_receiver(next, source) == local.name) next = ts_node_next_named_sibling(next);
+        if (node_type(next) == "return_statement" && identifier(uncast(child(next, 0)), source) == local.name)
+            return GuardEffect::return_new;
+        return none;
+    }
+    // A write through a parameter can use one immediate local alias.
+    // Do not look through a previous statement that could rebind it.
+    const auto prior = ts_node_prev_named_sibling(check);
+    const auto alias = local.name.empty() ? binding(prior, source) : local;
+    if (!ts_node_is_null(prior) && (!local.name.empty() || alias.name.empty() ||
+            !ts_node_is_null(ts_node_prev_named_sibling(prior)))) return none;
+    if (!local.name.empty()) next = ts_node_next_named_sibling(next);
+    const auto receiver = written_receiver(next, source);
+    if (receiver.empty() || (!alias.name.empty() && receiver != alias.name)) return none;
+    const auto argument = alias.name.empty() ? receiver : identifier(alias.value, source);
+    if (!parameter(owner, argument, source)) return none;
+    // An incidental write before constructing a result is not an update.
+    const auto tail = ts_node_next_named_sibling(next);
+    if (!ts_node_is_null(tail)) {
+        if (node_type(tail) != "return_statement") return none;
+        const auto result = structure::node_text(child(tail, 0), source);
+        if (!result.empty() && result != "true" && result != "True" && result != "1" &&
+            result != receiver && result != argument) return none;
+    }
+    const auto test = unwrap_condition(field(check, "condition"));
+    if (node_type(test) == "binary_expression") {
+        operands[0] = origin(field(test, "left"), owner, source, receiver, argument);
+        operands[1] = origin(field(test, "right"), owner, source, receiver, argument);
+    }
+    return GuardEffect::write_input;
+}
+} // namespace outcome
+}
+
+void verify_local_checks(std::string_view source, std::string_view path, std::size_t focus_begin,
+                         std::size_t focus_end, std::vector<LocalCheck>& checks) {
+    if (checks.empty() || checks.size() > 8 || source.size() > 64 * 1024 ||
+        focus_end > source.size() || focus_begin >= focus_end) return;
+    const ParsedSource parsed(source, path);
+    if (!parsed.tree || parsed.input.cancelled ||
+        (parsed.language != SyntaxLanguage::Cpp && parsed.language != SyntaxLanguage::C)) return;
+    const auto root = ts_tree_root_node(parsed.tree.get());
+    for (auto& check : checks) {
+        if (check.begin >= source.size()) continue;
+        const auto at = static_cast<uint32_t>(check.begin);
+        auto node = ts_node_descendant_for_byte_range(root, at, at + 1);
+        if (structure::node_type(node) == "if") node = structure::parent(node);
+        if (structure::node_type(node) != "if_statement" || ts_node_start_byte(node) != at ||
+            ts_node_has_error(node)) continue;
+        const auto condition = structure::field(node, "condition");
+        const auto count = branch_comparisons(condition);
+        if (!count) continue;
+        // An error elsewhere (often in a macro) cannot license a guessed
+        // function range. Require real braces, no recovery node on the
+        // path to the check and the selected excerpt in the same body.
+        auto parent = structure::parent(node);
+        for (int depth = 0; depth < 64 && !ts_node_is_null(parent); ++depth) {
+            const auto kind = structure::node_type(parent);
+            if (kind == "lambda_expression" || ts_node_is_error(parent)) break;
+            if (kind == "function_definition") {
+                const auto body = structure::field(parent, "body");
+                if (!ts_node_has_error(parent) || structure::node_type(body) != "compound_statement" ||
+                    ts_node_child_count(body) < 2 || ts_node_start_byte(body) >= focus_end ||
+                    ts_node_end_byte(body) <= focus_begin ||
+                    ts_node_start_byte(body) > at || ts_node_end_byte(body) < ts_node_end_byte(node)) break;
+                const auto open = ts_node_child(body, 0);
+                const auto close = ts_node_child(body, ts_node_child_count(body) - 1);
+                if (structure::node_type(open) != "{" || structure::node_type(close) != "}" ||
+                    ts_node_is_missing(open) || ts_node_is_missing(close)) break;
+                check.comparisons = count;
+                check.condition_end = ts_node_end_byte(condition);
+                check.end = ts_node_end_byte(node);
+                break;
+            }
+            parent = structure::parent(parent);
+        }
+    }
+}
+
+// A two-sided test must compare the same local against opposite bounds.
+// An adjacent assignment counts only if it updates that same value.
+static void native_bounds(SyntaxGuard& guard, TSNode condition, TSNode action, std::string_view source) {
+    using structure::field;
+    using structure::node_type;
+    const auto test = unwrap_condition(condition);
+    if (node_type(test) != "binary_expression") return;
+    const auto op = node_type(field(test, "operator"));
+    if (op != "||" && op != "&&") return;
+    const auto left = unwrap_condition(field(test, "left")), right = unwrap_condition(field(test, "right"));
+    if (node_type(left) != "binary_expression" || node_type(right) != "binary_expression") return;
+    const auto lower = node_type(field(left, "operator")), upper = node_type(field(right, "operator"));
+    if (!(((lower == "<" || lower == "<=") && (upper == ">" || upper == ">=")) ||
+          ((upper == "<" || upper == "<=") && (lower == ">" || lower == ">=")))) return;
+    const auto variable = field(left, "left");
+    const auto name = structure::node_text(variable, source);
+    const auto same = [&](TSNode node) {
+        return node_type(node) == "identifier" && structure::node_text(node, source) == name;
+    };
+    if (node_type(variable) != "identifier" || !same(field(right, "left"))) return;
+    guard.paired_bounds = true;
+    if (node_type(action) != "expression_statement") return;
+    const auto store = structure::child(action, 0);
+    if (node_type(store) != "assignment_expression" || !same(field(store, "left"))) return;
+    auto update = node_type(field(store, "operator"));
+    if (update == "=") {
+        const auto value = unwrap_condition(field(store, "right"));
+        if (node_type(value) != "binary_expression" || !same(field(value, "left"))) return;
+        update = node_type(field(value, "operator"));
+    } else if (update.size() == 2 && update.back() == '=') update.remove_suffix(1);
+    if (update.size() == 1) guard.update_operator = update.front();
+}
+
+static std::optional<std::vector<SyntaxGuard>> collect_guards(
+        TSNode root, std::string_view declaration, bool inspect_effect, bool native = false,
+        NativeFloatTypes* types = nullptr) {
+    TreeCursor cursor(root);
+    std::vector<SyntaxGuard> guards;
+    TSNode owner{};
+    std::size_t owner_end = native ? ts_node_end_byte(root) : 0;
+    std::size_t visited = 0;
+    for (;;) {
+        if (++visited > 4096) return {};
+        const auto node = ts_tree_cursor_current_node(cursor.get());
+        const auto kind = structure::node_type(node);
+        const bool callable = kind == "function_definition" || kind == "method_definition" ||
+            kind == "function_declaration" || kind == "method_declaration" || kind == "arrow_function" ||
+            kind == "function_expression" || kind == "lambda_expression" || kind == "local_function_statement";
+        // A physical line can contain more than one top-level callable.
+        // Do not lend a sibling's conditions to the first declaration.
+        if (callable && owner_end && ts_node_start_byte(node) >= owner_end) return {};
+        const bool nested = callable && owner_end;
+        if (types && kind == "primitive_type") {
+            const auto type = structure::node_text(node, declaration);
+            types->has_float |= type == "float";
+            types->has_double |= type == "double";
+        }
+        if (callable && !nested) {
+            owner = node;
+            owner_end = ts_node_end_byte(node);
+        }
+        if (kind == "if_statement" && ts_node_start_byte(node) < owner_end) {
+            const auto condition = structure::field(node, "condition");
+            const auto consequence = structure::field(node, "consequence");
+            auto action = consequence, tail = consequence;
+            const auto block = structure::node_type(action);
+            if (block == "block" || block == "compound_statement" || block == "statement_block") {
+                action = structure::child(action, 0);
+                while (!ts_node_is_null(action) && ts_node_is_extra(action))
+                    action = ts_node_next_named_sibling(action);
+                if (const auto count = ts_node_named_child_count(consequence))
+                    tail = ts_node_named_child(consequence, count - 1);
+            }
+            if (!ts_node_is_null(condition)) {
+                if (guards.size() == 160) return {};
+                const auto end = ts_node_end_byte(condition);
+                const bool simple = !ts_node_is_null(action) && structure::node_type(action) != "if_statement";
+                const auto exits = [](TSNode statement) {
+                    const auto type = structure::node_type(statement);
+                    return type == "return_statement" || type == "throw_statement" ||
+                        type == "raise_statement" || type == "break_statement" || type == "continue_statement";
+                };
+                const auto comparisons = branch_comparisons(condition);
+                guards.push_back({ts_node_start_byte(condition), end,
+                    simple ? ts_node_start_byte(action) : end, simple ? ts_node_end_byte(action) : end,
+                    ts_node_start_byte(structure::parent(node)), exits(action) ? comparisons : 0, {},
+                    ts_node_start_byte(node), ts_node_is_null(consequence) ? end : ts_node_end_byte(consequence),
+                    comparisons != 0, exits(tail)});
+                if (guards.back().comparisons == 1) guard_inputs(guards.back(), node, condition, declaration);
+                if (native && comparisons == 2) native_bounds(guards.back(), condition, action, declaration);
+                if (inspect_effect && guards.back().comparisons)
+                    guards.back().effect = outcome::after_exit(owner, node, action, declaration, guards.back().operands);
+            }
+        }
+        if (!nested && ts_tree_cursor_goto_first_child(cursor.get())) continue;
+        while (!ts_tree_cursor_goto_next_sibling(cursor.get())) {
+            if (!ts_tree_cursor_goto_parent(cursor.get())) return guards;
+        }
+    }
+}
+
+std::vector<SyntaxGuard> declaration_guards(std::string_view declaration, std::string_view path, bool inspect_effect) {
+    if (declaration.size() > 64 * 1024 || declaration.find("if") == declaration.npos) return {};
+    const ParsedSource parsed(declaration, path);
+    if (!parsed.tree || parsed.input.cancelled) return {};
+    const auto root = ts_tree_root_node(parsed.tree.get());
+    if (ts_node_has_error(root)) return {};
+    auto guards = collect_guards(root, declaration, inspect_effect);
+    return guards ? std::move(*guards) : std::vector<SyntaxGuard>{};
+}
+
+std::optional<std::vector<SyntaxGuard>> native_body_guards(
+        std::string_view span, std::string_view path, const NativeBody& expected, NativeFloatTypes* types) {
+    if (types) *types = {};
+    if (!expected.valid() || span.size() != static_cast<std::size_t>(expected.end - expected.begin)) return {};
+    const ParsedSource parsed(span, path);
+    if (!parsed.tree || parsed.input.cancelled || parsed.input.parser_failed ||
+        (parsed.language != SyntaxLanguage::Cpp && parsed.language != SyntaxLanguage::C)) return {};
+    const auto root = ts_tree_root_node(parsed.tree.get());
+    if (structure::node_type(root) != "translation_unit" || ts_node_child_count(root) != 1) return {};
+    const auto fn = ts_node_child(root, 0);
+    const auto actual = structure::native_body(fn, span);
+    if (!actual.valid() || actual.begin || actual.end != expected.end - expected.begin ||
+        actual.name != expected.name - expected.begin || actual.name_end != expected.name_end - expected.begin ||
+        actual.open != expected.open - expected.begin) return {};
+    // Never consult damaged parameters for operand origin or operation hints.
+    return collect_guards(structure::field(fn, "body"), span, false, true, types);
+}
+
+namespace {
+TSNode java_root(const ParsedSource& parsed) {
+    if (!parsed.tree || parsed.input.cancelled || parsed.input.parser_failed) return {};
+    const auto root = ts_tree_root_node(parsed.tree.get());
+    return ts_node_has_error(root) ? TSNode{} : root;
+}
+
+// The spelling of an unimported parameter type is a lookup hint for a
+// sibling file. It never changes the graph's explicit-import requirement.
+std::string_view java_package(TSNode root, std::string_view source, std::string_view type) {
+    using namespace structure;
+    std::string_view package;
+    for (auto n = child(root, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n)) {
+        if (node_type(n) == "package_declaration" && ts_node_named_child_count(n) == 1)
+            package = structure::node_text(child(n, 0), source);
+        if (node_type(n) == "import_declaration") {
+            const auto imported = child(n, 0);
+            if (ts_node_named_child_count(n) != 1 || node_type(imported) != "scoped_identifier" ||
+                structure::node_text(field(imported, "name"), source) == type) return {};
+        }
+    }
+    return package;
+}
+
+JavaKeyWrite::Name java_name(std::string_view name, std::string_view text) {
+    if (name.empty()) return {};
+    return {static_cast<std::uint32_t>(name.data() - text.data()), static_cast<std::uint32_t>(name.size())};
+}
+
+// A zero first line marks a rejected occurrence.
+// Even an ineligible invocation must disqualify another use of the same pair.
+void inspect_write(JavaKeyWrite& site, TSNode root, TSNode node, std::string_view text) {
+    using namespace structure;
+    const auto statement = parent(node), args = field(node, "arguments");
+    if (node_type(statement) != "expression_statement" || list_arity(args) != 2) return;
+    auto owner = parent(statement);
+    for (unsigned depth = 0; depth < kPathDepthLimit && node_type(owner) != "method_declaration"; ++depth) {
+        if (ts_node_is_null(owner) || node_type(owner) == "lambda_expression" || node_type(owner) == "class_body") return;
+        owner = parent(owner);
+    }
+    if (node_type(owner) != "method_declaration" || node_type(parent(parent(parent(owner)))) != "program") return;
+    site.first = line_of(statement);
+    site.last = end_line_of(statement);
+    // Graph call sites have line precision. Only let the first hop use
+    // the statement if no other expression shares either boundary line.
+    const auto begin = ts_node_start_byte(statement), end = ts_node_end_byte(statement);
+    const auto first = text.rfind('\n', begin) + 1;
+    const auto last = text.find('\n', end);
+    if (text.substr(first, begin - first).find_first_not_of(" \t\r") == text.npos &&
+        text.substr(end, last - end).find_first_not_of(" \t\r") == text.npos)
+        site.owner_start = line_of(owner);
+    site.owner = java_name(structure::node_text(field(owner, "name"), text), text);
+    const auto value = list_item(args, 1), input = field(value, "object");
+    if (node_type(value) != "method_invocation" || node_type(input) != "identifier" ||
+        structure::node_text(field(value, "name"), text) != site.key.in(text)) return;
+    const auto parameters = field(owner, "parameters");
+    for (auto p = child(parameters, 0); !ts_node_is_null(p); p = ts_node_next_named_sibling(p)) {
+        const auto type = field(p, "type");
+        if (node_type(type) != "type_identifier" ||
+            structure::node_text(field(p, "name"), text) != structure::node_text(input, text)) continue;
+        const auto name = structure::node_text(type, text);
+        if (name.empty() || name.size() > 128 || name.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != name.npos) return;
+        site.parameter_type = java_name(name, text);
+        site.package = java_name(java_package(root, text, name), text);
+        site.arguments = static_cast<unsigned>(list_arity(field(value, "arguments")));
+        return;
+    }
+}
+
+std::vector<JavaKeyWrite> collect_java_writes(const ParsedSource& parsed, std::string_view receiver = {},
+                                              std::string_view key = {}) {
+    using namespace structure;
+    const auto root = java_root(parsed);
+    if (ts_node_is_null(root)) return {};
+    const auto text = parsed.input.content;
+    std::vector<JavaKeyWrite> sites;
+    const auto observe = [&](TSNode node) {
+        const auto method = structure::node_text(field(node, "name"), text);
+        if (method != "set" && method != "put") return;
+        const auto object = field(node, "object");
+        if (node_type(object) != "identifier") return;
+        const auto name = structure::node_text(object, text);
+        const auto literal = structure::node_text(list_item(field(node, "arguments"), 0), text);
+        if (literal.size() < 3 || literal.size() > 66 || literal.front() != '"' || literal.back() != '"') return;
+        const auto field_name = literal.substr(1, literal.size() - 2);
+        for (auto& site : sites) {
+            if (site.receiver.in(text) != name || site.key.in(text) != field_name) continue;
+            // Preserve only the spelling positions. The first occurrence
+            // must no longer carry an owner or parameter hint.
+            site = JavaKeyWrite{0, 0, 0, site.receiver, site.key, {}};
+            return;
+        }
+        // Continue checking duplicates after the speculative slots fill.
+        // The explicitly requested pair always has a slot, even at EOF.
+        if (sites.size() >= 16 && (name != receiver || field_name != key)) return;
+        auto& site = sites.emplace_back();
+        site.receiver = java_name(name, text);
+        site.key = java_name(field_name, text);
+        inspect_write(site, root, node, text);
+    };
+    TreeCursor cursor(root);
+    for (std::size_t visited = 0; visited < kMaxSyntaxNodes; ++visited) {
+        const auto node = ts_tree_cursor_current_node(cursor.get());
+        if (node_type(node) == "method_invocation") observe(node);
+        if (ts_tree_cursor_goto_first_child(cursor.get())) continue;
+        while (!ts_tree_cursor_goto_next_sibling(cursor.get()))
+            if (!ts_tree_cursor_goto_parent(cursor.get())) return sites;
+    }
+    return {}; // Incomplete traversal cannot establish uniqueness.
+}
+} // namespace
+
+std::vector<JavaKeyWrite> java_key_writes(std::string_view text, std::string_view receiver, std::string_view key) {
+    return collect_java_writes(ParsedSource(text, ".java"), receiver, key);
+}
+
+std::optional<std::pair<int, int>> java_key_peer(std::string_view text, const JavaKeyWrite& write,
+                                                 std::string_view writer) {
+    using namespace structure;
+    if (!write.eligible()) return {};
+    const auto key = write.key.in(writer);
+    const auto type = write.parameter_type.in(writer);
+    const auto package = write.package.in(writer);
+    const ParsedSource parsed(text, ".java");
+    const auto root = java_root(parsed);
+    if (ts_node_is_null(root) || package.empty() || java_package(root, text, type) != package) return {};
+    std::optional<std::pair<int, int>> result;
+    for (auto n = child(root, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n)) {
+        if (node_type(n) != "class_declaration" ||
+            structure::node_text(field(n, "name"), text) != type) continue;
+        const auto body = field(n, "body");
+        for (auto m = child(body, 0); !ts_node_is_null(m); m = ts_node_next_named_sibling(m)) {
+            if (node_type(m) != "method_declaration" || structure::node_text(field(m, "name"), text) != key) continue;
+            const int count = list_arity(field(m, "parameters"));
+            if (result || ts_node_is_null(field(m, "body")) || count < 0 ||
+                static_cast<unsigned>(count) != write.arguments) return {};
+            result.emplace(line_of(m), end_line_of(m));
+        }
+    }
+    return result;
+}
+
+SyntaxFacts inspect_contract_syntax(std::string_view content, std::string_view path) {
+    return ParsedSource(content, path).facts(path, true);
+}
+
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path, SyntaxChunking* routing) {
     const ParsedSource parsed(content, path);
     if (routing) *routing = parsed.partition(SyntaxChunking::default_bytes, SyntaxChunking::default_chunks);
@@ -855,10 +1471,18 @@ SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view pat
 }
 
 SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view path,
-                                  std::size_t max_bytes, std::size_t max_chunks) {
+                                  std::size_t max_bytes, std::size_t max_chunks,
+                                  std::vector<JavaKeyWrite>* writes) {
     if (max_bytes < 4 || max_bytes > 65536 || max_chunks == 0 || max_chunks > 16384)
         throw std::invalid_argument("Invalid syntax chunk budget.");
-    return ParsedSource(content, path).partition(max_bytes, max_chunks);
+    const ParsedSource parsed(content, path);
+    auto plan = parsed.partition(max_bytes, max_chunks);
+    if (writes) {
+        writes->clear();
+        if (parsed.language == SyntaxLanguage::Java && plan.syntax_complete && plan.coverage_complete)
+            *writes = collect_java_writes(parsed);
+    }
+    return plan;
 }
 
 }  // namespace shin::context

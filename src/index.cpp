@@ -169,20 +169,9 @@ static IndexFreshness assess_index_freshness_exact(const RuntimeOptions& options
     const auto expected_generation = validation_generated_output(options);
     const auto& generated = *expected_generation;
     freshness.source_count = generated.document_count;
-    for (const auto& [path, expected] : generated.files) {
-        const fs::path full_path = options.out_root / path;
-        if (!fs::exists(full_path)) {
-            ++freshness.missing_files;
-            continue;
-        }
-        if (path == (kGeneratedDir / "manifest.json").generic_string()) {
-            const auto actual = read_file(full_path);
-            freshness.snapshot_id = fnv1a64(actual);
-            if (actual != expected) ++freshness.stale_files;
-        } else if (fs::file_size(full_path) != expected.size() || !generated_file_matches(full_path, expected)) {
-            ++freshness.stale_files;
-        }
-    }
+    const auto drift = compare_generated_files(options, generated, &freshness.snapshot_id);
+    freshness.missing_files = static_cast<int>(drift.missing_files.size());
+    freshness.stale_files = static_cast<int>(drift.stale_files.size());
     if (generated.broken_local_link_count > 0) {
         if (options.profile.bootstrap_only) {
             freshness.notes.push_back(
@@ -1051,12 +1040,8 @@ FactRow parse_typed_reference_as_fact_row(std::string_view line) {
     return decode_generated_typed_reference_row(line);
 }
 
-static void add_candidate_ids(std::set<int>& target, const std::vector<int>& ids) {
-    for (int id : ids) {
-        if (id >= 0) {
-            target.insert(target.end(), id);
-        }
-    }
+static void add_candidate_ids(CandidateIds& target, const std::vector<int>& ids) {
+    target.merge_sorted(std::lower_bound(ids.begin(), ids.end(), 0), ids.end());
 }
 
 static void merge_term_posting(CandidateRows& candidates, const TermPosting& posting) {
@@ -1388,16 +1373,10 @@ static bool posting_refs_contain_row(const TermPostingRefs& refs,
     });
 }
 
-static void retain_rows_matching_group(std::set<int>& rows,
+static void retain_rows_matching_group(CandidateIds& rows,
                                        const TermPostingRefs& refs,
                                        const std::vector<int> TermPosting::*member) {
-    for (auto row = rows.begin(); row != rows.end();) {
-        if (posting_refs_contain_row(refs, member, *row)) {
-            ++row;
-        } else {
-            row = rows.erase(row);
-        }
-    }
+    rows.retain([&](int row) { return posting_refs_contain_row(refs, member, row); });
 }
 
 static CandidateRows select_candidates_matching_every_group(
@@ -1427,7 +1406,7 @@ static CandidateRows select_candidates_matching_every_group(
 template<class Group>
 static CandidateRows select_candidate_groups(const std::vector<Group>& groups, int required) {
     const auto threshold = std::clamp(required, 1, static_cast<int>(groups.size()));
-    const auto select = [&](std::set<int>& result, auto member) {
+    const auto select = [&](CandidateIds& result, auto member) {
         using Rows = std::remove_cvref_t<decltype(groups.front().*member)>;
         std::vector<const Rows*> lists;
         lists.reserve(groups.size());
@@ -1578,7 +1557,7 @@ std::optional<std::vector<CandidateRows>> recover_document_coverage_candidates(
 
 static std::vector<RowOffset> load_wanted_row_offsets(const RuntimeOptions& options,
                                                       const fs::path& offsets_path,
-                                                      const std::set<int>& wanted_rows) {
+                                                      const CandidateIds& wanted_rows) {
     SHIN_BRIEF_PHASE(offsets);
     std::vector<RowOffset> offsets;
     auto wanted = wanted_rows.lower_bound(0);
@@ -1615,7 +1594,7 @@ static std::vector<RowOffset> load_wanted_row_offsets(const RuntimeOptions& opti
 
 static void for_each_candidate_jsonl_line_indexed(const RuntimeOptions& options, const fs::path& data_path,
                                    const fs::path& offsets_path,
-                                   const std::set<int>& row_ids,
+                                   const CandidateIds& row_ids,
                                    const std::function<void(int, std::string_view)>& handle) {
     if (row_ids.empty()) {
         return;
@@ -1678,13 +1657,12 @@ static std::string indexed_jsonl_line_at(std::istream& input,
     return trim(line);
 }
 
-static bool find_first_path_index_line(std::istream& index_input,
-                                       long long index_bytes,
-                                       std::istream& data_input,
-                                       long long data_bytes,
-                                       const std::string& wanted_path,
-                                       const std::function<std::string(const std::string&)>& path_from_line,
-                                       long long& first_index_offset) {
+// Negative before the requested interval, zero within it and positive after.
+using CompareRow = std::function<int(const std::string&)>;
+
+static bool find_first_index_line(std::istream& index_input, long long index_bytes,
+                                  std::istream& data_input, long long data_bytes,
+                                  const CompareRow& compare, long long& first_index_offset) {
     long long lower = 0;
     long long upper = index_bytes;
     while (lower < upper) {
@@ -1699,8 +1677,7 @@ static bool find_first_path_index_line(std::istream& index_input,
             throw_index_error("index-corrupt", "Generated row offset index is invalid.");
         }
         const std::string row = indexed_jsonl_line_at(data_input, data_bytes, row_offset);
-        const std::string path = path_from_line(row);
-        if (path < wanted_path) {
+        if (compare(row) < 0) {
             if (index_line.next_offset <= lower) {
                 throw_index_error("index-corrupt", "Generated path index search did not advance.");
             }
@@ -1724,7 +1701,7 @@ static bool find_first_path_index_line(std::istream& index_input,
         throw_index_error("index-corrupt", "Generated row offset index is invalid.");
     }
     const std::string row = indexed_jsonl_line_at(data_input, data_bytes, first_row);
-    if (path_from_line(row) != wanted_path) {
+    if (compare(row) != 0) {
         return false;
     }
     first_index_offset = first_line.offset;
@@ -1735,9 +1712,8 @@ static void probe_generated_path_store(
     const RuntimeOptions& options,
     const fs::path& data_path,
     const fs::path& index_path,
-    const std::string& wanted_path,
     std::size_t max_rows,
-    const std::function<std::string(const std::string&)>& path_from_line,
+    const CompareRow& compare,
     const std::function<void(const std::string&, int)>& retain,
     GeneratedPathProbe& probe) {
     if (!generated_file_exists(options, data_path) || !generated_file_exists(options, index_path)) {
@@ -1754,8 +1730,7 @@ static void probe_generated_path_store(
         return;
     }
     long long first_index_offset = 0;
-    if (!find_first_path_index_line(index_input, index_bytes, data_input, data_bytes,
-                                    wanted_path, path_from_line, first_index_offset)) {
+    if (!find_first_index_line(index_input, index_bytes, data_input, data_bytes, compare, first_index_offset)) {
         return;
     }
 
@@ -1774,7 +1749,7 @@ static void probe_generated_path_store(
         }
         previous_row = row_offset.row;
         const std::string row = indexed_jsonl_line_at(data_input, data_bytes, row_offset);
-        if (path_from_line(row) != wanted_path) {
+        if (compare(row) != 0) {
             break;
         }
         if (retained >= max_rows) {
@@ -1787,6 +1762,27 @@ static void probe_generated_path_store(
     }
 }
 
+GeneratedPathProbe probe_fact_lines(const RuntimeOptions& options, const std::string& path,
+                                    int first, int last, std::size_t max_rows) {
+    GeneratedPathProbe probe;
+    if (first < 1 || last < first || !max_rows) {
+        probe.complete = false;
+        return probe;
+    }
+    const auto root = options.out_root / kGeneratedDir;
+    probe_generated_path_store(options, root / "facts.jsonl", root / "facts.index.tsv", max_rows,
+        [&](const std::string& line) {
+            const auto fact = parse_generated_fact_row(line);
+            if (const int order = fact.path.compare(path)) return order;
+            return fact.line < first ? -1 : fact.line > last ? 1 : 0;
+        },
+        [&](const std::string& line, int id) {
+            probe.facts.push_back(parse_generated_fact_row(line));
+            probe.row_ids.facts.insert(id);
+        }, probe);
+    return probe;
+}
+
 GeneratedPathProbe probe_generated_path(const RuntimeOptions& options,
                                         const std::string& path,
                                         std::size_t max_rows_per_store) {
@@ -1794,19 +1790,19 @@ GeneratedPathProbe probe_generated_path(const RuntimeOptions& options,
     const fs::path generated = options.out_root / kGeneratedDir;
     probe_generated_path_store(
         options,
-        generated / "sections.jsonl", generated / "sections.index.tsv", path,
+        generated / "sections.jsonl", generated / "sections.index.tsv",
         max_rows_per_store,
-        [](const std::string& line) { return parse_section_row(line).path; },
+        [&](const std::string& line) { return parse_section_row(line).path.compare(path); },
         [&](const std::string& line, int id) {
             probe.sections.push_back(parse_section_row(line));
             probe.row_ids.sections.insert(id);
         }, probe);
     auto probe_fact_store = [&](const std::string& data_name, const std::string& index_name,
-                                const auto& parser, std::set<int>& ids) {
+                                const auto& parser, CandidateIds& ids) {
         probe_generated_path_store(
             options,
-            generated / data_name, generated / index_name, path, max_rows_per_store,
-            [&](const std::string& line) { return parser(line).path; },
+            generated / data_name, generated / index_name, max_rows_per_store,
+            [&](const std::string& line) { return parser(line).path.compare(path); },
             [&](const std::string& line, int id) {
                 probe.facts.push_back(parser(line));
                 ids.insert(id);
@@ -1885,7 +1881,7 @@ void for_each_generated_fact_candidate(
         });
     const fs::path generated_root = options.out_root / kGeneratedDir;
     const bool stable = options.generated_snapshot && candidates.from_terms_index;
-    const auto visit = [&](const char* data, const char* index, const std::set<int>& rows,
+    const auto visit = [&](const char* data, const char* index, const CandidateIds& rows,
                            FactRow (*parse)(std::string_view)) {
         const bool check = filter && parse == parse_generated_fact_row;
         std::size_t ordinal = 0;

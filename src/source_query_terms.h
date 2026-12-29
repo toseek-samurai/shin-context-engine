@@ -13,7 +13,7 @@ struct SourceGraph;
 class SourcePassageQuery;
 class SourceTerminology;
 enum class SourceFocus { lexical, styles, documentation, components, named };
-enum class UsageKind { jsx, shared_jsx, call, function_value, definition, callee, dependency, python_start };
+enum class UsageKind { jsx, shared_jsx, call, function_value, definition, callee, dependency, python_start, native_start };
 enum class QuestionIntent { literal, lookup, definition, callers, callees, callback, implementation, direct_callers, imports, condition };
 struct DeclarationTarget {
     std::string path;
@@ -28,6 +28,25 @@ struct DeclarationTarget {
 struct CallAmbiguity {
     std::vector<DeclarationTarget> groups{};
     bool limited = false;
+};
+// A single inspected partition. The offset identifies a guard, not a
+// declaration or a graph edge. Never retain a borrowed SQLite row here.
+struct GuardHint {
+    std::string path, content_hash, span_hash;
+    std::size_t begin, end, offset;
+};
+// Request-local lookup keys only. An offset cannot supply source bytes,
+// a declaration name or a graph relation.
+struct BranchProbes {
+    struct Site { std::string path; std::size_t offset; };
+    static constexpr std::size_t limit = 8;
+    std::vector<Site> sites;
+    std::string requested_owner;
+    std::optional<SourceVocabulary::Target> exact_owner;
+    bool complement = false;
+    int best = 0;
+    bool overflow = false;
+    void consider(std::string_view path, std::size_t offset, int strength);
 };
 inline bool call_owner_window(std::string_view origin) {
     return origin == "named-declaration-window" || origin == "path-scoped-call-owner";
@@ -46,6 +65,16 @@ struct SourcePreference {
     const SourceTerminology* owner_index = nullptr;
     const SourcePassageQuery* operations = nullptr;
     CallAmbiguity call_ambiguity{};
+    // Only full source requests can spend a related slot on a condition.
+    bool collect_guard = false;
+    // A full lexical window of prose can otherwise hide every code site.
+    bool balance_code = false;
+    // A condition can inspect the lexical window without changing file
+    // selection, term expansion or the order of ordinary passages.
+    const SourcePassageQuery* condition = nullptr;
+    std::optional<GuardHint> guard{};
+    BranchProbes branches{};
+    std::string unbound_name{};
     bool prefers_files() const { return focus == SourceFocus::styles || focus == SourceFocus::documentation; }
     bool prefers_path(std::string_view path) const;
 };

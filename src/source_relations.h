@@ -4,6 +4,7 @@
 #include "source_syntax.h"
 #include <deque>
 #include <span>
+#include <tuple>
 
 namespace shin::context {
 
@@ -86,14 +87,35 @@ struct SourceRelationInputs {
 
 // Adapter inputs are structural observations, never compiler or runtime proof.
 void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
-                    std::vector<SourceRelationInputs>& inputs);
+                    std::vector<SourceRelationInputs>& inputs, std::span<const unsigned char> retained = {});
 void inspect_build_links(const std::string& path, const std::string& content,
                          const SourceMembership& files, SourceRelationInputs& links);
 std::vector<LinkRow> resolve_source_relations(
     const std::vector<SourceRelationInputs>& inputs,
     const std::set<std::string>& indexed_paths, std::span<const LinkRow> documents = {});
 
-using GraphLink = LinkFields<const std::string&>;
+// Shared metadata for inspection and evidence. Most relations have no
+// class or special dispatch, regardless of the number of distinct symbols.
+struct GraphResolution {
+    const std::string &range_origin, &reason;
+    std::string target_class;
+    CallResolution call;
+
+    auto key() const { return std::tie(call, range_origin, reason, target_class); }
+    bool operator<(const GraphResolution& other) const { return key() < other.key(); }
+};
+
+// These references borrow stable storage from a single immutable graph.
+// Vertex numbers are local to this graph, never persisted or sent to clients.
+struct GraphLink {
+    static constexpr std::uint32_t absent = UINT32_MAX;
+    const std::string &path, &kind, &text, &target, &status, &resolved_path;
+    const std::string& source_symbol;
+    const GraphResolution& resolution;
+    int line, target_start_line, target_end_line, source_start_line;
+    std::uint32_t owner = absent;
+    std::uint32_t destination = absent;
+};
 
 struct SourceGraph {
     // Entries borrow path keys from these node-based containers. Moving
@@ -110,14 +132,17 @@ struct SourceGraph {
     // Stable across moves. Keep arbitrary display text and overflow labels
     // out of the shared dictionary. Appending never moves an earlier value.
     std::set<std::string> relation_labels;
-    std::set<std::string> target_classes;
     std::deque<std::string> relation_strings;
+    std::set<GraphResolution> resolutions;
     std::vector<GraphLink> links;
     // Offsets only. No duplicate path or spelling storage on the reader.
     std::vector<std::uint32_t> named_callers;
     // Also include unresolved calls. A narrow search window cannot prove
     // that a spoken caller name belongs to just one declaration.
     std::vector<std::uint32_t> calls_by_owner;
+    // Outgoing edges for vertex v occupy [offsets[v], offsets[v+1]).
+    // Keep unverified sites in the range so they still consume probe budget.
+    std::vector<std::uint32_t> call_offsets;
     bool unique_call_owner(std::string_view name, std::string_view path, int line) const;
     std::size_t unresolved = 0;
     std::map<std::string, std::map<std::string, std::size_t>> resolution_issues;

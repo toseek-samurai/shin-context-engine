@@ -16,9 +16,9 @@ bool profile_relative_path_valid(const std::string& value, bool allow_dot) {
         return false;
     }
 #ifndef _WIN32
-    // The scanner supplies a single entry at a time. On POSIX a name
-    // without a separator has no root or other components to inspect.
-    if (value.find('/') == std::string::npos) return value != "." && value != "..";
+    // POSIX has no other root syntax. With leading and trailing separators
+    // ruled out above, only components starting with '.' need inspection.
+    if (value.front() != '.' && value.find("/.") == std::string::npos) return true;
 #endif
     const fs::path path(value);
     if (path.is_absolute()) {
@@ -261,8 +261,7 @@ static std::vector<PackEvalCase> extract_pack_eval_cases(
     return cases;
 }
 
-static Profile load_profile_file(const fs::path& path) {
-    const std::string text = read_file(path);
+static Profile parse_profile_file(const fs::path& path, const std::string& text) {
     const Json root = parse_json_text(text, path.string());
     Profile profile;
     profile.id = json_string_value(root, "id");
@@ -389,7 +388,7 @@ static Profile load_profile_file(const fs::path& path) {
     return profile;
 }
 
-Profile make_profile(const std::string& id, const fs::path& profile_dir) {
+Profile make_profile(const std::string& id, const fs::path& profile_dir, std::string* validated_bytes) {
     if (!portable_identifier_valid(id)) {
         throw CliError("invalid-profile-id", "configuration",
                        "Profile id must be a lowercase portable identifier: " + id,
@@ -400,12 +399,14 @@ Profile make_profile(const std::string& id, const fs::path& profile_dir) {
         throw CliError("unknown-profile", "configuration", "Unknown profile: " + id, 2, false,
                        "Add " + config_path.generic_string() + " or select an existing profile id.");
     }
-    Profile profile = load_profile_file(config_path);
+    auto text = read_file(config_path);
+    Profile profile = parse_profile_file(config_path, text);
     if (profile.id != id) {
         throw CliError("profile-id-mismatch", "configuration",
                        "Profile id mismatch: requested " + id + ", config has " + profile.id, 2, false,
                        "Make the profile file name and id field identical.");
     }
+    if (validated_bytes) *validated_bytes = std::move(text);
     return profile;
 }
 

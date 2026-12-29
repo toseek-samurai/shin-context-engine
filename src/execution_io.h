@@ -14,7 +14,17 @@ public:
     SourceReadBatch(const SourceReadBatch&) = delete;
     SourceReadBatch& operator=(const SourceReadBatch&) = delete;
     std::string read(const std::string& relative_path, std::size_t maximum_bytes) const;
+    // The stamp belongs to these bytes only. An optional inventory entry
+    // must match before the first byte is read.
+    std::string read_observed(const std::string& relative_path, std::size_t maximum_bytes,
+                              FileMetadata& verified, const FileMetadata* expected = nullptr) const;
+    // Only for using an already audited parse in a provisional build.
+    // A negative result requires the ordinary pinned read.
+    static bool supports_recheck() noexcept;
+    bool recheck(const std::string& path, const FileMetadata& expected) const;
 private:
+    std::string read_impl(const std::string& path, std::size_t maximum_bytes,
+                          FileMetadata* verified, const FileMetadata* expected) const;
     struct Directory;
     std::unique_ptr<const Directory> directory_;
 };

@@ -151,6 +151,11 @@ int main() {
         auto unsafe_observation = observation_diagnostic;
         unsafe_observation["path"] = "/private/source";
         check(!local_mcp_recovery("source-io-error", unsafe_observation).contains("diagnostic"), "unsafe diagnostic admitted");
+        const auto unverified = local_mcp_recovery("refresh-not-current", observation_diagnostic, "status");
+        check(unverified.at("diagnostic") == observation_diagnostic && unverified.at("retry_same_request") == false &&
+              unverified.at("fresh_snapshot_required") == true && !unverified.contains("next_tool") &&
+              unverified.at("message").get<std::string>().find("retry automatically") != std::string::npos,
+              "unverified index incorrectly required intervention or an immediate retry");
         const auto source_failure = local_mcp_recovery("source-observation-failed");
         const auto unknown = local_mcp_recovery("some-internal-code");
         for (const auto& hint : {source_failure, unknown})

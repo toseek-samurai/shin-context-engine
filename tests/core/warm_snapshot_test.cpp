@@ -509,10 +509,31 @@ void assert_wide_exclusion_pass(const fs::path& parent) {
     const auto last = root / "z/.gitignore";
     write_text(first, "left.md\n");
     write_text(last, "last.md\n");
+    fs::create_directory(root / "missing-rule");
+    write_text(root / "empty-rule/.gitignore", "");
     ProjectExclusions exclusions(root);
-    exclusions.enter_directory("a");
     exclusions.enter_directory("z");
-    auto binding = exclusions.binding();
+    exclusions.enter_directory("missing-rule");
+    exclusions.enter_directory("empty-rule");
+    exclusions.enter_directory("a");
+    auto binding = exclusions.finish_binding();
+    expect(binding.directories == std::vector<std::string>{"a", "empty-rule", "missing-rule", "z"} &&
+           binding.current(root), "empty and absent rules lost their ordered directory scopes");
+    expect(exclusions.decide("a/left.md", false, {}).excluded &&
+           !exclusions.decide("z/left.md", false, {}).excluded,
+           "transferring the directory inventory invalidated the retained rule matcher");
+    for (const auto* dir : {"missing-rule", "empty-rule"}) {
+        const auto changed = root / dir / ".gitignore";
+        write_text(changed, "new-rule\n");
+        expect(!binding.current(root), "a new nonempty rule survived the closing check");
+        fs::remove(changed);
+        expect(binding.current(root), "removing an empty rule changed the binding");
+    }
+    ProjectExclusions repeated(root);
+    repeated.enter_directory("a");
+    repeated.enter_directory("a");
+    expect_cli_error([&] { (void)repeated.finish_binding(); }, "file-changed-during-verification",
+                     "a repeated directory produced a contradictory exclusion scope");
     // A large published tree may now contain many missing directories.
     // Keep real rules on both sides and an initially absent one near the end.
     binding.directories = {"a"};
@@ -521,6 +542,10 @@ void assert_wide_exclusion_pass(const fs::path& parent) {
     binding.directories.push_back("z");
     fs::create_directory(root / "y");
     const auto check_readers = [&](bool expected) {
+        {
+            const ScopedWorkerLimit serial(1);
+            expect(binding.current(root) == expected, "bounded exclusion pass missed a changed rule");
+        }
         std::vector<std::future<bool>> readers;
         for (int i = 0; i < 4; ++i) {
             readers.emplace_back(std::async(std::launch::async, [&] { return binding.current(root); }));
@@ -536,6 +561,10 @@ void assert_wide_exclusion_pass(const fs::path& parent) {
     const auto added = root / "y/.gitignore";
     write_text(added, "new.md\n");
     expect(!binding.current(root), "a negative lookup escaped its pass");
+    {
+        const ScopedWorkerLimit serial(1);
+        expect(!binding.current(root), "serial preload reused the old absence of a rule");
+    }
     fs::remove(added);
     std::vector<std::string> observed;
     const bool unchanged = binding.current(root, [&](const auto& path, const auto&) {
@@ -1379,7 +1408,7 @@ int run_warm_snapshot_test(const fs::path& temporary_parent) {
     groups[0].facts.insert(4);
     groups[0].discovered_row_count = 1;
     const auto relaxed = select_generated_group_candidates(groups, 1);
-    expect(relaxed.from_terms_index && relaxed.facts == std::set<int>{4},
+    expect(relaxed.from_terms_index && relaxed.facts == CandidateIds{4},
            "complete empty group must not invalidate a valid relaxed match");
     const auto strict = select_generated_group_candidates(groups, 2);
     expect(strict.from_terms_index && strict.discovered_row_count == 0,

@@ -71,11 +71,10 @@ void remember_homebrew_client(const fs::path& home, const std::string& client, c
     }
 }
 }
-std::vector<fs::path> local_client_live_roots(const fs::path& executable, const fs::path& home,
-                                            const std::string& client, const fs::path& config) {
+ClientAllowlist parse_client_allowlist(const std::string& bytes, const fs::path& home,
+                                      const std::string& client, const fs::path& config) {
     const auto refuse = [] { throw Error("client-access-unavailable", "The selected agent's MCP access changed or cannot be verified. Review its connection settings."); };
-    directory_identity(config.parent_path());
-    const auto server = client_config::read_server(read_user_config(config, kMaximumStateBytes), client);
+    const auto server = client_config::read_server(bytes, client);
     if (!server.is_object()) refuse();
     std::string command;
     if (client == "opencode") {
@@ -87,8 +86,7 @@ std::vector<fs::path> local_client_live_roots(const fs::path& executable, const 
         command = server.at("command").get<std::string>();
         for (const auto* key : {"type", "transport"}) if (server.contains(key) && server.at(key) != "stdio") refuse();
     }
-    std::error_code error;
-    if (!fs::path(command).is_absolute() || fs::weakly_canonical(command, error) != executable || error) refuse();
+    if (!fs::path(command).is_absolute() || command.find('\0') != std::string::npos) refuse();
     const auto args = arguments(server, client);
     if (!args.is_array() || args.size() > kMcpClientArgumentLimit) refuse();
     std::set<std::string> seen;
@@ -97,6 +95,7 @@ std::vector<fs::path> local_client_live_roots(const fs::path& executable, const 
     for (std::size_t i = 0; i < args.size(); i += 2) {
         if (i + 1 >= args.size() || !args[i].is_string() || !args[i+1].is_string()) refuse();
         const auto flag = args[i].get<std::string>(), value = args[i+1].get<std::string>();
+        if (value.find('\0') != std::string::npos) refuse();
         if (flag == "--root") {
             const fs::path path(value);
             if (!path.is_absolute() || path.lexically_normal() != path || !unique.insert(path).second) refuse();
@@ -113,9 +112,9 @@ std::vector<fs::path> local_client_live_roots(const fs::path& executable, const 
         !seen.contains("--client-config") || !seen.contains("--client-format")) refuse();
     if (server.contains("enabled")) {
         if (!server.at("enabled").is_boolean()) refuse();
-        if (!server.at("enabled").get<bool>()) return {};
+        if (!server.at("enabled").get<bool>()) roots.clear();
     }
-    return roots;
+    return {std::move(command), std::move(roots)};
 }
 Json local_client_connections(const fs::path& executable, const fs::path& root,
                               const fs::path& home, Json targets) {

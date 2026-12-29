@@ -152,7 +152,7 @@ Agent setup keeps custom paths under **Advanced agent settings**.
 
 **Ready** means Shin can accept queries. It loads an idle reader into memory
 when you ask a question. **Verified files** means the project is updating
-and only checked, unchanged files are available.
+and verified excerpts are available, including some edited definitions.
 [Read about partial answers](native-client-setup.md#queries-during-preparation-and-refresh).
 
 The project chart shows up to 24 recent searches from the last seven days when
@@ -664,7 +664,7 @@ there is no historical index reader, format conversion or version-pair allowlist
 Downgrades are not normal updates. Transactional rollback uses the verified
 previous payload until the installation journal confirms activation.
 
-The current generator is `shin-generator-v31-block-lexical`. A fresh kit
+The current generator is `shin-generator-v32-compact-rows`. A fresh kit
 keeps the enrolled project folders, agent settings, grants and history. It
 rebuilds managed evidence from current files with its own discovery rules and
 each project's `.gitignore` files and optional root `.shinignore`. Existing client selections continue
@@ -676,7 +676,7 @@ is missing. The kit leaves those files and existing external indexes intact.
 Once a project is ready, Shin can reuse verified index entries for unchanged
 files within the same kit. Missing or damaged index data triggers a full
 rebuild. During a refresh the agent may receive
-[partial results from unchanged files](native-client-setup.md#queries-during-preparation-and-refresh).
+[partial results from verified files](native-client-setup.md#queries-during-preparation-and-refresh).
 
 A confirmed kit/service update may report projects as preparing or blocked.
 They stay visible in Monitor and provide no context until the new generation
@@ -694,6 +694,13 @@ needs your help. Technical preparation failures retry in the background. The
 project view offers the relevant settings/search review, project folder,
 storage review or diagnostic report. These actions preserve approval and safety
 checks; opening a report or a folder does not repair or approve a project.
+
+If a linked image appears or disappears, Shin can update the link information
+without any edit to the referring document. A missing image can leave a
+documentation warning while search remains available. **Retrying check**
+means that search for this project is paused until verification succeeds.
+Shin retries in the background. Leave the project connected and copy the
+diagnostic report if the status persists.
 
 Interrupted recovery resumes from the same archive. Failed activation restores
 the previous kit and rebuilds its derived indexes when necessary, including the

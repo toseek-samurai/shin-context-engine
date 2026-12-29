@@ -228,7 +228,7 @@ bool GeneratedSnapshot::contains(const fs::path& path) const {
 }
 
 std::optional<std::vector<RowOffset>> GeneratedSnapshot::row_offsets(
-        const fs::path& path, const std::set<int>& ids) const {
+        const fs::path& path, const CandidateIds& ids) const {
     const auto found = row_indexes_.find(relative_key(path));
     if (found == row_indexes_.end()) return std::nullopt;
     return found->second.select(ids);

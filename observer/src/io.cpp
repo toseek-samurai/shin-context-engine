@@ -188,10 +188,15 @@ Descriptor open_directory(const fs::path& path, const char* code, const char* me
     // refusal on the fast path with different flags.
     if (absolute.native().size() < PATH_MAX) {
         if (!absolute.has_filename() && absolute != absolute.root_path()) fail(code, message);
-        for (auto parent = absolute.parent_path(); parent != absolute; parent = parent.parent_path()) {
+        // Reuse a single string for the ancestor walk. Each prefix still
+        // receives the same live access check, all the way through "/".
+        auto parent = absolute.native();
+        while (parent.size() > 1) {
+            const auto slash = parent.rfind('/');
+            parent.resize(slash == 0 ? 1 : slash);
+            while (parent.size() > 1 && parent.back() == '/') parent.pop_back();
             if (::faccessat(AT_FDCWD, parent.c_str(), R_OK | X_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW_ANY) != 0)
                 fail_system(code, message, errno);
-            if (parent == parent.root_path()) break;
         }
         Descriptor held(::open(absolute.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY));
         if (held.get() < 0) fail_system(code, message, errno);

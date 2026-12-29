@@ -3,12 +3,20 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 
 from run_carry_forward_comparison import digest, save
 from run_project_search_comparison import execute, metadata_path, validate_spec
+
+# Use the same bounded row projections as the runtime without importing a
+# model, opening an artifact or modifying the pilot's module search path.
+_spec = importlib.util.spec_from_file_location(
+    "shin_rows", Path(__file__).resolve().parents[2] / "integrations/semantic/artifact.py")
+publication = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(publication)
 
 
 def capture_profile(path, directory, expected_hash):
@@ -44,7 +52,9 @@ def project_units(project, generated):
     for filename in ("facts.jsonl", "sections.jsonl"):
         with (generated / filename).open() as stream:
             for line in stream:
-                row = json.loads(line)
+                row = publication.decode(line)
+                if filename == "facts.jsonl":
+                    row = publication.projected_fact(row)
                 input_rows += 1
                 path = row["path"]
                 if metadata_path(path):

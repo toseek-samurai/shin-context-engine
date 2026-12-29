@@ -322,7 +322,11 @@ LocalWorkerOutput LocalWorkerProcess::read(Clock::time_point deadline) {
             if (bytes->empty()) { ended_ = true; break; }
             buffered_ += *bytes;
             const auto limit = role_ == LocalWorkerRole::resident ? output_limit : 128 * 1024;
-            if (buffered_.size() > limit) throw Error("service-frame-too-large", "Worker output exceeds its bound.");
+            // A read can end with the start of the next response. Apply
+            // the limit to the first line, including its terminator. Both
+            // native adapters return at most 4096 bytes per read.
+            if (buffered_.size() > limit && (role_ != LocalWorkerRole::resident || buffered_.find('\n') >= limit))
+                throw Error("service-frame-too-large", "Worker output exceeds its bound.");
         }
     }
 #ifdef _WIN32

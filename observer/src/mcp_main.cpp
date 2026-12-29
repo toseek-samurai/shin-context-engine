@@ -8,6 +8,7 @@
 #include "mcp_activity_tracker.h"
 #include "mcp_session_tools.h"
 #include "mcp_followups.h"
+#include "mcp_contracts.h"
 #include "source_read.h"
 #include "inspection_analysis.h"
 #include <mcp/Methods.hpp>
@@ -331,6 +332,30 @@ std::optional<mcp::ProgressToken> progress_token(const mcp::JsonRpcRequest& requ
     return {};
 }
 
+// Project only successful, ordinary evidence responses, after attribution and
+// follow-up binding. Preserve scope, snapshot IDs, coverage and all warnings.
+void compact_evidence(Json& result) {
+    if (result.value("local_ready", Json()) != true || result.contains("source_coverage") ||
+        result.contains("candidate_diagnostic") || !result.value("quality_warning", Json()).is_null()) return;
+    const auto background = result.find("background_readiness");
+    if (background != result.end()) {
+        const auto resources = background->find("qualified_resources");
+        if (!background->is_object() || background->value("schema_version", Json()) != "shin.local-qualified-readiness.v1" ||
+            background->value("ok", Json()) != true || background->value("ready", Json()) != true ||
+            background->value("documentation_warnings", Json(0)) != 0 ||
+            !background->value("quality_warning", Json()).is_null() ||
+            !background->value("diagnostic_ids", Json::array()).empty() ||
+            resources == background->end() || !resources->is_object() ||
+            !resources->value("warnings", Json::array()).empty()) return;
+        const auto checks = resources->find("resource_check");
+        if (checks == resources->end() || !checks->is_object() || checks->value("ok", Json(true)) != true) return;
+        result.erase(background);
+    }
+    for (const auto* key : {"watch", "phase_ms", "transport_duration_ms", "profile_config_hash",
+                            "daemon_started", "rebuilt", "synchronization"})
+        result.erase(key);
+}
+
 int run(int argc, char** argv, char** environment) {
     LocalProjectRequest base;
     std::set<std::string> seen;
@@ -403,7 +428,7 @@ int run(int argc, char** argv, char** environment) {
         "Answer the user in their preferred language. "
         "For status, query_available=true permits shin_query even during preparation. For a returned answer, "
         "honor retrieval_ready even if local_ready=false or state=refreshing. Otherwise use a successful local_ready=true. "
-        "During refresh, verified source text can be partial. Use only returned excerpts and snapshot-bound file reads. "
+        "During refresh, use only returned excerpts and snapshot-bound file reads. verified-edited-source covers one file only. "
         "Missing results or relationships do not establish absence. "
         "A managed project discovers eligible text throughout the selected folder regardless of its extension. "
         "Project .gitignore rules apply first. The optional root .shinignore can exclude or re-include eligible paths. Project setup requires only the folder and selected agents. "
@@ -452,8 +477,8 @@ int run(int argc, char** argv, char** environment) {
                 {"required", {"start_line", "end_line"}}, {"properties", {{"start_line", line}, {"end_line", line}}}};
             const Json deleted = {{"type", "object"}, {"additionalProperties", false},
                 {"required", {"deleted"}}, {"properties", {{"deleted", {{"const", true}}}}}};
-            properties["view"] = {{"type", "string"}, {"enum", {"surface", "context", "impact"}},
-                {"description", "Optional analysis. surface: JS/TS entry exports. context: exact symbol, optional declaration line. impact: current file changes. Omit for inventory."}};
+            properties["view"] = {{"type", "string"}, {"enum", {"surface", "context", "impact", "contracts"}},
+                {"description", "Use surface for JS/TS exports, context for an exact symbol, impact for changes or contracts for HTTP, messaging, SQL and Retool sites. Omit for inventory."}};
             properties["changes"] = {{"type", "array"}, {"minItems", 1}, {"maxItems", 16},
                 {"items", {{"oneOf", {changed, deleted}}}},
                 {"description", "For impact only. Inclusive physical line ranges in the current snapshot. A deleted-only hunk needs a previous snapshot and is reported as a gap."}};
@@ -469,6 +494,12 @@ int run(int argc, char** argv, char** environment) {
                 {"required", Json::array({"project", "snapshot", "path"})},
                 {"properties", {{"project", properties.at("project")}, {"snapshot", properties.at("snapshot")},
                                 {"path", properties.at("path")}}}};
+            if (scopes) {
+                properties["compare_contracts"] = properties.at("compare_http");
+                properties["compare_contracts"]["required"] = Json::array({"project", "snapshot"});
+                properties["compare_contracts"]["description"] =
+                    "Compare this file against another allowed project at its explicit snapshot. Omit its path for bounded discovery of static HTTP, Kafka, JMS, SQL or Retool sites. Omit view, compare_http, symbol and cursor. Check hints, gaps and truncation. No runtime routing is inferred.";
+            }
         }
         if (method == "read") {
             properties["source_numbers"] = {{"type", "array"}, {"minItems", 1}, {"maxItems", 4},
@@ -484,7 +515,7 @@ int run(int argc, char** argv, char** environment) {
                 {"oneOf", Json::array({coordinates("start_line", "end_line", 1), coordinates("byte_start", "byte_end", 0)})}};
         }
         if (method == "query" || method == "inspect" || method == "read")
-            properties["diagnostic"] = {{"type", "boolean"}, {"description", "Label an explicit diagnostic probe. Omit for normal task context retrieval."}};
+            properties["diagnostic"] = {{"type", "boolean"}, {"description", "Label an explicit diagnostic probe and include service timing and readiness details. Omit for normal task context retrieval."}};
         if (method == "help")
             properties["error_code"] = {{"type", "string"}, {"minLength", 1}, {"maxLength", 96},
                 {"pattern", "^[A-Za-z0-9_.-]+$"},
@@ -520,6 +551,7 @@ int run(int argc, char** argv, char** environment) {
         tool.open_world_hint = false;
         server->RegisterTool("shin_" + method, tool, [&, method = std::string_view(command), project_operation](const auto& context) {
             Json result;
+            bool diagnostic = false;
             try {
                 auto request = base;
                 request.command = method;
@@ -533,7 +565,7 @@ int run(int argc, char** argv, char** environment) {
                         ((method == "inspect" || method == "read") && (key == "path" || key == "snapshot")) ||
                         (method == "inspect" && (key == "symbol" || key == "cursor" || key == "view" ||
                                                  key == "line" || key == "changes")) ||
-                        (method == "inspect" && scopes && key == "compare_http") ||
+                        (method == "inspect" && scopes && (key == "compare_http" || key == "compare_contracts")) ||
                         (method == "read" && (key == "range" || key == "source_numbers")) ||
                         (method == "help" && key == "error_code") ||
                         (scopes && project_operation && key == "project") ||
@@ -560,6 +592,7 @@ int run(int argc, char** argv, char** environment) {
                     if (args.contains("diagnostic")) {
                         if (!args.at("diagnostic").is_boolean()) throw Error("invalid-arguments", "Diagnostic labeling must be a boolean.");
                         request.diagnostic = args.at("diagnostic").template get<bool>();
+                        diagnostic = request.diagnostic;
                     }
                     if (method == "inspect" || method == "read") {
                         if (args.contains("source_numbers")) {
@@ -629,9 +662,12 @@ int run(int argc, char** argv, char** environment) {
                     }
                     std::optional<LocalProjectRequest> peer;
                     std::string peer_handle, peer_snapshot;
-                    if (args.contains("compare_http")) {
-                        const auto& spec = args.at("compare_http");
-                        if (!scopes || !spec.is_object() || spec.size() != 3 || !args.contains("snapshot") ||
+                    const bool contracts = args.contains("compare_contracts");
+                    if (contracts || args.contains("compare_http")) {
+                        const auto& spec = args.at(contracts ? "compare_contracts" : "compare_http");
+                        const bool lookup = contracts && !spec.contains("path");
+                        if (!scopes || !spec.is_object() || spec.size() != (lookup ? 2u : 3u) || !args.contains("snapshot") ||
+                            (contracts && args.contains("compare_http")) ||
                             args.contains("cursor") || args.contains("symbol") || !request.inspect_analysis.is_null())
                             throw Error("invalid-arguments", "Compare two explicit project snapshots without a cursor or symbol.");
                         peer_handle = argument(spec, "project", 65);
@@ -640,7 +676,8 @@ int run(int argc, char** argv, char** environment) {
                         peer_snapshot = argument(spec, "snapshot", 128);
                         peer->snapshot = scopes->native_snapshot(peer_handle, peer_snapshot);
                         peer->command = "inspect";
-                        peer->path = argument(spec, "path", 4096);
+                        if (contracts) peer->inspect_analysis = request.inspect_analysis = Json{{"view", "contracts"}};
+                        if (!lookup) peer->path = argument(spec, "path", 4096);
                         peer->session_id = request.session_id;
                         peer->model_id = request.model_id;
                         peer->task_id = request.task_id;
@@ -694,8 +731,8 @@ int run(int argc, char** argv, char** environment) {
                         } else if (error.diagnostic.value("verified_source_selection", Json()) == true) {
                             result["verified_source_selection"] = true;
                             result["query_scope"] = "verified-unchanged-sources";
-                            result["message"] = "Indexing changes. Ask shin_query once. It can return verified unchanged "
-                                "source excerpts now or wait for the new snapshot.";
+                            result["message"] = "Indexing changes. Ask shin_query once. It can return verified source "
+                                "excerpts, including a matching edited definition, or wait for the new snapshot.";
                         }
                     }
                     verify();
@@ -711,16 +748,24 @@ int run(int argc, char** argv, char** environment) {
                             const auto& inventory = reply.at("source_inventory");
                             if (reply.at("root") != expected.root.string() || reply.at("snapshot_id") != expected.snapshot ||
                                 inventory.at("path") != expected.path || inventory.at("snapshot_id") != expected.snapshot)
-                                throw Error("mcp-response-scope-mismatch", "HTTP comparison does not match the requested files.");
+                                throw Error("mcp-response-scope-mismatch", "Comparison does not match the requested files.");
                         };
                         bound(result, request);
+                        bool keys_skipped = false;
+                        if (contracts && peer->path.empty())
+                            peer->inspect_analysis = shin::context::contract_lookup_request(
+                                contract_page(result, "contracts").at("items"), keys_skipped);
                         const auto other = bridge.request(*peer, cancelled);
                         verify();
                         if (!other.value("ok", false))
                             throw Error(other.at("error").value("code", "source-inspection-unavailable"),
                                         "Peer inspection failed. Verify readiness and query both projects again.");
                         bound(other, *peer);
-                        result["http_comparison"] = compare_http_records(result, other, peer_handle, peer_snapshot, peer->path);
+                        if (contracts)
+                            result["contract_comparison"] = compare_contracts(result, other, peer_handle, peer_snapshot,
+                                                                               peer->path, keys_skipped);
+                        else
+                            result["http_comparison"] = compare_http_records(result, other, peer_handle, peer_snapshot, peer->path);
                         verify();
                     }
                     if (cancelled()) throw Error("service-request-cancelled", "Local request was cancelled.");
@@ -754,6 +799,8 @@ int run(int argc, char** argv, char** environment) {
             if (const auto work = result.find("work_performed"); work != result.end() && work->is_object())
                 work->erase("query_file_ids");
             output.is_error = result.at("ok") != true;
+            if (!output.is_error && !diagnostic && (method == "query" || method == "inspect" || method == "read"))
+                compact_evidence(result);
             output.content.push_back(mcp::TextContent{"text", result.dump()});
             return output;
         });

@@ -115,6 +115,9 @@ inline const char* state_text(ProjectState state) {
 struct Explanation { std::string cause, next; };
 
 inline Explanation explain(const std::string& code) {
+    if (code == "refresh-not-current") return {
+        tr("Shin could not verify the current index. Search is paused for this project."),
+        tr("Shin will retry automatically. If this repeats, copy the report. No project changes are needed.")};
     if (code == "refresh-timeout") return {
         tr("Verification took too long. Search is paused for this project."),
         tr("Shin will check again automatically. If the delay persists, copy the diagnostic report.")};
@@ -163,7 +166,7 @@ inline Explanation explain(const std::string& code) {
         code == "service-disconnected" || code == "service-connect-failed") return {
         shin::ui::tr("Monitor has no fresh service response. Retained data does not confirm current project state."),
         shin::ui::tr("Wait for reconnection. If this persists, check that Shin can run in the background in your operating system settings.")};
-    if (code.find("stale") != std::string::npos || code == "refresh-not-current" || code == "refresh-superseded" ||
+    if (code.find("stale") != std::string::npos || code == "refresh-superseded" ||
         code == "query-snapshot-changed" || code == "refresh-base-changed") return {
         shin::ui::tr("Sources changed; the index is not yet verified against the new files."),
         shin::ui::tr("Shin will update context automatically. Wait for the update to finish.")};
@@ -291,7 +294,7 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
     case ProjectState::offline: return {shin::ui::tr("Service offline"), shin::ui::tr("Previous data was retained but is not currently verified."), shin::ui::tr("Waiting for a fresh service response.")};
     case ProjectState::verified_sources:
         return {tr("Search available during indexing"),
-                tr("Shin can search verified unchanged files. New files, edits and relationships may be missing."),
+                tr("Shin can show verified code, including some edited definitions. Results may be incomplete."),
                 tr("Ask a question now. Shin checks changes in the background.")};
     case ProjectState::current:
         return {state_text(state), tr("Checks passed. Shin is ready to answer project queries."), tr("No action needed.")};
@@ -303,7 +306,7 @@ inline DiagnosticOverview diagnostic_overview(const Json& project, const Project
             return {shin::ui::tr("Preparing search"), shin::ui::tr("The latest check finished. Search data is loading."), shin::ui::tr("Preparation will finish automatically.")};
         return {shin::ui::tr("Updating context"), shin::ui::tr("The new version is not ready to serve yet."), shin::ui::tr("Shin will verify it before publication.")};
     case ProjectState::retrying: {
-        const auto detail = explain("refresh-timeout");
+        const auto detail = explain(error_code(project, "error_code"));
         return {tr("Retrying check"), detail.cause, detail.next};
     }
     case ProjectState::recovering: return {shin::ui::tr("Recovering index"), shin::ui::tr("Shin is rebuilding service data. Sources stay unchanged."), shin::ui::tr("Recovery runs automatically.")};

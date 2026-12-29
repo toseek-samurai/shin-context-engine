@@ -7,6 +7,7 @@
 #include "session_contract.h"
 #include "source_read.h"
 
+#include <algorithm>
 #include <tuple>
 
 namespace shin::context {
@@ -105,17 +106,24 @@ std::map<std::string, FactRow> selected_rows(const RuntimeOptions& options, cons
         throw CliError("source-read-fact-store-budget", "resource", "Published fact store exceeds the 64 MiB read bound.",
                        1, false, "Select a bounded project profile before an explicit rebuild.");
     const auto hash = json_string_value(*entry, "content_hash");
-    const std::string content = options.generated_snapshot
-        ? std::string(options.generated_snapshot->file(options.out_root / key))
-        : read_bound_source(options.out_root, key, hash, kReadFactStoreBytes);
+    // The snapshot pins its bytes for this request. Disk reads still own a
+    // verified buffer. Neither route needs another store-sized stream copy.
+    std::string owned;
+    std::string_view content;
+    if (options.generated_snapshot) {
+        content = options.generated_snapshot->file(options.out_root / key);
+    } else {
+        owned = read_bound_source(options.out_root, key, hash, kReadFactStoreBytes);
+        content = owned;
+    }
     if (content.size() != bytes || fnv1a64(content) != hash)
         throw_index_error("source-read-fact-store-changed", "Published fact store changed during source selection.");
     const std::set<std::string> wanted(request.ids.begin(), request.ids.end());
     std::map<std::string, FactRow> selected;
-    std::istringstream stream(content);
-    std::string line;
-    while (std::getline(stream, line)) {
-        auto row = decode_generated_fact_row(line);
+    while (!content.empty()) {
+        const auto end = content.find('\n');
+        auto row = decode_generated_fact_row(content.substr(0, end));
+        content.remove_prefix(end == content.npos ? content.size() : end + 1);
         if (wanted.contains(row.id) && !selected.emplace(row.id, row).second)
             throw_index_error("source-read-duplicate-id", "Published record identity is ambiguous.", false);
     }
@@ -157,6 +165,8 @@ FileMetadata source_metadata(const fs::path& path) {
     }
 }
 
+}  // namespace
+
 std::pair<std::size_t, std::size_t> resolve_source_range(
     const SourceReadRange& range, std::string_view content, const std::vector<std::size_t>& offsets) {
     if (range.unit == SourceReadRange::Unit::line) {
@@ -173,8 +183,6 @@ std::pair<std::size_t, std::size_t> resolve_source_range(
     return {range.begin, range.end};
 }
 
-}  // namespace
-
 SourceReadRange parse_source_read_range(const Json& value) {
     const bool by_line = value.is_object() && value.contains("start_line") && value.contains("end_line");
     const auto* first = by_line ? "start_line" : "byte_start";
@@ -188,6 +196,39 @@ SourceReadRange parse_source_read_range(const Json& value) {
         throw_usage_error("source-read-invalid-range", "Source range bounds are reversed or outside the read limits.");
     return {by_line ? SourceReadRange::Unit::line : SourceReadRange::Unit::byte,
         static_cast<std::size_t>(begin), static_cast<std::size_t>(end)};
+}
+
+namespace {
+std::string_view scanned_path(const Json* row) {
+    return row->at("path").get_ref<const std::string&>();
+}
+}
+
+ScannedSourceDirectory::ScannedSourceDirectory(const Json& manifest) {
+    const auto& bindings = manifest.at("source_fact_sources");
+    rows_.reserve(bindings.size());
+    bool ordered = true;
+    for (const auto& source : bindings) {
+        if (json_string_value(source, "status") != "scanned") continue;
+        if (!source.contains("path") || !source.at("path").is_string())
+            throw_index_error("source-read-invalid-binding", "Scanned source path is missing.", false);
+        if (!rows_.empty() && scanned_path(rows_.back()) >= scanned_path(&source)) ordered = false;
+        rows_.push_back(&source);
+    }
+    if (ordered) return;
+    std::ranges::sort(rows_, {}, scanned_path);
+    if (std::ranges::adjacent_find(rows_, {}, scanned_path) != rows_.end())
+        throw_index_error("source-read-invalid-binding", "Scanned source binding is ambiguous.", false);
+}
+
+const Json* ScannedSourceDirectory::find(std::string_view path) const {
+    const auto at = std::ranges::lower_bound(rows_, path, {}, scanned_path);
+    return at != rows_.end() && scanned_path(*at) == path ? *at : nullptr;
+}
+
+const ScannedSourceDirectory& GeneratedSnapshot::scanned_sources() const {
+    std::call_once(scanned_once_, [this] { scanned_ = std::make_shared<const ScannedSourceDirectory>(manifest_); });
+    return *scanned_;
 }
 
 Json RetrievalSession::read(std::string_view input) const {
@@ -209,24 +250,22 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
     auto lock = lock_ ? nullptr : lock_index_for_read(options_.out_root);
     const auto current = selected_only ? RetrievalSession(options_.generated_snapshot, false).freshness()
                                        : require_read_current(options_, request.snapshot);
-    std::map<std::string, const Json*> sources;
-    for (const Json& source : manifest().at("source_fact_sources")) {
-        if (json_string_value(source, "status") == "scanned" &&
-            !sources.emplace(json_string_value(source, "path"), &source).second)
-            throw_index_error("source-read-invalid-binding", "Scanned source binding is ambiguous.", false);
-    }
-    std::set<std::string> files;
+    std::optional<ScannedSourceDirectory> local;
+    const auto& sources = options_.generated_snapshot ? options_.generated_snapshot->scanned_sources()
+                                                       : local.emplace(manifest());
+    std::map<std::string, const Json*> files;
     std::map<std::string, std::string> omissions;
     std::map<std::string, SourceSelection> rows;
     if (request.whole_files) {
         for (const auto& id : request.ids) {
             const auto& path = request.identity(id);
-            if (!sources.contains(path))
+            const auto* binding = sources.find(path);
+            if (!binding)
                 throw_usage_error("source-read-unknown-file", "At least one selected file has no scanned source binding.");
             rows.emplace(id, SourceSelection{path, 1, 1, "",
                 {{"path", path}, {"selection_scope", request.ranged() ? "published-source-range" : "whole-published-source-file"},
                  {"verification_level", "source-observed"}}});
-            files.insert(path);
+            files.emplace(path, binding);
         }
     } else {
         for (const auto& [id, row] : selected_rows(options_, manifest(), request)) {
@@ -236,9 +275,10 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
                 omissions[id] = "not-source-range";
                 continue;
             }
-            if (!sources.contains(row.path))
+            const auto* binding = sources.find(row.path);
+            if (!binding)
                 throw_index_error("source-read-invalid-binding", "Selected fact has no scanned source binding.", false);
-            files.insert(row.path);
+            files.emplace(row.path, binding);
         }
     }
     if (files.size() > kReadFiles)
@@ -246,8 +286,8 @@ Json RetrievalSession::read_impl(std::string_view input, bool selected_only) con
     std::map<Range, Json> ranges;
     std::map<std::string, FileMetadata> observed;
     std::size_t source_bytes = 0;
-    for (const auto& path : files) {
-        const auto& binding = *sources.at(path);
+    for (const auto& [path, row_binding] : files) {
+        const auto& binding = *row_binding;
         if (binding.at("bytes").get<std::uintmax_t>() > kReadFileBytes) {
             for (const auto& [id, row] : rows) if (row.path == path) omissions[id] = "source-file-too-large";
             continue;

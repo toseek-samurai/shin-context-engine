@@ -7,6 +7,8 @@ namespace shin::context {
 // operation cannot increase its weight. No project vocabulary lives here.
 using BehaviorMask = std::uint64_t;
 BehaviorMask source_behavior(std::string_view code);
+// A direct call spelling through its opening parenthesis. Excludes arguments.
+BehaviorMask call_behavior(std::string_view call);
 BehaviorMask requested_behavior(std::string_view question);
 struct BehaviorWord {
     BehaviorMask all, specific;

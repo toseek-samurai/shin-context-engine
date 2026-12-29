@@ -182,8 +182,16 @@ assert_contains "$work_root/discover-mixed.json" '"primary_profile":"generic-sou
   >"$work_root/profile-mixed.json"
 "$tool" --profile generic-source --profile-dir "$profile_dir" --root "$mixed_root" --out-dir "$mixed_out" build \
   >"$work_root/build-mixed.json"
-assert_contains "$mixed_out/docs/kb/generated/facts.jsonl" 'java record Account'
-assert_contains "$mixed_out/docs/kb/generated/facts.jsonl" 'ts function formatAccount'
+# Automatic source facts can derive titles from the type and symbol. Check
+# the decoded titles and their owning files through the current publication.
+for symbol in Account formatAccount; do
+  "$tool" --profile generic-source --profile-dir "$profile_dir" --root "$mixed_root" --out-dir "$mixed_out" \
+    brief "$symbol" --require-current >"$work_root/brief-mixed-$symbol.json"
+done
+assert_contains "$work_root/brief-mixed-Account.json" '"title":"java record Account"'
+assert_contains "$work_root/brief-mixed-Account.json" '"path":"backend/Account.java"'
+assert_contains "$work_root/brief-mixed-formatAccount.json" '"title":"ts function formatAccount"'
+assert_contains "$work_root/brief-mixed-formatAccount.json" '"path":"frontend/account.ts"'
 
 docs_root="$(prepare_root docs)"
 docs_out="$work_root/out-docs"

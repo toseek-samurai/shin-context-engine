@@ -53,7 +53,7 @@ std::vector<std::uint32_t> SparseRowOffsets::build() const {
     return blocks;
 }
 
-std::optional<std::vector<RowOffset>> SparseRowOffsets::select(const std::set<int>& ids) const {
+std::optional<std::vector<RowOffset>> SparseRowOffsets::select(const CandidateIds& ids) const {
     // A first-block lookup cannot save a scan. Avoid building a directory for it.
     if (ids.empty() || *ids.rbegin() < static_cast<int>(stride)) return std::nullopt;
     std::call_once(once_, [&] { blocks_ = build(); });

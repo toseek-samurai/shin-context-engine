@@ -78,7 +78,7 @@ public:
         std::unique_lock slot(helper_, std::defer_lock);
         constexpr std::size_t min_directories = 4096;
         if (ordered || fd_ < 0 || directories.size() < min_directories ||
-            std::thread::hardware_concurrency() < 2 || !slot.try_lock()) {
+            worker_count_for_items(2) < 2 || !slot.try_lock()) {
             for (const auto& dir : directories) visit_one(dir);
             return;
         }
@@ -335,8 +335,10 @@ void ProjectExclusions::enter_directory(const std::string& dir) {
     std::string path;
     git_file(path, dir);
     const auto bytes = read_rules(root_, path, false);
-    git_digests_.emplace(dir, bytes.empty() ? "" : fnv1a64(bytes));
-    if (!bytes.empty()) git_rules_.emplace(dir, rules_for(path, bytes, false));
+    // Even an empty directory needs a negative lookup at the closing fence.
+    if (!dir.empty()) directories_.push_back(dir);
+    if (!bytes.empty())
+        git_rules_.emplace(dir, GitRules{fnv1a64(bytes), rules_for(path, bytes, false)});
 }
 
 ProjectExclusions::Decision ProjectExclusions::decide(const std::string& path, bool directory, Decision parent) const {
@@ -355,8 +357,9 @@ ProjectExclusions::Decision ProjectExclusions::decide(const std::string& path, b
             base = slash == std::string_view::npos ? std::string_view{} : base.substr(0, slash);
             if (const auto rules = git_rules_.find(base); rules != git_rules_.end()) {
                 const auto local = subject.substr(base.empty() ? 0 : base.size() + 1);
-                const auto match = rules->second->last_match(local);
-                if (match >= 0) { parent.git_ignored = !rules->second->includes(match); break; }
+                const auto& matcher = rules->second.matcher;
+                const auto match = matcher->last_match(local);
+                if (match >= 0) { parent.git_ignored = !matcher->includes(match); break; }
             }
             if (base.empty()) break;
         }
@@ -370,13 +373,14 @@ bool ProjectExclusions::may_include_below(const std::string& directory, Decision
     return shin_ && shin_->may_include_below(directory, decision.shin_rule);
 }
 
-ProjectIgnoreBinding ProjectExclusions::binding() const {
+ProjectIgnoreBinding ProjectExclusions::finish_binding() {
     auto hash = scope_hash(shin_digest_);
     ProjectIgnoreBinding result;
-    for (const auto& [dir, digest] : git_digests_) {
-        hash_directory(hash, dir, digest);
-        if (!dir.empty()) result.directories.push_back(dir);
-    }
+    for (const auto& [dir, rules] : git_rules_) hash_directory(hash, dir, rules.digest);
+    std::sort(directories_.begin(), directories_.end());
+    if (std::adjacent_find(directories_.begin(), directories_.end()) != directories_.end())
+        throw_source_changed_during_verification("read-project-exclusions");
+    result.directories = std::move(directories_);
     result.revision = hash.digest();
     return result;
 }

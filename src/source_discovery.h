@@ -16,6 +16,9 @@ Json source_discovery_scope(const Profile& profile);
 // A named file constraint for comparing published selectors only. Never
 // interpret a query as a filesystem path or permission to open a file.
 std::string source_query_file_constraint(std::string_view query);
+// Only an entire, single-identifier definition request. Never a usage,
+// impact, qualified member or mixed question.
+std::string source_definition_identifier(std::string_view query);
 // Retain raw text/identifiers and append CamelCase components for lexical recall.
 std::string source_search_projection(std::string_view text);
 // The same normalized vocabulary and expansion budget used by source search.
@@ -63,6 +66,8 @@ public:
     // Require the exact retained immutable snapshot; verify returned sources only.
     Json query_at_snapshot(const RuntimeOptions& binding, const std::vector<std::string>& queries);
     Json context_at_snapshot(const RuntimeOptions& binding, const std::string& query);
+    // Find and reparse a bounded set of candidates in this publication only.
+    Json contracts_at_snapshot(const RuntimeOptions& binding, const Json& analysis);
     // No relationship expansion or corpus coverage while a replacement is built.
     Json selected_context_at_snapshot(const RuntimeOptions& binding, const std::string& query);
 

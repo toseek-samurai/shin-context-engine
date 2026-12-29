@@ -1,6 +1,10 @@
 #include "incremental_sources.h"
+#include "script_modules.h"
+#include "source_glossary.h"
 #include "context_internal.h"
 #include "snapshot_verification.h"
+#include <array>
+#include <bit>
 #include <ranges>
 #include <span>
 #ifdef __APPLE__
@@ -68,7 +72,7 @@ struct Budget {
     }
 };
 // Discard observations with a different structure before decoding them.
-constexpr std::uint32_t extraction_format = 9;
+constexpr std::uint32_t extraction_format = 13;
 struct Pack : Budget {
     std::string bytes;
     bool intern = true;
@@ -131,15 +135,61 @@ struct Unpack : Budget {
         s.assign(text);
     }
     template<class T, class F>
-    void list(std::vector<T>& entries, F entry) {
+    void list(std::vector<T>& entries, F entry, std::size_t limit = UINT32_MAX) {
         const auto n = number();
-        if (n > bytes.size()) throw Miss{};
+        if (n > bytes.size() || n > limit) throw Miss{};
         // Most per-file lists fit in one allocation. Do not let an unverified
         // count request a large buffer before its entries have been decoded.
         if (n <= 65536 / sizeof(T)) entries.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) entry(entries.emplace_back());
     }
 };
+
+// Only normalized glossary terms, their local declaration/subject and numeric
+// observations belong to the file. The graph and all cross-file votes are
+// resolved anew. Never persist a source line, literal or body here.
+void write_observations(Pack& out, const SourceFactSource& file) {
+    out(file.java_write_keys);
+    out.list(file.descriptions, [&](const auto& label) {
+        out(label.line); out(label.words); out(label.subject);
+    });
+    out.list(file.behaviors, [&](const auto& item) {
+        out(item.first);
+        out(static_cast<std::uint32_t>(item.second));
+        out(static_cast<std::uint32_t>(item.second >> 32));
+    });
+}
+
+void read_observations(Unpack& in, SourceFactSource& file, std::size_t facts, bool vocabulary) {
+    const auto valid_line = [&](int line) {
+        return line > 0 && static_cast<std::uintmax_t>(line) <= file.byte_count;
+    };
+    file.java_write_keys = in.number();
+    if (file.java_write_keys && (!vocabulary || !file.path.ends_with(".java"))) throw Miss{};
+    in.list(file.descriptions, [&](SourceDescription& label) {
+        in(label.line); in(label.words); in(label.subject);
+        if (!valid_line(label.line) || label.words.empty() || label.words.size() > kDescriptionBytes ||
+            label.words.find_first_not_of("abcdefghijklmnopqrstuvwxyz ") != std::string::npos ||
+            label.subject.size() > 80 || label.subject.empty() == test_source_path(file.path) ||
+            label.subject.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$") !=
+                std::string::npos) throw Miss{};
+    }, kDescriptionsPerFile);
+    in.list(file.behaviors, [&](auto& item) {
+        in(item.first);
+        item.second = in.number();
+        item.second |= static_cast<std::uint64_t>(in.number()) << 32;
+        if (!valid_line(item.first) || std::popcount(item.second) < 2) throw Miss{};
+    }, facts);
+    if (!std::is_sorted(file.behaviors.begin(), file.behaviors.end())) throw Miss{};
+}
+
+template<class Stream, class Source>
+void search_fields(Stream& io, Source& source) {
+    io(source.routing_terms);
+    io.list(source.native_bodies, [&](auto& r) {
+        io(r.begin); io(r.name); io(r.name_end); io(r.open); io(r.end); io(r.span_hash);
+    });
+}
 
 template<class Stream, class Facts, class Relations>
 void fields(Stream& io, Facts& facts, Relations& in) {
@@ -227,10 +277,20 @@ void IncrementalSources::begin(const SourceFactPathResult& paths) {
     reused_documents = 0;
     reused_fact_segments = reused_fact_rows = reused_fact_bytes = 0;
     copied_postings = remapped_postings = 0;
+    retained_term_records = retained_term_bytes = 0;
+    binding_environment.clear();
+    reused_bindings = retained_descriptors = 0;
     facts_sha256.clear();
     terms_sha256.clear();
     fact_bytes = term_bytes = 0;
-    for (const auto& path : paths.paths) output_.push_back(&next[path]);
+    output_.reserve(paths.paths.size());
+    auto prior = previous.cbegin();
+    for (const auto& path : paths.paths) {
+        if (!output_.empty() && path < output_.back().owner->first) prior = previous.lower_bound(path);
+        while (prior != previous.cend() && prior->first < path) ++prior;
+        const auto owner = next.try_emplace(next.end(), path);
+        output_.push_back({&*owner, prior != previous.cend() && prior->first == path ? &prior->second : nullptr});
+    }
 }
 
 namespace {
@@ -243,6 +303,58 @@ void IncrementalSources::release_segments() {
     prior_facts_ = {};
     prior_terms_ = {};
     prior_rows_ = 0;
+}
+
+#ifdef __APPLE__
+// The clone is unlinked, read-only and exclusively held. Keep the descriptor,
+// not a second resident copy of both artifacts through two generation passes.
+struct IncrementalSources::PrivateSegment {
+    int fd = -1;
+    std::size_t length = 0;
+    ~PrivateSegment() { if (fd >= 0) ::close(fd); }
+
+    std::shared_ptr<const char> map() const {
+        void* ptr = ::mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (ptr == MAP_FAILED) return {};
+        return {static_cast<const char*>(ptr),
+            [size = length](const char* data) { ::munmap(const_cast<char*>(data), size); }};
+    }
+};
+#endif
+
+IncrementalSources::TermView IncrementalSources::previous_terms() const {
+#ifdef __APPLE__
+    if (const auto& clone = prior_terms_.clone) {
+        auto mapping = clone->map();
+        if (!mapping) throw_index_error("snapshot-backing-unavailable", "Cannot map the private term dictionary.");
+        return {mapping, {mapping.get(), clone->length}};
+    }
+#endif
+    return {{}, prior_terms_.heap};
+}
+
+void IncrementalSources::SegmentBytes::append(std::string& out, std::size_t offset, std::size_t bytes) const {
+#ifdef __APPLE__
+    if (clone) {
+        if (offset > clone->length || bytes > clone->length - offset)
+            throw std::logic_error("Invalid private fact range");
+        std::array<char, 64 * 1024> buffer;
+        while (bytes) {
+            const auto count = ::pread(clone->fd, buffer.data(), std::min(bytes, buffer.size()),
+                                       static_cast<off_t>(offset));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0)
+                throw_index_error("snapshot-backing-unavailable", "Cannot read the complete private fact range.");
+            out.append(buffer.data(), static_cast<std::size_t>(count));
+            bytes -= static_cast<std::size_t>(count);
+            offset += static_cast<std::size_t>(count);
+        }
+        return;
+    }
+#endif
+    if (offset > heap.size() || bytes > heap.size() - offset)
+        throw std::logic_error("Invalid retained fact range");
+    out.append(heap, offset, bytes);
 }
 
 void IncrementalSources::load_segments(const fs::path& root, std::size_t facts, std::size_t terms,
@@ -298,29 +410,29 @@ std::size_t IncrementalSources::share_segments(const fs::path& root, const fs::p
     const auto share = [&](const char* name, SegmentBytes& bytes) -> std::size_t {
         const auto size = bytes.heap.size();
         if (size < 1024 * 1024) return 0;
-        const Descriptor original{::open((root / kGeneratedDir / name).c_str(), flags)};
-        struct stat info{};
-        if (original.fd < 0 || ::fstat(original.fd, &info) || !S_ISREG(info.st_mode) ||
-            info.st_uid != ::geteuid() || info.st_nlink != 1 || info.st_size != static_cast<off_t>(size)) return 0;
         constexpr auto slot = ".prior-segment";
-        if (::fclonefileat(original.fd, directory.fd, slot, CLONE_NOOWNERCOPY)) return 0;
-        const Descriptor copy{::openat(directory.fd, slot, flags | O_EXLOCK)};
+        struct stat info{};
+        auto clone = std::make_shared<PrivateSegment>();
+        {
+            const Descriptor original{::open((root / kGeneratedDir / name).c_str(), flags)};
+            if (original.fd < 0 || ::fstat(original.fd, &info) || !S_ISREG(info.st_mode) ||
+                info.st_uid != ::geteuid() || info.st_nlink != 1 || info.st_size != static_cast<off_t>(size)) return 0;
+            if (::fclonefileat(original.fd, directory.fd, slot, CLONE_NOOWNERCOPY)) return 0;
+        }
+        clone->fd = ::openat(directory.fd, slot, flags | O_EXLOCK);
+        clone->length = size;
         struct stat named{};
-        if (copy.fd < 0 || ::fstat(copy.fd, &info) || !S_ISREG(info.st_mode) ||
+        if (clone->fd < 0 || ::fstat(clone->fd, &info) || !S_ISREG(info.st_mode) ||
             info.st_nlink != 1 || info.st_uid != ::geteuid() ||
             ::fstatat(directory.fd, slot, &named, AT_SYMLINK_NOFOLLOW) ||
             info.st_dev != named.st_dev || info.st_ino != named.st_ino ||
-            ::unlinkat(directory.fd, slot, 0) || ::fstat(copy.fd, &info) || info.st_nlink != 0 ||
+            ::unlinkat(directory.fd, slot, 0) || ::fstat(clone->fd, &info) || info.st_nlink != 0 ||
             info.st_size != static_cast<off_t>(size))
             throw_index_error("snapshot-backing-unavailable", "Cannot isolate a private segment clone.");
-        void* ptr = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, copy.fd, 0);
-        if (ptr == MAP_FAILED) return 0;
-        std::shared_ptr<const char> clone(static_cast<const char*>(ptr),
-            [size](const char* data) { ::munmap(const_cast<char*>(data), size); });
         // Only the exact bytes verified against the sealed directory qualify.
-        if (std::string_view(clone.get(), size) != bytes.heap) return 0;
+        const auto mapping = clone->map();
+        if (!mapping || std::string_view(mapping.get(), size) != bytes.heap) return 0;
         bytes.clone = std::move(clone);
-        bytes.length = size;
         std::string{}.swap(bytes.heap);
         return size;
     };
@@ -336,20 +448,20 @@ std::size_t IncrementalSources::share_segments(const fs::path& root, const fs::p
 void IncrementalSources::project_sealed_facts(std::size_t index, const std::string& path,
                                               std::vector<FactRow>& rows) {
     if (!prior_rows_ || rows.empty()) return;
-    auto& output = *output_.at(index);
-    if (output.document_owner) return;
-    const auto old = std::as_const(previous).find(path);
-    if (old == previous.cend() || !old->second.extraction || output.extraction != old->second.extraction) return;
-    const auto& segment = old->second.facts;
+    const auto [owner, prior] = output_.at(index);
+    auto& output = owner->second;
+    if (owner->first != path || output.document_owner || !prior || !prior->extraction ||
+        output.extraction != prior->extraction) return;
+    const auto& segment = prior->facts;
     if (segment.count != rows.size() || !segment.bytes || segment.identity.empty()) return;
 
     // The complete sort starts with (path, line, id). Reject ties rather
     // than relying on any of the fields we want to release. Sorting pointers
     // preserves the order seen by the global sort, including other owners.
-    std::vector<const FactRow*> ordered;
+    std::vector<FactRow*> ordered;
     ordered.reserve(rows.size());
     bool text = false;
-    for (const auto& row : rows) {
+    for (auto& row : rows) {
         if (row.path != path || row.verification_level != "source-observed" ||
             row.record_type.starts_with("retool-workflow-")) return;
         // File-first routing can still remove additional lexical windows.
@@ -364,29 +476,44 @@ void IncrementalSources::project_sealed_facts(std::size_t index, const std::stri
     const auto sorted = ordered | std::views::transform([](const FactRow* row) -> const FactRow& { return *row; });
     if (fact_identity(sorted, digest) != segment.identity) return;
 
+    // One real row carries the owner through sorting and the closing check.
+    // A sealed group cannot disappear, even if it has no declarations.
+    // Keep every input to late consumers. Invalid evidence must still reach
+    // the normal provenance check. Retool and mutable windows failed above.
+    const auto discard = [owner_row = &rows.front()](const FactRow& row) {
+        return &row != owner_row && !glossary_declaration(row) &&
+            !row.record_type.ends_with("-syntax-incomplete") && evidence_kind_valid(row.evidence_kind);
+    };
     output.facts.identity = segment.identity;
-    for (auto& row : rows) {
-        std::string{}.swap(row.title);
-        std::string{}.swap(row.summary);
-        if (row.range_origin != "syntax") std::string{}.swap(row.source);
-        std::vector<std::string>{}.swap(row.topics);
-        std::vector<std::string>{}.swap(row.identifier_terms);
+    output.facts.count = rows.size();
+    std::erase_if(ordered, [&](const FactRow* row) { return discard(*row); });
+    for (auto* row : ordered) {
+        std::string{}.swap(row->title);
+        std::string{}.swap(row->summary);
+        if (row->range_origin != "syntax") std::string{}.swap(row->source);
+        std::vector<std::string>{}.swap(row->topics);
+        std::vector<std::string>{}.swap(row->identifier_terms);
     }
     // Bind the remaining glossary, sort and provenance fields too. If a
     // later pass ever changes them we must never use the old segment.
     output.projection = fact_identity(sorted, digest, true);
     if (output.projection.empty())
         throw_index_error("fact-generation-failed", "Cannot verify a projected fact group.");
+    if (ordered.size() != rows.size()) {
+        std::erase_if(rows, discard);
+        if (rows.size() < rows.capacity() / 2) rows.shrink_to_fit();
+    }
 }
 
-IncrementalSources::SegmentPlan IncrementalSources::plan_facts(std::vector<FactRow>& rows) {
-    SegmentPlan plan;
+FactPublicationPlan IncrementalSources::plan_facts(std::vector<FactRow>& rows) {
+    FactPublicationPlan plan;
     plan.ranges.reserve(next.size());
     if (prior_rows_) plan.old_to_new.assign(prior_rows_, -1);
     auto pending = std::count_if(next.begin(), next.end(),
         [](const auto& item) { return !item.second.projection.empty(); });
     const bool projected = pending != 0;
     auto file = next.begin();
+    auto old = previous.cbegin();
     for (std::size_t begin = 0, end; begin < rows.size(); begin = end) {
         const auto& path = rows[begin].path;
         end = begin + 1;
@@ -401,12 +528,19 @@ IncrementalSources::SegmentPlan IncrementalSources::plan_facts(std::vector<FactR
             return {};
         }
         auto& result = file->second.facts;
-        result.count = end - begin;
-        plan.ranges.push_back({begin, end, &result, {}});
-        const auto slice = std::span(rows).subspan(begin, result.count);
-        const auto old = previous.find(path);
-        if (!file->second.projection.empty()) {
-            if (!prior_rows_ || old == previous.end() || fact_identity(slice, digest, true) != file->second.projection ||
+        const bool sealed = !file->second.projection.empty();
+        if (!sealed) result.count = end - begin;
+        if (result.count < end - begin ||
+            result.count > static_cast<std::size_t>(std::numeric_limits<int>::max()) - plan.published_rows)
+            throw_index_error("fact-generation-failed", "Invalid published fact range.");
+        result.first = plan.published_rows;
+        plan.published_rows += result.count;
+        plan.ranges.push_back({begin, end, &*file});
+        const auto slice = std::span(rows).subspan(begin, end - begin);
+        while (old != previous.cend() && old->first < path) ++old;
+        const bool matched = prior_rows_ && old != previous.cend() && old->first == path;
+        if (sealed) {
+            if (!matched || fact_identity(slice, digest, true) != file->second.projection ||
                 old->second.facts.count != result.count || !old->second.facts.bytes ||
                 old->second.facts.identity != result.identity)
                 throw_index_error("fact-generation-failed", "A projected fact group changed during assembly.");
@@ -415,30 +549,34 @@ IncrementalSources::SegmentPlan IncrementalSources::plan_facts(std::vector<FactR
             result.identity = fact_identity(slice, digest);
             if (result.identity.empty()) continue;
         }
-        if (!prior_rows_ || old == previous.end()) continue;
+        if (!matched) continue;
         const auto& prior = old->second.facts;
         if (prior.count != result.count || prior.identity != result.identity) continue;
-        plan.ranges.back().retained = prior_facts_.view().substr(prior.offset, prior.bytes);
+        plan.ranges.back().prior_offset = prior.offset;
+        plan.ranges.back().prior_bytes = prior.bytes;
+        plan.retained_bytes_ += prior.bytes;
+        result.bytes = prior.bytes;
         for (std::size_t i = 0; i < prior.count; ++i)
-            plan.old_to_new[prior.first + i] = static_cast<int>(begin + i);
+            plan.old_to_new[prior.first + i] = static_cast<int>(result.first + i);
         ++reused_fact_segments;
         reused_fact_rows += prior.count;
         reused_fact_bytes += prior.bytes;
     }
     if (pending) throw_index_error("fact-generation-failed", "A projected fact group disappeared during assembly.");
-    if (!reused_fact_rows) {
+    if (!plan.retained_bytes_) {
         plan.old_to_new.clear();
         return plan;
     }
     // Do not move any input until every owner has been resolved. A fallback
     // above must still be able to render the full, independently computed set.
-    plan.fresh_ids.reserve(rows.size() - reused_fact_rows);
+    plan.input_ = &prior_facts_;
+    plan.fresh_ids.reserve(plan.published_rows - reused_fact_rows);
     for (auto& range : plan.ranges) {
-        if (!range.retained.empty()) continue;
+        if (range.prior_bytes) continue;
         const auto first = plan.fresh_ids.size();
         for (auto i = range.begin; i < range.end; ++i) {
             if (i != plan.fresh_ids.size()) rows[plan.fresh_ids.size()] = std::move(rows[i]);
-            plan.fresh_ids.push_back(static_cast<int>(i));
+            plan.fresh_ids.push_back(static_cast<int>(range.output().first + (i - range.begin)));
         }
         range.begin = first;
         range.end = plan.fresh_ids.size();
@@ -446,6 +584,36 @@ IncrementalSources::SegmentPlan IncrementalSources::plan_facts(std::vector<FactR
     rows.resize(plan.fresh_ids.size());
     if (rows.size() < rows.capacity() / 2) rows.shrink_to_fit();
     return plan;
+}
+
+std::string FactPublicationPlan::join(std::string fresh) const {
+    if (!retained_bytes_) return fresh;
+    std::string joined;
+    if (retained_bytes_ > joined.max_size() - fresh.size())
+        throw_index_error("fact-generation-failed", "Generated facts exceed the string size limit.");
+    joined.reserve(retained_bytes_ + fresh.size());
+    std::string_view remaining = fresh;
+    // Coalesce adjacent spans from the old file. A deleted owner leaves a
+    // gap even when the two surviving owners are neighbors in the new file.
+    for (auto it = ranges.begin(); it != ranges.end();) {
+        const auto& range = *it++;
+        if (range.prior_bytes) {
+            auto bytes = range.prior_bytes;
+            while (it != ranges.end() && it->prior_bytes && it->prior_offset == range.prior_offset + bytes) {
+                bytes += it->prior_bytes;
+                ++it;
+            }
+            input_->append(joined, range.prior_offset, bytes);
+        } else {
+            const auto size = range.output().bytes;
+            if (size > remaining.size()) throw std::logic_error("Missing fresh fact range");
+            joined.append(remaining.substr(0, size));
+            remaining.remove_prefix(size);
+        }
+    }
+    if (!remaining.empty() || joined.size() != retained_bytes_ + fresh.size())
+        throw std::logic_error("Unexpected generated fact length");
+    return joined;
 }
 
 void IncrementalSources::seal_segments(const std::string& facts, const std::string& terms) {
@@ -504,34 +672,41 @@ void IncrementalSources::document(const Profile& profile, const SourceDoc& doc,
 }
 
 bool IncrementalSources::reuse(std::size_t index, const SourceFactPathResult& paths,
-        const std::string& hash, const SourceFactSource& source, bool vocabulary, bool large,
-        std::vector<FactRow>& rows, SourceRelationInputs& inputs, std::string& terms, std::size_t& chunks) {
-    auto& file = *output_.at(index);
+        std::string_view hash, SourceFactSource& source, bool vocabulary, bool large,
+        std::vector<FactRow>& rows, SourceRelationInputs& inputs, std::size_t& chunks) {
+    const auto [owner, prior] = output_.at(index);
+    auto& file = owner->second;
     file.sha256 = hash;
     file.content_hash = source.content_hash;
-    const auto old = std::as_const(previous).find(source.path);
-    if (old == previous.cend() || old->second.sha256 != file.sha256 ||
-        !old->second.extraction) return false;
+    if (owner->first != source.path || !prior || prior->sha256 != file.sha256 ||
+        prior->content_hash != file.content_hash || !prior->extraction) return false;
     try {
         std::string scratch;
-        Unpack data{unpack(*old->second.extraction, scratch)};
-        if (data.number() != extraction_format || data.number() != unsigned(vocabulary) || data.number() != unsigned(large)) return false;
+        Unpack data{unpack(*prior->extraction, scratch)};
+        if (data.number() != extraction_format || data.number() != unsigned(vocabulary) ||
+            data.number() != unsigned(large)) return false;
         SourceMembership selected(paths.paths);
         for (auto left = data.number(); left; --left) {
             std::string path;
             data(path);
             if (data.number() != unsigned(selected.probe(path))) return false;
         }
-        data(terms);
+        search_fields(data, source);
+        if (source.native_bodies.size() > NativeBody::per_file ||
+            std::any_of(source.native_bodies.begin(), source.native_bodies.end(), [&](const auto& body) {
+                return !body.valid() || static_cast<std::size_t>(body.end) > source.byte_count;
+            })) throw Miss{};
         chunks = data.number();
         fields(data, rows, inputs);
+        read_observations(data, source, rows.size(), vocabulary);
         if (!data.bytes.empty()) throw Miss{};
-        file.extraction = old->second.extraction;
+        file.extraction = prior->extraction;
         retained_.fetch_add(file.extraction->size(), std::memory_order_relaxed);
         reused_.fetch_add(1, std::memory_order_relaxed);
         return true;
     } catch (const Miss&) {
-        rows.clear(); inputs = {}; terms.clear(); chunks = 0;
+        rows.clear(); inputs = {}; source.routing_terms.clear(); source.native_bodies.clear(); chunks = 0;
+        source.descriptions.clear(); source.behaviors.clear(); source.java_write_keys = 0;
         return false;
     }
 }
@@ -539,7 +714,7 @@ bool IncrementalSources::reuse(std::size_t index, const SourceFactPathResult& pa
 void IncrementalSources::remember(std::size_t index, bool vocabulary, bool large,
         const SourceMembership::Observations& dependencies,
         const std::vector<FactRow>& rows, const SourceRelationInputs& inputs,
-        const std::string& terms, std::size_t chunks) {
+        const SourceFactSource& source, std::size_t chunks) {
     if (retained_.load(std::memory_order_relaxed) >= max_extractions) return;
     try {
         Pack record;
@@ -547,12 +722,14 @@ void IncrementalSources::remember(std::size_t index, bool vocabulary, bool large
         record(unsigned(vocabulary)); record(unsigned(large));
         record(static_cast<std::uint32_t>(dependencies.size()));
         for (const auto& [key, present] : dependencies) { record(key); record(unsigned(present)); }
-        record(terms); record(static_cast<std::uint32_t>(chunks));
+        search_fields(record, source);
+        record(static_cast<std::uint32_t>(chunks));
         fields(record, rows, inputs);
+        write_observations(record, source);
         record.bytes = compact(std::move(record.bytes));
         if (record.bytes.size() > max_file) return;
         if (retained_.fetch_add(record.bytes.size(), std::memory_order_relaxed) + record.bytes.size() <= max_extractions)
-            output_.at(index)->extraction = std::make_shared<const std::string>(std::move(record.bytes));
+            output_.at(index).owner->second.extraction = std::make_shared<const std::string>(std::move(record.bytes));
     } catch (const Miss&) { /* An oversized file is parsed again next time. */ }
 }
 void IncrementalSources::finish() {
@@ -567,5 +744,162 @@ void IncrementalSources::finish() {
             else left -= (*data)->size();
         }
     }
+    retained_ = max_extractions - left;
 }
+
+namespace {
+// A changed call affects its owner. Changes to module resolution, declaration
+// ambiguity, dispatch metadata or header visibility can affect other owners.
+// Preserve sequence, duplicate declarations and negative membership facts.
+// Frame records before hashing so neither boundary nor order is implicit.
+std::string environment_key(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
+                            const std::vector<std::string>& configs, const std::vector<SourceRelationInputs>& inputs,
+                            const std::set<std::string>& partial, const IncrementalSources::Hash& digest) {
+    Pack block;
+    block.intern = false;
+    std::string hashes;
+    const auto flush = [&] {
+        hashes += digest(block.bytes);
+        block.bytes.clear();
+        block.left = IncrementalSources::max_file;
+    };
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto& input = inputs[i];
+        block(paths[i]); block(indexed.contains(paths[i])); block(partial.contains(paths[i]));
+        block(configs[i]);
+        for (const auto& b : input.bindings) {
+            if (!b.scope.starts_with(kScriptExportScope) && !b.scope.starts_with("member:ts-")) continue;
+            block(1); block(b.scope); block(b.symbol); block(b.declared_name);
+        }
+        for (const auto& use : input.script) {
+            if (use.kind != "forward" && !script_dispatch_metadata(use)) continue;
+            block(2); block(use.kind); block(use.module); block(use.name); block(use.selector);
+        }
+        // A competing declaration, macro or include can invalidate a caller
+        // in a different translation unit. Conservatively bind all sites.
+        for (const auto& site : input.cpp) {
+            block(3); block(site.scope); block(site.name); block(site.kind); block(site.owner);
+            block(site.line); block(site.end); block(site.owner_line); block(site.parameters);
+        }
+        for (const auto& link : input.direct) if (link.kind == "source-include") {
+            block(4); block(link.resolved_path);
+        }
+        block(0);
+        if (block.bytes.size() >= 64 * 1024) flush();
+    }
+    flush();
+    return digest(hashes);
 }
+
+// Only the suffix appended by the binders is cached. Each owner's raw
+// observations, symbol table and other languages are always supplied anew.
+template<class Stream, class Links, class References, class Imports>
+void binding_fields(Stream& io, const std::string& path, Links& links, References& refs, Imports& imports) {
+    // The sealed descriptor owns the path. Do not copy it into every
+    // reference or accept a foreign owner from a future binder.
+    const auto owner = [&](auto& row) {
+        if constexpr (std::is_same_v<Stream, Pack>) {
+            if (row.path != path) throw Miss{};
+        } else row.path = path;
+    };
+    io.list(links, [&](auto& r) {
+        owner(r);
+        if (r.call_resolution != CallResolution::direct || !r.target_class.empty()) throw Miss{};
+        io(r.kind); io(r.text); io(r.target); io(r.status); io(r.resolved_path);
+        io(r.line); io(r.target_start_line); io(r.target_end_line); io(r.target_range_origin);
+        io(r.source_symbol); io(r.source_start_line); io(r.resolution_reason);
+    });
+    io.list(refs, [&](auto& r) {
+        owner(r);
+        io(r.scope); io(r.target_symbol); io(r.line); io(r.kind); io(r.source_symbol);
+        io(r.source_start_line); io(r.target_class); io(r.member_arity);
+        if constexpr (std::is_same_v<Stream, Pack>) io(static_cast<unsigned>(r.call_resolution));
+        else {
+            const auto route = io.number();
+            if (route >= call_resolution_names.size()) throw Miss{};
+            r.call_resolution = static_cast<CallResolution>(route);
+        }
+    });
+    io.list(imports, [&](auto& r) {
+        owner(r);
+        io(r.target); io.list(r.candidates, [&](auto& key) { io(key); }); io(r.line);
+    });
+}
+
+bool restore_bindings(const std::string& record, const std::string& path, SourceRelationInputs& input) {
+    try {
+        std::string scratch;
+        Unpack data{unpack(record, scratch)};
+        SourceRelationInputs extra;
+        binding_fields(data, path, extra.direct, extra.references, extra.imports);
+        if (!data.bytes.empty()) return false;
+        const auto append = [](auto& into, auto& from) {
+            into.insert(into.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
+        };
+        append(input.direct, extra.direct);
+        append(input.references, extra.references);
+        append(input.imports, extra.imports);
+        return true;
+    } catch (const Miss&) { return false; }
+}
+} // namespace
+
+void IncrementalSources::bind(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
+                              const std::vector<std::string>& configs, std::vector<SourceRelationInputs>& inputs,
+                              const std::set<std::string>& partial) {
+    if (std::none_of(inputs.begin(), inputs.end(), [](const auto& x) {
+            return !x.script.empty() || !x.cpp.empty();
+        })) return;
+    try { binding_environment = environment_key(paths, indexed, configs, inputs, partial, digest); }
+    catch (const Miss&) { binding_environment.clear(); }
+    const bool reuse = !binding_environment.empty() && binding_environment == prior_environment;
+    struct Pending { std::size_t index, links, refs, imports; File* file; };
+    std::vector<Pending> pending;
+    std::vector<unsigned char> retained(inputs.size());
+    auto left = max_extractions - retained_.load();
+    bool need_native = false;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        auto& input = inputs[i];
+        if (input.script.empty() && input.cpp.empty()) continue;
+        auto& file = next.at(paths[i]);
+        if (reuse && file.extraction) {
+            const auto prior = previous.find(paths[i]);
+            if (prior != previous.end() && prior->second.extraction == file.extraction &&
+                prior->second.bindings && prior->second.bindings->size() <= left &&
+                restore_bindings(*prior->second.bindings, paths[i], input)) {
+                retained[i] = 1;
+                file.bindings = prior->second.bindings;
+                left -= file.bindings->size();
+                ++reused_bindings;
+                continue;
+            }
+        }
+        need_native |= !input.cpp.empty();
+        if (!binding_environment.empty() && file.extraction)
+            pending.push_back({i, input.direct.size(), input.references.size(), input.imports.size(), &file});
+    }
+    // Retain all declarations, forwarding edges and metadata through the join.
+    bind_script_modules(paths, indexed, configs, inputs, partial, retained);
+    if (need_native) bind_cpp_calls(paths, indexed, inputs, retained);
+    // Drop traversal inputs retained to resolve other owners before encoding.
+    for (auto& input : inputs) {
+        std::vector<ScriptUse>().swap(input.script);
+        std::vector<CppSite>().swap(input.cpp);
+    }
+    for (const auto& slot : pending) {
+        if (!left) break;
+        const auto& input = inputs[slot.index];
+        auto links = std::span(input.direct).subspan(slot.links);
+        auto refs = std::span(input.references).subspan(slot.refs);
+        auto imports = std::span(input.imports).subspan(slot.imports);
+        try {
+            Pack data;
+            binding_fields(data, paths[slot.index], links, refs, imports);
+            auto record = compact(std::move(data.bytes));
+            if (record.size() > max_file || record.size() > left) continue;
+            left -= record.size();
+            slot.file->bindings = std::make_shared<const std::string>(std::move(record));
+        } catch (const Miss&) { /* Not eligible for optional acceleration. */ }
+    }
+}
+} // namespace shin::context

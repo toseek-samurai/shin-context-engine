@@ -2,6 +2,8 @@
 #include "shin/observer/local_worker_process.h"
 #include "shin/observer/local_service.h"
 #include "local_sessions.h"
+#include "local_edit_index.h"
+#include "local_read_pair.h"
 #include "shin/observer/local_service_platform.h"
 #include "shin/observer/local_rpc.h"
 #include "shin/observer/local_query.h"
@@ -13,6 +15,7 @@
 #include "context_internal.h"
 #include <chrono>
 #include <atomic>
+#include <future>
 #include <thread>
 #include <utility>
 #include <set>
@@ -25,7 +28,8 @@ class PreparationMeasurements {
 public:
     void stage(const std::string& name) {
         if (!local_refresh_stage(name) && name != "admission" && name != "qualification" &&
-            name != "preload-snapshot" && name != "preload-sources" && name != "preload-cache" && name != "publication-wait" &&
+            name != "preload-snapshot" && name != "preload-sources" && name != "preload-generation" &&
+            name != "preload-graph" && name != "preload-cache" && name != "publication-wait" &&
             name != "reader-watch" && name != "reader-snapshot" && name != "reader-bindings" &&
             name != "reader-source-cache" && name != "reader-final-verification") return;
         finish_stage(); current_ = name;
@@ -207,7 +211,9 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
     try {
         if (!payload.is_object() ||
             payload.size() != 8u + payload.contains("diagnostics") + payload.contains("live_qualification") +
-                payload.contains("requalify") + payload.contains("constrained") ||
+                payload.contains("requalify") + payload.contains("constrained") + payload.contains("change_pending") ||
+            (payload.contains("change_pending") &&
+                (payload.at("change_pending") != true || payload.contains("requalify"))) ||
             (payload.contains("constrained") && payload.at("constrained") != true) ||
             (payload.contains("requalify") && payload.at("requalify") != true) ||
             payload.value("schema_version", "") != "shin.local-refresh.v1" ||
@@ -226,10 +232,13 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
         // its workspace identity is returned by that admission.
         require_binding(request, false);
         request.maintenance_worktree = local_rpc::string_field(payload, "worktree", 128);
+        request.maintenance_change = payload.contains("change_pending");
         request.maintenance_stop = stopped;
         request.refresh_session = session;
         auto live = live_qualification(payload);
-        if (session && payload.contains("requalify")) session->reset();
+        // A known binding must re-establish observation before its fresh
+        // audit. Losing the key here would select speculative first setup.
+        if (session && *session && payload.contains("requalify")) (*session)->reset_for_reconciliation();
         if (diagnostics && session) request.live_qualification = &live;
         const auto started = Clock::now();
         std::size_t progress_count = 0;
@@ -244,10 +253,10 @@ Json execute_local_worker_refresh(const Json& payload, const std::function<bool(
         std::optional<shin::context::ScopedWorkerLimit> limit;
         if (payload.contains("constrained")) limit.emplace(RefreshPressure::constrained_workers);
         result = local_project(request);
-#ifdef __APPLE__
-        if (!live.selection_inventory.empty() && result.value("ok", false) && result.value("phase", "") == "coalescing")
+        if (!live.selection_inventory.empty() && result.value("ok", false) && result.value("phase", "") == "coalescing") {
             result["selection_inventory"] = live.selection_inventory;
-#endif
+            if (!live.selection_edits.empty()) result["selection_edits"] = live.selection_edits;
+        }
         if (!live.verified.empty() && result.value("ok", false) && result.value("phase", "") == "current") {
             result["live_qualification"] = live.verified;
             result["refresh_work"]["live_checks_reused"] = live.reused;
@@ -284,6 +293,9 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
     const bool hit = result.value("refresh_work", Json::object()).value("idle_checkpoint_hit", false);
     const auto* miss = entry.session ? entry.session->take_miss_reason() : "not-eligible";
     const auto observation_failure = entry.session ? entry.session->take_observation_failure() : std::string{};
+    // A delivered change can invalidate the checkpoint and retire the
+    // session below. Keep only the timings of checks that finished.
+    const auto timings = entry.session ? entry.session->take_timings() : LocalRefreshSession::CheckpointTimings{};
     const char* dropped = entry.session ? entry.session->dropped() : nullptr;
     if (!result.value("ok", false) || result.value("phase", "") != "current") entry.session.reset();
     if (entry.session) {
@@ -323,7 +335,7 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
                 } else dropped = "metadata-budget";
             }
         }
-        if (descriptor_pressure) entry.session->release_for_descriptor_pressure();
+        if (descriptor_pressure) entry.session->reset_for_reconciliation();
         else if (dropped) entry.session.reset();
     }
     while (sessions_.size() > kLocalServiceProjectLimit) evict_oldest();
@@ -336,6 +348,10 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
         if (!hit) work["idle_checkpoint_miss"] = miss;
         if (!observation_failure.empty()) work["idle_observation_failure"] = observation_failure;
         if (dropped) work["idle_checkpoint_dropped"] = dropped;
+        if (!hit && timings.open) {
+            const auto bytes = result.dump(2).size();
+            if (bytes + 224 <= 65536) timings.append_to(work, bytes + 1024 <= 65536);
+        }
     }
     return result;
 }
@@ -346,7 +362,7 @@ Json local_worker_metric(const Json& response, double duration_ms, std::size_t r
         {"duration_ms", duration_ms}, {"response_bytes", response_bytes}, {"error_code", code}};
 }
 
-LocalResidentFrame LocalResidentFrame::reply(Json response, bool reusable, Clock::time_point started) {
+LocalResidentFrame LocalResidentFrame::reply(Json response, bool reusable, Clock::time_point started, const Json& intervals) {
     auto encoded = response.dump();
     if (encoded.size() + 1 > response_limit) {
         response = local_rpc::failure(response.at("request_id"), "service-frame-too-large",
@@ -355,6 +371,7 @@ LocalResidentFrame LocalResidentFrame::reply(Json response, bool reusable, Clock
     }
     const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     auto metric = local_worker_metric(response, elapsed, encoded.size() + 1);
+    if (!intervals.empty()) metric["reader_wait_ms"] = intervals;
     if (response.contains("result") && response.at("result").contains("phase_ms"))
         metric["phase_ms"] = response.at("result").at("phase_ms");
     // Only splice complete values serialized here. The measured bytes are
@@ -451,7 +468,7 @@ std::optional<Json> LocalResidentWorker::idle_notification() {
     if (!session_->idle_change_pending()) return {};
     if (!allow_selection_ || !session_->can_retain_sources())
         return Json{{"kind", "invalidated"}, {"code", "project-updating"}};
-    if (std::exchange(notified_, true)) return {};
+    if (notified_.exchange(true)) return {};
     session_->release_for_selection();
     return Json{{"kind", "sources-changed"}};
 }
@@ -460,53 +477,153 @@ Json LocalResidentWorker::ready() const {
     if (!startup_proof_.empty()) frame["startup_proof"] = startup_proof_;
     return frame;
 }
-LocalResidentFrame LocalResidentWorker::execute(const std::string& frame, Clock::time_point started) {
+bool LocalResidentWorker::dispatch(const std::string& frame, Clock::time_point started,
+                                   const EditCheckpoint& checkpoint,
+                                   const std::function<void(const std::string&)>& send) {
+    if (!frame.starts_with("[")) {
+        auto result = execute(frame, started, checkpoint);
+        send(result.payload);
+        return result.reusable;
+    }
+    // A pair never crosses the public RPC boundary. Check the whole pair
+    // before executing either member. No edit hints or session mutations.
+    const auto pair = parse_json(frame);
+    if (!allow_selection_ || !pair.is_array() || pair.size() != 3 ||
+        pair[0] != preparation_.at("snapshot_id"))
+        throw Error("resident-frame-invalid", "Invalid read generation.");
+    for (int i : {1, 2}) {
+        const auto& read = pair[i];
+        local_rpc::validate_request(read);
+        if (read.at("root") != request_.root.string() ||
+            !(read.at("command") == "query" || (read.at("command") == "read" && read.at("snapshot") == pair[0])))
+            throw Error("resident-frame-invalid", "Invalid generation read.");
+    }
+    if (pair[1].at("request_id") == pair[2].at("request_id"))
+        throw Error("resident-frame-invalid", "Duplicate read identity.");
+
+    // The async invocation borrows only this generation. Its future joins
+    // even if output fails. No detached work survives an invalidation.
+    std::mutex order;
+    std::future<LocalResidentFrame> peer;
+    // Release the turn before destroying the joining future on every exit.
+    std::unique_lock turn(order);
+    LocalReadLane owner(session_.get());
+    owner.admit_peer = [&](LocalReadLane::Pin pin) {
+        try {
+            peer = std::async(std::launch::async, [&, pin = std::move(pin)] {
+                LocalReadLane next(session_.get());
+                next.pin = pin;
+                next.delivery_order = &order;
+                return run(pair[2].dump(), started, {}, &next);
+            });
+        } catch (const std::system_error&) { /* Resource pressure: serve in order. */ }
+    };
+    const auto first = run(pair[1].dump(), started, {}, &owner);
+    turn.unlock();
+    send(first.payload);
+    if (!first.reusable) return false;
+    const auto second = peer.valid() ? peer.get() : execute(pair[2].dump(), started);
+    send(second.payload);
+    return second.reusable;
+}
+
+LocalResidentFrame LocalResidentWorker::execute(const std::string& frame, Clock::time_point started,
+                                                const EditCheckpoint& checkpoint) {
+    return run(frame, started, checkpoint, nullptr);
+}
+LocalResidentFrame LocalResidentWorker::run(const std::string& frame, Clock::time_point started,
+                                            const EditCheckpoint& checkpoint, LocalReadLane* lane) {
     std::string id;
-    Json response;
-    bool reusable = true, selection = false;
+    Json response, intervals = Json::object();
+    bool reusable = true, selection = false, edit_read = false;
     const auto notice = [&](const char* kind) -> LocalResidentFrame {
         return {Json{{"kind", kind}, {"request_id", id}, {"reusable", true}}.dump(), true};
     };
+    const auto pending = [&] {
+        // The replacement snapshot cannot satisfy a retired file token.
+        // Keep the original wait for queries and ordinary published reads.
+        if (edit_read) return LocalResidentFrame::reply(
+            local_rpc::failure(id, "source-snapshot-mismatch", "Query the project again for current source text."),
+            true, started);
+        return notice("selection-pending");
+    };
     try {
         auto payload = parse_json(frame);
-        std::string selection_inventory;
+        std::string selection_inventory, selection_edits;
+        bool defer_edit = false, check_waiters = false;
         // Private service-to-reader hint only. Public RPC validation rejects it.
         if (allow_selection_ && payload.is_object() && payload.value("refresh_selection", Json()) == true) {
             payload.erase("refresh_selection");
             selection = true;
-#ifdef __APPLE__
+            const auto take_digest = [&](const char* key) {
+                auto value = local_rpc::string_field(payload, key, 64);
+                if (value.size() != 64 || value.find_first_not_of("0123456789abcdef") != std::string::npos)
+                    throw Error("service-request-invalid", "Invalid private selection digest.");
+                payload.erase(key);
+                return value;
+            };
             if (payload.contains("selection_inventory")) {
-                selection_inventory = local_rpc::string_field(payload, "selection_inventory", 64);
-                if (selection_inventory.size() != 64 ||
-                    selection_inventory.find_first_not_of("0123456789abcdef") != std::string::npos)
-                    throw Error("service-request-invalid", "Invalid private selection inventory.");
-                payload.erase("selection_inventory");
+                selection_inventory = take_digest("selection_inventory");
+                if (payload.contains("selection_edits")) selection_edits = take_digest("selection_edits");
+                if (!selection_edits.empty() && payload.value("defer_edit", Json()) == true) {
+                    payload.erase("defer_edit");
+                    defer_edit = true;
+                } else if (!selection_edits.empty() && payload.value("check_edit_waiters", Json()) == true) {
+                    payload.erase("check_edit_waiters");
+                    check_waiters = true;
+                }
             }
-#endif
         }
         local_rpc::validate_request(payload);
         id = payload.at("request_id");
         if (payload.at("root") != request_.root.string()) throw Error("service-project-denied", "Resident root differs.");
-        request_.command = payload.at("command");
-        request_.diagnostic = payload.value("diagnostic", false);
-        request_.query = payload.at("query");
-        request_.path = payload.at("path");
-        request_.record = payload.at("record");
-        request_.snapshot = payload.at("snapshot");
-        request_.source_range = payload.value("range", Json());
-        request_.inspect_symbol = payload.value("symbol", "");
-        request_.inspect_cursor = payload.value("cursor", "");
-        request_.inspect_analysis = payload.value("analysis", Json());
-        local_session_fields(payload,request_);
+        auto request = request_;
+        request.command = payload.at("command");
+        request.diagnostic = payload.value("diagnostic", false);
+        request.query = payload.at("query");
+        request.path = payload.at("path");
+        request.record = payload.at("record");
+        request.snapshot = payload.at("snapshot");
+        request.source_range = payload.value("range", Json());
+        request.inspect_symbol = payload.value("symbol", "");
+        request.inspect_cursor = payload.value("cursor", "");
+        request.inspect_analysis = payload.value("analysis", Json());
+        local_session_fields(payload, request);
+        edit_read = request.command == "read" && LocalEditIndex::token(request.snapshot);
         using Mode = LocalQuerySession::ReadMode;
-        const bool notify = allow_selection_ && (request_.command == "query" || request_.command == "read");
-        const auto mode = selection ? Mode::selected_only : notify ? Mode::notify_on_edit : Mode::current;
-        // A service-side stale observation can beat the local notification.
-        if (selection) session_->release_for_selection();
+        const bool notify = allow_selection_ && (request.command == "query" || request.command == "read");
+        const auto mode = selection ? (defer_edit ? Mode::published_first : Mode::selected_only)
+                                    : (notify ? Mode::notify_on_edit : Mode::current);
+        // The publisher may finish its stale observation before the native
+        // queue reaches this reader. Yield once before spending the selection.
+        // This only schedules admission. A lost event never admits an edit,
+        // and independent checks still work for unchanged files on retry.
+        if (selection) {
+            session_->release_for_selection();
+            if (std::exchange(first_selection_, false) && !selection_inventory.empty() &&
+                !edit_read && !session_->idle_change_pending())
+                return notice("selection-busy");
+        }
         response = local_rpc::reply(id);
-        response["result"] = session_->execute(request_, mode, selection_inventory);
+        // Only a long edited-file audit can ask once about new peers. A
+        // yield unwinds the entire selection, including its publication lock.
+        std::function<void()> edit_progress;
+        if (check_waiters && checkpoint) {
+            edit_progress = [&] {
+                if (!check_waiters || Clock::now() - started < kExecutionWaitLimit / 3) return;
+                check_waiters = false;
+                const auto answer = checkpoint(Json{{"kind", "edit-checkpoint"}, {"request_id", id}},
+                                               Clock::now() + std::chrono::seconds(2));
+                if (answer.size() != 2 || answer.at("request_id") != id || !answer.at("yield").is_boolean())
+                    throw Error("resident-frame-invalid", "Invalid edit scheduling decision.");
+                if (answer.at("yield") == true)
+                    throw Error("selection-deferred", "Edited file verification yielded to a waiting request.");
+            };
+        }
+        response["result"] = session_->execute(request, mode, selection_inventory, selection_edits,
+                                               edit_progress, &intervals, lane);
         if (response.at("result").is_null()) {
-            if (selection) return notice("selection-pending");
+            if (selection) return pending();
             // An edit raced the first dispatch. No retrieval has run.
             notified_ = true;
             session_->release_for_selection();
@@ -514,9 +631,10 @@ LocalResidentFrame LocalResidentWorker::execute(const std::string& frame, Clock:
         }
         response["ok"] = response.at("result").at("ok");
     } catch (const Error& error) {
+        if (selection && error.code == "selection-deferred") return notice("selection-deferred");
         if (selection && error.code == "selection-publication-busy")
             return notice("selection-busy");
-        if (selection && error.code == "project-updating") return notice("selection-pending");
+        if (selection && error.code == "project-updating") return pending();
         response = local_rpc::failure(id, error.code, error.what(), error.diagnostic);
         reusable = error.code == "source-snapshot-mismatch" || error.code == "service-method-denied" ||
             error.code.starts_with("session-") || error.code == "invalid-session-identity" ||
@@ -525,7 +643,7 @@ LocalResidentFrame LocalResidentWorker::execute(const std::string& frame, Clock:
     } catch (const shin::context::CliError& error) {
         if (selection && (error.code() == "source-read-hash-mismatch" ||
             error.code() == "unsafe-execution-file" || error.code() == "file-changed-during-verification"))
-            return notice("selection-pending");
+            return pending();
         response = local_rpc::failure(id, error.code(), error.what(), error.diagnostic());
         // A rejected empty/whitespace query changes no reader or publication state.
         reusable = error.code() == "missing-query" ||
@@ -537,6 +655,6 @@ LocalResidentFrame LocalResidentWorker::execute(const std::string& frame, Clock:
         response = local_rpc::failure(id, "service-request-failed", "Resident project request failed.");
         reusable = false;
     }
-    return LocalResidentFrame::reply(std::move(response), reusable, started);
+    return LocalResidentFrame::reply(std::move(response), reusable, started, intervals);
 }
 }

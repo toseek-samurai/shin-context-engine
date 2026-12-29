@@ -114,8 +114,8 @@ class LocalServiceTests(unittest.TestCase):
         workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
         manifest = workspace / 'index/docs/kb/generated/manifest.json'
         original = manifest.read_text()
-        self.assertIn('shin-generator-v31-block-lexical', original)
-        prior = original.replace('shin-generator-v31-block-lexical', previous_generator)
+        self.assertIn('shin-generator-v32-compact-rows', original)
+        prior = original.replace('shin-generator-v32-compact-rows', previous_generator)
         if previous_kit:
             # Only raw integrity is relevant to replacing the private index.
             # The old vocabulary must never be decoded as current data.
@@ -140,7 +140,7 @@ class LocalServiceTests(unittest.TestCase):
         self.assertTrue(response['ok'], response)
         self.assertIn('return 7;', response['result']['source_context'])
         current = json.loads(manifest.read_text())
-        self.assertEqual(current['generator_version'], 'shin-generator-v31-block-lexical')
+        self.assertEqual(current['generator_version'], 'shin-generator-v32-compact-rows')
         self.assertEqual(current['term_index_format'], 'shin.lexical.v2')
         final_binding = json.loads(binding_path.read_text())
         self.assertEqual(final_binding['generator_version'], current['generator_version'])
@@ -836,6 +836,41 @@ class LocalServiceTests(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]['error_code'], '')
 
+    def test_replacement_reader_uses_only_the_committed_call_graph(self):
+        calls = self.root / 'panel.js'
+        def route(name):
+            return ("import {readLimit} from './limits.js'\n"
+                    f"export function {name}() {{ return readLimit(); }}\n")
+
+        def caller(name):
+            answer = self.raw('query', query='Who calls readLimit in limits.js?')
+            self.assertTrue(answer['ok'], answer.get('error'))
+            result = answer['result']
+            usage, = result['context_result']['call_usage']
+            self.assertEqual((usage['symbol'], usage['sites_found'], usage['sites_shown']), ('readLimit', 1, 1))
+            self.assertIn(name, result['source_context'])
+            return result
+
+        calls.write_text(route('routeNorth'))
+        self.init()
+        self.start()
+        previous = caller('routeNorth')['snapshot_id']
+        before = calls.stat()
+        calls.write_text(route('routeSouth'))
+        os.utime(calls, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(calls.stat().st_size, before.st_size)
+        stale = self.raw('read', path='panel.js', snapshot=previous)
+        self.assertEqual(stale['error']['code'], 'source-snapshot-mismatch')
+        fresh = caller('routeSouth')
+        self.assertNotIn('routeNorth', fresh['source_context'])
+        self.assertNotEqual(fresh['snapshot_id'], previous)
+        status = self.raw('service-status')['result']
+        self.assertEqual(fresh['snapshot_id'], status['qualified_projects'][0]['snapshot_id'])
+        reader = status['resident_projects'][0]['preparation']
+        self.assertEqual(fresh['snapshot_id'], reader['snapshot_id'])
+        if reader.get('publication_preloaded'):
+            self.assertIn('preload-graph', reader['reader_preparation']['phase_ms'])
+
     def test_unchanged_sources_during_automatic_refresh(self):
         stable = self.root / 'stable.js'
         stable.write_text('export function vintageOak() { return 98761; }\n')
@@ -876,7 +911,9 @@ class LocalServiceTests(unittest.TestCase):
             self.assertEqual(read['result']['freshness_contract']['mode'], 'refresh-selected-sources')
             # Reopening SQLite pages does not require a new process or grant
             # a full read from the stale head. A second selection still works.
-            again = self.raw('query', query='vintageOak')['result']
+            reply = self.raw('query', query='vintageOak')
+            self.assertTrue(reply['ok'], reply)
+            again = reply['result']
             self.assertEqual(again['snapshot_id'], snapshot)
             self.assertEqual(again['source_context'], selected['source_context'])
             self.assertEqual(again['state'], 'refreshing')
@@ -904,6 +941,79 @@ class LocalServiceTests(unittest.TestCase):
         self.assertNotIn('return 7;', json.dumps(updated))
         self.assertEqual(self.raw('read', path='stable.js', snapshot=snapshot)['error']['code'],
                          'source-snapshot-mismatch')
+
+    def test_refresh_batch_checks_existing_sources_before_edited_files(self):
+        (self.root / 'stable.js').write_text('export function vintageOak() { return 98761; }\n')
+        self.init()
+        self.start()
+        head = self.raw('query', query='readLimit')['result']['snapshot_id']
+        kb = self.workspace() / 'index/docs/kb'
+        with (kb / '.shin-context-writer.lock').open('a+b') as writer, \
+                self.connect() as edited, self.connect() as stable, self.connect() as another:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            # Form a fixed queue before the publisher can admit a selection.
+            # Two edits must keep their order after the ordinary selection.
+            with (kb / '.shin-context.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                (self.root / 'limits.js').write_text('export function readLimit() { return 73; }\n')
+                self.wait_service_state(lambda s: not s['qualified_projects'])
+                batch = [(edited, 'edit-a', 'Where is readLimit defined?'),
+                         (stable, 'stable', 'Where is vintageOak defined in stable.js?'),
+                         (another, 'edit-b', 'Where is readLimit defined in limits.js?')]
+                for n, (client, rid, question) in enumerate(batch, 1):
+                    command = self.frame('query', query=question, request_id=rid, readiness_wait_ms=20000)
+                    client.sendall((json.dumps(command) + '\n').encode())
+                    self.wait_service_state(lambda s: s['waiting_requests'] == n)
+            result = self.receive(stable)['result']
+            self.assertEqual(result['snapshot_id'], head)
+            self.assertIn('return 98761;', result['source_context'])
+            for client in (edited, another):
+                answer = self.receive(client)['result']
+                self.assertTrue(answer['snapshot_id'].startswith('edit-v1:'))
+                self.assertIn('return 73;', answer['source_context'])
+                self.assertNotIn('return 7;', answer['source_context'])
+            state = self.raw('service-status')['result']
+            self.assertEqual(state['waiting_requests'], 0)
+            self.assertEqual(state['query_workers'], 0)
+            ids = [hashlib.sha256(rid.encode()).hexdigest() for rid in ('stable', 'edit-a', 'edit-b')]
+            recent = state['telemetry']['request_metrics']['recent']
+            self.assertEqual([r['request_id'] for r in recent if r['request_id'] in ids], ids)
+            basic = self.raw('query', query='vintageOak')['result']
+            self.assertEqual(basic['snapshot_id'], head)
+            self.assertIn('return 98761;', basic['source_context'])
+            self.assertEqual(self.raw('query', query='vintageOak', defer_edit=True)['error']['code'],
+                             'service-request-invalid')
+            self.assertEqual(self.raw('query', query='vintageOak', check_edit_waiters=True)['error']['code'],
+                             'service-request-invalid')
+
+    def test_edited_definition_is_partial_and_cannot_survive_a_policy_change(self):
+        self.start()
+        question = 'Where is readLimit defined?'
+        head = self.raw('query', query=question)['result']['snapshot_id']
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (self.root / 'limits.js').write_text('export function readLimit() { return 584; }\n')
+            self.wait_service_state(lambda s: any(p.get('verified_source_selection')
+                for p in s['telemetry']['project_states']), timeout=15)
+            answer = self.raw('query', query=question)
+            self.assertTrue(answer['ok'], answer.get('error'))
+            result = answer['result']
+            self.assertEqual(result['query_scope'], 'verified-edited-source')
+            self.assertIn('return 584;', result['source_context'])
+            self.assertNotEqual(result['snapshot_id'], head)
+            self.assertNotIn('selection_edits', json.dumps(self.raw('service-status')))
+            self.assertFalse(result['local_ready'])
+            self.assertEqual(result['work_performed']['full_generations'], 0)
+            read = dict(path='limits.js', snapshot=result['snapshot_id'])
+            before = self.raw('read', **read)
+            self.assertTrue(before['ok'], before)
+            self.assertIn('return 584;', before['result']['source_context'])
+            (self.root / '.shinignore').write_text('limits.js\n')
+            denied = self.raw('read', **read)
+            self.assertFalse(denied['ok'], denied)
+            self.assertEqual(denied['error']['code'], 'source-snapshot-mismatch', denied)
+            self.assertNotIn('source_context', json.dumps(denied))
+            self.assertNotIn('584;', json.dumps(denied))
 
     def test_verified_reads_progress_while_earlier_requests_need_the_new_generation(self):
         (self.root / 'stable.js').write_text('export function vintageOak() { return 98761; }\n')
@@ -1126,7 +1236,8 @@ class LocalServiceTests(unittest.TestCase):
             self.assertNotIn('qualification-doctor', ready['reader_preparation']['phase_ms'])
             if ready.get('publication_preloaded'):
                 stages = ready['reader_preparation']['phase_ms']
-                for name in ('preload-snapshot', 'preload-sources', 'publication-wait', 'final-verification'):
+                for name in ('preload-snapshot', 'preload-sources', 'preload-generation', 'preload-graph',
+                             'publication-wait', 'final-verification'):
                     self.assertIn(name, stages)
                 if ready.get('source_cache_preloaded'):
                     self.assertIn('preload-cache', stages)
@@ -1246,11 +1357,8 @@ class LocalServiceTests(unittest.TestCase):
                 expected.update({'serialization', 'native', 'callbacks'})
                 if 'bounded_wait' in elapsed:
                     self.assertIn(fallback[phase], ('already-pending', 'wait-expired'))
-                    detail = 'inventory' if 'inventory' in elapsed else 'interrupted_inventory'
-                    if fallback[phase] == 'already-pending':
-                        self.assertEqual(detail, 'inventory')
-                    expected.update({'bounded_wait', detail})
-                    self.assertGreater(elapsed[detail], 0)
+                    expected.update({'bounded_wait', 'inventory'})
+                    self.assertGreater(elapsed['inventory'], 0)
                     self.assertEqual(elapsed['native'], 0)
             self.assertEqual(set(elapsed), expected)
             self.assertTrue(all(isinstance(v, (float, int)) and v >= 0 for v in elapsed.values()))
@@ -1266,13 +1374,19 @@ class LocalServiceTests(unittest.TestCase):
                                        'notifications', 'artifacts', 'links', 'source_stability', 'accounting'})
         self.assertTrue(all(isinstance(v, (float, int)) and v >= 0 for v in stages.values()))
         self.assertLessEqual(sum(stages.values()), probe['phase_ms']['final_verification'] + 0.001)
+        if os.uname().sysname in ('Darwin', 'Linux'):
+            cpu = probe['verification_thread_cpu_ms']
+            self.assertEqual(set(cpu), set(stages))
+            self.assertTrue(all(isinstance(v, (float, int)) and v >= 0 for v in cpu.values()))
         plain = self.raw('query', query='readLimit')['result']
         self.assertNotIn('verification_phases_ms', plain)
+        self.assertNotIn('verification_thread_cpu_ms', plain)
         self.assertNotIn('notification_wait_ms', plain)
         self.assertNotIn('notification_fallback', plain)
         self.assertEqual(probe['source_context'], plain['source_context'])
         self.assertEqual(probe['snapshot_id'], plain['snapshot_id'])
         self.assertNotIn('verification_phases_ms', json.dumps(self.raw('service-status')['result']))
+        self.assertNotIn('verification_thread_cpu_ms', json.dumps(self.raw('service-status')['result']))
         self.assertNotIn('notification_wait_ms', json.dumps(self.raw('service-status')['result']))
         self.assertNotIn('notification_fallback', json.dumps(self.raw('service-status')['result']))
 
@@ -1544,6 +1658,103 @@ class LocalServiceTests(unittest.TestCase):
             self.assertTrue(self.receive(client)['ok'])
         self.assertTrue(self.raw('status', root=self.roots[2], wait_for_ready=False)['ok'])
 
+    def simultaneous(self, service, first, second):
+        # Queue both frames before the next turn, without sleeping through
+        # the contention deadline. No worker synchronization in production.
+        os.kill(service.pid, signal.SIGSTOP)
+        try:
+            self.assertTrue(os.WIFSTOPPED(os.waitpid(service.pid, os.WUNTRACED)[1]))
+            a, b = self.connect(), self.connect()
+            a.sendall((json.dumps(first) + '\n').encode())
+            b.sendall((json.dumps(second) + '\n').encode())
+            return a, b
+        finally:
+            os.kill(service.pid, signal.SIGCONT)
+
+    def test_shared_generation_preserves_requests_and_releases_both_slots(self):
+        (self.root / 'second.js').write_text('export function separateAmount() { return 98761; }\n')
+        self.init()
+        service = self.start()
+        head = self.raw('query', query='readLimit')['result']['snapshot_id']
+        for cancel in (False, True):
+            pid = self.hold_reader()
+            first, second = self.simultaneous(service,
+                self.frame('query', request_id='one', query='readLimit'),
+                self.frame('read', request_id='two', snapshot=head, path='second.js'))
+            try:
+                state = self.wait_service_state(lambda s: s['query_workers'] == 2)
+                self.assertEqual(state['waiting_requests'], 0)
+                self.assertEqual(len(state['resident_projects']), 1)
+                self.assertEqual(state['resident_projects'][0]['pid'], pid)
+                if cancel:
+                    first.close()
+                    self.wait_service_state(lambda s: any(
+                        r.get('error_code') == 'client-disconnected'
+                        for r in s['telemetry']['request_metrics']['recent']))
+            finally:
+                os.kill(pid, signal.SIGCONT)
+            if not cancel:
+                a = self.receive(first)
+                self.assertEqual(a['request_id'], 'one')
+                self.assertEqual(a['result']['snapshot_id'], head)
+                self.assertIn('return 7;', a['result']['source_context'])
+            b = self.receive(second)
+            self.assertEqual(b['request_id'], 'two')
+            self.assertEqual(b['result']['snapshot_id'], head)
+            self.assertIn('return 98761;', b['result']['source_context'])
+            self.assertNotIn('return 7;', b['result']['source_context'])
+            self.assertEqual(b['result']['work_performed']['full_generations'], 0)
+            state = self.raw('service-status')['result']
+            self.assertEqual(state['query_workers'], 0)
+            self.assertEqual(state['shared_read_pairs'], 1 + int(cancel))
+
+    def test_shared_generation_does_not_rebind_a_retired_snapshot(self):
+        service = self.start()
+        head = self.raw('query', query='readLimit')['result']['snapshot_id']
+        self.hold_reader()
+        first, second = self.simultaneous(service,
+            self.frame('query', request_id='fresh', query='readLimit', readiness_wait_ms=20000),
+            self.frame('read', request_id='pinned', path='limits.js', snapshot=head))
+        with first, second:
+            self.wait_service_state(lambda s: s['query_workers'] == 2)
+            (self.root / 'limits.js').write_text('export function readLimit() { return 8; }\n')
+            first.settimeout(25)
+            current = self.receive(first)
+            expired = self.receive(second)
+        self.assertTrue(current['ok'], current.get('error'))
+        self.assertNotEqual(current['result']['snapshot_id'], head)
+        self.assertIn('return 8;', current['result']['source_context'])
+        self.assertNotIn('result', expired)
+        self.assertEqual(expired['error']['code'], 'source-snapshot-mismatch')
+        state = self.raw('service-status')['result']
+        self.assertEqual(state['query_workers'], 0)
+        for name in ('fresh', 'pinned'):
+            trace = hashlib.sha256(name.encode()).hexdigest()
+            self.assertEqual(sum(r['request_id'] == trace for r in state['telemetry']['request_metrics']['recent']), 1)
+
+    def test_shared_generation_has_independent_query_cursors(self):
+        (self.root / 'second.js').write_text('export function separateAmount() { return 98761; }\n')
+        self.init()
+        service = self.start()
+        left = self.frame('query', request_id='left', query='Where is readLimit defined in limits.js?')
+        right = self.frame('query', request_id='right', query='Where is separateAmount defined in second.js?')
+        expected = [self.raw('query', query=q['query'])['result'] for q in (left, right)]
+        self.assertIn('return 7;', expected[0]['source_context'])
+        self.assertIn('return 98761;', expected[1]['source_context'])
+        for duplicate in (False, True):
+            right['request_id'] = 'left' if duplicate else 'right'
+            a, b = self.simultaneous(service, left, right)
+            with a, b:
+                for index, channel in enumerate((a, b)):
+                    response = self.receive(channel)
+                    self.assertTrue(response['ok'], response.get('error'))
+                    self.assertEqual(response['request_id'], (left, right)[index]['request_id'])
+                    for key in ('snapshot_id', 'source_context'):
+                        self.assertEqual(response['result'][key], expected[index][key])
+            # Duplicate identities use the serial queue. Even on the same
+            # generation they must never compete for reply correlation.
+            self.assertEqual(self.raw('service-status')['result']['shared_read_pairs'], 1)
+
     def test_short_same_project_collision_waits_and_preserves_execution_capacity(self):
         other=self.base/'independent';other.mkdir()
         (other/'limits.js').write_text('export function readLimit() { return 99; }\n')
@@ -1580,6 +1791,9 @@ class LocalServiceTests(unittest.TestCase):
         metrics=self.raw('service-status')['result']['telemetry']['request_metrics']['recent']
         queued=next(row for row in metrics if row['request_id']==hashlib.sha256(b'second').hexdigest())
         self.assertGreater(queued['wait_ms'],0)
+        self.assertGreater(queued['wait_events_ms']['project'], 0)
+        self.assertIn('index_lock', queued['wait_events_ms'])
+        self.assertIn('source_check', queued['wait_events_ms'])
         self.assertEqual(queued['reader_state'],'warm')
         self.assertEqual(queued['stage'],'execution')
 
@@ -1901,6 +2115,26 @@ class LocalServiceTests(unittest.TestCase):
         if not response['ok']:self.assertEqual(response['error']['code'],'project-updating',response)
         self.wait_service_state(lambda state:state['waiting_requests']==0 and state['query_workers']==0)
         self.assertTrue(self.raw('query',query='readLimit')['ok'])
+
+    def test_inflight_query_retains_deadline_when_publication_retires_its_reader(self):
+        self.start()
+        head = self.raw('query', query='readLimit')['result']['snapshot_id']
+        self.hold_reader()
+        with self.connect() as client:
+            request = 'lost-reader-on-publish'
+            client.sendall((json.dumps(self.frame('query', query='Where is parcelCount defined in parcels.ts?',
+                request_id=request, readiness_wait_ms=20000)) + '\n').encode())
+            self.wait_service_state(lambda state: state['query_workers'] == 1)
+            (self.root / 'parcels.ts').write_text('export function parcelCount() { return 42; }\n')
+            client.settimeout(25)
+            reply = self.receive(client)
+        self.assertTrue(reply['ok'], reply.get('error'))
+        self.assertNotEqual(reply['result']['snapshot_id'], head)
+        self.assertIn('return 42;', reply['result']['source_context'])
+        recent = self.raw('service-status')['result']['telemetry']['request_metrics']['recent']
+        metrics = [row for row in recent if row['request_id'] == hashlib.sha256(request.encode()).hexdigest()]
+        self.assertEqual(len(metrics), 1)
+        self.assertEqual(metrics[0]['error_code'], '')
 
     def test_queued_read_never_bypasses_snapshot_freshness(self):
         self.start();snapshot=self.raw('query',query='readLimit')['result']['snapshot_id']

@@ -94,11 +94,11 @@ CandidateRows union_candidates(const std::vector<PendingStage*>& stages) {
     united.term_index_coverage_complete = true;
     for (const auto* stage : stages) {
         const auto& c = stage->candidates();
-        united.sections.insert(c.sections.begin(), c.sections.end());
-        united.facts.insert(c.facts.begin(), c.facts.end());
-        united.decisions.insert(c.decisions.begin(), c.decisions.end());
-        united.contracts.insert(c.contracts.begin(), c.contracts.end());
-        united.runbooks.insert(c.runbooks.begin(), c.runbooks.end());
+        united.sections.merge_sorted(c.sections.begin(), c.sections.end());
+        united.facts.merge_sorted(c.facts.begin(), c.facts.end());
+        united.decisions.merge_sorted(c.decisions.begin(), c.decisions.end());
+        united.contracts.merge_sorted(c.contracts.begin(), c.contracts.end());
+        united.runbooks.merge_sorted(c.runbooks.begin(), c.runbooks.end());
     }
     united.discovered_row_count = row_count(united);
     return united;
@@ -161,7 +161,7 @@ void process_batch(const RuntimeOptions& options,
     std::map<RowKey, std::vector<PendingStage*>> membership;
     for (PendingStage* stage : stages) {
         const auto& c = stage->candidates();
-        auto add = [&](Store store, const std::set<int>& ids) {
+        auto add = [&](Store store, const CandidateIds& ids) {
             for (int id : ids) membership[{store, id}].push_back(stage);
         };
         add(Store::section, c.sections);
@@ -173,7 +173,7 @@ void process_batch(const RuntimeOptions& options,
 
     std::vector<RowKey> ordered_keys;
     ordered_keys.reserve(united.discovered_row_count);
-    auto append_keys = [&](Store store, const std::set<int>& ids) {
+    auto append_keys = [&](Store store, const CandidateIds& ids) {
         for (int id : ids) {
             if (id < 0) throw std::runtime_error("indexed candidate contains a negative row identity");
             ordered_keys.emplace_back(store, id);
@@ -193,7 +193,7 @@ void process_batch(const RuntimeOptions& options,
             CandidateRows one;
             one.from_terms_index = true;
             one.term_index_coverage_complete = true;
-            std::set<int>* ids = nullptr;
+            CandidateIds* ids = nullptr;
             switch (store) {
                 case Store::section: ids = &one.sections; break;
                 case Store::fact: ids = &one.facts; break;

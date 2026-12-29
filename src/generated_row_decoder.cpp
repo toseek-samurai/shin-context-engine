@@ -211,6 +211,102 @@ void validate_identifiers(const std::vector<std::string>& terms, std::string_vie
     }
 }
 
+// These ordinals are part of the source row format, independent of C++
+// enumeration order. A row that cannot be expressed exactly stays named.
+constexpr std::array<std::string_view, 5> origins{
+    "syntax", "syntax-header", "lexical", "lexical-window", "payload-file"};
+constexpr std::string_view source_prefix = "source-fact:";
+constexpr std::array<std::string_view, 2> source_evidence{"implementation-source", "test-source"};
+constexpr std::array<std::pair<std::string_view, std::string_view>, 2> policies{{
+    {"active", "source-fact"}, {"observed", "source-of-truth"}}};
+
+bool valid_span(std::string_view hash) {
+    return hash.size() == 24 && hash.starts_with("fnv1a64:") &&
+        std::all_of(hash.begin() + 8, hash.end(), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+}
+
+std::string_view language_of(std::string_view type) {
+    const auto dash = type.find('-');
+    return dash == type.npos || dash + 1 == type.size() ? std::string_view{} : type.substr(0, dash);
+}
+
+std::string source_title(const FactRow& row, std::string_view language) {
+    std::string title;
+    title.reserve(row.record_type.size() + row.symbol_name.size() + 1);
+    title.append(language).push_back(' ');
+    title.append(row.record_type, language.size() + 1).push_back(' ');
+    title += row.symbol_name;
+    return title;
+}
+
+[[noreturn]] void invalid_compact() {
+    throw_index_error("index-corrupt", "Invalid compact source evidence row.");
+}
+
+std::string compact_string(simdjson::dom::element value) {
+    std::string_view text;
+    if (value.get(text)) invalid_compact();
+    return std::string(text);
+}
+
+int compact_integer(simdjson::dom::element value) {
+    std::int64_t n;
+    if (value.get(n) || n < 0 || n > std::numeric_limits<int>::max()) invalid_compact();
+    return static_cast<int>(n);
+}
+
+const auto& compact_choice(const auto& table, simdjson::dom::element value) {
+    const auto code = static_cast<std::size_t>(compact_integer(value));
+    if (code >= table.size()) invalid_compact();
+    return table[code];
+}
+
+std::vector<std::string> compact_strings(simdjson::dom::element value, bool identifiers) {
+    simdjson::dom::array items;
+    if (value.get(items) || (identifiers && items.size() > kMaxFactIdentifiers)) invalid_compact();
+    std::vector<std::string> result;
+    result.reserve(std::min<std::size_t>(items.size(), 256));
+    for (const auto item : items) result.push_back(compact_string(item));
+    return result;
+}
+
+FactRow compact_fact(const simdjson::dom::object& object, simdjson::dom::element payload) {
+    simdjson::dom::array fields;
+    if (object.size() != 4 || payload.get(fields) || fields.size() != 12) invalid_compact();
+    FactRow row;
+    row.id = row_string(object, "id");
+    row.record_type = row_string(object, "record_type");
+    row.path = row_string(object, "path");
+    const auto language = language_of(row.record_type);
+    if (row.id.empty() || row.path.empty() || language.empty()) invalid_compact();
+    auto at = fields.begin();
+    const auto take = [&] { auto value = *at; ++at; return value; };
+    row.line = row.start_line = compact_integer(take());
+    row.end_line = compact_integer(take());
+    row.area = compact_string(take());
+    row.summary = compact_string(take());
+    row.symbol_name = compact_string(take());
+    row.identifier_terms = compact_strings(take(), true);
+    row.topics = compact_strings(take(), false);
+    row.span_hash = "fnv1a64:" + compact_string(take());
+    row.range_origin = compact_choice(origins, take());
+    row.evidence_kind = compact_choice(source_evidence, take());
+    const auto& policy = compact_choice(policies, take());
+    row.status = policy.first;
+    row.authority_level = policy.second;
+    row.source = source_prefix;
+    row.source += language;
+    row.verification_level = "source-observed";
+    const auto title = take();
+    if (title.is_null() && row.symbol_name.empty()) invalid_compact();
+    row.title = title.is_null() ? source_title(row, language) : compact_string(title);
+    if (row.line < 1 || row.end_line < row.line || !valid_span(row.span_hash)) invalid_compact();
+    validate_identifiers(row.identifier_terms, "facts.jsonl");
+    return row;
+}
+
 FactRow decode_common_fact(const simdjson::dom::object& fields, std::string_view store) {
     FactCursor object{fields};
     const bool fact = store == "facts.jsonl";
@@ -239,13 +335,8 @@ FactRow decode_common_fact(const simdjson::dom::object& fields, std::string_view
     row.span_hash = optional_source_string(object, "span_hash");
     row.range_origin = optional_source_string(object, "range_origin");
     row.topics = row_string_array(object, "topics");
-    if ((!row.span_hash.empty() &&
-         (row.span_hash.size() != 24 || !row.span_hash.starts_with("fnv1a64:") ||
-          !std::all_of(row.span_hash.begin() + 8, row.span_hash.end(), [](unsigned char c) {
-              return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-          }))) ||
-        (!row.range_origin.empty() && row.range_origin != "syntax" && row.range_origin != "syntax-header" &&
-         row.range_origin != "lexical" && row.range_origin != "lexical-window" && row.range_origin != "payload-file")) {
+    if ((!row.span_hash.empty() && !valid_span(row.span_hash)) ||
+        (!row.range_origin.empty() && std::find(origins.begin(), origins.end(), row.range_origin) == origins.end())) {
         throw_index_error("index-corrupt", "Generated source span provenance is invalid.");
     }
     validate_identifiers(row.identifier_terms, store);
@@ -253,6 +344,52 @@ FactRow decode_common_fact(const simdjson::dom::object& fields, std::string_view
 }
 
 }  // namespace
+
+bool write_compact_fact(std::ostream& out, const FactRow& row) {
+    const auto language = language_of(row.record_type);
+    if (language.empty() || row.id.empty() || row.path.empty() || row.line != row.start_line ||
+        row.verification_level != "source-observed" || !row.source.starts_with(source_prefix) ||
+        std::string_view(row.source).substr(source_prefix.size()) != language || !valid_span(row.span_hash)) return false;
+    const auto origin = std::find(origins.begin(), origins.end(), row.range_origin);
+    const auto evidence = std::find(source_evidence.begin(), source_evidence.end(), row.evidence_kind);
+    const auto policy = std::find(policies.begin(), policies.end(),
+        std::pair<std::string_view, std::string_view>{row.status, row.authority_level});
+    if (origin == origins.end() || evidence == source_evidence.end() || policy == policies.end()) return false;
+    out << "{\"id\":" << json_string(row.id)
+        << ",\"record_type\":" << json_string(row.record_type)
+        << ",\"path\":" << json_string(row.path)
+        << ",\"f1\":[" << row.line << ',' << row.end_line << ',' << json_string(row.area)
+        << ',' << json_string(row.summary) << ',' << json_string(row.symbol_name)
+        << ',' << json_string_array(row.identifier_terms) << ',' << json_string_array(row.topics)
+        << ",\"" << std::string_view(row.span_hash).substr(8) << "\","
+        << (origin - origins.begin()) << ',' << (evidence - source_evidence.begin()) << ','
+        << (policy - policies.begin()) << ',';
+    if (!row.symbol_name.empty() && row.title == source_title(row, language)) out << "null";
+    else out << json_string(row.title);
+    out << "]}\n";
+    return true;
+}
+
+bool write_compact_link(std::ostream& out, const LinkRow& row) {
+    if (!source_relation_kind(row.kind) || row.status != "resolved" || row.text != row.target ||
+        row.path.empty() || row.resolved_path.empty() || !row.resolution_reason.empty()) return false;
+    if (!row.target_start_line && (row.target_end_line || !row.target_range_origin.empty() ||
+        !row.target_class.empty() || row.call_resolution != CallResolution::direct ||
+        !row.source_symbol.empty() || row.source_start_line)) return false;
+    out << "{\"path\":" << json_string(row.path) << ",\"line\":" << row.line
+        << ",\"kind\":" << json_string(row.kind) << ",\"target\":" << json_string(row.target)
+        << ",\"l1\":[";
+    if (row.path == row.resolved_path) out << "null";
+    else out << json_string(row.resolved_path);
+    if (row.target_start_line) {
+        out << ',' << row.target_start_line << ',' << row.target_end_line << ','
+            << json_string(row.target_range_origin) << ',' << json_string(row.source_symbol)
+            << ',' << row.source_start_line << ',' << json_string(row.target_class)
+            << ',' << json_string(std::string(call_resolution_name(row.call_resolution)));
+    }
+    out << "]}\n";
+    return true;
+}
 
 SectionRow decode_generated_section_row(std::string_view line) {
     const GeneratedRowDocument document(line, "sections.jsonl");
@@ -310,20 +447,68 @@ SourceDoc decode_generated_document_row(std::string_view line) {
 
 LinkRow decode_generated_link_row(std::string_view line) {
     const GeneratedRowDocument document(line, "links.jsonl");
-    const simdjson::dom::object& object = document.object();
+    const auto& object = document.object();
     LinkRow row;
     row.path = row_string(object, "path");
     row.kind = row_string(object, "kind");
-    row.text = row_string(object, "text");
-    row.target = row_string(object, "target");
-    row.status = row_string(object, "status");
-    row.resolved_path = row_string(object, "resolved_path");
-    row.line = row_integer(object, "line", 1);
-    if (row_field(object, "target_start_line") || row_field(object, "target_end_line") ||
-        row_field(object, "target_range_origin")) {
-        row.target_start_line = row_integer(object, "target_start_line", 0);
-        row.target_end_line = row_integer(object, "target_end_line", 0);
-        row.target_range_origin = optional_source_string(object, "target_range_origin");
+    bool range, owner, receiver, resolution, diagnostic;
+    std::string dispatch;
+    if (const auto payload = row_field(object, "l1")) {
+        simdjson::dom::array fields;
+        if (object.size() != 5 || row.path.empty() || !source_relation_kind(row.kind) ||
+            payload->get(fields) || (fields.size() != 1 && fields.size() != 8)) invalid_compact();
+        const auto target = row_field(object, "target");
+        const auto number = row_field(object, "line");
+        if (!target || !number) invalid_compact();
+        row.line = compact_integer(*number);
+        row.text = row.target = compact_string(*target);
+        row.status = "resolved";
+        auto at = fields.begin();
+        const auto take = [&] { auto value = *at; ++at; return value; };
+        const auto path = take();
+        row.resolved_path = path.is_null() ? row.path : compact_string(path);
+        if (!row.line || row.resolved_path.empty()) invalid_compact();
+        range = fields.size() == 8;
+        if (range) {
+            row.target_start_line = compact_integer(take());
+            row.target_end_line = compact_integer(take());
+            row.target_range_origin = compact_string(take());
+            row.source_symbol = compact_string(take());
+            row.source_start_line = compact_integer(take());
+            row.target_class = compact_string(take());
+            dispatch = compact_string(take());
+        }
+        owner = !row.source_symbol.empty() || row.source_start_line;
+        receiver = !row.target_class.empty();
+        resolution = !dispatch.empty();
+        diagnostic = false;
+    } else {
+        row.text = row_string(object, "text");
+        row.target = row_string(object, "target");
+        row.status = row_string(object, "status");
+        row.resolved_path = row_string(object, "resolved_path");
+        row.line = row_integer(object, "line", 1);
+        range = row_field(object, "target_start_line") || row_field(object, "target_end_line") ||
+                row_field(object, "target_range_origin");
+        if (range) {
+            row.target_start_line = row_integer(object, "target_start_line", 0);
+            row.target_end_line = row_integer(object, "target_end_line", 0);
+            row.target_range_origin = optional_source_string(object, "target_range_origin");
+        }
+        receiver = row_field(object, "target_class").has_value();
+        if (receiver) row.target_class = row_string(object, "target_class");
+        resolution = row_field(object, "call_resolution").has_value();
+        if (resolution) dispatch = row_string(object, "call_resolution");
+        owner = row_field(object, "source_symbol") || row_field(object, "source_start_line");
+        if (owner) {
+            row.source_symbol = row_string(object, "source_symbol");
+            row.source_start_line = row_integer(object, "source_start_line", 0);
+        }
+        diagnostic = row_field(object, "resolution_reason").has_value();
+        if (diagnostic) row.resolution_reason = row_string(object, "resolution_reason");
+    }
+    // Both representations must prove the same target and caller invariants.
+    if (range) {
         if (row.target_start_line < 1 || row.target_end_line < row.target_start_line ||
             (row.target_range_origin != "rsx-opening-tag" && row.target_range_origin != "syntax-declaration") ||
             row.status != "resolved" || row.resolved_path.empty() ||
@@ -331,8 +516,7 @@ LinkRow decode_generated_link_row(std::string_view line) {
             throw_index_error("index-corrupt", "Generated source relation has an invalid target range.");
         }
     }
-    if (row_field(object, "target_class")) {
-        row.target_class = row_string(object, "target_class");
+    if (receiver) {
         if ((row.kind != "source-call" && row.kind != "source-deferred-call") ||
             row.target_range_origin != "syntax-declaration" ||
             row.target_class.empty() || row.target_class.size() > 128 ||
@@ -341,8 +525,8 @@ LinkRow decode_generated_link_row(std::string_view line) {
             }))
             throw_index_error("index-corrupt", "Generated source relation has an invalid target class.");
     }
-    if (row_field(object, "call_resolution")) {
-        const auto name = row_string(object, "call_resolution");
+    if (resolution) {
+        const auto& name = dispatch;
         const auto it = std::find(call_resolution_names.begin() + 1, call_resolution_names.end(), name);
         if (it == call_resolution_names.end() ||
             (row.kind != "source-call" && !(row.kind == "source-deferred-call" && name == "declared-receiver")) ||
@@ -351,9 +535,7 @@ LinkRow decode_generated_link_row(std::string_view line) {
             throw_index_error("index-corrupt", "Generated source relation has invalid call provenance.");
         row.call_resolution = static_cast<CallResolution>(it - call_resolution_names.begin());
     }
-    if (row_field(object, "source_symbol") || row_field(object, "source_start_line")) {
-        row.source_symbol = row_string(object, "source_symbol");
-        row.source_start_line = row_integer(object, "source_start_line", 0);
+    if (owner) {
         if (!script_site_kind(row.kind) || row.target_start_line < 1 || row.source_start_line < 1 ||
             row.source_start_line > row.line || row.source_symbol.empty() || row.source_symbol.size() > 128 ||
             std::any_of(row.source_symbol.begin(), row.source_symbol.end(), [](unsigned char c) {
@@ -361,8 +543,7 @@ LinkRow decode_generated_link_row(std::string_view line) {
             }))
             throw_index_error("index-corrupt", "Generated source relation has an invalid lexical owner.");
     }
-    if (row_field(object, "resolution_reason")) {
-        row.resolution_reason = row_string(object, "resolution_reason");
+    if (diagnostic) {
         const auto& reason = row.resolution_reason;
         if (!script_site_kind(row.kind) || !row.resolved_path.empty() || row.status != "unresolved" ||
             (reason != "ambiguous-export" && reason != "partial-module" &&
@@ -374,6 +555,7 @@ LinkRow decode_generated_link_row(std::string_view line) {
 
 FactRow decode_generated_fact_row(std::string_view line) {
     const GeneratedRowDocument document(line, "facts.jsonl");
+    if (const auto fields = row_field(document.object(), "f1")) return compact_fact(document.object(), *fields);
     return decode_common_fact(document.object(), "facts.jsonl");
 }
 

@@ -6,6 +6,11 @@ namespace shin::context {
 
 enum class ProfilePolicyScope { live_project, definition };
 
+struct WorktreeInventory;
+// Close the observation and check all strict profile constraints against
+// that same live selection. The caller still checks the policy definition.
+ProfileCheckResult validate_profile_at_close(const RuntimeOptions& options, const WorktreeInventory& inventory);
+
 // Read-only local profile projection, not an authorization or activation API.
 Json inspect_profile_policy(const fs::path& root, const fs::path& profile_dir,
                             const std::string& profile_id,

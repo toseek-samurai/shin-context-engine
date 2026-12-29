@@ -1,8 +1,14 @@
 #pragma once
 
+#include "native_body.h"
+
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace shin::context {
@@ -97,6 +103,7 @@ struct SyntaxFacts {
     // and relations. They must not displace existing script sites.
     std::vector<ScriptUse> method_calls;
     std::vector<CppSite> cpp;
+    std::vector<NativeBody> native_bodies;
 };
 
 inline bool retool_workflow_yaml(std::string_view path) {
@@ -112,6 +119,71 @@ bool source_program_path(std::string_view path);
 bool source_script_path(std::string_view path);
 bool source_native_path(std::string_view path);
 
+// Local syntactic evidence after an early exit, never a resolved call.
+enum class GuardEffect { none, return_new, write_input };
+
+// Byte ranges relative to one already bound declaration. The optional
+// action is the first statement of the branch, never a subsequent sibling.
+struct SyntaxGuard {
+    std::size_t begin, end, action_begin, action_end;
+    // Guards in the same lexical block can share a preceding update.
+    std::size_t block;
+    // Direct comparisons controlling a return, raise, throw or loop exit.
+    unsigned comparisons = 0;
+    // Same-block assignments to the two direct comparison operands.
+    // A zero end denotes an unavailable input.
+    struct Input { std::size_t begin = 0, end = 0; };
+    std::array<Input, 2> inputs{};
+    // Enclose the full consequence without borrowing an else branch.
+    std::size_t statement_begin = 0, consequence_end = 0;
+    bool controls_comparison = false, ends_in_exit = false;
+    // Opposite bounds on one local and its immediate arithmetic update.
+    bool paired_bounds = false;
+    char update_operator = 0;
+    GuardEffect effect = GuardEffect::none;
+    // Direct argument or first field read through the object being written.
+    // Offsets are relative to the bounded declaration, like the guard itself.
+    struct Operand { std::uint16_t begin = 0, end = 0; bool member = false; };
+    std::array<Operand, 2> operands{};
+};
+std::vector<SyntaxGuard> declaration_guards(std::string_view declaration, std::string_view path,
+                                            bool inspect_effect = false);
+// Search cues from primitive type nodes in the intact body only.
+struct NativeFloatTypes {
+    bool has_float = false, has_double = false;
+};
+std::optional<std::vector<SyntaxGuard>> native_body_guards(
+    std::string_view span, std::string_view path, const NativeBody& expected, NativeFloatTypes* types = nullptr);
+
+// Only offsets into a complete, verified Java file. Resolve names against
+// those same bytes, never the lifetime of the parser or a request buffer.
+struct JavaKeyWrite {
+    struct Name {
+        std::uint32_t offset = 0, size = 0;
+        std::string_view in(std::string_view text) const { return text.substr(offset, size); }
+    };
+    int first = 0, last = 0, owner_start = 0;
+    Name receiver, key, owner, parameter_type{}, package{};
+    unsigned arguments = 0;
+    // An observed pair can be ambiguous or nested in a callback. Its
+    // spelling is known, but it cannot supply a statement or a caller.
+    bool eligible() const { return first > 0; }
+};
+// Includes the requested pair if observed, plus a bounded set of other
+// sites from the same completed traversal. Absence is not cached.
+std::vector<JavaKeyWrite> java_key_writes(std::string_view text, std::string_view receiver, std::string_view key);
+std::optional<std::pair<int, int>> java_key_peer(std::string_view text, const JavaKeyWrite& write,
+                                                 std::string_view writer);
+
+// A complete statement in an otherwise incomplete native function can
+// supply text. It confers no authority on the surrounding declaration.
+struct LocalCheck {
+    std::size_t begin, condition_end = 0, end = 0;
+    unsigned comparisons = 0;
+};
+void verify_local_checks(std::string_view source, std::string_view path, std::size_t focus_begin,
+                         std::size_t focus_end, std::vector<LocalCheck>& checks);
+
 // Relative byte offsets into a bounded source prefix at a known Python
 // declaration. The docstring and the first statement are separate evidence.
 struct PythonLead {
@@ -120,6 +192,13 @@ struct PythonLead {
     std::size_t statement = 0, statement_end = 0;
 };
 PythonLead python_lead(std::string_view prefix, std::string_view name, std::size_t following_bytes = 0);
+struct NativeLead {
+    static constexpr std::size_t max_bytes = 16 * 1024;
+    std::size_t open;
+    int lines;
+};
+std::optional<NativeLead> native_definition_lead(std::string_view prefix, std::string_view path,
+                                                  std::string_view name);
 
 struct SyntaxChunk {
     std::size_t begin = 0;
@@ -143,10 +222,13 @@ struct SyntaxChunking {
 // parse is shared. Traversal budgets and completion flags remain independent.
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path,
                                   SyntaxChunking* routing = nullptr);
+// On-demand transport declarations never enter the persisted symbol graph.
+SyntaxFacts inspect_contract_syntax(std::string_view content, std::string_view path);
 
 // Byte-exact, contiguous pieces; fallback and coverage are independent of syntax.
 SyntaxChunking chunk_source_syntax(std::string_view content, std::string_view path,
                                   std::size_t max_bytes = SyntaxChunking::default_bytes,
-                                  std::size_t max_chunks = SyntaxChunking::default_chunks);
+                                  std::size_t max_chunks = SyntaxChunking::default_chunks,
+                                  std::vector<JavaKeyWrite>* writes = nullptr);
 
 }  // namespace shin::context

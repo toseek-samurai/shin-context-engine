@@ -4,6 +4,31 @@
 #include "profile_policy.h"
 
 namespace shin::observer {
+// Bound to one reader. Only the interpretation of identical bytes can
+// be reused. Both guards still open and read the live policy every time.
+class ReaderProfileCheck {
+public:
+    ReaderProfileCheck(const Config& config, const std::string& expected)
+        : path_(config.profile_dir / (config.profile + ".json")) {
+        std::string bytes;
+        const auto profile = shin::context::make_profile(config.profile, config.profile_dir, &bytes);
+        if (profile.config_hash != expected)
+            throw Error("binding-changed", "The reader profile changed during preparation.");
+        if (bytes.size() <= 96 * 1024) bytes_ = std::move(bytes);
+    }
+
+    bool current(const Config& config, const std::string& expected) const {
+        if (bytes_ && fs::exists(path_) && shin::context::read_file(path_) == *bytes_) return true;
+        // Keep the original parser diagnostics for missing, invalid or
+        // oversized policies. A different byte sequence cannot reuse a pin.
+        const auto live = shin::context::make_profile(config.profile, config.profile_dir);
+        return !bytes_ && live.config_hash == expected;
+    }
+private:
+    fs::path path_;
+    std::optional<std::string> bytes_;
+};
+
 // This cache is evidence of an already approved revision, never a grant itself.
 // Keep the approved and proposed bytes together so an interrupted approval can
 // resume without guessing the previous policy from the current source file.

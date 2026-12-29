@@ -35,6 +35,10 @@ namespace shin::observer {
 namespace {
 constexpr std::size_t maximum_watches = 32768;
 constexpr std::size_t maximum_depth = 256;
+#ifdef __APPLE__
+constexpr std::chrono::milliseconds membership_wait{20};
+using DrainStage = std::atomic<const char*>;
+#endif
 constexpr std::size_t maximum_path_bytes = 4096;
 #if !defined(_WIN32)
 constexpr std::size_t maximum_event_bytes = 4U * 1024U * 1024U;
@@ -93,6 +97,13 @@ public:
         }
     }
 
+    bool deliver(const fs::path& path, bool directory) {
+        if (!relevant(path, directory)) return false;
+        if (on_event) on_event(path, directory);
+        changed();
+        return true;
+    }
+
     void changed() noexcept {
         if (serial.fetch_add(1, std::memory_order_acq_rel) == std::numeric_limits<std::uint64_t>::max()) {
             failure.store("event-token-overflow", std::memory_order_release);
@@ -141,6 +152,7 @@ public:
     std::vector<fs::path> roots;
     std::function<bool(const fs::path&, bool)> relevant;
     std::function<void()> notify;
+    Event on_event;
     std::atomic<std::uint64_t> serial{0};
     std::atomic<bool> good{true};
     std::atomic<const char*> failure{""};
@@ -150,7 +162,7 @@ public:
     std::unique_ptr<windows::DirectoryChanges> native;
     void start_native() {
         native = std::make_unique<windows::DirectoryChanges>(roots,
-            [this](const fs::path& path, bool directory) { if (relevant(path, directory)) changed(); },
+            [this](const fs::path& path, bool directory) { deliver(path, directory); },
             [this] { failed(); });
     }
     void flush() { if (native) native->flush(); }
@@ -187,12 +199,12 @@ public:
                 for (const auto& root : self.roots) {
                     if (within(path, root)) {
                         if (lost_volume) self.failed("volume-changed");
-                        else if (self.relevant(path, directory)) self.changed();
+                        else self.deliver(path, directory);
                         break;
                     }
                     if (directory && within(root, path)) {
                         if (lost_volume) self.failed("volume-changed");
-                        else if (self.relevant(root, true)) self.changed();
+                        else self.deliver(root, true);
                     }
                 }
             }
@@ -341,19 +353,23 @@ public:
             if (!verify_roots()) throw Error("change-monitor-setup", "Monitor root changed during stream setup");
         }
 
-        bool flush(FlushTiming* timing = nullptr) {
+        bool flush(FlushTiming* timing = nullptr, DrainStage* stage = nullptr) {
             if (queue && dispatch_get_specific(this)) {
                 throw Error("change-monitor-reentrant", "Cannot flush from the monitor predicate");
             }
             using Clock = std::chrono::steady_clock;
             const auto start = timing ? Clock::now() : Clock::time_point{};
+            if (stage) stage->store("serialization", std::memory_order_relaxed);
             std::lock_guard<std::mutex> lock(delivery);
             if (started) {
                 if (!stream || !queue) { reusable.store(false, std::memory_order_release); return false; }
                 const auto acquired = timing ? Clock::now() : Clock::time_point{};
+                if (stage) stage->store("native", std::memory_order_relaxed);
                 FSEventStreamFlushSync(stream);
                 const auto flushed = timing ? Clock::now() : Clock::time_point{};
+                if (stage) stage->store("callbacks", std::memory_order_relaxed);
                 dispatch_sync_f(queue, nullptr, fence);
+                if (stage) stage->store("completion", std::memory_order_relaxed);
                 if (timing) {
                     using Milliseconds = std::chrono::duration<double, std::milli>;
                     timing->serialized_ms = Milliseconds(acquired - start).count();
@@ -476,7 +492,7 @@ public:
         if (good.load(std::memory_order_acquire)) verify_roots();
     }
     Membership flush_for_membership(std::chrono::milliseconds wait, FlushTiming* timing = nullptr,
-                                    std::function<bool()>* completion = nullptr) {
+                                    std::shared_ptr<DrainStage> stage = {}) {
         if (!native || !good.load(std::memory_order_acquire) || dispatch_get_specific(native.get()))
             return Membership::unavailable;
         if (native->pending_hint.test(std::memory_order_acquire)) return Membership::pending;
@@ -487,22 +503,20 @@ public:
         // A delayed drain can outlive both the request and its subscriber.
         // Keep timing storage in the task, never borrow the caller's buffer.
         using Drain = std::packaged_task<std::pair<bool, FlushTiming>()>;
-        auto task = std::make_unique<Drain>([stream = native, measure = timing != nullptr] {
+        auto task = std::make_unique<Drain>([stream = native, measure = timing != nullptr, stage] {
             struct Reset {
                 std::atomic_flag& flag;
                 ~Reset() { flag.clear(std::memory_order_release); }
             } reset{stream->pending_hint};
             FlushTiming measured;
-            const bool completed = stream->flush(measure ? &measured : nullptr);
+            const bool completed = stream->flush(measure ? &measured : nullptr, stage.get());
             return std::pair{completed, measured};
         });
         auto done = task->get_future();
         if (native->pending_hint.test_and_set(std::memory_order_acquire)) return Membership::pending;
         dispatch_task(std::move(task));
         if (done.wait_until(deadline) != std::future_status::ready) {
-            if (completion) *completion = [receipt = done.share()] {
-                return receipt.wait_for(std::chrono::seconds(0)) == std::future_status::ready && receipt.get().first;
-            };
+            if (timing && stage) timing->waiting_on = stage->load(std::memory_order_relaxed);
             return Membership::timed_out;
         }
         const auto [completed, measured] = done.get();
@@ -619,7 +633,7 @@ public:
         if (entry.mask & IN_IGNORED) { failed(); watches.erase(found); return; }
         if (entry.mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
             if (watch.root) { failed(); return; }
-            if (relevant(watch.path, true)) changed();
+            deliver(watch.path, true);
             remove_tree(watch.path);
             return;
         }
@@ -627,8 +641,7 @@ public:
         const auto path = entry.len ? watch.path / name : watch.path;
         if (path.native().size() > maximum_path_bytes) { failed(); return; }
         const bool directory = !entry.len || (entry.mask & IN_ISDIR);
-        const bool accepted = relevant(path, directory);
-        if (accepted) changed();
+        const bool accepted = deliver(path, directory);
         if (directory && (entry.mask & (IN_DELETE | IN_MOVED_FROM))) remove_tree(path);
         if (directory && accepted && (entry.mask & (IN_CREATE | IN_MOVED_TO))) {
             // Bracket watch installation: qualification crossing the unwatched
@@ -723,8 +736,9 @@ public:
 
 LocalChanges::LocalChanges(std::vector<fs::path> roots,
     std::function<bool(const fs::path&, bool)> relevant, std::function<void()> notify,
-    std::vector<fs::path> stream_roots, Start mode)
+    std::vector<fs::path> stream_roots, Start mode, Event on_event)
     : impl_(std::make_unique<Impl>(std::move(roots), std::move(relevant), std::move(notify))) {
+    impl_->on_event = std::move(on_event);
     impl_->start(std::move(stream_roots), mode);
 }
 LocalChanges::~LocalChanges() = default;
@@ -763,14 +777,11 @@ void LocalChanges::flush(FlushTiming* timing) {
     if (timing) timing->total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 #ifdef __APPLE__
-bool LocalChanges::flush_for_query(std::function<bool()>& completed, FlushTiming* timing) {
+bool LocalChanges::flush_for_query(FlushTiming* timing) {
     using Clock = std::chrono::steady_clock;
     if (timing) *timing = {};
     const auto start = timing ? Clock::now() : Clock::time_point{};
-    completed = {};
-    // A query can start proving the inventory while its own drain is
-    // still in flight. Background membership probes have no such race.
-    const auto result = impl_->flush_for_membership(std::chrono::milliseconds(10), timing, &completed);
+    const auto result = impl_->flush_for_membership(std::chrono::milliseconds(10), timing);
     if (result == Membership::pending || result == Membership::timed_out) impl_->verify_roots();
     if (result == Membership::unavailable || !healthy())
         throw Error("project-updating", "Source observation is unavailable.");
@@ -781,11 +792,29 @@ bool LocalChanges::flush_for_query(std::function<bool()>& completed, FlushTiming
     }
     return result == Membership::quiet;
 }
+
+bool LocalChanges::flush_for_change(FlushTiming& timing) noexcept {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    timing = {};
+    try {
+        // A late drain may outlive this call. Only a static stage label
+        // crosses that boundary, never a reference to the worker's timings.
+        timing.delivery = impl_->flush_for_membership(membership_wait, &timing,
+                                                       std::make_shared<DrainStage>("dispatch"));
+        if (!healthy()) timing.delivery = Membership::unavailable;
+    } catch (...) {
+        timing.delivery = Membership::unavailable;
+    }
+    timing.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    return timing.delivery == Membership::quiet;
+}
 #endif
-LocalChanges::Membership LocalChanges::drain_for_membership() noexcept {
+LocalChanges::Membership LocalChanges::drain_for_membership([[maybe_unused]] DrainBudget budget) noexcept {
     try {
 #ifdef __APPLE__
-        const auto result = impl_->flush_for_membership(std::chrono::milliseconds(20));
+        const auto wait = budget == DrainBudget::half ? membership_wait / 2 : membership_wait;
+        const auto result = impl_->flush_for_membership(wait);
 #else
         flush();
         const auto result = Membership::quiet;
@@ -796,8 +825,8 @@ LocalChanges::Membership LocalChanges::drain_for_membership() noexcept {
 bool LocalChanges::begin_observation() noexcept {
     return drain_for_membership() == Membership::quiet;
 }
-LocalChanges::Membership LocalChanges::membership_since(std::uint64_t epoch) noexcept {
-    const auto result = drain_for_membership();
+LocalChanges::Membership LocalChanges::membership_since(std::uint64_t epoch, DrainBudget budget) noexcept {
+    const auto result = drain_for_membership(budget);
     if (result == Membership::unavailable) return result;
     return sequence() != epoch ? Membership::changed : result;
 }

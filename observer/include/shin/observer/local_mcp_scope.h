@@ -38,6 +38,8 @@ private:
     mutable std::mutex mutex_;
     mutable std::uint64_t grant_sequence_ = 0;
     mutable std::vector<fs::path> configured_roots_;
+    mutable std::string settings_digest_;
+    mutable fs::path configured_command_;
     mutable std::vector<Entry> entries_;
 };
 } // namespace shin::observer

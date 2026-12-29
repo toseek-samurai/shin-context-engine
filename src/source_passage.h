@@ -2,6 +2,7 @@
 
 #include "source_concepts.h"
 #include "source_behavior.h"
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -14,6 +15,10 @@
 namespace shin::context {
 
 struct StatementCue;
+struct BranchProbes;
+enum class GuardEffect;
+// A complete parenthesized if header, without the inline consequence.
+std::string_view source_if_header(std::string_view line);
 
 // The FTS5 token view is valid only for the callback. Use the index's
 // built-in tokenizers directly so a query never needs a temporary FTS table.
@@ -82,6 +87,43 @@ public:
     bool local_condition() const;
     unsigned statement_score(std::string_view text, std::string_view path,
                              std::string_view preceding = {}) const;
+    // Compare actual predicates across the lexical window before delivery.
+    struct Predicate {
+        std::array<int, 4> strength{};
+        std::size_t offset = 0;
+        bool tied = false;
+        bool specific = false;
+        bool parameter_pair = false;
+        auto priority() const { return std::pair{specific, strength}; }
+    };
+    bool seeks_predicate() const { return predicate_question; }
+    bool seeks_guard() const;
+    struct GuardGoal {
+        GuardEffect effect{};
+        std::uint64_t actions = 0, operand = 0;
+        bool member = false;
+    };
+    const GuardGoal& guard_goal() const { return goal; }
+    bool allows_comparison(std::string_view condition) const;
+    // A bounded lexical probe can nominate rows, never prove an operand.
+    std::optional<std::string> guard_lookup(std::string_view inspected) const;
+    bool has_guard_lookup() const { return count_subject || !range_start.empty(); }
+    enum class PredicateScope { passage, guard, branches_only };
+    Predicate predicate_score(std::string_view text, std::string_view path,
+                              PredicateScope scope = PredicateScope::passage,
+                              BranchProbes* probes = nullptr, std::size_t base = 0) const;
+    struct BranchTerms {
+        std::uint64_t direct = 0, short_names = 0;
+        bool complete = true;
+        std::uint64_t all() const { return direct | short_names; }
+    };
+    BranchTerms branch_terms(std::string_view code) const;
+    struct BranchEvidence {
+        BranchTerms operands;
+        bool bound = false, clamp = false, updates_operand = false, uses_operand = false;
+        int strength() const;
+    };
+    BranchEvidence branch_evidence(std::string_view statement) const;
     SourcePassageMatch reference(std::string_view text, std::string_view name, unsigned support,
                                  bool documented, std::string_view setup) const;
     bool scoped_operation() const;
@@ -126,6 +168,9 @@ private:
     static std::string split_case(std::string_view text);
     struct OperationWords;
     void prepare_statement(std::string_view question, const std::vector<SourceConcepts::Word>& vocabulary);
+    void prepare_guard_lookup(std::string_view question);
+    bool count_comparison(std::string_view condition) const;
+    bool parameter_pair(std::string_view prefix, std::string_view condition) const;
     std::uint32_t statement_arguments = 0, bound_names = 0;
     bool absence_condition = false;
     const StatementCue* statement_cue = nullptr;
@@ -145,6 +190,13 @@ private:
     std::string caller_question;
     std::uint32_t subjects = 0, modifiers = 0;
     bool guard_question = false;
+    bool predicate_question = false;
+    GuardGoal goal;
+    std::uint32_t limit_terms = 0, main_terms = 0;
+    std::uint32_t count_subject = 0;
+    std::string count_expression;
+    std::string_view range_start, range_end;
+    bool remaining_limit = false;
     bool project_subject = false;
     SourceConcepts plan;
     std::span<const SourceConcepts::Word> leading_family;

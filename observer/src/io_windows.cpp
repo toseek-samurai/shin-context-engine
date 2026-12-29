@@ -143,13 +143,19 @@ bool StateStore::matches_project_state(const fs::path& path, const std::string& 
     return read_bound(path, identity) == binding && read_bound(path / "config", config_identity) == settings;
 }
 std::optional<Json> StateStore::load() const {
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    constexpr int attempts = 3;
+    int missing = 0;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
         try {
             const auto bytes = impl_->read("state.json");
             impl_->stable();
-            return bytes ? std::optional<Json>(parse_json(*bytes)) : std::nullopt;
+            if (bytes) return parse_json(*bytes);
+            // A lookup racing replacement can temporarily miss a committed
+            // name. Only consistent absence may mean uninitialized storage.
+            ++missing;
         } catch (const Error& error) { if (error.code != "state-changed") throw; }
     }
+    if (missing == attempts) return std::nullopt;
     throw Error("state-changed", "State changed during three bounded read attempts.");
 }
 void StateStore::save(const Json& value) {

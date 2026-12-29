@@ -105,6 +105,11 @@ const Matcher& language() {
     static const Matcher matcher(true);
     return matcher;
 }
+
+const Matcher& operations() {
+    static const Matcher matcher(false);
+    return matcher;
+}
 }
 
 BehaviorMask requested_behavior(std::string_view question) {
@@ -113,11 +118,14 @@ BehaviorMask requested_behavior(std::string_view question) {
 }
 
 BehaviorMask source_behavior(std::string_view code) {
-    static const Matcher matcher(false);
     // The name of the declaring function is not a call made by its body.
     // Exclude the entire declarator prefix but keep the parameter types.
     const auto start = code.find_first_of("(=");
-    return start == code.npos ? 0 : matcher.match(code.substr(start + 1));
+    return start == code.npos ? 0 : operations().match(code.substr(start + 1));
+}
+
+BehaviorMask call_behavior(std::string_view call) {
+    return operations().match(call.substr(call.rfind('_') + 1));
 }
 
 BehaviorWord behavior_word(std::string_view word) {

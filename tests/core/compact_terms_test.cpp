@@ -308,7 +308,80 @@ void segmented_codec() {
     }
 }
 
+void retained_ranges() {
+    // Span several restart groups and change the first key, the key
+    // immediately before a restart and the last partial group independently.
+    TermPostingMap source;
+    const auto name = [](int i) { return "prefix-λ-" + std::to_string(10000 + i); };
+    const TermRowCounts counts{0, 161, 0, 0, 0};
+    std::vector<int> ids;
+    for (int i = 0; i < 161; ++i) {
+        ids.push_back(i);
+        source[name(i)].facts.push_back(i);
+    }
+    const auto encoded = encode_compact_terms(source, counts);
+    const auto all = merge_generated_terms(encoded, ids, {}, counts);
+    expect(all.bytes == encoded && all.retained_records == 161 &&
+           all.retained_bytes == encoded.size() - 32 - 12 * 8, "unchanged restart groups were rewritten");
+    for (const int at : {0, 1, 14, 15, 16, 17, 31, 126, 127, 128, 159, 160}) {
+        auto expected = source;
+        auto map = ids;
+        map[at] = -1;
+        expected.erase(name(at));
+        auto removed = merge_generated_terms(encoded, map, {}, counts);
+        expect(removed.bytes == encode_compact_terms(expected, counts) &&
+               removed.retained_records > 100 && removed.copied == 160,
+               "wrong prefix or restart on removal");
+        PostingMaps delta(1);
+        const auto extra = name(at / 2) + "-added";
+        delta.front()[extra].push_back({at, PostingKind::fact});
+        expected[extra].facts.push_back(at);
+        const auto added = merge_generated_terms(encoded, map, pack(delta), counts);
+        expect(added.bytes == encode_compact_terms(expected, counts) && added.retained_records > 100,
+               "insertion and removal across restart groups changed the dictionary");
+    }
+    // Shifting every ID crosses the single-byte varint boundary in both
+    // directions. The clean encoder must agree on lengths and offsets.
+    auto shifted = source;
+    auto shifted_ids = ids;
+    for (int i = 0; i < 161; ++i) {
+        ++shifted_ids[i];
+        shifted[name(i)].facts = {i + 1};
+    }
+    const TermRowCounts larger{0, 162, 0, 0, 0};
+    const auto rebased = merge_generated_terms(encoded, shifted_ids, {}, larger);
+    expect(rebased.bytes == encode_compact_terms(shifted, larger) &&
+           rebased.remapped == 161 && !rebased.retained_records && !rebased.retained_bytes,
+           "singleton expansion reused an old row or length");
+    auto back = ids;
+    back.insert(back.begin(), -1);
+    expect(merge_generated_terms(rebased.bytes, back, {}, counts).bytes == encoded,
+           "singleton contraction changed the dictionary");
+    // A removed record is still untrusted. Reject malformed singletons,
+    // including a row outside the old bounds, before applying the mapping.
+    TermPostingMap last;
+    last["single"].facts = {159};
+    const auto singleton = encode_compact_terms(last, counts);
+    const auto reject_removed = [](const std::string& damaged) {
+        try { (void)merge_generated_terms(damaged, std::vector<int>(161, -1), {}, {}); }
+        catch (const CliError& e) { expect(e.code() == "index-corrupt", "wrong singleton rejection"); return; }
+        throw std::runtime_error("a malformed singleton disappeared during removal");
+    };
+    for (const auto& suffix : {std::string("\x80\x00", 2), std::string("\xa2\x01", 2),
+                               std::string("\x01\x01", 2), std::string("\x80\x80", 2)}) {
+        auto damaged = singleton;
+        damaged.replace(damaged.size() - 2, 2, suffix);
+        reject_removed(damaged);
+    }
+    for (const char bad : {'\0', '\x7f', '\xff'}) {
+        auto damaged = singleton;
+        damaged.at(damaged.find("single")) = bad;
+        reject_removed(damaged);
+    }
+}
+
 void codec() {
+    retained_ranges();
     posting_run_boundaries();
     many_runs();
     unchanged_postings();
@@ -441,11 +514,11 @@ void threshold_parity(const fs::path& base) {
     const auto query = prepare_term_groups({{"quartz", "granite", "river stone mill"},
                                             {"slate"}, {"marble", "river stone missing"}});
     const auto prepared = load_generated_query_group_candidates(options, query);
-    expect(prepared.size() == 3 && prepared[0].facts == std::set<int>{0, 1, 2, 3} &&
-           prepared[2].facts == std::set<int>{4}, "phrase intersection or alias union changed");
+    expect(prepared.size() == 3 && prepared[0].facts == CandidateIds{0, 1, 2, 3} &&
+           prepared[2].facts == CandidateIds{4}, "phrase intersection or alias union changed");
     for (int k = 1; k <= 3; ++k) {
-        const std::set<int> expected = k == 1 ? std::set<int>{0, 1, 2, 3, 4, 5} :
-                                       k == 2 ? std::set<int>{1, 3, 4} : std::set<int>{};
+        const CandidateIds expected = k == 1 ? CandidateIds{0, 1, 2, 3, 4, 5} :
+                                       k == 2 ? CandidateIds{1, 3, 4} : CandidateIds{};
         for (const auto& rows : {select_generated_group_candidates(prepared, k),
                                  load_generated_query_candidates(options, query, k)}) {
             expect(rows.from_terms_index && rows.term_index_coverage_complete &&
@@ -471,7 +544,7 @@ void manifest_reuse(const fs::path& base) {
     const auto groups = prepare_term_groups({{"alpha"}});
     const auto lookup = [&] {
         const auto rows = load_generated_query_candidates(options, groups, 1);
-        expect(rows.from_terms_index && rows.sections == std::set<int>{0}, "manifest reuse changed candidates");
+        expect(rows.from_terms_index && rows.sections == CandidateIds{0}, "manifest reuse changed candidates");
     };
     const auto refuses = [&](const std::string& code) {
         try { lookup(); }
@@ -507,6 +580,33 @@ Json comparable(Json value) {
     } else if (value.is_array()) for (auto& item : value) item = comparable(item);
     return value;
 }
+void row_offset_parity(const fs::path& base) {
+    Profile profile;
+    profile.id = "row-offsets";
+    profile.config_hash = "row-offsets-v1";
+    profile.source_extensions = {".md"};
+    const auto root = base / "row-offsets";
+    for (int n = 0; n < 110; ++n)
+        write(root / "docs" / ("page-" + std::to_string(n) + ".md"),
+              "# Page " + std::to_string(n) + "\n\nText with \xc3\xa9 and \"quotes\".\n");
+    const auto output = generate_outputs(profile, root);
+    expect(output.section_count >= 110, "offset fixture did not cross decimal boundaries");
+    for (const std::string name : {"sections", "facts", "decisions", "contracts", "runbooks"}) {
+        const auto prefix = (kGeneratedDir / name).generic_string();
+        const auto& bytes = output.files.at(prefix + ".jsonl");
+        std::istringstream lines(bytes);
+        std::ostringstream reference;
+        std::size_t row = 0, position = 0;
+        for (std::string line; std::getline(lines, line);) {
+            const auto size = line.size() + 1;
+            reference << row++ << '\t' << position << '\t' << size << '\n';
+            position += size;
+        }
+        expect(position == bytes.size() && output.files.at(prefix + ".index.tsv") == reference.str(),
+               "row offsets must cover the exact serialized bytes in order");
+    }
+}
+
 void parity(const fs::path& base) {
     RuntimeOptions first;
     first.root = base / "root"; first.out_root = base / "first"; first.force_index = true;
@@ -594,7 +694,7 @@ int main(int argc, char** argv) {
         (void)argc; (void)argv;
         codec();
         const auto base = fs::temp_directory_path() / ("shin-compact-" + std::to_string(SteadyClock::now().time_since_epoch().count()));
-        try { manifest_reuse(base); threshold_parity(base); parity(base); }
+        try { manifest_reuse(base); threshold_parity(base); row_offset_parity(base); parity(base); }
         catch (...) { fs::remove_all(base); throw; }
         fs::remove_all(base);
         std::cout << "compact lexical corruption, independent generations, disk/resident and pack parity passed\n";

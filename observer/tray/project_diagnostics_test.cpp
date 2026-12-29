@@ -131,6 +131,17 @@ int check_language() try {
     assert(during.state == ProjectState::retrying && !during.searchable() && active_issue(retry));
     assert(diagnostic_overview(retry, during).title == expected("Retrying check", "Повторная проверка"));
     assert(recovery_options(retry, true).automatic && project_state(retry, false) == ProjectState::offline);
+    auto unverified = retry;
+    unverified["error_code"] = "refresh-not-current";
+    const auto presentation = project_presentation(unverified, true);
+    assert(presentation.state == ProjectState::retrying && !presentation.searchable());
+    const auto detail = diagnostic_overview(unverified, presentation);
+    assert(detail.title == expected("Retrying check", "Повторная проверка"));
+    assert(detail.summary.find(expected("current index", "актуальность индекса")) != std::string::npos);
+    assert(detail.next.find(expected("No project changes", "Менять проект не нужно")) != std::string::npos);
+    assert(recovery_options(unverified, true).next == detail.next);
+    unverified["recovering"] = false;
+    assert(project_state(unverified, true) == ProjectState::blocked);
     auto conflict = retry;
     conflict["error_code"] = "route-revision-conflict";
     assert(project_state(conflict, true) == ProjectState::blocked && !recovery_options(conflict, true).automatic);

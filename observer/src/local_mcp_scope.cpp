@@ -168,6 +168,13 @@ Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::st
             {"next_action", "review-storage-or-access-condition"},
             {"message", "The local environment reported a source I/O, storage, access or resource condition. Ask the operator to "
                 "review the reported condition before continuing. Do not delete project files or change permissions automatically."}}, diagnostic);
+    if (code == "refresh-not-current")
+        return with_diagnostic({{"kind", "maintainer-diagnosis"}, {"responsible_party", "shin-maintainers"},
+            {"cause_status", "unconfirmed"}, {"retry_same_request", false}, {"fresh_snapshot_required", true},
+            {"next_action", "continue-authorized-source-work-and-report"},
+            {"message", "Shin could not verify the current index. Background checks retry automatically. "
+                "Continue with authorized direct sources. Do not poll, edit project files or re-enroll to clear this status. "
+                "If it persists, report the code and bounded diagnostic to Shin maintainers."}}, diagnostic);
     if (code == "refresh-validation-failed" || code == "project-check-failed") {
         Json result{{"kind", "project-check"}, {"responsible_party", "project-owner"},
             {"next_action", "inspect-authorized-source-evidence"},
@@ -304,10 +311,25 @@ void LocalMcpScope::refresh_locked() const {
     try {
         if (directory_identity(home_, true) != home_identity_ || directory_identity(config_.parent_path()) != config_parent_identity_)
             throw Error("binding-identity-changed", "The agent settings or data-home identity changed. Reconnect after review.");
-        const auto roots = local_client_live_roots(executable_, home_, client_, config_);
-        if (roots.empty()) { entries_.clear(); configured_roots_.clear(); return; }
-        if (roots == configured_roots_ && std::none_of(entries_.begin(), entries_.end(), [](const auto& e) { return !e.startup_error.empty(); })) return;
-        LocalMcpScope candidate(home_, roots);
+        // Keep the parse private to this connection and its immutable
+        // home/client/settings tuple. Never keep unrelated agent settings.
+        const auto bytes = read_user_config(config_, kMaximumStateBytes);
+        const auto revision = digest(bytes);
+        bool changed = false;
+        if (revision != settings_digest_) {
+            auto parsed = parse_client_allowlist(bytes, home_, client_, config_);
+            configured_command_ = std::move(parsed.command);
+            changed = parsed.roots != configured_roots_;
+            configured_roots_ = std::move(parsed.roots);
+            settings_digest_ = revision;
+        }
+        // A binary alias can move without the settings file changing.
+        std::error_code error;
+        if (fs::weakly_canonical(configured_command_, error) != executable_ || error)
+            throw Error("client-access-unavailable", "The selected agent's MCP executable changed. Review its connection settings.");
+        if (configured_roots_.empty()) { entries_.clear(); return; }
+        if (!changed && std::none_of(entries_.begin(), entries_.end(), [](const auto& e) { return !e.startup_error.empty(); })) return;
+        LocalMcpScope candidate(home_, configured_roots_);
         for (auto& next : candidate.entries_) {
             const auto old = std::find_if(entries_.begin(), entries_.end(), [&](const auto& item) { return item.configured_root == next.configured_root; });
             // Preserve original identity/lifecycle fences for continuing grants.
@@ -316,8 +338,13 @@ void LocalMcpScope::refresh_locked() const {
             else next.handle = "p" + digest(Json::array({next.handle, ++grant_sequence_}).dump());
         }
         entries_ = std::move(candidate.entries_);
-        configured_roots_ = roots;
-    } catch (...) { entries_.clear(); configured_roots_.clear(); throw; }
+    } catch (...) {
+        entries_.clear();
+        configured_roots_.clear();
+        configured_command_.clear();
+        settings_digest_.clear();
+        throw;
+    }
 }
 LocalMcpScope::Entry LocalMcpScope::entry(const std::string& project) const {
     const std::lock_guard lock(mutex_);

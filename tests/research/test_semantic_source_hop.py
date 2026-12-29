@@ -157,6 +157,27 @@ class SourceHopTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "links changed"):
                 read_bound_links(root, sha)
 
+    def test_compact_reference_resolves_only_an_exact_verified_endpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def read(fields):
+                row = {k: self.link[k] for k in ("path", "line", "kind", "target")}
+                data = (json.dumps({**row, "l1": fields}) + "\n").encode()
+                (root / "links.jsonl").write_bytes(data)
+                manifest = json.dumps({"generated_file_integrity": {"algorithm": "fnv1a64", "files": [{
+                    "path": "docs/kb/generated/links.jsonl", "bytes": len(data),
+                    "content_hash": publication_fingerprint(data)}]}}).encode()
+                (root / "manifest.json").write_bytes(manifest)
+                return read_bound_links(root, hashlib.sha256(manifest).hexdigest())[0]["src/f0.ts"][0]
+
+            self.assertEqual(read(["src/f23.ts"]), self.link)
+            self.assertEqual(read(["src/f23.ts", 1, 2, "syntax-declaration", "", 0, "", ""]), self.link)
+            self.assertEqual(read([None])["resolved_path"], "src/f0.ts")
+            for invalid in ([], [""], ["src/f23.ts", 1], ["src/f23.ts", 2, 1, "syntax-declaration", "", 0, "", ""]):
+                with self.assertRaises(ValueError):
+                    read(invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

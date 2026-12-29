@@ -579,6 +579,44 @@ Dynamic prefixes, rewrites, hosts and runtime authorization require separate che
 Each side retains its own grant and snapshot. A changed snapshot requires a
 fresh query.
 
+When the adapter advertises `compare_contracts`, use it in place of
+`compare_http` in the same request to compare any of these file pairs.
+
+| Files | Static evidence |
+| --- | --- |
+| JS/TS or Retool REST client and a Spring handler, C# route or OpenAPI operation | Same path and compatible HTTP method. A wrapper, convention-based C# mapping or unknown method is a hint. |
+| Java sender and listener | Same literal Spring Kafka topic or JMS destination. Brokers, consumer groups and runtime configuration need separate verification. |
+| SQL reference and table or view definition | Same object and schema when present. An unqualified name is a hint. Check the database and search path. |
+| Retool app query or workflow block and a resource descriptor | Same static resource ID. Verify the environment separately. |
+
+If the peer path is unknown and the adapter marks it optional, keep the
+local path and both explicit snapshots. For example, to find handlers in
+one selected API project, call `shin_inspect` with these arguments.
+
+```json
+{
+  "project": "CLIENT_HANDLE",
+  "snapshot": "CLIENT_MCP_SNAPSHOT",
+  "path": "src/client.ts",
+  "compare_contracts": {
+    "project": "API_HANDLE",
+    "snapshot": "API_MCP_SNAPSHOT"
+  }
+}
+```
+
+Read `contract_comparison.matches` for up to six candidate pairs. Automatic
+lookup reports `peer_path` on each match and `files_checked` on the comparison.
+It uses up to eight distinct keys from the first local page and checks up to
+16 candidate files within the selected peer. Check `keys_skipped`,
+`candidates_truncated`, local `analysis.gaps` and `peer_gaps`. With an explicit
+peer path the adapter compares the first pages of those two files.
+
+`observed_pairs` counts pairs on the returned pages only. If `truncated` is
+true, narrow the search to a known peer path or inspect each file separately
+with `view=contracts` and `source_inventory.analysis.next_cursor`. A missing
+pair cannot establish absence, even if every candidate fit the budget.
+
 ### Queries during preparation and refresh
 
 Since dev.174, a ready project's status probe can wait up to 500 ms
@@ -615,6 +653,12 @@ Look for `state=refreshing`, `retrieval_ready=true` and
 `source_coverage.reason=project-updating`. Only the returned source text is
 verified. New or changed files, document conclusions and relationships may be
 missing. An absent match cannot rule out a definition or caller.
+
+For a question such as `Where is calculateTotal defined?`, the reply may
+instead have `query_scope=verified-edited-source`. Shin checked a declaration
+in an already indexed file against the current edit. Only that file is
+available through its temporary snapshot. The result cannot establish
+project-wide uniqueness, callers or impact. Query again if it expires.
 
 Use `shin_read` with an explicit path and the returned snapshot for a file or
 range. In a multi-project connection, keep the same project and use its
@@ -691,7 +735,7 @@ once. A skipped binary extension may also fall under the built-in exclusions.
 See [project text and exclusions](local-kit.md#project-text-and-exclusions) for
 project `.gitignore` files and the optional root `.shinignore`.
 
-The current generator is `shin-generator-v31-block-lexical`. Each new kit
+The current generator is `shin-generator-v32-compact-rows`. Each new kit
 [rebuilds managed indexes](local-kit.md#core-transitions-and-index-rebuilds)
 from approved project sources. Project settings, permissions, histories and
 recovery notes remain intact. Standalone Core users run `build` explicitly.

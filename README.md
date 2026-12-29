@@ -137,7 +137,7 @@ root `.shinignore`. Keep credentials out of checkpoints and execution reports.
 After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
 in running MCP clients to load the updated adapter.
 
-During indexing, agents can [search verified, unchanged files](docs/native-client-setup.md#queries-during-preparation-and-refresh)
+During indexing, agents can [search verified files and some edited definitions](docs/native-client-setup.md#queries-during-preparation-and-refresh)
 when the previous reader is available. Shin marks these results as partial.
 New files, edits and callers may be missing until indexing finishes.
 

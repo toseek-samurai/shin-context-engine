@@ -37,9 +37,9 @@ Example call_example(const SourceGraph& graph, const Json& ranked, std::string_v
         for (auto id : at->second) {
             const auto& link = graph.links[id];
             if (link.kind != "source-call" || link.status != "resolved" || link.target != name ||
-                link.target_start_line <= 0 || link.target_range_origin != "syntax-declaration" ||
-                (via_super && link.call_resolution != CallResolution::super_call) ||
-                (!owner.empty() && link.target_class != owner) || (same_file && link.resolved_path != path)) continue;
+                link.target_start_line <= 0 || link.resolution.range_origin != "syntax-declaration" ||
+                (via_super && link.resolution.call != CallResolution::super_call) ||
+                (!owner.empty() && link.resolution.target_class != owner) || (same_file && link.resolved_path != path)) continue;
             if (!file.empty() && file != link.resolved_path &&
                 std::string_view(link.resolved_path).substr(link.resolved_path.rfind('/') + 1) != file) continue;
             if (!choice.first) choice = {&link, nullptr, i};

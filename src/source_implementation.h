@@ -2,10 +2,12 @@
 
 #include "context_types.h"
 #include "source_relations.h"
+#include "source_terminology.h"
 #include <optional>
 
 namespace shin::context {
 struct SourcePreference;
+struct BranchProbes;
 class SourcePassageQuery;
 enum class QuestionIntent;
 
@@ -38,6 +40,65 @@ struct LocalFunction {
 
 struct ImplementationDetails {
     std::optional<Json> primary, companion;
+};
+
+struct RelatedLink {
+    const GraphLink* link;
+    bool incoming;
+};
+
+struct DecisionBudget {
+    std::size_t records = 64;
+    std::size_t bytes = 64 * 1024;
+    unsigned probes = 8;
+};
+
+struct DecisionSource {
+    const std::string& path;
+    const std::string& text;
+};
+
+std::optional<Json> nearby_check(const RuntimeOptions& options, const SourcePassageQuery& query,
+                                 const Json& bodies, const std::string& text, DecisionBudget& budget);
+std::optional<Json> native_check(const RuntimeOptions& options, const SourcePreference& preference,
+        std::string_view question, const Json& bodies, std::span<const DecisionSource> files, DecisionBudget& budget);
+
+struct DecisionMatch {
+    std::optional<Json> detail;
+    // Existing body containing both the comparison and the operation.
+    std::optional<std::size_t> covered;
+};
+
+DecisionMatch decision_in_functions(const RuntimeOptions& options, const SourcePreference& preference,
+        const Json& bodies, std::span<const DecisionSource> files, const SourceTerminology::NameHints& hints,
+        DecisionBudget& budget);
+
+std::optional<Json> decision_from_branches(const RuntimeOptions& options, const SourcePassageQuery& query,
+        const Json& bodies, std::span<const DecisionSource> files, const BranchProbes& hints, DecisionBudget& budget);
+
+// A selected file can be a better owner than the lexical lead. A resolved
+// call can nominate the owner, but the syntax span must still be verified.
+struct DecisionSite {
+    std::size_t index = 0;
+    // Borrowed from the current question or immutable terminology.
+    std::string_view qualifier{}, method{};
+    int owner_line = 0, owner_end = 0;
+    bool inferred = false;
+    static std::optional<DecisionSite> select(const SourcePreference& preference, std::string_view question,
+        const Json& bodies, std::span<const RelatedLink> relations, std::size_t selected);
+    std::optional<Json> excerpt(const RuntimeOptions& options, const SourcePreference& preference,
+        std::string_view question, const Json& bodies, const std::string& text, DecisionBudget* shared = nullptr) const;
+};
+
+// A description can distinguish handlers within one verified selection.
+struct HandlerDecision {
+    std::size_t slot;
+    Json detail;
+    static std::optional<std::size_t> select(const SourcePreference& preference, const SourceGraph& graph,
+                                             std::string_view question, const Json& ranked);
+    static std::optional<HandlerDecision> find(const RuntimeOptions& options, const SourcePreference& preference,
+        const SourceGraph& graph, std::string_view question, const Json& ranked, std::size_t index,
+        const std::string& text);
 };
 
 // Request-local work on already verified files. A lexical window

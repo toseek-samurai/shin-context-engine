@@ -287,6 +287,35 @@ void scenario() {
         check(active != nullptr, "first worker was not admitted");
         check(!active->run->constrained && !active->run->work.contains("parallelism_limit"),
               "unknown initial CPU sample constrained the refresh");
+        // Use the real worker pool and deadlines without depending on the
+        // machine being saturated at the exact moment of a head swap.
+        auto& run = *active->run;
+        const auto step = [&](const char* stage, int elapsed) {
+            check(run.progress(*active->worker, {{"stage", stage}, {"elapsed_ms", elapsed}}),
+                  "preload fixture lost a publication progress frame");
+        };
+        step("source-cache-transfer", 1);
+        const auto handoff = Clock::now();
+        SelectionDemand demand;
+        demand.served(handoff);
+        run.deferred_preload = DeferredPreload::after_pressure(demand, handoff);
+        const auto wake = [&] {
+            std::vector<LocalReadySource> sources;
+            auto until = Clock::time_point::max();
+            pool.wait_sources(sources, until);
+            return until;
+        };
+        const auto due = handoff + std::chrono::seconds(1);
+        step("qualification", 2);
+        step("qualification-cache", 3);
+        step("qualification-doctor", 4);
+        check(run.deferred_preload && wake() == due &&
+              run.deferred_preload->trigger(run.stage) == "qualification-retry" &&
+              run.deferred_preload->available(due, PreloadSlot::released, true),
+              "qualification cancelled or postponed a reader retry");
+        step("source-cache", 5);
+        check(!run.deferred_preload && wake() == run.deadline.next_deadline(),
+              "an obsolete timer survived the publication window");
         // The first decision may also be serial on a smaller host. Either
         // way a slow write must prevent overlap even for interactive demand.
         (void)pool.available(turn, false);
@@ -433,10 +462,30 @@ void scenario() {
             check(reply.at("kind") == "ready" && reply.at("preparation").at("publication_preloaded") == true &&
                   reply.at("preparation").at("snapshot_id") == commit.at("snapshot") &&
                   !reply.contains("live_qualification"), "confirmed handoff did not bind the new generation");
+            const auto& phases = reply.at("preparation").at("reader_preparation").at("phase_ms");
+            check(phases.contains("preload-generation") && phases.contains("preload-graph") &&
+                  phases.contains("final-verification"), "worker skipped the input preparation or final byte check");
             handoff.send(query(first), deadline());
             const auto answer = handoff.receive(deadline()).at("response");
             check(answer.at("ok") == true && answer.at("result").at("snapshot_id") == commit.at("snapshot"),
                   "preloaded query did not use the confirmed publication");
+        }
+        // The service still knows the previous qualification when a new
+        // file lands between admission and the normal reader's first scan.
+        // The reader must stand down for the publisher, never serve its old
+        // snapshot or record a permanent failure against this project.
+        {
+            auto normal = preparation(first);
+            normal["retain_on_change"] = true;
+            normal["live_qualification"] = commit.at("live_qualification");
+            const auto extra = first.root / "new.cpp";
+            write(extra, "int newQuota() { return 42; }\n");
+            LocalWorkerProcess changed(executable, LocalWorkerRole::resident);
+            changed.send(normal, deadline());
+            const auto refused = changed.receive(deadline());
+            check(refused.at("kind") == "preparation-failed" && refused.at("code") == "project-updating",
+                  "a cold reader mistook a new source for a broken qualification");
+            fs::remove(extra);
         }
         bool saw_progress = false;
         try {
@@ -445,11 +494,18 @@ void scenario() {
                 {"core_version", SHIN_VERSION}, {"root", request.root.string()}, {"home", request.home.string()},
                 {"root_identity", request.maintenance_root_identity}, {"workspace_identity", request.maintenance_workspace_identity},
                 {"worktree", request.maintenance_worktree}, {"diagnostics", true}};
-            for (const auto& invalid : {Json(false), Json(1), Json("true")}) {
-                payload["constrained"] = invalid;
-                check(execute_local_worker_refresh(payload, {}).at("error").at("code") == "refresh-worker-failed",
-                      "worker accepted an invalid scheduling hint");
+            for (const auto* key : {"constrained", "change_pending"}) {
+                for (const auto& invalid : {Json(false), Json(1), Json("true")}) {
+                    payload[key] = invalid;
+                    check(execute_local_worker_refresh(payload, {}).at("error").at("code") == "refresh-worker-failed",
+                          "worker accepted an invalid scheduling hint");
+                }
+                payload.erase(key);
             }
+            auto conflict = payload;
+            conflict["change_pending"] = conflict["requalify"] = true;
+            check(execute_local_worker_refresh(conflict, {}).at("error").at("code") == "refresh-worker-failed",
+                  "worker accepted a change shortcut for a mandatory retry");
             payload["constrained"] = true;
             check(execute_local_worker_refresh(payload, {}).at("ok") == true, "constrained refresh failed");
             child.send(payload, deadline());

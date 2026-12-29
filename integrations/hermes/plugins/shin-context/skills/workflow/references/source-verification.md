@@ -26,7 +26,7 @@ resolved Core contract directory. In this workflow:
   never repairs or publishes it. Observer refreshes managed publications; an
   explicitly unmanaged output requires authorized Core publication and the
   consumer's strict validation route.
-- The current generator is `shin-generator-v31-block-lexical`. Older indexes
+- The current generator is `shin-generator-v32-compact-rows`. Older indexes
   are not readable. A reader never rebuilds a publication. Unsupported formats
   require an authorized rebuild with the
   current binary at the same canonical external index, preserving publisher
@@ -118,7 +118,9 @@ background qualification is pending. Submit the useful query once. The
 20-second readiness budget includes time queued in the adapter. Search and
 delivery take additional time. Do not poll or sleep.
 
-If `verified_source_selection=true`, use the unchanged sources Shin verifies.
+If `verified_source_selection=true`, ask the useful query once. An exact
+definition query can return `query_scope=verified-edited-source`. Use its
+snapshot only to read the returned file. Requery after a mismatch.
 A missing caller or definition remains inconclusive until the refresh finishes.
 `service-busy` indicates contention. Let active calls finish before retrying
 a useful read once. `refresh-timeout` refers to the background check. Follow

@@ -126,6 +126,7 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/source_relations.cpp
     src/symbol_chains.cpp
     src/source_syntax.cpp
+    src/native_body.cpp
     src/cpp_calls.cpp
     src/jsx_structure.cpp
     src/script_receivers.cpp
@@ -152,6 +153,7 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/retrieval_session.cpp
     src/inspect.cpp
     src/inspection_analysis.cpp
+    src/contract_inspection.cpp
     src/symbol_inspection.cpp
     src/script_surface.cpp
     src/read.cpp
@@ -369,9 +371,9 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
     add_library(shin-source-discovery-provider STATIC
         src/source_discovery.cpp src/source_query_terms.cpp src/source_query_plan.cpp src/source_passage.cpp src/source_concepts.cpp src/source_postings.cpp
         src/source_vocabulary.cpp src/source_terminology.cpp src/source_operation_hints.cpp src/source_associations.cpp
-        src/source_statement.cpp
+        src/source_statement.cpp src/source_guard_context.cpp
         src/source_context.cpp src/source_implementation.cpp src/source_member_windows.cpp src/source_operation_windows.cpp
-        src/source_call_windows.cpp
+        src/source_call_windows.cpp src/source_property.cpp
         src/source_cache_sqlite.cpp src/incremental_index.cpp ${SHIN_SOURCE_CACHE})
     target_link_libraries(shin-source-discovery-provider PRIVATE re2::re2)
     FetchContent_GetProperties(shin_re2 SOURCE_DIR shin_re2_headers)
@@ -387,7 +389,10 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
     add_executable(shin-source-discovery tools/source_discovery.cpp)
     target_link_libraries(shin-source-discovery PRIVATE shin-source-discovery-provider)
     if(BUILD_TESTING)
-        add_executable(shin-source-discovery-tests tests/core/source_discovery_test.cpp)
+        add_executable(shin-source-discovery-tests
+            tests/core/source_discovery_test.cpp
+            tests/core/source_guard_test.cpp
+            tests/core/source_property_test.cpp)
         target_link_libraries(shin-source-discovery-tests PRIVATE shin-source-discovery-provider SQLite::SQLite3)
         if(WIN32)
             target_link_libraries(shin-source-discovery-tests PRIVATE advapi32)

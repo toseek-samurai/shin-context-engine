@@ -2,10 +2,12 @@
 #include "source_passage.h"
 #include "context_internal.h"
 #include "source_glossary.h"
+#include "source_syntax.h"
 #include "generated_snapshot.h"
 #include "source_query_terms.h"
 #include "source_relations.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <tuple>
@@ -54,6 +56,18 @@ Location location(std::string_view rest) {
                          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == rest.npos);
     return {file, line, first, last, digest, rest};
 }
+
+std::pair<unsigned, NativeBody> body_location(std::string_view rest) {
+    require_glossary(rest.starts_with('~'));
+    rest.remove_prefix(1);
+    const auto file = number(take_field(rest));
+    const auto offset = [&] { return number<int>(take_field(rest)); };
+    NativeBody body{offset(), offset(), offset(), offset(), offset()};
+    require_glossary(body.valid() && rest.size() == 24 && rest.starts_with("fnv1a64:") &&
+                     rest.substr(8).find_first_not_of("0123456789abcdef") == rest.npos);
+    body.span_hash = rest;
+    return {file, std::move(body)};
+}
 }
 
 void SourceTerminology::build(sqlite3* db, const RuntimeOptions& options,
@@ -65,6 +79,7 @@ void SourceTerminology::build(sqlite3* db, const RuntimeOptions& options,
     std::size_t total = 0, bytes = 0, records = 0;
     GeneratedInput input(options, options.out_root / kSourceGlossaryFile);
     char row[514];
+    int previous_end = 0;
     while (input.getline(row, sizeof(row))) {
         // gcount includes the delimiter. Reject partial rows and embedded NULs.
         require_glossary(!input.eof() && input.gcount() > 1);
@@ -72,6 +87,19 @@ void SourceTerminology::build(sqlite3* db, const RuntimeOptions& options,
         bytes += static_cast<std::size_t>(input.gcount());
         require_glossary(bytes <= kGlossaryBytes && ++records <= kGlossaryNames);
         auto rest = std::string_view(row, static_cast<std::size_t>(input.gcount()) - 1);
+        if (rest.starts_with('~')) {
+            const auto [file, body] = body_location(rest);
+            require_glossary(file < paths.size());
+            if (body_files.empty() || body_files.back().ordinal != file) {
+                require_glossary(body_files.empty() || body_files.back().ordinal < file);
+                body_files.push_back({paths[file], file, static_cast<unsigned>(offset), 0});
+                previous_end = 0;
+            }
+            require_glossary(body.begin >= previous_end && ++body_files.back().count <= NativeBody::per_file);
+            previous_end = body.end;
+            continue;
+        }
+        require_glossary(body_files.empty());
         if (rest.starts_with('@')) {
             const auto entry = location(rest);
             require_glossary(entry.file < paths.size());
@@ -103,7 +131,8 @@ void SourceTerminology::build(sqlite3* db, const RuntimeOptions& options,
         const auto id = static_cast<unsigned>(names.size());
         if (!names.empty() && std::tie(*names.back().path, names.back().line) > std::tie(*paths[path], line))
             ordered_names = false;
-        names.push_back({paths[path], std::string(name), static_cast<int>(line), static_cast<unsigned>(words.size())});
+        names.push_back({paths[path], std::string(name), static_cast<int>(line),
+                         static_cast<std::uint8_t>(words.size()), flags != 0});
         if (flags) {
             const auto repeated = [&] {
                 if (behaviors.empty()) return false;
@@ -177,6 +206,27 @@ std::vector<SourceTerminology::Declaration> SourceTerminology::declarations(
     return result;
 }
 
+std::optional<std::vector<NativeBody>> SourceTerminology::native_bodies(
+        const RuntimeOptions& options, std::string_view path, std::size_t& remaining) const {
+    const auto file = std::lower_bound(body_files.begin(), body_files.end(), path,
+        [](const BodyFile& item, auto key) { return *item.path < key; });
+    std::vector<NativeBody> bodies;
+    if (file == body_files.end() || *file->path != path) return bodies;
+    if (file->count > remaining) return {};
+    remaining -= file->count;
+    GeneratedInput input(options, options.out_root / kSourceGlossaryFile);
+    input.seekg(file->offset);
+    bodies.reserve(file->count);
+    char row[514];
+    for (unsigned i = 0; i < file->count; ++i) {
+        require_glossary(input.getline(row, sizeof(row)) && !input.eof());
+        auto [ordinal, body] = body_location(std::string_view(row, static_cast<std::size_t>(input.gcount()) - 1));
+        require_glossary(ordinal == file->ordinal && (bodies.empty() || bodies.back().end <= body.begin));
+        bodies.push_back(std::move(body));
+    }
+    return bodies;
+}
+
 // A typed script binding can have an exact syntax range in the graph
 // without a separate callable fact. Probe only round-trippable spellings.
 // Both a resolved site targeting that range and a unique owner at that
@@ -208,7 +258,7 @@ static std::optional<SourceVocabulary::Target> graph_declaration(
             !std::any_of(incoming->second.begin(), incoming->second.end(), [&](auto id) {
                 const auto& link = graph.links[id];
                 return link.kind == "source-call" && link.status == "resolved" && link.target == name &&
-                    link.target_range_origin == "syntax-declaration" && link.target_start_line == edge.source_start_line &&
+                    link.resolution.range_origin == "syntax-declaration" && link.target_start_line == edge.source_start_line &&
                     link.target_end_line >= link.target_start_line && link.path != edge.path;
             })) return {};
         result = SourceVocabulary::Target{edge.path, name, edge.source_start_line};
@@ -218,16 +268,22 @@ static std::optional<SourceVocabulary::Target> graph_declaration(
 
 // Definitions need not have any incoming calls. A selective posting is
 // complete for the exact spelling even if other stems were too frequent.
-std::optional<SourceVocabulary::Target> SourceTerminology::exact_declaration(
-        sqlite3* db, std::string_view subject) const {
-    if (names.empty() || subject.size() < 4 || subject.size() > 80) return {};
-    SourcePassageQuery parser(db, "", false, false);
+const std::vector<unsigned>* SourceTerminology::selective_names(
+        const SourcePassageQuery& parser, std::string_view subject) const {
     const std::vector<unsigned>* shortest = nullptr;
     for (const auto& word : parser.tokenize(parser.split_case(subject))) {
         const auto it = postings.find(word.stem);
         if (it == postings.end() || it->second.size() > max_frequency) continue;
         if (!shortest || it->second.size() < shortest->size()) shortest = &it->second;
     }
+    return shortest;
+}
+
+std::optional<SourceVocabulary::Target> SourceTerminology::exact_declaration(
+        sqlite3* db, std::string_view subject) const {
+    if (names.empty() || subject.size() < 4 || subject.size() > 80) return {};
+    SourcePassageQuery parser(db, "", false, false);
+    const auto* shortest = selective_names(parser, subject);
     if (!shortest) return {};
     const Name* found = nullptr;
     for (const auto id : *shortest) {
@@ -239,6 +295,42 @@ std::optional<SourceVocabulary::Target> SourceTerminology::exact_declaration(
     }
     if (!found) return {};
     return SourceVocabulary::Target{*found->path, found->spelling, found->line};
+}
+
+std::vector<SourceVocabulary::Target> SourceTerminology::native_candidates(
+        sqlite3* db, std::string_view subject, std::string_view file) const {
+    if (names.empty() || subject.size() < 4 || subject.size() > 96) return {};
+    SourcePassageQuery parser(db, "", false, false);
+    const auto* shortest = selective_names(parser, subject);
+    if (!shortest) return {};
+    const bool spoken = subject.find(' ') != subject.npos;
+    const auto phrase = spoken ? to_lower(compact_whitespace(std::string(subject))) : std::string{};
+    std::vector<SourceVocabulary::Target> result;
+    for (const auto id : *shortest) {
+        if (id & description_bit) continue;
+        const auto& entry = names[id];
+        if (!file.empty() && file != *entry.path) continue;
+        if (spoken) {
+            auto words = to_lower(parser.split_case(entry.spelling));
+            std::replace(words.begin(), words.end(), '_', ' ');
+            if (words != phrase) continue;
+        } else if (entry.spelling != subject) continue;
+        // Never resolve a cross-language or spelling collision by insertion
+        // order. Keep the lexical route when the bounded set cannot fit.
+        if (!source_native_path(*entry.path) || (!result.empty() && result.front().name != entry.spelling)) return {};
+        SourceVocabulary::Target hint{*entry.path, entry.spelling, entry.line};
+        // A recorded range can bound the parse, never replace it. Other
+        // declarations only carry a start and use the fixed prefix budget.
+        if (entry.has_body) {
+            for (const auto& range : overlapping(*entry.path, entry.line, entry.line, false))
+                if (range.first == entry.line && range.name == entry.spelling)
+                    hint.end_line = range.last;
+        }
+        if (std::find(result.begin(), result.end(), hint) != result.end()) continue;
+        if (result.size() == 4) return {};
+        result.push_back(hint);
+    }
+    return result;
 }
 
 std::optional<SourceVocabulary::Target> SourceTerminology::spoken_declaration(
@@ -455,7 +547,8 @@ std::optional<SourceVocabulary::Target> SourceTerminology::behavior_target(const
 
 // A secondary snippet, never a binding. Intersect name postings before
 // inspecting any bodies. Ignore repetition, documentation and dense terms.
-std::optional<SourceVocabulary::Target> SourceTerminology::compound_hint(const SourcePassageQuery& query) const {
+SourceTerminology::NameHints SourceTerminology::name_hints(
+        const SourcePassageQuery& query, std::span<const std::string> selected) const {
     if (query.words.size() < 3 || query.words.size() > 16 || query.has_constraint() ||
         query.words.contains("test") || query.words.contains("spec") || query.words.contains("mock")) return {};
     std::unordered_map<unsigned, unsigned> votes;
@@ -468,13 +561,40 @@ std::optional<SourceVocabulary::Target> SourceTerminology::compound_hint(const S
         for (auto id : it->second)
             if (!(id & description_bit)) votes[id] |= 1u << ordinal;
     }
+    NameHints hints;
+    // Unclassified names are a separate, optional tier. A dense list
+    // must never evict owners with indexed bodies or select a prefix.
+    std::array<NameHints::Owner, 8> starts{};
+    std::size_t count_starts = 0;
+    bool overflow = false;
     const Name* winner = nullptr;
     int best = 0;
     bool tied = false;
     for (auto [id, mask] : votes) {
         const auto& entry = names[id];
         const int count = std::popcount(mask);
-        if (count < 2 || static_cast<unsigned>(count + 1) < entry.words) continue;
+        if (count < 2) continue;
+        // A partial name cannot replace a declaration hit. It can still
+        // nominate a body for a separate syntax check in an admitted file.
+        if (!selected.empty() && !overflow) {
+            // A name-only start outside the lead needs a more specific
+            // subject and independent evidence of the requested operation.
+            const auto actions = query.guard_goal().actions;
+            const bool secondary = entry.has_body || (actions && std::popcount(mask & ~actions) >= 3);
+            const auto eligible = secondary ? selected : selected.first(1);
+            const auto file = std::find(eligible.begin(), eligible.end(), *entry.path);
+            if (file != eligible.end()) {
+                const NameHints::Owner owner{static_cast<std::size_t>(file - eligible.begin()), entry.spelling, entry.line};
+                if (!entry.has_body) {
+                    if (count_starts < starts.size()) starts[count_starts] = owner;
+                    ++count_starts;
+                } else if (hints.owners.size() == 64) {
+                    overflow = true;
+                    hints.owners.clear();
+                } else hints.owners.push_back(owner);
+            }
+        }
+        if (static_cast<unsigned>(count + 1) < entry.words) continue;
         const auto file = std::string_view(*entry.path);
         // A prototype and its definition can have identical names.
         if (file.ends_with(".h") || file.ends_with(".hpp") || file.ends_with(".d.ts")) continue;
@@ -497,8 +617,10 @@ std::optional<SourceVocabulary::Target> SourceTerminology::compound_hint(const S
         else if (score == best && (winner->path != entry.path || winner->line != entry.line ||
                                    winner->spelling != entry.spelling)) tied = true;
     }
-    if (!winner || tied) return {};
-    return SourceVocabulary::Target{*winner->path, winner->spelling, winner->line};
+    if (!overflow && count_starts <= starts.size() && hints.owners.size() + count_starts <= 64)
+        hints.owners.insert(hints.owners.end(), starts.begin(), starts.begin() + count_starts);
+    if (winner && !tied) hints.compound = SourceVocabulary::Target{*winner->path, winner->spelling, winner->line};
+    return hints;
 }
 
 // A short description cannot nominate a new file. Within the lexical

@@ -1,10 +1,62 @@
 #include "context_internal.h"
 #include "worktree_state.h"
+#include "build_storage.h"
 #include "project_files.h"
 #include "source_read.h"
+#ifdef __APPLE__
+#include "project_leaf_macos.h"
+#endif
 #include <ranges>
 
 namespace shin::context {
+
+CandidateReads::CandidateReads(Digest digest)
+    : digest_(digest), bytes_(build_scratch_storage()), rows_(build_scratch_storage()) {}
+
+std::optional<CandidateReads::Entry> CandidateReads::find(const fs::path& root, std::string_view path,
+                                                          std::size_t ordinal) const {
+    if (root_.empty() || root != root_) return {};
+    if (ordinal >= rows_.size() || name(rows_[ordinal]) != path) {
+        const auto it = std::ranges::lower_bound(rows_, path, {}, [&](const Row& row) { return name(row); });
+        if (it == rows_.end() || name(*it) != path) return {};
+        ordinal = static_cast<std::size_t>(it - rows_.begin());
+    }
+    const auto& row = rows_[ordinal];
+    const auto hashes = std::string_view(bytes_).substr(row.offset + row.path_size);
+    return Entry{row.metadata, hashes.substr(0, row.hash_size), hashes.substr(row.hash_size, digest_size)};
+}
+
+struct CandidateCapture {
+    CandidateReads* output;
+
+    explicit CandidateCapture(CandidateReads* reads) : output(reads) {
+        if (output) *output = CandidateReads(output->digest_);
+    }
+    void add(const ProjectFiles::VerifiedText& text) {
+        auto& out = *output;
+        if (!out.digest_ || out.rows_.size() >= out.max_files ||
+            text.path.size() > UINT16_MAX || text.content_hash.size() > UINT16_MAX) return;
+        const auto bytes = text.path.size() + text.content_hash.size() + out.digest_size;
+        if (bytes > out.max_bytes - out.bytes_.size()) return;
+        const auto sha = out.digest_(text.content);
+        if (sha.size() != out.digest_size) return;
+        // Reserve once. Only touch the pages used by this observation.
+        // Store offsets so that movement and sorting cannot invalidate keys.
+        if (out.rows_.empty()) {
+            out.bytes_.reserve(out.max_bytes);
+            out.rows_.reserve(out.max_files);
+        }
+        out.rows_.push_back({text.metadata, static_cast<std::uint32_t>(out.bytes_.size()),
+            static_cast<std::uint16_t>(text.path.size()), static_cast<std::uint16_t>(text.content_hash.size())});
+        out.bytes_.append(text.path).append(text.content_hash).append(sha);
+    }
+    void finish(const fs::path& root, const WorktreeInventory& inventory) {
+        if (!output || !worktree_observation_complete(inventory)) return;
+        std::ranges::sort(output->rows_, {}, [&](const auto& row) { return output->name(row); });
+        output->root_ = root;
+    }
+};
+
 namespace {
 
 using SourceState = WorktreeSourceState;
@@ -52,30 +104,47 @@ std::uintmax_t required_byte_count(const Json& row,
     }
 }
 
-std::map<std::string, SourceState> recorded_sources(const Json& manifest,
-                                                    const std::string& field) {
+// The manifest outlives this comparison. Borrow its strings and keep only
+// the fields used by the merge, not another tree of owned worktree states.
+struct RecordedSource {
+    std::string_view path, status, content_hash;
+    std::uintmax_t byte_count;
+};
+
+std::vector<RecordedSource> recorded_sources(const Json& manifest, const std::string& field) {
     const Json* rows = find_json_field(manifest, field);
     if (rows == nullptr || !rows->is_array()) {
         throw_index_error("worktree-manifest-invalid",
                           "Generated manifest " + field + " must be an array.", false);
     }
-    std::map<std::string, SourceState> sources;
+    std::vector<RecordedSource> sources;
+    sources.reserve(rows->size());
+    bool ordered = true;
+    const auto invalid_path = [&] {
+        throw_index_error("worktree-manifest-invalid",
+                          "Generated manifest " + field + " has an invalid or duplicate path.", false);
+    };
     for (const Json& row : *rows) {
         if (!row.is_object()) {
             throw_index_error("worktree-manifest-invalid",
                               "Generated manifest " + field + " row must be an object.", false);
         }
-        SourceState source;
-        source.path = json_string_value(row, "path");
-        source.status = json_string_value(row, "status");
-        source.content_hash = json_string_value(row, "content_hash");
-        source.byte_count = required_byte_count(row, "bytes", field);
-        if (!profile_relative_path_valid(source.path) ||
-            !sources.emplace(source.path, std::move(source)).second) {
-            throw_index_error("worktree-manifest-invalid",
-                              "Generated manifest " + field +
-                                  " has an invalid or duplicate path.", false);
-        }
+        const auto text = [&](const std::string& key) -> const std::string& {
+            static const std::string empty;
+            const auto* value = find_json_field(row, key);
+            return value && value->is_string() ? value->get_ref<const std::string&>() : empty;
+        };
+        const auto& path = text("path");
+        const auto bytes = required_byte_count(row, "bytes", field);
+        if (!profile_relative_path_valid(path)) invalid_path();
+        if (!sources.empty() && sources.back().path >= path) ordered = false;
+        sources.push_back({path, text("status"), text("content_hash"), bytes});
+    }
+    // Older or independently produced manifests may use a different order.
+    // Check every row even when the caller asks for no change details.
+    if (!ordered) {
+        std::ranges::sort(sources, {}, &RecordedSource::path);
+        if (std::ranges::adjacent_find(sources, {}, &RecordedSource::path) != sources.end()) invalid_path();
     }
     return sources;
 }
@@ -96,13 +165,11 @@ std::map<std::string, SourceState> current_document_sources(const RuntimeOptions
     return result;
 }
 
-std::map<std::string, SourceState> current_source_fact_sources(
-    const RuntimeOptions& options,
-    const SourceFactPathResult& paths,
-    DoctorSourceAudit* audit) {
-    std::vector<SourceState> states(paths.paths.size());
+void append_source_fingerprints(const RuntimeOptions& options, std::span<const std::string> paths,
+                                DoctorSourceAudit* audit, WorktreeInventory::Selection& result) {
+    std::vector<SourceState> states(paths.size());
     const auto observe = [&](std::size_t index) {
-        const std::string& path = paths.paths[index];
+        const std::string& path = paths[index];
         const fs::path full_path = options.root / path;
         const FileMetadata metadata = source_file_metadata(full_path, "read-source-metadata");
         if (options.profile.source_fact_max_file_bytes > 0 &&
@@ -128,13 +195,11 @@ std::map<std::string, SourceState> current_source_fact_sources(
     };
     // The capped fallback retains at most one full source body.
     if (audit) {
-        for (std::size_t i = 0; i < paths.paths.size(); ++i) observe(i);
-    } else parallel_for_indices(paths.paths.size(), observe, kMaxVerificationReaders);
-    std::map<std::string, SourceState> result;
+        for (std::size_t i = 0; i < paths.size(); ++i) observe(i);
+    } else parallel_for_indices(paths.size(), observe, kMaxVerificationReaders);
     for (SourceState& state : states) {
         result.emplace(state.path, std::move(state));
     }
-    return result;
 }
 
 struct Selection {
@@ -143,35 +208,20 @@ struct Selection {
     ProjectIgnoreBinding exclusions;
 };
 
-Selection select_worktree(const RuntimeOptions& options, const char* operation,
+Selection select_worktree(const RuntimeOptions& options, const char* operation, ProjectFiles::Scan mode,
                           const ProjectFiles::TextVisitor& visit = {},
-                          const std::function<void()>& checkpoint = {},
-                          ProjectFiles::Scan mode = ProjectFiles::Scan::full) {
+                          const std::function<void()>& checkpoint = {}, const VerifiedSnapshot* name_hints = nullptr,
+                          const std::function<void()>& progress = {}, ProjectFileClassifications* classifications = nullptr) {
     if (options.profile.automatic_project_files) {
-        auto project = ProjectFiles::scan(options.profile, options.root, visit, checkpoint, mode);
+        auto project = ProjectFiles::scan(options.profile, options.root, visit, checkpoint, mode, name_hints,
+                                          progress, classifications);
         return {std::move(project.documents), std::move(project.sources), std::move(project.exclusions)};
     }
     auto documents = observe_source(operation, [&] { return enumerate_source_paths(options.profile, options.root); });
     return {std::move(documents), enumerate_source_fact_paths(options.profile, options.root), {}};
 }
 
-void verify_inventory_stable(const RuntimeOptions& options,
-                             const CurrentInventory& inventory) {
-    const auto after = select_worktree(options, "enumerate-source-entry");
-    // Both selections are sorted by path. Compare the fresh enumeration
-    // directly with the observed keys, without duplicating either path list.
-    if (!std::ranges::equal(after.documents, std::views::keys(inventory.documents)) ||
-        !std::ranges::equal(after.facts.paths, std::views::keys(inventory.source_facts)) ||
-        after.facts.candidate_file_count != inventory.source_fact_candidate_files ||
-        after.facts.capped_file_count != inventory.source_fact_capped_files) {
-        throw_source_changed_during_verification("enumerate-source-entry");
-    }
-    require_worktree_metadata_stable(options, inventory);
-}
-
-void verify_source_metadata(const RuntimeOptions& options, const WorktreeInventory& inventory) {
-    if (options.profile.automatic_project_files && !inventory.exclusions.current(options.root))
-        throw_source_changed_during_verification("verify-project-exclusions");
+void verify_file_stamps(const RuntimeOptions& options, const WorktreeInventory& inventory) {
     // A document can also supply source facts. Check both expectations
     // against one live stat in this pass. Never carry it across a fence.
     struct Check {
@@ -201,30 +251,47 @@ void verify_source_metadata(const RuntimeOptions& options, const WorktreeInvento
         });
 }
 
-CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
-                                        const std::function<bool()>& unchanged_source_membership = {}) {
+void verify_inventory_stable(const RuntimeOptions& options, const CurrentInventory& inventory) {
+    const auto after = select_worktree(options, "enumerate-source-entry", ProjectFiles::Scan::verification);
+    // The scan ends with a live read of all rule files and negative lookups.
+    // Require exactly that revision and directory set before checking every
+    // file stamp. No caller code, cache write or other fence runs in between.
+    inventory.require_selection(after.documents, after.facts, after.exclusions);
+    verify_file_stamps(options, inventory);
+}
+
+CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit,
+                                        const std::function<bool()>& unchanged_source_membership,
+                                        const VerifiedSnapshot* name_hints, CandidateCapture& capture) {
     CurrentInventory inventory;
     ProjectFiles::TextVisitor visit;
-    if (audit && options.profile.automatic_project_files) {
+    if (options.profile.automatic_project_files) {
         visit = [&](std::span<const ProjectFiles::VerifiedText> batch) {
-            // Hash each bounded, verified buffer before it leaves the batch.
-            for (std::size_t i = 0; i < batch.size(); ++i) {
-                const auto& item = batch[i];
-                ++audit->scanned_files;
+            for (const auto& item : batch) {
+                if (audit) ++audit->scanned_files;
+                if (audit && capture.output) capture.add(item);
                 inventory.source_facts.emplace(item.path, SourceState{item.path, "scanned",
-                    fnv1a64(item.content), item.metadata.byte_count, item.metadata, true});
+                    item.content_hash, item.metadata.byte_count, item.metadata, true});
             }
         };
     }
-    const auto selection = select_worktree(options, "enumerate-source-root", visit);
-    if (!visit || selection.facts.capped_file_count != 0) {
-        if (visit) {
-            // Capping selects paths in sorted order, independent of traversal order.
-            inventory.source_facts.clear();
-            *audit = {};
-        }
-        inventory.source_facts = current_source_fact_sources(options, selection.facts, audit);
+    const auto scan = audit ? ProjectFiles::Scan::verification : ProjectFiles::Scan::fingerprint;
+    auto selection = select_worktree(options, "enumerate-source-root", scan, visit, {}, name_hints);
+    if (visit && selection.facts.capped_file_count != 0) {
+        // Capping selects paths in sorted order, independent of traversal order.
+        inventory.source_facts.clear();
+        if (audit) *audit = {};
     }
+    const auto selected = selection.facts.paths.size();
+    if (inventory.source_facts.size() < selected) {
+        // Only this walk's pinned reads can supply fingerprints. A cached
+        // classification says nothing about content, so stream those paths.
+        if (!inventory.source_facts.empty())
+            std::erase_if(selection.facts.paths, [&](const auto& path) { return inventory.source_facts.contains(path); });
+        append_source_fingerprints(options, selection.facts.paths, audit, inventory.source_facts);
+    }
+    if (inventory.source_facts.size() != selected)
+        throw_source_changed_during_verification("enumerate-source-entry");
     if (options.profile.automatic_project_files) {
         inventory.exclusions = selection.exclusions;
         for (const auto& path : selection.documents) {
@@ -288,7 +355,7 @@ std::string metadata_payload(const Documents& documents, const Facts& facts,
     return out;
 }
 
-bool source_state_changed(const SourceState& baseline,
+bool source_state_changed(const RecordedSource& baseline,
                           const SourceState& current,
                           bool compare_status) {
     return baseline.content_hash != current.content_hash ||
@@ -296,7 +363,8 @@ bool source_state_changed(const SourceState& baseline,
            (compare_status && baseline.status != current.status);
 }
 
-Json state_json(const SourceState* state) {
+template<class State>
+Json state_json(const State* state) {
     if (state == nullptr) {
         return nullptr;
     }
@@ -311,7 +379,7 @@ Json state_json(const SourceState* state) {
 }
 
 void append_source_changes(const std::string& scope,
-                           const std::map<std::string, SourceState>& baseline,
+                           const std::vector<RecordedSource>& baseline,
                            const std::map<std::string, SourceState>& current,
                            bool compare_status,
                            int detail_limit,
@@ -320,8 +388,8 @@ void append_source_changes(const std::string& scope,
     auto left = baseline.begin();
     auto right = current.begin();
     auto append = [&](const std::string& change,
-                      const std::string& path,
-                      const SourceState* baseline_state,
+                      std::string_view path,
+                      const RecordedSource* baseline_state,
                       const SourceState* current_state) {
         if (change == "added") {
             ++counts.added;
@@ -341,15 +409,15 @@ void append_source_changes(const std::string& scope,
         }
     };
     while (left != baseline.end() || right != current.end()) {
-        if (right == current.end() || (left != baseline.end() && left->first < right->first)) {
-            append("removed", left->first, &left->second, nullptr);
+        if (right == current.end() || (left != baseline.end() && left->path < right->first)) {
+            append("removed", left->path, &*left, nullptr);
             ++left;
-        } else if (left == baseline.end() || right->first < left->first) {
+        } else if (left == baseline.end() || right->first < left->path) {
             append("added", right->first, nullptr, &right->second);
             ++right;
         } else {
-            if (source_state_changed(left->second, right->second, compare_status)) {
-                append("changed", left->first, &left->second, &right->second);
+            if (source_state_changed(*left, right->second, compare_status)) {
+                append("changed", left->path, &*left, &right->second);
             }
             ++left;
             ++right;
@@ -395,13 +463,31 @@ int manifest_nonnegative_int(const Json& object,
 
 }  // namespace
 
+void WorktreeInventory::require_selection(const std::vector<std::string>& selected_documents,
+                                         const SourceFactPathResult& facts, const ProjectIgnoreBinding& rules) const {
+    // Compare the sorted enumeration directly with the observed keys.
+    if (facts.candidate_file_count != source_fact_candidate_files ||
+        facts.capped_file_count != source_fact_capped_files ||
+        rules.revision != exclusions.revision || rules.directories != exclusions.directories ||
+        !std::ranges::equal(selected_documents, std::views::keys(documents)) ||
+        !std::ranges::equal(facts.paths, std::views::keys(source_facts)))
+        throw_source_changed_during_verification("enumerate-source-entry");
+}
+
 WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit,
-                                  const std::function<bool()>& unchanged_source_membership) {
-    return load_current_inventory(options, audit, unchanged_source_membership);
+                                  const std::function<bool()>& unchanged_source_membership,
+                                  const VerifiedSnapshot* name_hints, CandidateReads* candidate) {
+    CandidateCapture capture(candidate);
+    auto inventory = load_current_inventory(options, audit, unchanged_source_membership, name_hints, capture);
+    capture.finish(options.root, inventory);
+    return inventory;
 }
 
 void require_worktree_metadata_stable(const RuntimeOptions& options, const WorktreeInventory& inventory) {
-    verify_source_metadata(options, inventory);
+    // A metadata-only fence has no fresh inventory to supply the rule check.
+    if (options.profile.automatic_project_files && !inventory.exclusions.current(options.root))
+        throw_source_changed_during_verification("verify-project-exclusions");
+    verify_file_stamps(options, inventory);
 }
 
 void require_worktree_stable(const RuntimeOptions& options, const WorktreeInventory& inventory) {
@@ -423,20 +509,103 @@ std::string worktree_metadata_payload(const WorktreeInventory& inventory) {
         });
 }
 
-WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options,
-                                                       const std::function<void()>& checkpoint) {
-    auto selection = select_worktree(options, "enumerate-source-entry", {}, checkpoint,
-                                     ProjectFiles::Scan::reconciliation);
+namespace {
+// The automatic selection has one sorted path per file, including documents.
+// Re-read stamps only after enumeration. Keep a bounded window and feed the
+// original encoder in order, independent of which reader finished first.
+class InteractiveStamps {
+public:
+    InteractiveStamps(const fs::path& root, std::span<const std::string> paths)
+        : root_(root), paths_(paths) {}
+
+    FileMetadata next(const std::string& path) {
+        if (paths_.empty() || paths_.front() != path)
+            throw_source_changed_during_verification("verify-source-metadata");
+        if (pos_ == stamps_.size()) refill();
+        paths_ = paths_.subspan(1);
+        return stamps_[pos_++];
+    }
+
+private:
+    const fs::path& root_;
+    std::span<const std::string> paths_;
+    std::vector<FileMetadata> stamps_;
+    std::size_t pos_ = 0;
+
+    void refill() {
+        const auto count = std::min<std::size_t>(paths_.size(), 4096);
+        stamps_.resize(count);
+        pos_ = 0;
+        const auto workers = std::min(ProjectFiles::max_text_workers, worker_count_for_items(count, 512));
+        const auto read = [&](unsigned part) {
+            const auto begin = count * part / workers;
+            const auto end = count * (part + 1) / workers;
+#ifdef __APPLE__
+            apfs::ClosingStamps closing(root_, paths_.subspan(begin, end - begin));
+#endif
+            for (auto i = begin; i < end; ++i) {
+#ifdef __APPLE__
+                if (const auto stamp = closing.next(paths_[i])) {
+                    stamps_[i] = *stamp;
+                    continue;
+                }
+#endif
+                stamps_[i] = source_file_metadata(root_ / paths_[i], "verify-source-metadata");
+            }
+        };
+        if (workers == 1) read(0);
+        else run_parallel_workers(workers, [&](unsigned index, std::stop_token) { read(index); });
+    }
+};
+
+WorktreeMetadataObservation observe_metadata(const RuntimeOptions& options, ProjectFiles::Scan mode,
+                                              const std::function<void()>& checkpoint,
+                                              const std::function<void()>& progress = {},
+                                              ProjectFileClassifications* classifications = nullptr) {
+    auto selection = select_worktree(options, "enumerate-source-entry", mode, {}, checkpoint, nullptr,
+                                     progress, classifications);
+    std::optional<InteractiveStamps> interactive;
+    if (mode == ProjectFiles::Scan::verification && options.profile.automatic_project_files &&
+        selection.facts.paths.size() >= 2048 && worker_count_for_items(2) > 1)
+        interactive.emplace(options.root, selection.facts.paths);
+#ifdef __APPLE__
+    // An ordered callback can edit a later member. Never read ahead of it.
+    std::optional<apfs::ClosingStamps> closing;
+    if (!interactive && !checkpoint && options.profile.automatic_project_files &&
+        selection.facts.paths.size() >= apfs::ClosingStamps::minimum)
+        closing.emplace(options.root, selection.facts.paths);
+#endif
     std::size_t checked = 0;
     auto payload = metadata_payload(selection.documents, selection.facts.paths, selection.exclusions,
         selection.facts.candidate_file_count, selection.facts.capped_file_count,
         [&](const std::string& path, bool, bool) {
-            if (checkpoint && checked++ % 64 == 0) checkpoint();
+            if ((checkpoint || progress) && checked++ % 64 == 0) {
+                if (checkpoint) checkpoint();
+                else progress();
+            }
+            if (interactive) return interactive->next(path);
+#ifdef __APPLE__
+            if (closing) {
+                if (const auto stamp = closing->next(path)) return *stamp;
+            }
+#endif
             return source_file_metadata(options.root / path, "verify-source-metadata");
         });
     if (options.profile.automatic_project_files && !selection.exclusions.current(options.root))
         throw_source_changed_during_verification("verify-project-exclusions");
     return {std::move(payload), std::move(selection.facts.paths)};
+}
+} // namespace
+
+WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options,
+                                                       const std::function<void()>& checkpoint) {
+    return observe_metadata(options, checkpoint ? ProjectFiles::Scan::full : ProjectFiles::Scan::reconciliation,
+                            checkpoint);
+}
+
+WorktreeMetadataObservation observe_interactive_worktree_metadata(
+        const RuntimeOptions& options, const std::function<void()>& progress, ProjectFileClassifications* classifications) {
+    return observe_metadata(options, ProjectFiles::Scan::verification, {}, progress, classifications);
 }
 
 void hash_worktree_identity(Fnv1a64Hasher& hash, const RuntimeOptions& options, const WorktreeInventory& inventory) {
@@ -494,10 +663,8 @@ Json compare_worktree(const RuntimeOptions& options, const Json& manifest,
                        "Select the profile that owns the published index or rebuild it.");
     }
 
-    const std::map<std::string, SourceState> baseline_documents =
-        recorded_sources(manifest, "sources");
-    const std::map<std::string, SourceState> baseline_source_facts =
-        recorded_sources(manifest, "source_fact_sources");
+    const auto baseline_documents = recorded_sources(manifest, "sources");
+    const auto baseline_source_facts = recorded_sources(manifest, "source_fact_sources");
     const int manifest_source_count =
         manifest_nonnegative_int(manifest, "source_count", "manifest");
     if (manifest_source_count != static_cast<int>(baseline_documents.size())) {

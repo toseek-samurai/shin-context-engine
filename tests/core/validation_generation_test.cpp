@@ -3,6 +3,7 @@
 #include "generation_admission.h"
 #include "worktree_state.h"
 #include "generated_io.h"
+#include "snapshot_verification.h"
 #include <chrono>
 
 namespace {
@@ -19,7 +20,42 @@ template<class Action> std::pair<int, Json> capture(Action action) {
     std::cout.rdbuf(previous);
     return {code, parse_json_text(out.str(), "command result")};
 }
+void comparison_order(const fs::path& base) {
+    RuntimeOptions options;
+    options.out_root = base / "comparison";
+    options.profile.automatic_project_files = true;
+    options.validation_generation = std::make_shared<ValidationGeneration>(options);
+    GeneratedOutput expected;
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    const std::string changed = "changed" + std::string(131072, 'x');
+    expected.files.emplace(manifest, std::string(changed.size(), 'x'));
+    expected.files.emplace("a", "abc");
+    expected.files.emplace("b", "missing");
+    expected.files.emplace("m", "ok");
+    expected.files.emplace("z", std::string(kConcurrentSnapshotBytes, 'x'));
+    write(options.out_root / "a", "abd");
+    write(options.out_root / "m", "ok");
+    write(options.out_root / "z", expected.files.at("z"));
+    write(options.out_root / manifest, changed);
+    for (unsigned workers : {1u, 2u, 4u}) {
+        const ScopedWorkerLimit limit(workers);
+        std::string id;
+        const auto drift = compare_generated_files(options, expected, &id);
+        expect(drift.missing_files == std::vector<std::string>{"b"} &&
+               drift.stale_files == std::vector<std::string>{"a", manifest} && id == fnv1a64(changed),
+               "parallel comparison changed the manifest digest or diagnostic order");
+        const auto check = compare_generated_files(options, expected);
+        expect(check.stale_files == drift.stale_files && check.missing_files == drift.missing_files,
+               "check and exact freshness disagree");
+    }
+    fs::remove(options.out_root / manifest);
+    std::string previous = "stale";
+    const auto missing = compare_generated_files(options, expected, &previous);
+    expect(previous.empty() && missing.missing_files == std::vector<std::string>{"b", manifest},
+           "a missing manifest inherited an earlier identity");
+}
 void test(const fs::path& base, const fs::path& registry) {
+    comparison_order(base);
     RuntimeOptions options;
     options.root = base / "root"; options.out_root = base / "index"; options.profile_dir = base / "profiles";
     auto profile = parse_json_text(read_file(registry / "generic-source.json"), "profile");
@@ -59,26 +95,126 @@ void test(const fs::path& base, const fs::path& registry) {
     catch (const CliError& error) { mismatch = error.code() == "file-changed-during-verification"; }
     fs::remove(options.root / "opening.js");
     expect(mismatch && probes == 0, "opening audit accepted a stale inventory or used an event hint");
+    // Staged validation may use the observed paths to schedule reads, but
+    // neither accurate stamps nor a quiet stream may stand in for the bytes.
+    const auto rejects_opening = [&](const WorktreeInventory& input) {
+        auto attempt = ValidationGeneration::for_refresh(options, [&] { ++probes; return true; });
+        try { (void)attempt->start_refresh(options, input); }
+        catch (const CliError&) { return probes == 0; }
+        return false;
+    };
+    auto wrong = prior;
+    wrong.source_facts.at("src/value.js").content_hash = fnv1a64("other");
+    expect(rejects_opening(wrong), "opening accepted a different hash with identical live stamps");
+    wrong = prior;
+    wrong.documents.at("README.md").content_hash = fnv1a64("other");
+    expect(rejects_opening(wrong), "opening accepted different document and source hashes");
+    wrong = prior;
+    wrong.source_facts.at("src/value.js").path = "src/alias.js";
+    expect(rejects_opening(wrong), "opening accepted a different recorded path");
+    fs::create_directory(options.root / "new-scope");
+    expect(rejects_opening(prior), "opening accepted a new empty ignore scope");
+    fs::remove(options.root / "new-scope");
+    write(options.root / "src/.gitignore", "absent.js\n");
+    expect(rejects_opening(prior), "opening accepted different rules with unchanged selection");
+    fs::remove(options.root / "src/.gitignore");
     auto shared = refresh();
-    const auto opening = shared->start_refresh(options, observe_worktree(options));
-    expect(opening == generation_fingerprint(options), "opening observation changed the fingerprint");
+    const auto started = generation_execution_count();
+    const auto baseline = observe_worktree(options);
+    const auto input_start = SteadyClock::now();
+    const auto opening = shared->start_refresh(options, baseline);
+    const auto input_ms = elapsed_ms_since(input_start);
+    const auto times = shared->metrics().at("candidate_inputs");
+    double accounted_ms = 0;
+    for (const auto* key : {"input_select_ms", "input_extract_ms", "input_assemble_ms", "input_fence_ms",
+                            "input_render_ms", "input_admit_ms"}) {
+        const auto ms = times.at(key).get<double>();
+        expect(ms >= 0, "negative opening interval");
+        accounted_ms += ms;
+    }
+    expect(times.size() == 6 && accounted_ms <= input_ms + 0.01, "opening intervals overlap");
+    expect(opening == generation_fingerprint(options) && generation_execution_count() == started + 1,
+           "opening must derive a fresh independent expectation with the same fingerprint");
     const auto generation = shared->acquire(options);
-    expect(generation && shared->acquire(options) == generation && shared->refresh_audit(options) &&
+    expect(generation && generation->files == expected.files && shared->acquire(options) == generation &&
+           generation_execution_count() == started + 1 && shared->refresh_audit(options) &&
            shared->metrics().at("metadata_only_files") == 3 * count &&
            shared->metrics().at("verified_source_files") == 0, "intermediate gates repeated full reads");
+    expect(!shared->metrics().contains("closing_ms"), "premature closing measurements");
+    const auto closing = SteadyClock::now();
     const auto evidence = shared->finish_refresh(options);
+    const auto closing_ms = elapsed_ms_since(closing);
+    const auto intervals = shared->metrics().at("closing_ms");
+    double elapsed = 0;
+    for (const auto* part : {"release", "before", "bytes", "after"}) {
+        const auto value = intervals.at(part).get<double>();
+        expect(value >= 0, "invalid closing interval");
+        elapsed += value;
+    }
+    expect(intervals.size() == 4 && elapsed <= closing_ms + .01, "overlapping closing measurements");
     expect(evidence && evidence->inventory.source_facts == observe_worktree(options).source_facts &&
            evidence->audit.scanned_files == count, "closing pass lost the audited inventory");
     expect(shared->metrics().at("full_passes") == 1 && shared->metrics().at("verified_source_files") == count &&
            !shared->acquire(options),
            "refresh did not finish with one independent byte check");
+    expect(shared->metrics().at("retained_bytes") == 0 && generation->files == expected.files,
+           "closing retained the cache or invalidated a caller's expectation");
+    // The earlier expectation is provisional. Reject a change before the
+    // first gate even with a quiet event stream. The closing check is also
+    // mandatory for an addition which is invisible to per-file stamps.
+    shared = refresh();
+    shared->start_refresh(options, observe_worktree(options));
+    write(options.root / "src/value.js", "export function value() { return 9; }\n");
+    expect(!shared->acquire(options) && !shared->finish_refresh(options),
+           "the first gate used an expectation after an intervening edit");
+    write(options.root / "src/value.js", "export function value() { return 7; }\n");
+    // Model a delayed event. A publisher with a staged expectation must
+    // propagate the live stamp mismatch even if every watch says quiet.
+    for (bool first_gate : {true, false}) {
+        auto publisher = options;
+        publisher.validation_checkpoint = [] {};
+        publisher.validation_generation = refresh();
+        auto& staged_validation = *publisher.validation_generation;
+        staged_validation.start_refresh(publisher, observe_worktree(publisher));
+        if (!first_gate) expect(validation_generated_output(publisher)->files == expected.files,
+                                "initial publisher gate failed");
+        const auto path = options.root / "src/value.js";
+        const auto stamp = fs::last_write_time(path);
+        const auto runs = generation_execution_count();
+        const auto replacement = base / "replacement.js";
+        write(replacement, "export function value() { return 9; }\n");
+        fs::remove(path);
+        fs::rename(replacement, path);
+        fs::last_write_time(path, stamp);
+        bool stopped = false;
+        try { (void)validation_generated_output(publisher); }
+        catch (const CliError& error) { stopped = error.code() == "file-changed-during-verification"; }
+        const auto metrics = staged_validation.metrics();
+        expect(stopped && generation_execution_count() == runs && metrics.at("invalidations") == 1 &&
+               metrics.at("retained_bytes") == 0 && !staged_validation.refresh_audit(publisher),
+               "publisher regenerated or retained a superseded expectation");
+        write(path, "export function value() { return 7; }\n");
+    }
+    shared = refresh();
+    shared->start_refresh(options, observe_worktree(options));
+    const std::weak_ptr<const GeneratedOutput> staged = shared->acquire(options);
+    expect(!staged.expired(), "missing staged expectation");
+    write(options.root / "later.js", "export const arrived = true;\n");
+    mismatch = false;
+    try { (void)shared->finish_refresh(options); }
+    catch (const CliError& error) { mismatch = error.code() == "file-changed-during-verification"; }
+    fs::remove(options.root / "later.js");
+    expect(mismatch && !shared->metrics().contains("closing_ms"),
+           "an omitted notification bypassed the staged closing check");
+    expect(staged.expired() && !shared->acquire(options), "a rejected close kept the expectation alive");
     const auto observed = [&] {
         auto input = std::make_unique<AuditedWorktree>();
         input->inventory = observe_worktree(options, &input->audit);
         return PublicationObservation{load_verified_snapshot(options.out_root), std::move(input)};
     };
     shared = refresh();
-    expect(shared->start_qualification(options, observed()) == opening, "cold opening missed generation inputs");
+    expect(shared->start_qualification(options, observed()) == opening &&
+           !shared->metrics().contains("candidate_inputs"), "cold opening repeated the staged audit");
     expect(shared->acquire(options) && shared->refresh_audit(options), "cold observation lost the source audit");
     const auto closed = shared->finish_refresh(options);
     expect(closed && closed->audit.scanned_files == count && shared->metrics().at("verified_source_files") == count,
@@ -232,6 +368,22 @@ void test(const fs::path& base, const fs::path& registry) {
            !assess_index_freshness(options, true).current, "self-consistent forged output bypassed expected bytes");
     write(manifest_path, manifest_bytes);
     write(artifact, original_artifact);
+
+    // The actual manifest identity includes every byte after a mismatch,
+    // even beyond the first block or past the end of the expectation.
+    auto same_length = manifest_bytes;
+    same_length.at(same_length.find('\n')) = ' ';
+    for (const auto& altered : {same_length, manifest_bytes + std::string(131073, ' '),
+                                std::string(65537, ' ') + manifest_bytes + "\t"}) {
+        write(manifest_path, altered);
+        const auto drift = assess_index_freshness(options, true);
+        expect(!drift.current && drift.stale_files == 1 && drift.snapshot_id == fnv1a64(altered),
+               "manifest comparison lost drift or stopped hashing at the first mismatch");
+    }
+    write(manifest_path, manifest_bytes);
+    const auto restored = assess_index_freshness(options, true);
+    expect(restored.current && restored.snapshot_id == fnv1a64(manifest_bytes),
+           "manifest drift survived restoration of the exact bytes");
 
     // Change only whitespace, retaining both size and meaning. A parsed
     // manifest must not authorize an edit made during the source audit.

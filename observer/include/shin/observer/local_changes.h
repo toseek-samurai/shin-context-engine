@@ -18,10 +18,13 @@ public:
     // Invalid arguments throw Error; native/setup/predicate failures are unhealthy.
     // macOS can share a native stream over sibling containers. Logical
     // roots, identity fences and invalidation tokens remain per subscriber.
+    // Event hits only. Unlike the predicate, this does not run while
+    // enumerating directories to install watches on Linux.
+    using Event = std::function<void(const fs::path&, bool directory)>;
     LocalChanges(std::vector<fs::path> roots,
                  std::function<bool(const fs::path&, bool directory)> relevant,
                  std::function<void()> notify = {}, std::vector<fs::path> stream_roots = {},
-                 Start start = Start::required);
+                 Start start = Start::required, Event event = {});
     ~LocalChanges();
     LocalChanges(const LocalChanges&) = delete;
     LocalChanges& operator=(const LocalChanges&) = delete;
@@ -46,22 +49,28 @@ public:
 #ifdef __APPLE__
         Membership delivery = Membership::quiet;
         double serialized_ms = 0, native_ms = 0, callbacks_ms = 0;
-        double bounded_wait_ms = 0, inventory_ms = 0, interrupted_ms = 0;
+        double bounded_wait_ms = 0, inventory_ms = 0;
+        const char* waiting_on = nullptr; // Static stage name sampled at timeout.
 #endif
     };
     void flush(FlushTiming* timing = nullptr);
 #ifdef __APPLE__
-    // A false result requires an independent inventory or a successful
-    // completion from this exact call. A peer's drain has no such signal.
-    bool flush_for_query(std::function<bool()>& completed, FlushTiming* timing = nullptr);
+    // False requires a complete independent inventory. A late callback
+    // cannot certify edits made after the native flush started.
+    bool flush_for_query(FlushTiming* timing = nullptr);
+    // Only for an optional checkpoint after the coordinator observed a
+    // change. A miss requires a new full observation without that checkpoint.
+    bool flush_for_change(FlushTiming& timing) noexcept;
 #endif
     // Establish a baseline before a full read. No previously observed
     // inventory or checkpoint may be reused on the strength of this call.
     bool begin_observation() noexcept;
-    Membership membership_since(std::uint64_t epoch) noexcept;
+    // Only provisional staging splits its one wait across two fresh probes.
+    enum class DrainBudget { full, half };
+    Membership membership_since(std::uint64_t epoch, DrainBudget budget = DrainBudget::full) noexcept;
 
 private:
-    Membership drain_for_membership() noexcept;
+    Membership drain_for_membership(DrainBudget budget = DrainBudget::full) noexcept;
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

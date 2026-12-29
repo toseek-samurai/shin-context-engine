@@ -79,8 +79,8 @@ std::size_t candidate_row_count(const CandidateRows& candidates) {
            candidates.contracts.size() + candidates.runbooks.size();
 }
 
-void merge_candidate_set(std::set<int>& target, const std::set<int>& source) {
-    target.insert(source.begin(), source.end());
+void merge_candidate_set(CandidateIds& target, const CandidateIds& source) {
+    target.merge_sorted(source.begin(), source.end());
 }
 
 bool try_merge_candidate_group(CandidateRows& target, const CandidateRows& source) {

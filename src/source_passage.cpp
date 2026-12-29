@@ -227,6 +227,44 @@ bool SourcePassageQuery::adjacent_words(std::size_t left, std::size_t right) con
     return std::search(phrases.begin(), phrases.end(), pair.begin(), pair.end()) != phrases.end();
 }
 
+// A compact endpoint pair may carry no other literal term in the test.
+// Require the same unit after both endpoint words in the question, both
+// parameters together, and an independent literal in the visible header.
+bool SourcePassageQuery::parameter_pair(std::string_view prefix, std::string_view condition) const {
+    if (range_start.empty() || prefix.empty()) return false;
+    static const re2::RE2 compare(R"(^\s*if\s*\(\s*([a-z]{5,48})\s*[<>]=?\s*([a-z]{5,48})\s*(?:\)|&&|\|\|))");
+    std::string_view a, b;
+    if (!re2::RE2::PartialMatch(condition, compare, &a, &b)) return false;
+    if (a.starts_with(range_end)) std::swap(a, b);
+    if (!a.starts_with(range_start) || !b.starts_with(range_end)) return false;
+    const auto unit = a.substr(range_start.size());
+    if (unit.size() < 3 || unit != b.substr(range_end.size())) return false;
+    const auto term = words.lower_bound(unit);
+    if (term == words.end() || !term->first.starts_with(unit) ||
+        (std::next(term) != words.end() && std::next(term)->first.starts_with(unit))) return false;
+    const auto left = words.find(range_start)->second, right = words.find(range_end)->second;
+    if (!adjacent_words(left, term->second) || !adjacent_words(right, term->second)) return false;
+    auto rest = prefix;
+    while (const auto call = next_callable(rest)) {
+        if (call->statement) continue;
+        const auto signature = prefix.substr(0, prefix.size() - rest.size());
+        if (!signature.ends_with('{')) continue;
+        const auto args = signature.substr(signature.rfind('('));
+        // An identifier in a default value can refer to a global.
+        if (args.find('=') != args.npos || !mentions_identifier(args, a) || !mentions_identifier(args, b)) continue;
+        const auto other = word_bits(call->name) & ~((std::uint64_t{1} << left) |
+            (std::uint64_t{1} << right) | (std::uint64_t{1} << term->second));
+        if (!other) continue;
+        int depth = 1;
+        for (char ch : rest) {
+            if (ch == '{') ++depth;
+            if (ch == '}' && --depth == 0) return false;
+        }
+        return depth == 1;
+    }
+    return false;
+}
+
 // A declaration may have an extra verb or qualifier at either end.
 // Require the entire remaining phrase in order, with no intervening gaps.
 bool SourcePassageQuery::spells_compound(std::string_view name, std::size_t count) const {

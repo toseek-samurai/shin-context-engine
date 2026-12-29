@@ -1,6 +1,7 @@
 #pragma once
 
 #include "product_version.h"
+#include "native_body.h"
 
 #include <algorithm>
 #include <array>
@@ -51,7 +52,7 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 
 inline const fs::path kGeneratedDir = fs::path("docs") / "kb" / "generated";
-inline const std::string kGeneratorVersion = "shin-generator-v31-block-lexical";
+inline const std::string kGeneratorVersion = "shin-generator-v32-compact-rows";
 inline constexpr std::size_t kMaxSectionIndexedTextBytes = 16384;
 inline constexpr std::size_t kMaxDocumentIndexedTextBytes = 131072;
 inline const std::string kMatchingMode = "field-aware-v1";
@@ -323,30 +324,27 @@ inline std::string_view call_resolution_name(CallResolution resolution) {
     return call_resolution_names.at(static_cast<std::size_t>(resolution));
 }
 
-// Generated rows own all strings. Decoded edges borrow paths, display
-// text, source symbols and classification labels from the graph.
-template<class BoundString>
-struct LinkFields {
-    BoundString path;
-    BoundString kind;
-    BoundString text;
+// Generated rows own their strings. The reader packs the same evidence
+// separately, so changing a traversal index cannot change the wire format.
+struct LinkRow {
+    std::string path;
+    std::string kind;
+    std::string text;
     std::string target;
-    BoundString status;
-    BoundString resolved_path;
+    std::string status;
+    std::string resolved_path;
     int line = 1;
     int target_start_line = 0;
     int target_end_line = 0;
-    BoundString target_range_origin{};
+    std::string target_range_origin{};
     // A lexical owner is identified by declaration, never inferred from
     // a filename or the proximity of two lines in a rendered snippet.
-    BoundString source_symbol{};
+    std::string source_symbol{};
     int source_start_line = 0;
-    BoundString resolution_reason{};
-    BoundString target_class{};
+    std::string resolution_reason{};
+    std::string target_class{};
     CallResolution call_resolution = CallResolution::direct;
 };
-
-using LinkRow = LinkFields<std::string>;
 
 struct DecisionRow {
     std::string id;
@@ -419,10 +417,12 @@ struct SourceFactSource {
     std::string status;
     FileMetadata metadata;
     bool has_metadata = false;
+    std::uint32_t java_write_keys = 0;
     std::string routing_terms{};
     std::vector<SourceDescription> descriptions{};
     // Derived from source bytes on every scan, including extraction reuse.
     std::vector<std::pair<int, std::uint64_t>> behaviors{};
+    std::vector<NativeBody> native_bodies{};
 };
 
 struct SourceFactBuildResult {
@@ -619,6 +619,8 @@ struct BuildPhaseTimings {
     double read_sources_ms = 0.0;
     double document_rows_ms = 0.0;
     double source_facts_ms = 0.0;
+    // Subset of source_facts_ms, ending before cross-file assembly.
+    double source_extract_ms = 0.0;
     double authority_rows_ms = 0.0;
     double sort_rows_ms = 0.0;
     double final_counts_ms = 0.0;
@@ -629,15 +631,54 @@ struct BuildPhaseTimings {
     double total_generate_ms = 0.0;
 };
 
+// Selections stay sorted from the postings through the offset reader.
+// Expose const iterators only. A row always contributes at most one vote.
+class CandidateIds {
+public:
+    CandidateIds() = default;
+    CandidateIds(std::initializer_list<int> ids) {
+        for (int id : ids) insert(id);
+    }
+    auto begin() const { return ids_.begin(); }
+    auto end() const { return ids_.end(); }
+    auto rbegin() const { return ids_.rbegin(); }
+    std::size_t size() const { return ids_.size(); }
+    bool empty() const { return ids_.empty(); }
+    auto lower_bound(int id) const { return std::lower_bound(begin(), end(), id); }
+    bool contains(int id) const { return std::binary_search(begin(), end(), id); }
+    bool operator==(const CandidateIds&) const = default;
+    void clear() { std::vector<int>().swap(ids_); }
+    void insert(int id) {
+        if (empty() || ids_.back() < id) ids_.push_back(id);
+        else {
+            const auto pos = lower_bound(id);
+            if (*pos != id) ids_.insert(pos, id);
+        }
+    }
+    template<class Predicate> void retain(Predicate keep) {
+        std::erase_if(ids_, [&](int id) { return !keep(id); });
+    }
+    // The inputs are normalized postings or another selection.
+    template<class Iterator> void merge_sorted(Iterator first, Iterator last) {
+        if (first == last) return;
+        if (empty() || ids_.back() < *first) {
+            ids_.insert(ids_.end(), first, last);
+            return;
+        }
+        std::vector<int> combined;
+        combined.reserve(size() + static_cast<std::size_t>(std::distance(first, last)));
+        std::set_union(begin(), end(), first, last, std::back_inserter(combined));
+        ids_ = std::move(combined);
+    }
+private:
+    std::vector<int> ids_;
+};
+
 struct CandidateRows {
     bool from_terms_index = false;
     bool term_index_coverage_complete = false;
     std::size_t discovered_row_count = 0;
-    std::set<int> sections;
-    std::set<int> facts;
-    std::set<int> decisions;
-    std::set<int> contracts;
-    std::set<int> runbooks;
+    CandidateIds sections, facts, decisions, contracts, runbooks;
     // Optional rejection mask for sequential Brief scoring only. Never a
     // row list or authority to admit an over-budget indexed plan.
     std::vector<std::uint64_t> fact_scan_mask{};

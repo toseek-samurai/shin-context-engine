@@ -1,5 +1,6 @@
 #include "context_internal.h"
 #include "generated_snapshot.h"
+#include "incremental_sources.h"
 #include "project_files.h"
 #include "simdjson/simdjson.h"
 #include <mutex>
@@ -206,24 +207,41 @@ RetrievalUnitKey retrieval_unit_key(const FactRow& row, const std::set<std::stri
     return key;
 }
 
-std::string render_document_row_index(const GeneratedRows& rows) {
+std::string render_document_row_index(const GeneratedRows& rows, const FactPublicationPlan* plan) {
     std::map<std::string, Json> owners;
     Json totals = Json::object();
+    const auto add = [&](std::string_view store, const std::string& path, std::size_t first, std::size_t count) {
+        if (project_path_too_long(path))
+            throw_index_error("index-too-large", "Cannot publish a document row owner path longer than " +
+                              std::to_string(kMaxProjectPathBytes) + " bytes.");
+        auto& owner = owners[path];
+        owner["path"] = path;
+        owner[store] = Json::array({first, first + count});
+    };
     const auto append = [&](std::string_view store, const auto& records) {
         totals[store] = records.size();
-        for (std::size_t id = 0; id < records.size(); ++id) {
-            if (project_path_too_long(records[id].path))
-                throw_index_error("index-too-large", "Cannot publish a document row owner path longer than " +
-                                  std::to_string(kMaxProjectPathBytes) + " bytes.");
-            auto& owner = owners[records[id].path];
-            owner["path"] = records[id].path;
-            auto& range = owner[store];
-            if (range.is_null()) range = Json::array({id, id + 1});
-            else range[1] = id + 1;
+        for (std::size_t first = 0, end; first < records.size(); first = end) {
+            end = first + 1;
+            while (end < records.size() && records[end].path == records[first].path) ++end;
+            add(store, records[first].path, first, end - first);
         }
     };
     append("sections", rows.sections);
-    append("facts", rows.facts);
+    if (plan && !plan->ranges.empty()) {
+        // The same logical offsets drive the lexical merge. The remaining
+        // in-memory rows contain only facts that still need encoding.
+        std::size_t next = 0;
+        for (const auto& range : plan->ranges) {
+            const auto& segment = range.output();
+            if (!segment.count || segment.first != next || segment.count > plan->published_rows - next)
+                throw_index_error("fact-generation-failed", "Discontinuous fact owner ranges.");
+            add("facts", range.path(), next, segment.count);
+            next += segment.count;
+        }
+        if (next != plan->published_rows)
+            throw_index_error("fact-generation-failed", "Incomplete fact owner ranges.");
+        totals["facts"] = next;
+    } else append("facts", rows.facts);
     append("decisions", rows.decisions);
     append("contracts", rows.contracts);
     append("runbooks", rows.runbooks);
@@ -247,16 +265,21 @@ std::optional<std::vector<CandidateRows>> filter_document_groups(
     bool include_independent = false) {
     const auto lease = read_owner_index(options);
     const auto& index = *lease;
-    std::set<std::size_t> admitted;
+    // Groups are visited in order. Multiple matching sections, aliases
+    // or stores belonging to one document count only once per group.
+    struct Coverage {
+        std::size_t count = 0, last_group = 0;
+        bool admitted = false;
+    };
+    std::vector<Coverage> covered(index.documents);
     if (ordinary != nullptr) {
         for (std::size_t store = 0; store < kStores.size(); ++store) {
             if (store == 1) continue;
             for (const int row : ordinary->*kMembers[store]) {
-                admitted.insert(row_owner(index.stores[store], row));
+                covered[row_owner(index.stores[store], row)].admitted = true;
             }
         }
     }
-    std::vector<std::set<std::size_t>> covered(index.documents);
     for (std::size_t group = 0; group < group_count; ++group) {
         const auto& rows = load_group(group);
         if (!rows.from_terms_index || !rows.term_index_coverage_complete) return std::nullopt;
@@ -264,7 +287,11 @@ std::optional<std::vector<CandidateRows>> filter_document_groups(
             if (store == 1) continue;
             for (const int row : rows.*kMembers[store]) {
                 const auto owner = row_owner(index.stores[store], row);
-                if (store != 1 && documents.contains(index.paths[owner])) covered[owner].insert(group);
+                auto& state = covered[owner];
+                if ((!state.count || state.last_group != group) && documents.contains(index.paths[owner])) {
+                    state.last_group = group;
+                    ++state.count;
+                }
             }
         }
     }
@@ -282,8 +309,8 @@ std::optional<std::vector<CandidateRows>> filter_document_groups(
                 const auto& document = covered[owner];
                 const bool independent = store == 1 || !documents.contains(index.paths[owner]);
                 if ((include_independent && independent) ||
-                    (!independent && !admitted.contains(owner) &&
-                     document.size() >= static_cast<std::size_t>(required))) {
+                    (!independent && !document.admitted &&
+                     document.count >= static_cast<std::size_t>(required))) {
                     (selected.*kMembers[store]).insert(row);
                     ++selected.discovered_row_count;
                     if (selected.discovered_row_count > kMaxIndexedCandidateRows) {

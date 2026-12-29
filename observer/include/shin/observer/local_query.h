@@ -5,6 +5,7 @@
 namespace shin::context { struct Profile; class GeneratedSnapshot; class GenerationAdmission; struct PreloadedSourceCache; }
 
 namespace shin::observer {
+struct LocalReadLane;
 struct LocalReaderQualification {
     std::shared_ptr<const shin::context::GeneratedSnapshot> snapshot;
     std::shared_ptr<const shin::context::GenerationAdmission> admission;
@@ -13,7 +14,8 @@ struct LocalReaderQualification {
     shin::context::PreloadedSourceCache* preloaded_cache = nullptr;
     std::string_view committed_seal = {};
 };
-// One serial, process-owned reader. Preparation is admitted by local_project;
+// Process-owned generation. Full automatic reads can share its immutable
+// snapshot. Edit selections, inspection and lifecycle transitions are serial.
 // Full readers require qualification; retained readers require the explicit
 // approved profile and selected-source verification with partial coverage.
 class LocalQuerySession {
@@ -30,12 +32,16 @@ public:
     bool can_retain_sources() const;
     // Once per serial reader, without changing its snapshot or readiness.
     void release_for_selection() noexcept;
-    enum class ReadMode { current, notify_on_edit, selected_only };
+    enum class ReadMode { current, notify_on_edit, selected_only, published_first };
     // A deferred lookup returns null before delivering any evidence.
     Json execute(const LocalProjectRequest& request, ReadMode mode = ReadMode::current,
-                 std::string_view selection_inventory = {});
+                 std::string_view selection_inventory = {}, std::string_view selection_edits = {},
+                 const std::function<void()>& edit_progress = {}, Json* reader_intervals = nullptr,
+                 LocalReadLane* lane = nullptr);
     Json description() const;
 private:
+    friend Json local_project(const LocalProjectRequest&);
+    void take_classifications();
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

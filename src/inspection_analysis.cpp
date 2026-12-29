@@ -8,7 +8,7 @@ namespace shin::context {
 namespace {
 
 [[noreturn]] void invalid_options() {
-    throw_usage_error("invalid-inspect-view", "Use surface alone, context with symbol and optional declaration line, "
+    throw_usage_error("invalid-inspect-view", "Use surface or contracts alone, context with symbol and optional declaration line, "
                       "or impact with 1-16 current line ranges or deletion markers.");
 }
 
@@ -41,7 +41,7 @@ void validate_inspection(const Json& analysis, const std::string& symbol) {
         (analysis.size() == 1 || (analysis.size() == 2 && analysis.contains("line") &&
                                   valid_line(analysis.at("line"))))) return;
     if (!symbol.empty()) invalid_options();
-    if (view == "surface" && analysis.size() == 1) return;
+    if ((view == "surface" || view == "contracts") && analysis.size() == 1) return;
     if (view != "impact" || analysis.size() != 2 || !analysis.contains("changes")) invalid_options();
     const auto& ranges = analysis.at("changes");
     if (!ranges.is_array() || ranges.empty() || ranges.size() > 16) invalid_options();
@@ -96,30 +96,27 @@ std::string InspectionInputs::read(const std::string& path) {
 }
 
 void InspectionRows::add(Json item) {
+    if (contract_keys) {
+        if (std::none_of(contract_keys->begin(), contract_keys->end(),
+                         [&](const auto& key) { return matching_contract_sites(key, item); })) return;
+        item["path"] = contract_path;
+    }
     if (total++ < offset || items.size() >= page_limit) return;
     items.push_back(std::move(item));
 }
 
-Json inspect_analysis(const RuntimeOptions& options, const Json& manifest, const std::string& snapshot,
-                      const std::string& path, const std::string& symbol, const std::string& cursor,
-                      const Json& analysis) {
-    const auto root = options.root.generic_string();
-    const auto binding = Json::array({root, snapshot, path, symbol, analysis}).dump();
-    InspectionRows rows;
-    rows.offset = page_offset(binding, cursor);
-    InspectionInputs files(options.root, manifest);
-    if (!files.bindings.contains(path))
-        throw_usage_error("source-read-unknown-file", "Inspection requires a scanned file from the current snapshot.");
-    if (analysis.at("view") == "surface") inspect_script_surface(files, path, rows);
-    else inspect_symbols(options, files, path, symbol, analysis, rows);
+namespace {
+
+Json finish_inspection(const InspectionInputs& files, InspectionRows& rows, const std::string& snapshot,
+                       const std::string& path, const Json& analysis, const std::string& binding) {
     if (rows.offset && rows.offset >= rows.total)
         throw_usage_error("invalid-inspect-cursor", "This page is outside the inspection.");
     Json result = make_result_document("shin.file-inspection.v1", "inspect", true);
-    result.update({{"root", root}, {"path", path}, {"snapshot_id", snapshot},
+    result.update({{"root", files.root.generic_string()}, {"path", path}, {"snapshot_id", snapshot},
                    {"verification_paths", Json::array()}, {"analysis", std::move(rows.summary)}});
     for (const auto& [file, before] : files.opened) {
-        if (profile_path_contains_symlink(options.root, file) || file_metadata(options.root / file) != before)
-            throw_file_changed_during_verification(options.root / file);
+        if (profile_path_contains_symlink(files.root, file) || file_metadata(files.root / file) != before)
+            throw_file_changed_during_verification(files.root / file);
         result["verification_paths"].push_back({{"path", file}});
     }
     auto& out = result["analysis"];
@@ -129,12 +126,50 @@ Json inspect_analysis(const RuntimeOptions& options, const Json& manifest, const
     for (;;) {
         const auto next = rows.offset + items.size();
         out["remaining"] = rows.total - next;
-        out["next_cursor"] = next < rows.total ? Json(page_cursor(binding, next)) : Json(nullptr);
+        out["next_cursor"] = !binding.empty() && next < rows.total ? Json(page_cursor(binding, next)) : Json(nullptr);
         // Leave room for the client's snapshot and workspace envelope.
         if (out.dump(0).size() <= 6144 && result.dump(2).size() + 1 <= 64 * 1024) return result;
         if (items.size() <= 1) throw_usage_error("inspect-page-budget", "A single analysis item exceeds the inspection budget.");
         items.erase(items.size() - 1);
     }
+}
+
+} // namespace
+
+Json inspect_analysis(const RuntimeOptions& options, const Json& manifest, const std::string& snapshot,
+                      const std::string& path, const std::string& symbol, const std::string& cursor,
+                      const Json& analysis) {
+    const auto binding = Json::array({options.root.generic_string(), snapshot, path, symbol, analysis}).dump();
+    InspectionRows rows;
+    rows.offset = page_offset(binding, cursor);
+    InspectionInputs files(options.root, manifest);
+    if (!files.bindings.contains(path))
+        throw_usage_error("source-read-unknown-file", "Inspection requires a scanned file from the current snapshot.");
+    if (analysis.at("view") == "surface") inspect_script_surface(files, path, rows);
+    else if (analysis.at("view") == "contracts") inspect_contracts(files, path, rows);
+    else inspect_symbols(options, files, path, symbol, analysis, rows);
+    return finish_inspection(files, rows, snapshot, path, analysis, binding);
+}
+
+Json inspect_contract_candidates(const RuntimeOptions& options, const Json& manifest, const std::string& snapshot,
+                                 const Json& analysis, const std::vector<std::string>& paths, bool truncated) {
+    InspectionInputs files(options.root, manifest);
+    InspectionRows rows;
+    rows.contract_keys = &analysis.at("keys");
+    for (const auto& path : paths) {
+        if (!files.bindings.contains(path))
+            throw_index_error("source-read-invalid-binding", "Unbound contract candidate.", false);
+        if (!files.available(path) || Json(path).dump().size() > 1800) {
+            rows.gaps.emplace("contract-file-budget");
+            truncated = true;
+            continue;
+        }
+        rows.contract_path = path;
+        inspect_contracts(files, path, rows);
+    }
+    rows.summary = {{"scope", "indexed-contract-candidates"}, {"files_checked", files.opened.size()},
+                    {"candidates_truncated", truncated}, {"runtime_verified", false}};
+    return finish_inspection(files, rows, snapshot, {}, analysis, {});
 }
 
 } // namespace shin::context

@@ -26,6 +26,11 @@ struct AdmissionTimings {
     double inputs_ms = 0;
     double outputs_ms = 0;
     unsigned membership_walks = 0;
+    // Wall times within the joint transfer. The two dedicated streams
+    // can overlap. A shared queue is timed once, never apportioned.
+    double source_read_ms = 0;
+    double artifact_read_ms = 0;
+    double mixed_read_ms = 0;
 };
 
 // A process-local checkpoint for idle reconciliation under uninterrupted native
@@ -58,6 +63,19 @@ std::string generation_fingerprint(const RuntimeOptions& options, const Worktree
 // inventory and metadata; it is not a new content audit or source-read authority.
 class GenerationAdmission {
 public:
+    // A replacement reader can assemble its own evidence while the publisher
+    // is still working. No admission is available until the committed receipt
+    // matches and the current inputs and outputs pass a fresh check. Keep the
+    // same publication lock across both operations. A failed attempt consumes it.
+    class PendingReader {
+    public:
+        PendingReader(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
+                      std::function<bool()> membership, std::unique_ptr<AuditedWorktree> sources);
+        std::shared_ptr<const GenerationAdmission> confirm(const RuntimeOptions& options,
+            const VerifiedSnapshot& snapshot, const std::string& qualified_fingerprint) &&;
+    private:
+        std::unique_ptr<GenerationAdmission> observation_;
+    };
     // Optional observations come from a fresh verified load under the same
     // publication lock, never a persisted metadata cache. They only deduplicate
     // output hashing; source observation and final verify_content remain required.
@@ -114,6 +132,7 @@ public:
     const std::string& fingerprint() const noexcept { return fingerprint_; }
 
 private:
+    bool matches_qualification(const std::string& qualified_fingerprint) const;
     explicit GenerationAdmission(const RuntimeOptions& options, const VerifiedSnapshot* observed_snapshot = nullptr,
                                  bool audit_automatic_sources = false, const WorktreeInventory* expected_sources = nullptr,
                                  std::function<bool()> unchanged_source_membership = {},
@@ -137,7 +156,8 @@ private:
                         AdmissionTimings* timings = nullptr) const;
     void verify_outputs(const RuntimeOptions& options) const;
     void verify_snapshot_bytes(const VerifiedSnapshot& snapshot) const;
-    void append_source_files(std::map<fs::path, FileFingerprint>& files) const;
+    const WorktreeInventory* prepare_sources(const RuntimeOptions& options,
+                                              std::map<fs::path, FileFingerprint>& files) const;
     void append_output_files(std::map<fs::path, FileFingerprint>& files) const;
     fs::path root_, out_root_;
     std::string profile_hash_, fingerprint_, portable_fingerprint_, snapshot_;

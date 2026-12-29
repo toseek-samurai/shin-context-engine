@@ -58,6 +58,10 @@ SourceFocus source_query_focus(std::string_view query, const std::vector<std::st
         });
     };
     if (any({"docs", "readme", "handbook"})) return SourceFocus::documentation;
+    if (any({"guide", "guides", "manual", "manuals"})) {
+        static const re2::RE2 requested(R"((?i)\b(?:which|what|in)\s+(?:the\s+)?(?:guides?|manuals?)\b)");
+        if (re2::RE2::PartialMatch(query, requested)) return SourceFocus::documentation;
+    }
     if (any({"documentation"})) {
         // A transformation can consume or produce documentation. A request
         // to read documentation about the same operation keeps file focus.
@@ -364,8 +368,22 @@ QuestionIntent source_question_intent(const std::vector<std::string>& words) {
         usage_predicate = true;
         if (by && (word == "called" || word == "invoked")) passive = true;
     }
+    // In "during a network call" the last word describes the context.
+    // Preserve any actual relation verb earlier in the question.
+    const auto relation_verb = [&](std::string_view word) {
+        const auto found = std::find(words.begin(), words.end(), word);
+        if (found == words.end()) return false;
+        if (found + 1 != words.end()) return true;
+        for (std::size_t n = 3; n <= 5 && n <= words.size(); ++n) {
+            const auto& when = words[words.size() - n];
+            const auto& article = words[words.size() - n + 1];
+            if ((when == "during" || when == "before" || when == "after") &&
+                (article == "a" || article == "an" || article == "the")) return false;
+        }
+        return true;
+    };
     const bool outgoing = has({"callee", "callees"}) || (passive && !ends_by) ||
-        (has({"does", "do"}) && has({"what", "which"}) && has({"call", "invoke"}));
+        (has({"does", "do"}) && has({"what", "which"}) && (relation_verb("call") || has({"invoke"})));
     // Singular "reference" can name a value within a noun phrase.
     // A plural subject in "which functions reference ..." remains a verb.
     const bool reference_verb = has({"reference"}) && !adjacent("a", "reference") &&
@@ -386,13 +404,14 @@ QuestionIntent source_question_intent(const std::vector<std::string>& words) {
         (adjacent("can", "use") || adjacent("could", "use") || adjacent("may", "use"));
     // An import can be the object being processed. In particular, in
     // "what stops imports from ..." the main verb is not "imports".
-    const bool import_verb = (has({"import"}) && !adjacent("an", "import") && !adjacent("the", "import")) ||
+    const bool import_verb = (relation_verb("import") && !adjacent("an", "import") && !adjacent("the", "import")) ||
         (has({"imports"}) && !(adjacent("imports", "from") &&
           has({"stop", "stops", "prevent", "prevents", "keep", "keeps", "block", "blocks"})));
     const bool incoming = (!participant && has({"caller"})) || has({"callers", "callsites", "dependents", "usages"}) ||
         adjacent("call", "site") || adjacent("call", "sites") ||
         (has({"who", "what", "which"}) && (reference_verb || import_verb || has({"calls", "uses", "references", "invokes",
-             "call", "invoke", "render", "renders"}) || (has({"use"}) && !passive && !capability)) && !has({"does", "do"})) ||
+             "invoke", "render", "renders"}) || relation_verb("call") ||
+             (relation_verb("use") && !passive && !capability)) && !has({"does", "do"})) ||
         (has({"where", "who", "how"}) && usage_predicate);
     if (incoming && outgoing) return Intent::literal;
     if (outgoing) return Intent::callees;

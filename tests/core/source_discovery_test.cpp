@@ -1,4 +1,5 @@
 #include "source_discovery.h"
+#include "source_discovery_fixture.h"
 #include "source_glossary.h"
 #include "source_terminology.h"
 #include "source_passage.h"
@@ -6,16 +7,20 @@
 #include "source_behavior.h"
 #include "source_evidence.h"
 #include "source_query_terms.h"
+#include "source_implementation.h"
+#include "source_read.h"
 #include "project_files.h"
 #include "context_internal.h"
 #include "generated_io.h"
 #include "generated_snapshot.h"
+#include "inspection_analysis.h"
 #include "source_cache.h"
 #include "source_cache_sqlite.h"
 #include "incremental_index.h"
 #include "source_context.h"
 #include "source_routing.h"
 #include "source_relations.h"
+#include "script_modules.h"
 #include "source_syntax.h"
 #include "incremental_sources.h"
 #include "generation_admission.h"
@@ -32,48 +37,9 @@
 
 namespace shin::context {
 namespace {
-void expect(bool value, const char* message) {
-    if (!value) throw std::runtime_error(message);
-}
-template<typename Callback> void rejected(Callback callback, const std::string& code = "") {
-    try { callback(); } catch (const CliError& error) {
-        expect(code.empty() || error.code() == code, "unexpected refusal code");
-        return;
-    }
-    throw std::runtime_error("expected source discovery refusal");
-}
-class Fixture {
-public:
-    explicit Fixture(const fs::path& parent) : base(parent / ("source-discovery-" + std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count()))) {
-        options.root = fs::absolute(base / "root");
-        options.out_root = fs::absolute(base / "index");
-        options.profile.id = "source-discovery-fixture";
-        options.profile.config_hash = "source-discovery-fixture-v1";
-        options.profile.root_files = {"README.md"};
-        options.profile.source_fact_roots = {"src"};
-        options.profile.source_fact_extensions = {".cpp", ".sql", ".rsx"};
-        options.profile.source_fact_extractors = {"language"};
-        options.profile.source_fact_max_file_bytes = 2 * 1024 * 1024;
-        write("README.md", "# Authentication boundary reference\n\nneedleExactMarker document only.\n");
-    }
-    ~Fixture() { std::error_code error; fs::remove_all(base, error); }
-    void write(const std::string& path, const std::string& text) {
-        fs::create_directories((options.root / path).parent_path());
-        std::ofstream stream(options.root / path, std::ios::binary);
-        stream << text;
-        stream.close();
-        expect(!stream.fail(), "write fixture");
-    }
-    void publish() {
-        const auto generated = generate_outputs(options.profile, options.root);
-        shin::generated_io::IndexLock lock(options.out_root, shin::generated_io::LockMode::exclusive,
-                                           shin::generated_io::LockTarget::writer);
-        shin::generated_io::publish_snapshot(options.out_root, kGeneratedDir, generated.files);
-    }
-    fs::path base;
-    RuntimeOptions options;
-};
+using discovery_test::Fixture;
+using discovery_test::expect;
+using discovery_test::rejected;
 
 void source_capacity_checks(const fs::path& parent) {
     // Extraction and discovery must share the reviewed file-count budget.
@@ -109,6 +75,21 @@ void check(const fs::path& parent) {
     f.write("src/auth.cpp", "// authentication boundary needleExactMarker\nint authorize() { return 1; }\n");
     f.write("src/query.sql", "SELECT uniquePayloadMarker FROM source_table;\n");
     f.write("src/empty.rsx", "");
+    expect(observed_link_exists(true, f.options.root, "src") &&
+           observed_link_exists(true, f.options.root, "src/auth.cpp") &&
+           !observed_link_exists(true, f.options.root, "src/../src/auth.cpp") &&
+           !observed_link_exists(true, f.options.root, "src/auth.cpp/child") &&
+           !observed_link_exists(true, f.options.root, "missing/file.cpp"), "document link target types");
+#ifndef _WIN32
+    const auto alias = f.options.root / "alias";
+    fs::create_directory_symlink("src", alias);
+    expect(!observed_link_exists(true, f.options.root, "alias") &&
+           !observed_link_exists(true, f.options.root, "alias/auth.cpp"), "never follow a document link through a symlink");
+    fs::remove(alias);
+    fs::create_directory(alias);
+    expect(observed_link_exists(true, f.options.root, "alias"), "link observations cannot be cached across checks");
+    fs::remove(alias);
+#endif
     const std::string secret = "sk-" + std::string(64, 'Q');
     f.write("src/secret.cpp", "// privateMarker token = \"" + secret + "\";\n");
     f.publish();
@@ -401,6 +382,209 @@ std::string billing_source() {
     text += "bool compare_invoice_rows(int left, int right) {\n";
     for (int i = 0; i < 36; ++i) text += "    if (left < 0) return false;\n";
     return text + "    return left == right;\n}\nint adjacentUnrelatedFunction() { return 100; }\n";
+}
+
+void decision_window_checks(const fs::path& parent) {
+    Fixture f(parent);
+    std::string text = "bool accept_dispatch(int zone, bool stale) {\n"
+                       "    if (zone < 0) return false;\n"
+                       "    auto candidate = inspect(zone);\n";
+    for (int i = 0; i < 38; ++i) text += "    candidate = next_candidate(candidate);\n";
+    text += "    // if (candidate.at(\"blocked-region\")) return stale;\n";
+    const auto decoy = text.size();
+    for (int i = 0; i < 31; ++i) text += "    candidate = update(candidate);\n";
+    const auto expected = text.size();
+    text += "    if (candidate.at(\"blocked-region\")) return false;\n"
+            "    return !stale;\n}\n"
+            "bool outside() { return candidate.at(\"blocked-region\"); }\n"
+            "bool submit(int zone) { return accept_dispatch(zone, false); }\n";
+    f.write("src/shipping.cpp", text);
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    const auto question = "Where does accept_dispatch check blocked-region before dispatch?";
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex index(binding, f.base / "cache");
+        const auto result = index.context_at_snapshot(binding, question);
+        const auto& bodies = result.at("context").at("bodies");
+        const auto detail = std::find_if(bodies.begin(), bodies.end(), [&](const Json& item) {
+            return item.at("path") == "src/shipping.cpp" && item.at("byte_start") <= expected &&
+                   item.at("byte_end") > expected;
+        });
+        expect(detail != bodies.end() && detail->at("byte_start") > decoy &&
+               detail->at("text").get<std::string>().find("outside()") == std::string::npos,
+               "a distant guard wins over a comment or the next function");
+        const auto start = detail->at("byte_start").get<std::size_t>();
+        const auto stop = detail->at("byte_end").get<std::size_t>();
+        const auto bytes = text.substr(start, stop - start);
+        expect(bodies.size() <= 12 && bytes.size() <= 1024 &&
+               detail->at("text") == bytes && detail->at("span_hash") == fnv1a64(bytes) &&
+               detail->at("source_content_hash") == fnv1a64(text), "decision excerpt has exact provenance");
+        const auto partial = index.selected_context_at_snapshot(binding, question);
+        for (const auto& item : partial.at("context").at("bodies"))
+            expect(item.at("role") != "related", "selected-only retrieval cannot expand past verified selections");
+    }
+}
+
+void decision_owner_checks(const fs::path& parent) {
+    Fixture f(parent);
+    const std::string path = "src/labels.cpp";
+    const std::string lead = "bool Box::clear() { return false; }\n";
+    const std::string text = lead +
+        "bool Box::apply(int region) {\n"
+        "    if (region < 0) return false;\n"
+        "    if (label.at(\"internal-use\")) return false;\n"
+        "    return true;\n}\n"
+        "bool query_rules(int region) {\n"
+        "    if (region < 0) return false;\n"
+        "    if (one.at(\"daily-rate\")) return true;\n"
+        "    if (two.at(\"daily-rate\")) return false;\n"
+        "    return true;\n}\n";
+    f.write(path, text);
+    f.publish();
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open declaration reader");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const std::map<std::string, std::string> sources{{path, fnv1a64(text)}};
+    SourceTerminology terms;
+    terms.build(db.get(), f.options, sources);
+    const auto bodies = Json::array({Json{{"path", path}, {"start_line", 1}, {"end_line", 1},
+        {"byte_start", 0}, {"byte_end", lead.size()}, {"text", lead}, {"range_origin", "implementation-window"},
+        {"source_content_hash", fnv1a64(text)}}});
+    const auto select = [&](std::string_view question) {
+        SourcePassageQuery words(db.get(), question, false, false);
+        SourcePreference plan{SourceFocus::lexical, {}};
+        plan.owner_index = &terms;
+        plan.passages = &words;
+        const auto site = DecisionSite::select(plan, question, bodies, {}, 1);
+        return site ? site->excerpt(f.options, plan, question, bodies, text) : std::nullopt;
+    };
+    const auto result = select("Where does Box::apply read internal-use?");
+    expect(result && result->at("target_symbol") == "apply" && result->at("start_line") == 2 &&
+           result->at("end_line") == 6, "qualified request can recover the correct neighboring declaration");
+    expect(!select("Where does Crate::apply read internal-use?"), "a different receiver cannot own the same method");
+    expect(!select("Where does query_rules check daily-rate?"), "equal decision sites cannot pick an arbitrary winner");
+}
+
+void decision_site_checks(const fs::path& parent) {
+    const std::string nested =
+        "bool dispatch(Job job) {\n"
+        "    auto retry = [&] { if (job.retry) return false; return true; };\n"
+        "    if (job.limit > 0 &&\n"
+        "        job.count >= job.limit) { /* reason */ throw Failure(\"queue full\"); }\n"
+        "    return retry();\n}\n";
+    const auto guards = declaration_guards(nested, "src/dispatch.cpp");
+    expect(guards.size() == 1 && nested.substr(guards[0].begin, guards[0].end - guards[0].begin)
+               .find("job.count >= job.limit") != nested.npos &&
+           nested.substr(guards[0].action_begin, guards[0].action_end - guards[0].action_begin) ==
+               "throw Failure(\"queue full\");",
+           "a multiline guard keeps its immediate action, excluding comments and nested callbacks");
+    expect(declaration_guards("bool broken() { if (n > ) {}", "src/broken.cpp").empty() &&
+           declaration_guards(nested + std::string(65536, ' '), "src/large.cpp").empty(),
+           "broken and over-budget syntax never nominates a guard");
+
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    const std::string header = "export function acceptParcel(parcel: Parcel) {\n";
+    const auto implementation = [&](const std::string& field) {
+        std::string text = header;
+        for (int i = 0; i < 44; ++i) text += "  checkpoint(parcel);\n";
+        return text + "  if (parcel." + field + " !== expectedWeight) return false;\n  return true;\n}\n";
+    };
+    const auto local = implementation("weight");
+    const auto remote = implementation("grossWeight");
+    f.write("one.ts", local);
+    f.write("two.ts", remote);
+    f.write("use.ts", "import {acceptParcel} from './two';\nacceptParcel(input);\n");
+    f.write("other.ts", "import {acceptParcel} from './one';\nacceptParcel(input);\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    std::map<std::string, std::string> paths;
+    for (const auto& input : binding.generated_snapshot->manifest().at("source_fact_sources"))
+        if (input.at("status") == "scanned") paths.emplace(input.at("path"), input.at("content_hash"));
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open decision tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    SourceTerminology terms;
+    terms.build(db.get(), binding, paths);
+    const auto graph = load_source_graph(binding);
+    const auto call = [&](std::string_view path) -> RelatedLink {
+        for (const auto& link : graph.links)
+            if (link.path == path && link.kind == "source-call" && link.target == "acceptParcel" &&
+                link.status == "resolved") return {&link, false};
+        throw std::runtime_error("missing resolved parcel call");
+    };
+    const std::array links{call("use.ts"), call("other.ts")};
+    Json bodies = Json::array();
+    for (const auto* path : {"one.ts", "two.ts"})
+        bodies.push_back({{"path", path}, {"start_line", 1}, {"end_line", 1}, {"byte_start", 0},
+            {"byte_end", header.size()}, {"text", header}, {"range_origin", "implementation-window"},
+            {"source_content_hash", paths.at(path)}});
+    constexpr std::string_view question = "Where does acceptParcel compare the expected weight?";
+    SourcePassageQuery words(db.get(), question, false, false);
+    SourcePreference plan{SourceFocus::lexical, {}};
+    plan.owner_index = &terms;
+    plan.passages = &words;
+    const auto only = std::span(links).first(1);
+    expect(!DecisionSite::select(plan, question, bodies, {}, 2) &&
+           !DecisionSite::select(plan, question, bodies, links, 2) &&
+           !DecisionSite::select(plan, question, bodies, only, 1),
+           "namesakes need a single resolved target inside the selection");
+    const auto site = DecisionSite::select(plan, question, bodies, only, 2);
+    expect(site && site->index == 1, "one resolved call selects the matching declaration");
+    const auto result = site->excerpt(binding, plan, question, bodies, remote);
+    expect(result && result->at("path") == "two.ts" && result->at("start_line") <= 46 &&
+           result->at("end_line") >= 46 && result->at("target_symbol") == "acceptParcel" &&
+           result->at("byte_end").get<std::size_t>() - result->at("byte_start").get<std::size_t>() <= 640,
+           "the extra body comes from the pinned peer declaration and keeps the detail budget");
+    auto wrong = *site;
+    --wrong.owner_end;
+    expect(!wrong.excerpt(binding, plan, question, bodies, remote),
+           "the complete graph range must agree with syntax");
+    rejected([&] { site->excerpt(binding, plan, question, bodies, local); },
+             "source-read-span-mismatch");
+    plan.target_file = "one.ts";
+    expect(!DecisionSite::select(plan, question, bodies, only, 2), "graph cannot override an explicit file scope");
+}
+
+void decision_inventory_checks(const fs::path& parent) {
+    Fixture f(parent);
+    const std::string path = "src/packing.cpp";
+    std::string text = "int first_tag() { return 0; }\n";
+    const auto lead = text;
+    for (int i = 0; i < 70; ++i)
+        text += "int packing_tag_" + std::to_string(i) + "() { return 1; }\n";
+    text += "bool accept_batch(const Batch& batch) {\n"
+            "    const bool empty = batch.items.size() == 1;\n";
+    for (int i = 0; i < 30; ++i) text += "    audit(batch);\n";
+    const auto guard = text.size();
+    text += "    if (batch.items.size() >= 256) return false;\n    return !empty;\n}\n";
+    f.write(path, text);
+    f.publish();
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open decision inventory tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const std::map<std::string, std::string> sources{{path, fnv1a64(text)}};
+    SourceTerminology terms;
+    terms.build(db.get(), f.options, sources);
+    expect(terms.overlapping(path, 1, 1000, true).empty() && !terms.overlapping(path, 1, 1000, false).empty(),
+           "name starts overflow independently of complete syntax ranges");
+    const auto bodies = Json::array({Json{{"path", path}, {"start_line", 1}, {"end_line", 1},
+        {"byte_start", 0}, {"byte_end", lead.size()}, {"text", lead}, {"range_origin", "syntax-partition"},
+        {"source_content_hash", sources.at(path)}}});
+    constexpr std::string_view question = "Where does accept_batch check the maximum number of items?";
+    SourcePassageQuery words(db.get(), question, false, false);
+    SourcePreference plan{SourceFocus::lexical, {}};
+    plan.owner_index = &terms;
+    plan.passages = &words;
+    const auto site = DecisionSite::select(plan, question, bodies, {}, 1);
+    const auto result = site ? site->excerpt(f.options, plan, question, bodies, text) : std::nullopt;
+    expect(result && result->at("byte_start") <= guard && result->at("byte_end") > guard &&
+           result->at("target_symbol") == "accept_batch",
+           "a bounded range lookup finds the guard instead of an earlier assignment with the same operands");
 }
 
 void passage_checks(const fs::path& parent) {
@@ -1155,6 +1339,887 @@ void repeated_partition_checks(const fs::path& parent) {
     }
 }
 
+void handler_context_checks(const fs::path& parent) {
+    expect(source_question_intent({"which", "guard", "runs", "before", "a", "network", "call"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"what", "happens", "during", "the", "nightly", "import"}) ==
+               QuestionIntent::implementation &&
+           source_question_intent({"which", "modules", "import", "api", "during", "a", "nightly", "import"}) ==
+               QuestionIntent::callers &&
+           source_question_intent({"what", "does", "client", "call"}) == QuestionIntent::callees,
+           "a trailing activity name cannot reverse or suppress a real relationship question");
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions.push_back(".ts");
+    const std::string accept =
+        "    if (parcel.expired == true) {\n        return false;\n    }\n    return true;\n}\n";
+    const std::string rules =
+        "export function firstGate(parcel: Parcel) {\n" + accept +
+        "export function otherGate(parcel: Parcel) {\n" + accept;
+    f.write("src/rules.ts", rules);
+    f.write("src/flows.ts",
+        "import { firstGate, otherGate } from './rules';\n"
+        "export function postalDispatch(parcel: Parcel) { return firstGate(parcel); }\n"
+        "export function expressDispatch(parcel: Parcel) { return otherGate(parcel); }\n");
+    const std::string list =
+        "bool applyChange(int key) {\n"
+        "    if (key == Key::ArrowUp) { position++; }\n"
+        "    if (position != previous) return true;\n"
+        "    return false;\n}\n"
+        "bool updateChange(int key) {\n"
+        "    if (key == Mouse::WheelDown) { position--; }\n"
+        "    if (position != previous) return true;\n"
+        "    return false;\n}\n";
+    f.write("src/list.cpp", list);
+    const std::string decoy =
+        "bool applyChange(int key) {\n"
+        "    if (key == Key::ArrowUp) { unrelated++; }\n"
+        "    if (key == Key::ArrowUp) { auto later = [] { position++; }; }\n"
+        "    if (position != previous) return true;\n"
+        "    return false;\n}\n"
+        "bool otherChange(int key) {\n"
+        "    if (key == Mouse::WheelDown) { position--; }\n"
+        "    if (position != previous) return true;\n"
+        "    return false;\n}\n";
+    f.write("src/decoy.cpp", decoy);
+    const std::string navigation =
+        "struct Editor {\n"
+        "  bool moveCtrlLeft() {\n    if (cursor == 0) return false;\n    return skipWord();\n  }\n"
+        "  bool moveArrowLeft() {\n    if (cursor == 0) { return false; }\n    return step();\n  }\n"
+        "  bool moveArrowRight() {\n    if (cursor == 0) return false;\n    return advance();\n  }\n"
+        "};\n";
+    f.write("src/entryfield.cpp", navigation);
+    const std::string shadow =
+        "bool advanceRow(int key) {\n"
+        "    if (key == Key::ArrowUp) { position++; }\n"
+        "    if (row.position != previous) return true;\n"
+        "    return false;\n}\n"
+        "bool resetRow(int key) {\n"
+        "    if (key == Mouse::WheelDown) { position--; }\n"
+        "    if (row.position != previous) return true;\n"
+        "    return false;\n}\n";
+    f.write("src/shadow.cpp", shadow);
+    f.publish();
+    auto options = f.options;
+    options.generated_snapshot = GeneratedSnapshot::load(f.options);
+    std::map<std::string, std::string> sources;
+    for (const auto& row : options.generated_snapshot->manifest().at("source_fact_sources"))
+        if (row.at("status") == "scanned") sources.emplace(row.at("path"), row.at("content_hash"));
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open handler tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    SourceTerminology terms;
+    terms.build(db.get(), options, sources);
+    auto graph = load_source_graph(options);
+    const auto choose = [&](const std::string& path, const std::string& content, std::string_view question,
+                            int previous, std::string scope = {}) {
+        SourcePassageQuery words(db.get(), question, true, false);
+        SourcePreference plan{SourceFocus::lexical, {}};
+        plan.owner_index = &terms;
+        plan.passages = &words;
+        plan.target_file = std::move(scope);
+        const auto ranked = Json::array({Json{{"path", path}, {"range_origin", "syntax-partition"},
+            {"start_line", previous}, {"end_line", previous}, {"source_content_hash", fnv1a64(content)}}});
+        const auto index = HandlerDecision::select(plan, graph, question, ranked);
+        const auto match = index ? HandlerDecision::find(options, plan, graph, question, ranked, *index, content)
+                                 : std::nullopt;
+        return match ? std::optional(match->detail) : std::nullopt;
+    };
+    constexpr auto keys = "When does keyboard navigation handle a change in position?";
+    constexpr auto mouse = "When does mouse scrolling detect a change in position?";
+    const auto check = [&](const char* query, int previous, int line) {
+        const auto result = choose("src/list.cpp", list, query, previous);
+        expect(result && result->at("start_line") <= line && result->at("end_line") >= line,
+               "a change to the compared field identifies its input handler");
+        const auto start = result->at("byte_start").get<std::size_t>();
+        const auto end = result->at("byte_end").get<std::size_t>();
+        expect(end > start && end - start <= 640 && result->at("span_hash") == fnv1a64(list.substr(start, end - start)),
+               "handler decision is bound to the displayed bytes");
+    };
+    check(keys, 8, 3);
+    check(mouse, 3, 8);
+    check(keys, 8, 3);
+    const auto plain = choose("src/entryfield.cpp", navigation, "What prevents moving the cursor left?", 3);
+    const auto modified = choose("src/entryfield.cpp", navigation, "What prevents moving the cursor left with Ctrl?", 7);
+    expect(plain && plain->at("target_symbol") == "moveArrowLeft" && modified &&
+           modified->at("target_symbol") == "moveCtrlLeft", "cursor move preserves the requested key modifiers");
+    expect(!choose("src/list.cpp", list, keys, 3) && !choose("src/list.cpp", list, keys, 8, "src/other.cpp") &&
+           !choose("src/list.cpp", list, "When does the keyboard or mouse change position?", 8) &&
+           !choose("src/list.cpp", list, "When does the position change without keyboard navigation?", 8) &&
+           !choose("src/decoy.cpp", decoy, keys, 9) &&
+           !choose("src/shadow.cpp", shadow, keys, 8) &&
+           !choose("src/list.cpp", list + std::string(65536, ' '), keys, 8),
+           "covered, excluded, mixed, unrelated and oversized decisions cannot displace the lead");
+    auto stale = list;
+    stale[stale.find("position++")] = 'x';
+    rejected([&] { (void)choose("src/list.cpp", stale, keys, 8); }, "source-read-span-mismatch");
+    constexpr auto express = "When does express dispatch reject an expired parcel?";
+    auto result = choose("src/rules.ts", rules, express, 2);
+    expect(result && result->at("start_line") <= 8 && result->at("end_line") >= 8,
+           "a resolved direct caller distinguishes two otherwise identical guards");
+    expect(!choose("src/rules.ts", rules, "When does dispatch reject an expired parcel?", 2),
+           "shared caller terms cannot distinguish the operations");
+    {
+        SourcePassageQuery words(db.get(), express, true, false);
+        SourcePreference plan{SourceFocus::lexical, {}};
+        plan.owner_index = &terms;
+        plan.passages = &words;
+        const auto ranked = Json::array({
+            Json{{"path", "src/flows.ts"}, {"start_line", 1}, {"end_line", 3}, {"range_origin", "syntax-partition"}},
+            Json{{"path", "src/rules.ts"}, {"start_line", 7}, {"end_line", 12}, {"range_origin", "syntax-partition"}},
+            Json{{"path", "src/rules.ts"}, {"start_line", 1}, {"end_line", 6}, {"range_origin", "implementation-detail"}}
+        });
+        const auto index = HandlerDecision::select(plan, graph, express, ranked);
+        const auto priority = index ? HandlerDecision::find(options, plan, graph, express, ranked, *index, rules)
+                                    : std::nullopt;
+        expect(priority && priority->slot == 1 &&
+               priority->detail == Json{{"range_origin", "implementation-detail"}},
+               "a dispatcher can prioritize an already selected check without changing either excerpt");
+    }
+    for (auto& edge : graph.links)
+        if (edge.source_symbol == "expressDispatch") ++edge.target_end_line;
+    expect(!choose("src/rules.ts", rules, express, 2), "a stale target end cannot promote a handler");
+
+    // Start with the other handler and compare the two read scopes.
+    SourcePassageQuery words(db.get(), keys, true, false);
+    SourcePreference preference;
+    preference.owner_index = &terms;
+    preference.passages = &words;
+    const auto start = list.find("bool updateChange");
+    const auto end = list.size();
+    const auto row = Json{{"path", "src/list.cpp"}, {"byte_start", start}, {"byte_end", end},
+        {"start_line", 6}, {"end_line", 10}, {"range_origin", "syntax-partition"},
+        {"source_content_hash", fnv1a64(list)}, {"span_hash", fnv1a64(list.substr(start))}};
+    const auto context = [&](SourceContextScope scope) {
+        return collect_source_context(options, options.generated_snapshot->id(), Json::array({row}),
+            sources, std::nullopt, keys, scope, nullptr, QuestionIntent::implementation, &preference);
+    };
+    const auto selected = context(SourceContextScope::selected);
+    const auto expanded = context(SourceContextScope::with_relations);
+    expect(selected.at("bodies").front().at("text") == list.substr(start) &&
+           expanded.at("bodies").front().at("text") == list.substr(0, start) &&
+           expanded.at("relations").empty() && expanded.at("materialization_source_bytes") == list.size(),
+           "only a full request may refine a verified choice without new source reads or call claims");
+}
+
+void local_fact_range_checks(const fs::path& parent) {
+    Fixture f(parent);
+    const std::string path = "src/scale.cpp";
+    std::string before;
+    for (int i = 0; i < 96; ++i)
+        before += "int scale" + std::to_string(i) + "() { return 1; }\r\n";
+    const std::string header = "Buffer::reserveCells(int n) {\r\n    prepare(n);";
+    const std::string rest = "    if (n > slots) return false;\r\n    return true;\r\n}\r\n";
+    const auto code = before + "bool\r\n" + header + "\r\n" + rest + "int peer() { return 0; }\r\n";
+    f.write(path, code);
+    f.write("src/a.cpp", "int before() { return 1; }\n");
+    f.write("src/z.cpp", "int after() { return 1; }\n");
+    f.publish();
+    for (bool resident : {false, true}) {
+        auto options = f.options;
+        if (resident) options.generated_snapshot = GeneratedSnapshot::load(options);
+        const auto check = [&](int start, int stop, std::size_t limit) {
+            return probe_fact_lines(options, path, start, stop, limit);
+        };
+        const auto one = check(98, 99, 1);
+        expect(!probe_generated_path(options, path, 64).complete && one.complete && one.facts.size() == 1 &&
+               one.facts[0].symbol_name == "reserveCells" && one.facts[0].start_line == 97 &&
+               one.facts[0].line == 98 && one.facts[0].end_line == 102,
+               "a dense file can supply a complete split signature by its identifier line");
+        expect(check(1, 64, 64).complete && !check(1, 65, 64).complete &&
+               check(97, 97, 1).facts.empty() && check(99, 102, 1).facts.empty() &&
+               check(103, 999, 1).facts.size() == 1 && check(104, 999, 1).facts.empty() &&
+               probe_fact_lines(options, "src/missing.cpp", 1, 999, 1).facts.empty(),
+               "a fact interval is inclusive, isolated by path and never silently truncated");
+        const auto snapshot = GeneratedSnapshot::load(f.options)->id();
+        const auto collect = [&](std::string_view fragment, SourceContextScope scope) {
+            const auto at = code.find(fragment);
+            const auto row = Json{{"path", path}, {"range_origin", "implementation-window"},
+                {"byte_start", at}, {"byte_end", at + fragment.size()}, {"start_line", 98}, {"end_line", 99},
+                {"span_hash", fnv1a64(fragment)}, {"source_content_hash", fnv1a64(code)}};
+            return collect_source_context(options, snapshot, Json::array({row}), {{path, fnv1a64(code)}},
+                std::nullopt, "How does Buffer reserve cells?", scope, nullptr, QuestionIntent::implementation);
+        };
+        for (const auto& lead : {header, header + "\r\n", header.substr(8)}) {
+            const auto result = collect(lead, SourceContextScope::with_relations);
+            const auto& part = result.at("bodies").back();
+            expect(result.at("bodies").size() == 2 && part.at("text") == rest &&
+                   part.at("target_symbol") == "reserveCells" && part.at("span_hash") == fnv1a64(rest) &&
+                   part.at("byte_start") == code.find(rest) && part.at("end_line") == 102,
+                   "a complete signature can attach the exact rest without the adjacent declaration");
+        }
+        expect(collect(header, SourceContextScope::selected).at("bodies").size() == 1 &&
+               collect(header.substr(0, header.size()-1), SourceContextScope::with_relations).at("bodies").size() == 1 &&
+               collect(header.substr(10), SourceContextScope::with_relations).at("bodies").size() == 1,
+               "no continuation across a partial token, a missing name or a selected-only read");
+
+        sqlite3* raw = nullptr;
+        expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open partition tokenizer");
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+        const auto partition = [&](std::string_view question) {
+            SourcePassageQuery query(db.get(), question, true, false);
+            SourcePreference plan;
+            plan.passages = &query;
+            const auto at = code.find("int scale95"), end = code.find(rest);
+            const auto row = Json{{"path", path}, {"range_origin", "syntax-partition"},
+                {"byte_start", at}, {"byte_end", end}, {"start_line", 96}, {"end_line", 99},
+                {"span_hash", fnv1a64(code.substr(at, end - at))}, {"source_content_hash", fnv1a64(code)}};
+            return collect_source_context(options, snapshot, Json::array({row}), {{path, fnv1a64(code)}},
+                std::nullopt, question, SourceContextScope::with_relations, nullptr, QuestionIntent::implementation, &plan);
+        };
+        const auto split = partition("Which guard checks available slots when reserving cells?");
+        expect(split.at("bodies").size() == 2 && split.at("bodies").back().at("text") == rest &&
+               partition("Which guard checks available slots when drawing cells?").at("bodies").size() == 1,
+               "only the directly supported trailing declaration can complete a mixed partition");
+    }
+}
+
+void incomplete_body_checks(const fs::path& parent) {
+    const std::string open = "int rotate(int cursor) {\n    adjust();\n";
+    const std::string test = "    if (cursor >= boundary) return 0;\n";
+    const std::string bad = "    unpack(row, struct parcel, node);\n";
+    const auto verify = [&](const std::string& code) {
+        std::vector<LocalCheck> checks{{code.find("if (")}};
+        verify_local_checks(code, "queue.c", 0, open.size(), checks);
+        return checks.front().end;
+    };
+    const std::string broken = open + test + bad + "}\n";
+    expect(verify(broken) == open.size() + test.size() - 1 &&
+           verify(open + test + "}\n") == 0 && verify(open + test + bad) == 0 &&
+           verify(open + "    if (cursor >= ) return 0;\n" + bad + "}\n") == 0 &&
+           verify(open + "/*\n" + test + "*/\n" + bad + "}\n") == 0 &&
+           verify(open + bad + "}\nint peer() {\n" + test + bad + "}\n") == 0,
+           "only an intact branch of a bounded, incomplete body may supply local text");
+    const auto lambda = open + "auto deferred = [] {\n" + test + "};\n" + bad + "}\n";
+    std::vector<LocalCheck> nested{{lambda.find("if (")}};
+    verify_local_checks(lambda, "jobs.cpp", 0, open.size(), nested);
+    expect(!nested.front().end, "a deferred check must not belong to the outer operation");
+
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions = {".c"};
+    const std::string path = "src/queue.c";
+    const std::string prefix = "/*" + std::string(66000, 'x') + "*/\nint previous() { return 1; }\n";
+    const std::string code = prefix + broken;
+    f.write(path, code);
+    f.publish();
+    auto options = f.options;
+    options.generated_snapshot = GeneratedSnapshot::load(f.options);
+    const auto facts = probe_generated_path(options, path, 64);
+    expect(facts.complete && std::any_of(facts.facts.begin(), facts.facts.end(), [](const auto& row) {
+        return row.record_type == "c-syntax-incomplete";
+    }) && std::none_of(facts.facts.begin(), facts.facts.end(), [](const auto& row) {
+        return row.symbol_name == "rotate" && row.range_origin == "syntax";
+    }), "local evidence cannot turn a failed declaration into a complete one");
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open local check tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const std::string question = "Which guard checks the cursor against the boundary?";
+    SourcePassageQuery query(db.get(), question, true, false);
+    SourcePreference plan;
+    plan.passages = &query;
+    const auto row = Json{{"path", path}, {"range_origin", "bounded-text-fallback"},
+        {"byte_start", prefix.size()}, {"byte_end", prefix.size() + open.size()},
+        {"start_line", 3}, {"end_line", 4}, {"source_content_hash", fnv1a64(code)}, {"span_hash", fnv1a64(open)}};
+    const auto collect = [&](SourceContextScope scope) {
+        return collect_source_context(options, options.generated_snapshot->id(), Json::array({row}),
+            {{path, fnv1a64(code)}}, std::nullopt, question, scope, nullptr, QuestionIntent::implementation, &plan);
+    };
+    const auto full = collect(SourceContextScope::with_relations);
+    const auto& detail = full.at("bodies").back();
+    expect(full.at("bodies").size() == 2 && detail.at("text") == test &&
+           detail.at("start_line") == 5 && detail.at("end_line") == 5 &&
+           detail.at("byte_start") == prefix.size() + open.size() && detail.at("span_hash") == fnv1a64(test) &&
+           !detail.contains("target_symbol") && full.at("relations").empty() &&
+           collect(SourceContextScope::selected).at("bodies").size() == 1,
+           "a verified comparison can be shown without inventing an owner or following it on refresh");
+    const auto probe = [&](const std::string& input, DecisionBudget budget) {
+        return nearby_check(options, query, Json::array({row}), input, budget);
+    };
+    expect(!probe(code, {0, 65536}) && !probe(code, {64, 12}) &&
+           !probe(prefix + open + test + test + bad + "}\n", {}),
+           "exhaustion or equally strong checks cancel the local hint");
+    auto changed = code;
+    changed[code.find("previous")] = 'X';
+    rejected([&] { (void)probe(changed, {}); }, "source-read-span-mismatch");
+}
+
+void native_body_checks(const fs::path& parent) {
+    const std::string path = "src/scales.cpp";
+    const std::string lead = "int prepare() { return 0; }\r\n";
+    const std::string check = "    if (parcel_weight > capacity) return false;\r\n";
+    const auto annotated = [&](std::string name, std::string action) {
+        return "BOX_API bool " + name + "(int parcel_weight, int capacity) {\r\n" +
+               std::string("    /*") + std::string(2600, 'z') + "*/\r\n" + action + "    return true;\r\n}\r\n";
+    };
+    const std::string guarded = annotated("acceptFreight", check);
+    const std::string prefix = lead + "/*" + std::string(69000, 'q') + "*/\r\n";
+    const std::string question = "Which guard checks parcel weight against capacity when we accept freight?";
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open native body tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const auto run = [&](const std::string& source, std::string_view request, bool expected, bool controls) {
+        Fixture f(parent);
+        f.write(path, source);
+        f.publish();
+        auto options = f.options;
+        options.generated_snapshot = GeneratedSnapshot::load(f.options);
+        const auto facts = probe_generated_path(options, path, 64);
+        expect(facts.complete && std::any_of(facts.facts.begin(), facts.facts.end(), [](const auto& row) {
+            return row.record_type == "cpp-syntax-incomplete";
+        }) && std::none_of(facts.facts.begin(), facts.facts.end(), [](const auto& row) {
+            return row.symbol_name == "acceptFreight" && row.range_origin == "syntax";
+        }), "body hints must not promote incomplete syntax");
+        SourceTerminology terms;
+        const std::map<std::string, std::string> sources{{path, fnv1a64(source)}};
+        terms.build(db.get(), options, sources);
+        std::size_t records = 64;
+        expect(terms.declarations(options, path, 3, 200, records).empty() &&
+               !terms.exact_declaration(db.get(), "acceptFreight"),
+               "body locations leaked into verified declarations");
+        const auto first = Json{{"path", path}, {"range_origin", "bounded-text-fallback"}, {"byte_start", 0},
+            {"byte_end", lead.size()}, {"start_line", 1}, {"end_line", 1},
+            {"source_content_hash", fnv1a64(source)}, {"span_hash", fnv1a64(lead)}};
+        const Json rows = Json::array({first});
+        SourcePassageQuery query(db.get(), request, true, false);
+        SourcePreference plan;
+        plan.passages = &query;
+        plan.owner_index = &terms;
+        const auto probe = [&](const std::string& text, DecisionBudget budget) {
+            const DecisionSource selected[]{{path, text}};
+            return native_check(options, plan, request, rows, selected, budget);
+        };
+        const auto extra = probe(source, {});
+        expect(extra.has_value() == expected, "native body confidence mismatch");
+        if (!controls) return;
+        const auto collect = [&](SourceContextScope scope) {
+            return collect_source_context(options, options.generated_snapshot->id(), rows, sources,
+                std::nullopt, request, scope, nullptr, QuestionIntent::implementation, &plan);
+        };
+        const auto full = collect(SourceContextScope::with_relations);
+        const auto& detail = full.at("bodies").back();
+        expect(full.at("bodies").size() == 2 && detail.at("text") == check &&
+               detail.at("byte_start") == source.find(check) && detail.at("start_line") == 5 &&
+               detail.at("end_line") == 5 && detail.at("span_hash") == fnv1a64(check) &&
+               !detail.contains("target_symbol") && full.at("relations").empty() &&
+               full.at("materialization_source_bytes") == source.size() &&
+               collect(SourceContextScope::selected).at("bodies").size() == 1,
+               "a complete guard is search text only, never refresh or relationship evidence");
+        auto visible = rows;
+        visible.push_back(*extra);
+        DecisionBudget budget;
+        const DecisionSource selected[]{{path, source}};
+        expect(!native_check(options, plan, request, visible, selected, budget) &&
+               !probe(source, {0, 65536}) && !probe(source, {64, 128}) && !probe(source, {64, 65536, 0}),
+               "covered text and exhausted budgets must not select a fallback");
+        auto stale = source;
+        stale[source.find(check) + 10] = 'Q';
+        rejected([&] { (void)probe(stale, {}); }, "source-read-span-mismatch");
+        plan.unbound_name = "declineFreight";
+        expect(!probe(source, {}), "a mismatching requested function must not borrow a branch");
+    };
+    run(prefix + guarded, question, true, true);
+    run(lead + guarded + annotated("acceptFreightAgain", check), question, false, false);
+    run(lead + annotated("acceptFreight", "    auto lambda = [&] {\n" + check + "    };\n"),
+        question, false, false);
+    run(lead + annotated("acceptFreight", "    // " + check), question, false, false);
+    run(lead + annotated("acceptFreight", "    if (parcel_weight > capacity) return false; log();\n"),
+        question, false, false);
+    const std::string wrap = "Where does the freight counter wrap a parcel number using the modulo operator?";
+    const auto update = [&](const std::string& test, const std::string& statement) {
+        return lead + annotated("freightCounter", "    if (" + test + ") {\n        " + statement + ";\n    }\n");
+    };
+    run(update("parcel < 0 || parcel >= limit", "parcel %= limit"), wrap, true, false);
+    run(update("parcel < 0 || parcel >= limit", "parcel = parcel % limit"), wrap, true, false);
+    run(update("parcel < 0 || parcel >= limit", "other = parcel % limit"), wrap, false, false);
+    run(update("parcel < 0 || other >= limit", "parcel %= limit"), wrap, false, false);
+    const std::string punctuation = "Where does the route parser reject a slash after a colon?";
+    const std::string sequence =
+        "    if (token[0] == ':') {\n"
+        "        token.remove_prefix(1);\n"
+        "        if (token.empty() || token[0] == '/') return false;\n    }\n";
+    const auto changed = [](std::string value, std::string_view from, std::string_view to) {
+        value.replace(value.find(from), from.size(), to);
+        return value;
+    };
+    const auto route = [&](const std::string& text) { return lead + annotated("parseRoute", text); };
+    run(route(sequence), punctuation, true, false);
+    run(route(sequence), "Where does the route parser reject a colon followed by a slash?", true, false);
+    run(route(sequence), "Where does the route parser reject a colon after a slash?", false, false);
+    run(route(sequence), "Which route rejects a colon or a slash?", false, false);
+    run(route(sequence), "Where does the route parser reject a slash after a colon without a prefix?", false, false);
+    run(route(sequence + sequence), punctuation, false, false);
+    run(route(sequence), "Where does a float parser reject a slash after a colon?", false, false);
+    run(route(sequence + "    // float\n    auto x = []{ float fake; };\n"),
+        "Where does a float parser reject a slash after a colon?", false, false);
+    run(route(sequence + "    double d = 2;\n"), "Where does a double parser reject a slash after a colon?", true, false);
+    for (const auto& decoy : {changed(sequence, "token.empty", "peer.empty"), changed(sequence, "token.remove", "peer.remove"),
+                              changed(sequence, "token[0] == '/'", "peer[0] == '/'"), changed(sequence, "1);", "2);"),
+                              changed(sequence, "== ':'", "!= ':'"), changed(sequence, "false;", "true;"),
+                              changed(sequence, "':'", "\":\""), changed(sequence, "token[0] == '/'", "token[1] == '/'")})
+        run(route(decoy), punctuation, false, false);
+    const std::string write = "Which guard checks the memory size before writing the final packet suffix?";
+    const std::string store = "    if (memsize >= 4) dest[3] = packet_suffix;\n    return 4;\n";
+    run(route(store), write, true, false);
+    run(route(store), "Where is memory size checked before storing the packet suffix?", true, false);
+    for (const auto& decoy : {changed(store, "return 4", "return 2"), changed(store, "memsize", "memsizes"),
+                              changed(store, ">= 4", "> 4"), changed(store, "[3]", "[2]"),
+                              changed(store, "packet_suffix", "value /* packet_suffix */"),
+                              changed(store, "return 4", "more(); return 4"), changed(store, "dest", "obj.dest")})
+        run(route(decoy), write, false, false);
+
+    run(update("parcel < 0 || parcel >= limit", "parcel = other % limit"), wrap, false, false);
+
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    f.write(path, lead + guarded);
+    const auto digest = [](const std::string& text) { return fnv1a64(text); };
+    IncrementalSources prior(digest);
+    (void)generate_outputs(f.options.profile, f.options.root, nullptr, &prior);
+    f.write("src/a.cpp", "int first() { return 7; }\n");
+    IncrementalSources next(digest);
+    next.previous = std::move(prior.next);
+    const auto updated = generate_outputs(f.options.profile, f.options.root, nullptr, &next);
+    const auto ordinal = std::distance(next.next.begin(), next.next.find(path));
+    expect(next.reused() && next.previous.at(path).extraction &&
+           next.next.at(path).extraction == next.previous.at(path).extraction &&
+           updated.files.at(std::string(kSourceGlossaryFile)).find("~" + std::to_string(ordinal) + "\t") != std::string::npos &&
+           updated.files == generate_outputs(f.options.profile, f.options.root).files,
+           "incremental native body offsets must survive file ordinal changes and match full indexing");
+}
+
+void branch_owner_checks(const fs::path& parent) {
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open branch tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    constexpr auto question = "Which check prevents overflow of the parcel weight when accepting freight?";
+    SourcePassageQuery query(db.get(), question, true, false);
+    BranchProbes capped;
+    for (int i = 0; i < 9; ++i) capped.consider("src/orders.cpp", i, 2);
+    expect(capped.overflow && capped.sites.empty(), "a partial tier of comparisons cannot select an owner");
+    capped.consider("src/orders.cpp", 10, 3);
+    expect(!capped.overflow && capped.sites.size() == 1 && capped.sites[0].offset == 10,
+           "a new strongest tier is independent of the order of weaker checks");
+
+    Fixture f(parent);
+    const std::string path = "src/orders.cpp", peer = "src/duplicate.cpp";
+    const std::string lead = "void guide() { describe(); }\r\n";
+    const std::string condition = "    if (parcel_weight > INT_MAX) {\r\n"
+                                  "        error = true;\r\n        return false;\r\n    }\r\n";
+    const std::string other = "bool storeParcel() {\r\n" + condition + "    return true;\r\n}\r\n";
+    const std::string owner = "bool\r\nacceptFreight() {\r\n";
+    std::string source = lead + other + owner;
+    for (int i = 0; i < 85; ++i) source += "    process();\r\n";
+    const auto at = source.size();
+    source += condition + "    return true;\r\n}\r\n";
+    source += "bool rejectFreight() {\r\n    auto inner = []() {\r\n" + condition +
+              "        return true;\r\n    };\r\n    return true;\r\n}\r\n";
+    source += "int Depot::Load(int n) {\r\n"
+              "    if (n > Ware::Cont::kMaxKg) n = Ware::Cont::kMaxKg;\r\n    return n;\r\n}\r\n";
+    f.write(path, source);
+    f.write(peer, source);
+    f.publish();
+    const auto probe = [&](const SourcePassageQuery& words, const std::string& file) {
+        BranchProbes result;
+        for (std::size_t pos = 0; pos < source.size();) {
+            const auto end = source.find("\r\n", pos) + 2;
+            words.predicate_score(std::string_view(source).substr(pos, end - pos), file,
+                                  SourcePassageQuery::PredicateScope::guard, &result, pos);
+            pos = end;
+        }
+        return result;
+    };
+    const auto sites = probe(query, path);
+    expect(sites.sites.size() == 3, "both functions and the lambda survive the lexical filter");
+    const Json first{{"path", path}, {"byte_start", 0}, {"byte_end", lead.size()}, {"start_line", 1},
+        {"end_line", 1}, {"source_content_hash", fnv1a64(source)}, {"span_hash", fnv1a64(lead)},
+        {"range_origin", "syntax-partition"}, {"role", "selected"}};
+    auto second = first;
+    second["path"] = peer;
+    const auto selected = Json::array({first, second});
+    for (const bool resident : {false, true}) {
+        auto options = f.options;
+        if (resident) options.generated_snapshot = GeneratedSnapshot::load(options);
+        auto run = [&](const std::string& input, const BranchProbes& hints, DecisionBudget budget = {}) {
+            const std::array files{DecisionSource{path, input}, DecisionSource{peer, source}};
+            return decision_from_branches(options, query, selected, files, hints, budget);
+        };
+        const int last = 1 + static_cast<int>(std::count(source.begin(), source.begin() + sites.sites.back().offset, '\n'));
+        const auto interval = probe_fact_lines(options, path, 1, last, 64);
+        expect(interval.complete && interval.facts.size() > 1 &&
+               run(source, sites, {interval.facts.size()}) && !run(source, sites, {interval.facts.size() - 1}),
+               "overlapping lookbacks charge a fact once and require the whole interval");
+        const auto result = run(source, sites);
+        expect(result && result->at("target_symbol") == "acceptFreight" && result->at("byte_start") == at &&
+               result->at("byte_end") == at + condition.size() && result->at("span_hash") == fnv1a64(condition),
+               "the matching function owns the complete branch and its terminating action");
+        auto both = sites;
+        for (const auto& hit : probe(query, peer).sites) both.consider(hit.path, hit.offset, sites.best);
+        expect(!run(source, both) && !run(source, sites, {0, 65536}) &&
+               !run(source, sites, {64, 256}) && !run(source, sites, {64, 65536, 1}),
+               "ties and exhausted record, byte or syntax budgets must not select a partial winner");
+        auto stale = source;
+        stale[source.find("process")] = 'X';
+        rejected([&] { (void)run(stale, sites); }, "source-read-span-mismatch");
+        if (resident) {
+            const std::map<std::string, std::string> sources{{path, fnv1a64(source)}, {peer, fnv1a64(source)}};
+            SourceTerminology index;
+            index.build(db.get(), options, sources);
+            SourcePreference preference;
+            preference.passages = &query;
+            preference.owner_index = &index;
+            preference.collect_guard = true;
+            preference.branches = sites;
+            const auto collect = [&](SourceContextScope scope) {
+                return collect_source_context(options, options.generated_snapshot->id(), Json::array({first}),
+                    sources, std::nullopt, question, scope, nullptr, QuestionIntent::implementation, &preference);
+            };
+            const auto full = collect(SourceContextScope::with_relations);
+            expect(full.at("bodies").size() == 2 && full.at("bodies").back().at("text") == condition &&
+                   full.at("relations").empty() && full.at("materialization_source_bytes") == source.size() &&
+                   collect(SourceContextScope::selected).at("bodies").size() == 1,
+                   "the verified branch adds no files or edges and never expands a refresh read");
+        }
+    }
+    constexpr auto cap = "Where does the depot cap the weight to the warehouse container maximum?";
+    SourcePassageQuery clamp(db.get(), cap, true, false);
+    const auto hints = probe(clamp, path);
+    const std::array files{DecisionSource{path, source}};
+    DecisionBudget budget;
+    const auto result = decision_from_branches(f.options, clamp, selected, files, hints, budget);
+    expect(result && result->at("target_symbol") == "Load", "a qualified bound can be assigned back to its operand");
+    expect(!clamp.branch_evidence("if (n > max_weight) max_weight = n;").strength() &&
+           !clamp.branch_evidence("if (n < Ware::Cont::kMaxKg) n = Ware::Cont::kMaxKg;").strength() &&
+           !clamp.branch_evidence("if (n > Ware::Cont::kMaxKg) m = Ware::Cont::kMaxKg;").strength() &&
+           !clamp.branch_evidence("if (n > Ware::Cont::kMaxKg) n = Other::Cont::kMaxKg;").strength(),
+           "tracking a maximum, updating a peer and using a different bound cannot corroborate a clamp");
+    SourcePassageQuery ambiguous(db.get(), "Where are the container and context limits enforced?", true, false);
+    expect(!ambiguous.branch_terms("Cont").all(), "an ambiguous prefix has no vote");
+    SourcePassageQuery limit(db.get(), "How is the maximum parcel weight enforced for a freight order?", true, false);
+    expect(!limit.branch_evidence("if (parcel_weight > 0) return true;").strength() &&
+           !limit.branch_evidence("if (parcel_weight != previous) return false;").strength() &&
+           limit.branch_evidence("if (parcel_weight > weight_limit) return false;").strength() &&
+           limit.branch_evidence("if (parcel_weight > 230) return false;").strength(),
+           "presence and change do not implement a requested limit on the same operands");
+    expect(query.branch_evidence("if (weight > delta) weight -= delta;").updates_operand &&
+           !query.branch_evidence("if (remote.weight > delta) weight -= delta;").updates_operand &&
+           !query.branch_evidence("if (read(weight) > delta) weight -= delta;").updates_operand,
+           "a local update cannot take credit for a field or a call argument");
+    BranchProbes skipped;
+    for (const auto* comment : {"// if (parcel_weight > INT_MAX) return;",
+                                "log(\"if (parcel_weight > INT_MAX) return;\");"})
+        query.predicate_score(comment, path, SourcePassageQuery::PredicateScope::guard, &skipped);
+    expect(skipped.sites.empty(), "strings and comments cannot nominate an owning function");
+}
+
+void guard_effect_checks(const fs::path& parent) {
+    using Effect = GuardEffect;
+    const auto effect = [](std::string_view body, std::string_view path) {
+        const auto guards = declaration_guards(body, path, true);
+        return guards.size() == 1 ? guards[0].effect : Effect::none;
+    };
+    const auto native = [&](const std::string& tail) {
+        return effect("Cell *open(Cell *box, int key) {\nif (key < 0) return nullptr;\n" + tail + "\n}", "cell.cpp");
+    };
+    expect(native("return new Cell(key);") == Effect::return_new &&
+           native("return std::make_unique<Cell>(key);") == Effect::return_new &&
+           effect("Handle *open(int key) { if (key < 0) return NULL;\n"
+                  "Cell *cell = pool_calloc(1, sizeof(Cell)); *cell = seed(key); return (Handle *)cell; }",
+                  "cell.c") == Effect::return_new &&
+           effect("function open(key: number) { if (key < 0) return null;\n"
+                  "const cell = new Cell(key); return cell; }", "cell.ts") == Effect::return_new &&
+           effect("static Cell open(int key) { if (key < 0) throw new BadKey(); return new Cell(key); }",
+                  "Cell.java") == Effect::return_new, "the success path returns the constructed value");
+    expect(native("box->key = key; return box;") == Effect::write_input &&
+           effect("int adjust(Handle *h, int key) { Cell *c = (Cell *)h;\n"
+                  "if (key < 0) return 0; *c = seed(key); return 1; }", "cell.c") == Effect::write_input &&
+           effect("static bool Adjust(Cell c, int key) { if (key < 0) return false; c.Key = key; return true; }",
+                  "Cell.cs") == Effect::write_input &&
+           effect("function adjust(c: Cell, key: number) { if (key < 0) return false; c.key = key; return true; }",
+                  "cell.ts") == Effect::write_input, "writes must reach a real parameter");
+    for (const auto* code : {
+        "return new (box) Cell(key);", "return log(new Cell(key));", "return other->malloc(key);",
+        "return [] { return new Cell(); };", "/* return new Cell(); */ return box;",
+        "auto cell = new Cell(key); return box;", "auto cell = new Cell(key); cell = box; return cell;",
+        "auto cell = new Cell(key); return (bool)cell;", "auto cell = new Cell(key); if (ready) return cell;",
+        "box = new Cell(key); return box;", "box->seen = true; return new Cell(key);",
+        "auto local = lookup(box); local->key = key; return local;",
+        "local->key = key; return true;", "auto local = box; other->key = key; return true;",
+        "else return new Cell(key);", "return ready ? new Cell(key) : box;"})
+        expect(native(code) == Effect::none, "an ambiguous operation is not evidence for the guard");
+    expect(effect("Cell *make(int key) { if (key >= 0) return cached; return new Cell(key); }", "a.cpp") == Effect::none &&
+           effect("Cell *make(int key) { while (live) { if (key < 0) return NULL; return new Cell(); } }",
+                  "a.cpp") == Effect::none, "an alternate successful return or nested block has no direct guard");
+
+    Fixture f(parent);
+    const std::string path = "src/paper.cpp";
+    const std::string lead = "void guide() {}\n";
+    const std::string fresh = "Roll* paper_roll_open(int mark, Gauge* gauge) {\r\n"
+        "    if (mark >= gauge->limit) return nullptr;\r\n    return new Roll(mark);\r\n}";
+    const std::string own = "bool paper_roll_move(Roll* roll, int mark) {\n"
+        "    if (mark >= roll->gauge->limit) return false;\n    roll->mark = mark;\n    return true;\n}";
+    const std::string other = "bool paper_roll_shift(Roll* roll, Gauge* gauge, int mark) {\n"
+        "    if (mark >= gauge->limit) return false;\n    *roll = position(gauge, mark);\n    return true;\n}";
+    const std::string source = lead + fresh + "\r\n" + own + "\n" + other + "\n";
+    f.write(path, source);
+    f.publish();
+    auto options = f.options;
+    options.generated_snapshot = GeneratedSnapshot::load(options);
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open operation tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const std::map<std::string, std::string> files{{path, fnv1a64(source)}};
+    SourceTerminology terms;
+    terms.build(raw, options, files);
+    const Json row{{"path", path}, {"range_origin", "bounded-text-fallback"}, {"role", "selected"},
+        {"byte_start", 0}, {"byte_end", lead.size()}, {"start_line", 1}, {"end_line", 1},
+        {"source_content_hash", files.at(path)}, {"span_hash", fnv1a64(lead)}};
+    const auto probe = [&](const std::string& question, const std::string& text, DecisionBudget budget = {}) {
+        SourcePassageQuery words(raw, question, true, false);
+        SourcePreference plan;
+        plan.passages = &words;
+        plan.owner_index = &terms;
+        const auto hints = terms.name_hints(words, std::array{path});
+        const std::array selected{DecisionSource{path, text}};
+        return decision_in_functions(options, plan, Json::array({row}), selected, hints, budget);
+    };
+    const std::string create = "Which check prevents creating a paper roll with an invalid mark?";
+    const std::string reset = "When does resetting the paper roll reject the mark for the same gauge?";
+    const std::string replace = "When does reinitializing the paper roll reject the mark for another gauge?";
+    for (const auto& [question, expected] : std::array{std::pair{create, fresh}, std::pair{reset, own},
+                                                       std::pair{replace, other}, std::pair{reset, own}}) {
+        const auto hit = probe(question, source);
+        expect(hit.detail && !hit.covered && hit.detail->at("byte_start") == source.find(expected) &&
+               hit.detail->at("byte_end") == source.find(expected) + expected.size() &&
+               hit.detail->at("span_hash") == fnv1a64(expected), "the complete operation matches the requested input");
+    }
+    expect(!probe("Which check prevents resetting a paper roll with an invalid mark?", source).detail &&
+           !probe(create, source, {0}).detail && !probe(create, source, {64, 40}).detail &&
+           !probe(reset, source, {64, 65536, 1}).detail, "tied or unverified operations cannot win by order");
+    auto stale = source;
+    stale[stale.find("new Roll")] = 'b';
+    rejected([&] { (void)probe(create, stale); }, "source-read-span-mismatch");
+    for (const auto* question : {"When does creating or resetting the paper roll reject a mark?",
+                                "Which check prevents resetting the paper roll without a mark?",
+                                "Which check does not prevent creating the paper roll?",
+                                "Which mark is checked after creating a paper roll?",
+                                "Which check precedes a new paper roll mark?"})
+        expect(!SourcePassageQuery(raw, question, true, false).guard_goal().actions,
+               "mixed actions, exclusions and a bare adjective cannot select a purpose");
+
+    // A covered check can be late in the compact view. Reuse its locator,
+    // including when the selection starts below the signature.
+    SourcePassageQuery words(raw, reset, true, false);
+    SourcePreference plan;
+    plan.passages = &words;
+    plan.owner_index = &terms;
+    auto visible = row;
+    const auto begin = source.find("    if", source.find(own));
+    const auto end = source.find(own) + own.size();
+    visible.update({{"byte_start", begin}, {"byte_end", end}, {"span_hash", fnv1a64(source.substr(begin, end - begin))},
+                    {"start_line", 7}, {"end_line", 10}});
+    const auto hints = terms.name_hints(words, std::array{path});
+    const std::array selected{DecisionSource{path, source}};
+    DecisionBudget budget;
+    const auto covered = decision_in_functions(options, plan, Json::array({row, visible}), selected, hints, budget);
+    expect(covered.covered == 1 && !covered.detail, "promote an existing contiguous check without duplicating it");
+    visible["byte_end"] = source.find("roll->mark");
+    budget = {};
+    const auto partial = decision_in_functions(options, plan, Json::array({row, visible}), selected, hints, budget);
+    expect(!partial.covered && !partial.detail, "a clipped check cannot inherit the success operation");
+}
+
+void decision_scope_checks(const fs::path& parent) {
+    const auto inputs = [](const std::string& setup) {
+        const auto text = "bool inRange() {\n" + setup + "\nif (left.value >= right.value) return false;\nreturn true;\n}\n";
+        const auto guards = declaration_guards(text, "range.cpp");
+        expect(!guards.empty() && guards.back().comparisons == 1 &&
+               text.substr(guards.back().begin, guards.back().end - guards.back().begin).find("left.value") != text.npos,
+               "syntax must identify the controlling comparison");
+        std::vector<std::string> matches;
+        for (const auto& part : guards.back().inputs)
+            if (part.end) matches.push_back(text.substr(part.begin, part.end - part.begin));
+        return matches;
+    };
+    const std::string left = "left.value = bounds.minimum;";
+    const std::string right = "right.value = bounds.maximum;";
+    expect(inputs(left + "\n" + right) == std::vector<std::string>{left, right},
+           "the two receiver-qualified inputs have distinct source ranges");
+    expect(inputs("other.value = bounds.minimum;").empty() &&
+           inputs(left + "\nreplace();").empty() && inputs(left + "\nleft.value++;").empty() &&
+           inputs(left + "\nif (changed) reset();").empty() &&
+           inputs(left + "\nleft.value = 1;") == std::vector<std::string>{"left.value = 1;"},
+           "an unrelated receiver, intervening call or new write cannot lend earlier values");
+    const auto nested = declaration_guards(
+        "bool validate() {\n  auto fn = [] { if (index > limit) return false; };\n"
+        "  if (matches(index > limit)) return false;\n  if (index < 0 || index >= count) return false;\n"
+        "  return true;\n}", "guard.cpp");
+    expect(nested.size() == 2 && !nested.front().comparisons && nested.back().comparisons == 2,
+           "a callback or comparison inside an argument is not a controlling comparison");
+    expect(declaration_guards("int one() {return 1;} int two() { if (a > b) return 0; }", "pair.cpp").empty(),
+           "a physical line containing sibling functions has no single owner");
+    for (auto language : {"range.ts", "range.c"}) {
+        const auto header = std::string_view(language).ends_with(".ts") ? "function checkWindow()" : "int check_window()";
+        const auto branches = declaration_guards(std::string(header) +
+            " { first = slot.start; last = slot.end; if (first >= last) return 0; return 1; }", language);
+        expect(branches.size() == 1 && branches[0].comparisons == 1 && branches[0].inputs[0].end &&
+               branches[0].inputs[1].end, "paired inputs must be direct assignments in both C and TypeScript");
+    }
+
+    Fixture f(parent);
+    const std::string path = "src/render.cpp";
+    std::string code = "bool processImageTiles() {\n    if (queue == nullptr) return false;\n";
+    for (int i = 0; i < 130; ++i) code += "    advance();\n";
+    const std::string setup = "    window.first = ranges.minimum;\n    window.last = ranges.maximum;\n";
+    const std::string branch = "    if (window.first >= window.last)\n        return false;\n";
+    code += setup + branch + "    return true;\n}\n";
+    f.write(path, code);
+    const std::string peer = "src/peer.cpp";
+    f.write(peer, code);
+    f.publish();
+    auto options = f.options;
+    options.generated_snapshot = GeneratedSnapshot::load(options);
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open structural decision tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const std::map<std::string, std::string> files{{path, fnv1a64(code)}, {peer, fnv1a64(code)}};
+    SourceTerminology terms;
+    terms.build(db.get(), options, files);
+    const std::string question = "Which guard checks the window ranges while processing image tiles?";
+    SourcePassageQuery words(db.get(), question, true, false);
+    SourcePreference plan;
+    plan.owner_index = &terms;
+    plan.passages = &words;
+    plan.collect_guard = true;
+    const auto lead = code.substr(0, code.find('\n') + 1);
+    const auto row = Json{{"path", path}, {"range_origin", "bounded-text-fallback"},
+        {"byte_start", 0}, {"byte_end", lead.size()}, {"start_line", 1}, {"end_line", 1},
+        {"source_content_hash", files.at(path)}, {"span_hash", fnv1a64(lead)}};
+    const auto read = [&](SourceContextScope scope) {
+        return collect_source_context(options, options.generated_snapshot->id(), Json::array({row}),
+            files, std::nullopt, question, scope, nullptr, QuestionIntent::implementation, &plan);
+    };
+    const auto full = read(SourceContextScope::with_relations);
+    const auto& detail = full.at("bodies").back();
+    expect(full.at("bodies").size() == 2 && detail.at("target_symbol") == "processImageTiles" &&
+           detail.at("text") == setup + branch && detail.at("span_hash") == fnv1a64(setup + branch) &&
+           detail.at("byte_start") == code.find(setup) && detail.at("byte_end") == code.find(branch) + branch.size() &&
+           full.at("materialization_source_bytes") == code.size() && full.at("relations").empty(),
+           "a remote decision includes its inputs, exact bytes and owner without reading another file");
+    expect(read(SourceContextScope::selected).at("bodies").size() == 1,
+           "selected-only reads cannot consult extra declarations");
+    const auto hints = terms.name_hints(words, std::array{path});
+    const auto probe = [&](const std::string& source, DecisionBudget budget, bool shown = false) {
+        const std::array verified{DecisionSource{path, source}};
+        auto selected = row;
+        selected["role"] = "selected";
+        return decision_in_functions(options, plan, shown ? full.at("bodies") : Json::array({selected}),
+                                     verified, hints, budget).detail;
+    };
+    expect(probe(code, {}) && !probe(code, {}, true) && !probe(code, {0, 64 * 1024}) && !probe(code, {64, 1024}),
+           "a visible decision or exhausted budget cannot produce another match");
+    const std::array both{DecisionSource{path, code}, DecisionSource{peer, code}};
+    const auto both_hints = terms.name_hints(words, std::array{path, peer});
+    auto one = full.at("bodies").front();
+    auto two = one;
+    two["path"] = peer;
+    DecisionBudget budget;
+    expect(both_hints.owners.size() == 2 &&
+           !decision_in_functions(options, plan, Json::array({one, two}), both, both_hints, budget).detail,
+           "two identical owners cannot be resolved by file order");
+    plan.target_file = peer;
+    expect(!probe(code, {}), "an explicit file must not be overridden by a matching function");
+    plan.target_file.clear();
+    auto stale = code;
+    stale[stale.find(branch) + 8] = 'X';
+    rejected([&] { (void)probe(stale, {}); }, "source-read-span-mismatch");
+
+    // Three imports and a compound name leave no slot for the later guard.
+    Fixture capped(parent);
+    capped.options.profile.source_fact_extensions = {".ts"};
+    const std::string module = "src/render.ts";
+    const std::string imports = "import './a';\nimport './b';\nimport './c';\n";
+    const auto source = imports + "export function processImageTiles() {\n" + code.substr(lead.size());
+    capped.write(module, source);
+    std::map<std::string, std::string> modules{{module, fnv1a64(source)}};
+    for (auto file : {"src/a.ts", "src/b.ts", "src/c.ts"}) {
+        const std::string content = "export const ready = true;\n";
+        capped.write(file, content);
+        modules.emplace(file, fnv1a64(content));
+    }
+    capped.publish();
+    auto config = capped.options;
+    config.generated_snapshot = GeneratedSnapshot::load(config);
+    SourceTerminology names;
+    names.build(db.get(), config, modules);
+    plan.owner_index = &names;
+    const auto reading = [&](std::string_view prefix, int lines) {
+        const auto origin = Json{{"path", module}, {"range_origin", "bounded-text-fallback"},
+            {"byte_start", 0}, {"byte_end", prefix.size()}, {"start_line", 1}, {"end_line", lines},
+            {"source_content_hash", modules.at(module)}, {"span_hash", fnv1a64(prefix)}};
+        return collect_source_context(config, config.generated_snapshot->id(), Json::array({origin}),
+            modules, std::nullopt, question, SourceContextScope::with_relations, nullptr,
+            QuestionIntent::implementation, &plan);
+    };
+    const auto limited = reading(imports, 3);
+    expect(limited.at("relations").size() == 3 && limited.at("bodies").size() == 5 &&
+           limited.at("bodies").back().at("range_origin") == "compound-name-window",
+           "a compound name and a later decision must share the related body budget");
+    const auto available = reading(std::string_view(imports).substr(0, imports.rfind("import")), 2);
+    expect(available.at("relations").size() == 2 && available.at("bodies").size() == 5 &&
+           available.at("bodies").back().at("text") == setup + branch,
+           "the decision is eligible when one related slot remains after the compound name");
+}
+
+void guard_delivery_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions = {".ts"};
+    const std::string path = "src/queue.ts";
+    const std::string dependency = "src/setup.ts";
+    const std::string imported = "export const setup = 1;\n/*" + std::string(4600, 'x') + "*/\n";
+    const std::string lead = "import './setup';\n";
+    const std::string prefix = lead + "export function admit(total: number) {\n";
+    const std::string check = "  if (total > max_parcels) return false;\n";
+    const std::string code = prefix + check + "  return true;\n}\n";
+    f.write(path, code);
+    f.write(dependency, imported);
+    f.publish();
+    auto options = f.options;
+    options.generated_snapshot = GeneratedSnapshot::load(f.options);
+    sqlite3* raw = nullptr;
+    expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open import guard tokenizer");
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    const std::map<std::string, std::string> files{{path, fnv1a64(code)}, {dependency, fnv1a64(imported)}};
+    SourceTerminology terms;
+    if (options.generated_snapshot->manifest().contains("source_glossary"))
+        terms.build(db.get(), options, files);
+    const std::string question = "Where is the cap on queued parcels checked?";
+    SourcePassageQuery words(db.get(), question, true, false);
+    SourcePreference plan;
+    plan.owner_index = &terms;
+    plan.passages = &words;
+    plan.guard = GuardHint{path, files.at(path), fnv1a64(check), prefix.size(), prefix.size() + check.size(), prefix.size()};
+    const auto ranked = Json::array({Json{{"path", path}, {"range_origin", "bounded-text-fallback"},
+        {"byte_start", 0}, {"byte_end", lead.size()}, {"start_line", 1}, {"end_line", 1},
+        {"source_content_hash", files.at(path)}, {"span_hash", fnv1a64(lead)}}});
+    const auto read = [&](SourceContextScope scope) {
+        return collect_source_context(options, options.generated_snapshot->id(), ranked, files, std::nullopt,
+            question, scope, nullptr, QuestionIntent::implementation, &plan);
+    };
+    const auto result = read(SourceContextScope::with_relations);
+    expect(result.at("omissions").size() == 1 &&
+           result.at("omissions").front().at("reason") == "related-file-too-large" &&
+           result.at("omissions").front().at("path") == dependency && !result.at("collection_complete").get<bool>() &&
+           result.at("bodies").size() == 2 && result.at("bodies").back().at("text") == check &&
+           result.at("bodies").back().at("span_hash") == fnv1a64(check) &&
+           !result.at("bodies").back().contains("target_symbol"),
+           "an oversized import stays visible alongside a separately verified decision");
+    plan.guard->span_hash = fnv1a64("different");
+    rejected([&] { (void)read(SourceContextScope::with_relations); }, "source-context-binding");
+    expect(read(SourceContextScope::selected).at("bodies").size() == 1,
+           "a selected-only read cannot follow the old decision hint");
+}
+
 void question_role_checks() {
     sqlite3* raw = nullptr;
     expect(sqlite3_open(":memory:", &raw) == SQLITE_OK, "open role tokenizer");
@@ -1214,6 +2279,35 @@ void question_role_checks() {
     const auto score = [&](std::string_view question, std::string_view text) {
         return SourcePassageQuery(db.get(), question, true, false).statement_score(text, "src/unit.cpp");
     };
+    const auto predicate = [&](std::string_view question, std::string_view text) {
+        return SourcePassageQuery(db.get(), question, true, false).predicate_score(text, "src/unit.cpp");
+    };
+    const auto accepts = [&](std::string_view question, std::string_view text) {
+        return predicate(question, text).strength != SourcePassageQuery::Predicate{}.strength;
+    };
+    constexpr auto guard = "Where does the carrier check parcel weight before pickup?";
+    expect(accepts(guard, "if (parcel.weight != expected) return;") &&
+           accepts(guard, "if (weight != expected)\n    throw Error(\"parcel rejected\");") &&
+           !accepts(guard, "if (weight != expected)\n    record();\n    throw Error(\"parcel rejected\");") &&
+           !accepts(guard, "if (n != 1)\n    throw Error(\"parcel weight\");") &&
+           !accepts(guard, "/* if (parcel.weight != expected) */") &&
+           !accepts(guard, "if (parcel.weight != expected)\n*/") &&
+           !accepts(guard, "// if (parcel.weight != expected)\n") &&
+           !accepts(guard, "log(\"parcel.weight != expected\");") &&
+           !accepts(guard, "if (n != 1) return; log(parcel.weight);"),
+           "predicate needs actual operands and an immediately related action");
+    constexpr auto fields = "How does shipping validate destination regions?";
+    expect(accepts(fields, "const auto& regions = data.at(\"destination\");\nif (regions != value) return;") &&
+           !accepts(fields, "const auto& other = data.at(\"destination\");\nif (regions != value) return;") &&
+           accepts(fields, "if (data.at(\"destination\") != region) return;") &&
+           !accepts(fields, "if (n != region) return; // data.at(\"destination\")") &&
+           !accepts(fields, "if (n != region) return; /* data.at(\"destination\") */"),
+           "a literal field can explain its own predicate, without promoting prose");
+    expect(accepts("Where is the number of tickets capped?", "if (tickets.size() >= 42) reject();") &&
+           !accepts("Where do we reject orders greater than the credit limit?", "if (order < creditLimit) reject();") &&
+           !accepts("Which tests check the parcel weight?", "if (parcel.weight != target) reject();") &&
+           !accepts("Where do we check the parcel weight?", "if (tickets.size() >= 42) reject();"),
+           "limits, comparison direction and explicit tests keep separate intent");
     for (const auto* question : {"Where do we increment the total for delivered parcels?",
                                  "How are delivered parcels counted?",
                                  "Where is the number of delivered parcels increased?"}) {
@@ -1517,7 +2611,11 @@ void glossary_location_checks(const fs::path& parent) {
     };
     const std::string first = "@0\t1\t1\t2\t0000000000000000\troute_item\n";
     const std::string second = "@0\t2\t2\t2\t0000000000000000\tother\n";
+    const std::string native = "~0\t0\t4\t8\t10\t20\tfnv1a64:0000000000000000\n";
     for (const auto& text : {second + first, first + "0\t1\t0\t0\t\tother\t\n",
+                             native + first, native + native, "~1" + native.substr(2),
+                             "~0\t0\t4\t8\t3\t20\tfnv1a64:0000000000000000\n" + native,
+                             first + "~0\t0\t4\t8\t10\t20\tmissing\n",
                              "@1" + first.substr(2), "@0\t0" + first.substr(4),
                              first.substr(0, first.size() - 1), first + "@0\t1\t1\t2\twrong\titem\n"}) {
         publish(text);
@@ -1553,6 +2651,8 @@ void glossary_location_checks(const fs::path& parent) {
     const auto full = source_glossary(rows);
     expect(static_cast<std::size_t>(std::count(full.begin(), full.end(), '\n')) == kGlossaryNames &&
            full.find('@') != full.npos, "the exact record limit admits all locations");
+    file.native_bodies.push_back({0, 4, 8, 10, 20, fnv1a64("fixture")});
+    expect(source_glossary(rows) == full, "optional body rows must not displace vocabulary or syntax ranges");
 }
 
 void short_description_checks(const fs::path& parent) {
@@ -1718,6 +2818,100 @@ void check_terminology_route(SourceDiscoveryIndex& reader, const RuntimeOptions&
         expect(context.at("file_coverage").at("verified_files") == 16 &&
                context.at("file_coverage").at("matching_files_complete") == false,
                "a description and its owner share the original routing budget");
+}
+
+void native_definition_sources(Fixture& f) {
+    f.write("src/canvas.hpp", "struct Canvas {\n    int normalize_padding(int width) const;\n};\n");
+    f.write("src/strokes.cpp", "// The implementation is below.\n"
+        "int Canvas::normalize_padding(int width) const\n{\n    return width + 17;\n}\n"
+        "int separate() { return 5; }\n");
+    f.write("src/header.hpp", "template<class T>\nT decode_channel(T value) {\n    return value;\n}\n");
+    f.write("src/only.cpp", "int compute_baseline(int x);\nint different() { return 3; }\n"
+        "// int compute_baseline(int x) { return x; }\n");
+    f.write("src/chart.hpp", "struct Chart { int size() const; };\n");
+    f.write("src/chart.cpp", "int Chart::size() const { return 12; }\n"
+        "int MiniChart::size() const { return Chart::size(); }\n"
+        "int drawing::Ink::size() const { return 9; }\n");
+    for (int i = 0; i < 6; ++i)
+        f.write("src/shape" + std::to_string(i) + ".cpp",
+                "int Shape" + std::to_string(i) + "::size() const { return 42; }\n"
+                "int Brush::scale(Unit" + std::to_string(i) + " value) { return value.pixels; }\n");
+    for (int i = 0; i < 20; ++i)
+        f.write("src/notes" + std::to_string(i) + ".txt",
+                "Where is normalize padding implemented? normalize_padding normalize padding\n");
+}
+
+void check_native_definitions(SourceDiscoveryIndex& reader, const RuntimeOptions& binding, bool routed) {
+    const auto windows = [&](const char* question) {
+        const auto response = reader.context_at_snapshot(binding, question);
+        const auto& context = response.at("context");
+        if (routed) expect(context.at("file_coverage").at("verified_files").get<int>() <= 16,
+                           "native candidates must spend ordinary file slots");
+        auto rows = Json::array();
+        for (const auto& body : context.at("bodies"))
+            if (body.at("range_origin") == "named-declaration-window") rows.push_back(body);
+        return rows;
+    };
+    for (const auto* query : {"Where is normalize_padding implemented?", "Where is normalize padding defined?",
+                              "Which file implements normalize_padding?", "Find the definition of normalize_padding",
+                              "Where is normalize padding implemented in src/strokes.cpp?"}) {
+        const auto result = windows(query);
+        expect(result.size() == 1 && result[0].at("path") == "src/strokes.cpp" && result[0].at("start_line") == 2 &&
+               result[0].at("text") == "int Canvas::normalize_padding(int width) const\n{\n    return width + 17;\n}\n",
+               "definition search must show the actual C++ body, not a prototype or the following function");
+    }
+    const auto header = windows("Where is decode_channel implemented?");
+    expect(header.size() == 1 && header[0].at("path") == "src/header.hpp" &&
+           header[0].at("text").get<std::string>().starts_with("template<class T>"),
+           "a template definition may be in a header");
+    for (const auto* query : {"Where is Chart::size implemented?", "Show the definition of `Chart::size()`",
+                              "Where is Chart::size defined in src/chart.cpp?"}) {
+        const auto result = windows(query);
+        expect(result.size() == 1 && result[0].at("path") == "src/chart.cpp" &&
+               result[0].at("target_symbol") == "Chart::size" &&
+               result[0].at("text") == "int Chart::size() const { return 12; }\n",
+               "owner and method must bind together despite namesakes and prototypes");
+    }
+    for (const auto* query : {"Where is drawing::Ink::size defined?", "Which file implements Ink::size?"}) {
+        const auto result = windows(query);
+        expect(result.size() == 1 && result[0].at("start_line") == 3,
+               "a qualified name must match whole scope components");
+    }
+    expect(windows("Where is Brush::scale implemented?").empty(),
+           "a partial list of overloads must not nominate the first four");
+    const auto scoped = windows("Where is Brush::scale implemented in src/shape5.cpp?");
+    expect(scoped.size() == 1 && scoped[0].at("path") == "src/shape5.cpp" && scoped[0].at("start_line") == 2,
+           "an explicit path must constrain the owner before the location budget");
+    for (const auto* query : {"Where is chart::size implemented?", "Where is art::size defined?",
+                              "Where is Chart::size defined in src/chart.hpp?", "Where is Chart::size not defined?",
+                              "Who calls Chart::size?", "Where is Chart::size or Ink::size implemented?",
+                              "Where is Missing::size defined?", "Where is Chart::::size defined?"})
+        expect(windows(query).empty(), "a rejected qualification must not fall back to a namesake");
+    expect(!native_definition_lead("int MiniChart::size() { return Chart::size(); }", "unit.cpp", "Chart::size") &&
+           !native_definition_lead("int size() { return Chart::size(); }", "unit.cpp", "Chart::size"),
+           "the owner must occur in the declarator");
+    for (const auto* query : {"Where is compute_baseline implemented?", "Where is padding normalize implemented?",
+                              "Where is normalize_padding implemented in src/canvas.hpp?",
+                              "Where is normalize_padding not implemented?", "Who calls normalize_padding?",
+                              "Where is normalize padding implemented in src/missing.cpp?"})
+        expect(windows(query).empty(), "unproven native definition or mismatched file constraint");
+    expect(!native_definition_lead("int feature_switch();\nint later() { return 1; }", "unit.cpp", "feature_switch") &&
+           !native_definition_lead("int feature_switch() { return 0;", "unit.cpp", "feature_switch") &&
+           !native_definition_lead("int another() { return feature_switch(); }", "unit.cpp", "feature_switch"),
+           "native verification must reject forward declarations, malformed bodies and name mismatches");
+}
+
+void direct_native_definitions(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.source_fact_extensions = {".cpp", ".hpp", ".txt"};
+    native_definition_sources(f);
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        check_native_definitions(reader, binding, false);
+    }
 }
 
 void native_hint_checks(const fs::path& parent) {
@@ -2800,7 +3994,7 @@ void structure_source_checks(const fs::path& parent) {
         return std::count_if(graph.links.begin(), graph.links.end(), [&](const auto& link) {
             return link.path == source && link.target == symbol && link.resolved_path == target &&
                    link.status == "resolved" && link.target_start_line == line &&
-                   link.target_range_origin == "syntax-declaration";
+                   link.resolution.range_origin == "syntax-declaration";
         });
     };
     expect(relation(".gitlab-ci.yml", "compile", ".gitlab-ci.yml", 1) == 1, "GitLab YAML job dependency missing");
@@ -3013,7 +4207,7 @@ class Unknown extends Base {
     for (const auto& edge : graph.links) {
         if (edge.status == "resolved" && edge.kind == "source-deferred-call") {
             expect(edge.path == "Dispatch.java" && edge.line == 3 && edge.source_symbol == "deliver" &&
-                   edge.target == "emit" && edge.target_class == "Dispatch",
+                   edge.target == "emit" && edge.resolution.target_class == "Dispatch",
                    "the lambda must keep its lexical owner, separately from direct calls");
             ++deferred_sites;
         }
@@ -3024,15 +4218,15 @@ class Unknown extends Base {
             continue;
         } else if (edge.path == "Dispatch.java") {
             expect(edge.resolved_path == edge.path && edge.target == "emit" &&
-                   edge.target_class == "Dispatch" && edge.target_start_line == 12 &&
+                   edge.resolution.target_class == "Dispatch" && edge.target_start_line == 12 &&
                    edge.source_symbol == "deliver",
                    "a nested receiver, ambiguous overload or incompatible arity became a Java call");
         } else {
-            expect(edge.resolved_path == "base.ts" && edge.target_class == "Writer" &&
+            expect(edge.resolved_path == "base.ts" && edge.resolution.target_class == "Writer" &&
                    edge.target == "flush" && edge.target_start_line == 3,
                    "incorrect abstract class member binding");
             if (edge.path == "target.ts")
-                expect(edge.call_resolution == (edge.line == 3 ? CallResolution::super_call : CallResolution::inherited),
+                expect(edge.resolution.call == (edge.line == 3 ? CallResolution::super_call : CallResolution::inherited),
                        "field initializer lost its receiver kind");
         }
         sites.emplace(edge.path, edge.line);
@@ -3109,6 +4303,25 @@ fetch(prefix + '/other')
            "HTTP hints must preserve literal routes and reject unknown or shadowed bindings");
 }
 
+void literal_method_checks() {
+    const auto facts = inspect_contract_syntax(R"ts(
+        fetch("/one", {method: "POST", body: payload})
+        fetch("/two", {"method": "PATCH"})
+        fetch("/three", {method: "DELETE", ...other})
+        fetch("/four", {method: method})
+        fetch("/five", {method: "GET", method: "POST"})
+        fetch("/six", {method: "POST", [key]: value})
+        fetch("/seven", {method: "HEAD"})
+        fetch("/eight", {method: "OPTIONS"})
+    )ts", "service.ts");
+    std::vector<std::string> seen;
+    for (const auto& site : facts.declarations)
+        if (site.kind == "http-client") seen.push_back(site.name);
+    expect(seen == std::vector<std::string>{"POST /one", "PATCH /two", "? /three", "? /four", "? /five", "? /six",
+                                            "HEAD /seven", "OPTIONS /eight"},
+           "unknown overrides must not turn into known method contracts");
+}
+
 void java_mapping_markers() {
     const auto facts = inspect_source_syntax(R"java(
         @RequestMapping class Unspecified {
@@ -3120,12 +4333,25 @@ void java_mapping_markers() {
             @DeleteMapping({"/x", "/y"}) public void remove() {}
             @GetMapping("/titles") public void titles() {}
         }
+        @org.springframework.web.bind.annotation.RequestMapping("") class AtRoot {
+            @GetMapping("/info") public void info() {}
+        }
+        @RequestMapping(path = "/categories") class Named {
+            @GetMapping(value = "/all") public void categories() {}
+        }
+        @RequestMapping(PREFIX) class Dynamic {
+            @GetMapping("/short") public void unknown() {}
+        }
+        class Other {
+            @interface GetMapping { String value(); }
+            @GetMapping("/local") public void local() {}
+        }
     )java", "Controller.java");
     expect(facts.complete && facts.error_nodes == 0, "marker annotations are valid Java");
     std::vector<std::string> routes;
     for (const auto& decl : facts.declarations)
         if (decl.kind == "http-handler") routes.push_back(decl.name);
-    expect(routes == std::vector<std::string>{"GET /books/titles"},
+    expect(routes == std::vector<std::string>{"GET /books/titles", "GET /info", "GET /categories/all"},
            "only an explicit literal path establishes a route, even beside markers");
     for (const auto* name : {"list", "all", "create", "remove", "titles"})
         expect(std::any_of(facts.relations.begin(), facts.relations.end(), [name](const auto& edge) {
@@ -3230,12 +4456,12 @@ void mixed_impact(const fs::path& parent) {
     for (std::size_t i = 0; i < moved.links.size(); ++i) {
         const auto& disk = moved.links[i];
         const auto& memory = graph->links[i];
-        for (const auto* label : {&disk.target_range_origin, &disk.resolution_reason, &disk.kind, &disk.status}) {
+        for (const auto* label : {&disk.resolution.range_origin, &disk.resolution.reason, &disk.kind, &disk.status}) {
             const auto found = moved.relation_labels.find(*label);
             expect(found != moved.relation_labels.end() && &*found == label,
                    "a moved graph must own and share every declaration label");
         }
-        for (const auto* label : {&memory.target_range_origin, &memory.resolution_reason,
+        for (const auto* label : {&memory.resolution.range_origin, &memory.resolution.reason,
                                   &memory.kind, &memory.status, &memory.text}) {
             const auto found = graph->relation_labels.find(*label);
             expect(found != graph->relation_labels.end() && &*found == label,
@@ -3244,9 +4470,9 @@ void mixed_impact(const fs::path& parent) {
         expect(memory.path == disk.path && memory.resolved_path == disk.resolved_path && memory.text.empty() &&
                memory.kind == disk.kind && memory.line == disk.line && memory.status == disk.status &&
                memory.target == disk.target && memory.target_start_line == disk.target_start_line &&
-               memory.target_end_line == disk.target_end_line && memory.target_range_origin == disk.target_range_origin &&
+               memory.target_end_line == disk.target_end_line && memory.resolution.range_origin == disk.resolution.range_origin &&
                memory.source_symbol == disk.source_symbol && memory.source_start_line == disk.source_start_line &&
-               memory.resolution_reason == disk.resolution_reason, "resident graph lost a typed field");
+               memory.resolution.reason == disk.resolution.reason, "resident graph lost a typed field");
     }
     auto edge = [&](std::string_view from, int line, std::string_view kind, std::string_view to) {
         return std::count_if(graph->links.begin(), graph->links.end(), [&](const GraphLink& row) {
@@ -3440,9 +4666,9 @@ void script_receiver_checks(const fs::path& parent) {
     const auto graph = reader_source_graph(binding);
     std::map<int, std::pair<std::string, int>> calls;
     for (const auto& edge : graph->links) {
-        if (edge.path != "use.ts" || edge.target_class.empty()) continue;
+        if (edge.path != "use.ts" || edge.resolution.target_class.empty()) continue;
         expect(edge.kind == "source-call" && edge.resolved_path == "types.ts", "method call binding");
-        expect(calls.emplace(edge.line, std::make_pair(edge.target_class, edge.target_start_line)).second,
+        expect(calls.emplace(edge.line, std::make_pair(edge.resolution.target_class, edge.target_start_line)).second,
                "one resolved target at each unambiguous use");
     }
     expect(calls == std::map<int, std::pair<std::string, int>>{
@@ -3767,10 +4993,10 @@ fresh.send()
     using Site = std::tuple<int, std::string, std::string, int, Route>;
     std::map<std::string, std::set<Site>> calls;
     for (const auto& edge : graph.links) {
-        if (edge.target_class.empty() && edge.call_resolution == Route::direct) continue;
+        if (edge.resolution.target_class.empty() && edge.resolution.call == Route::direct) continue;
         expect(edge.kind == "source-call" && edge.status == "resolved", "only resolved calls have provenance");
-        expect(calls[edge.path].emplace(edge.line, edge.target_class, edge.target,
-                                         edge.target_start_line, edge.call_resolution).second,
+        expect(calls[edge.path].emplace(edge.line, edge.resolution.target_class, edge.target,
+                                         edge.target_start_line, edge.resolution.call).second,
                "one dispatch record per source and implementation");
     }
     expect(calls["base.ts"] == std::set<Site>{{8, "Root", "send", 2, Route::super_call}} &&
@@ -3856,7 +5082,7 @@ void script_reuse_checks(const fs::path& parent) {
         Json result = Json::array();
         for (const auto& link : current.links)
             if (link.path == "caller.ts" && link.kind == "source-call" && link.target == "post")
-                result.push_back(Json::array({link.target_class, link.target_start_line, link.source_symbol}));
+                result.push_back(Json::array({link.resolution.target_class, link.target_start_line, link.source_symbol}));
         return result;
     };
     expect(methods(refresh()) == Json::array({Json::array({"Desk", 1, "save"})}), "initial class binding");
@@ -3885,6 +5111,60 @@ void script_reuse_checks(const fs::path& parent) {
            "a different factory result invalidates the old inherited edge");
     f.write("barrel.ts", "import {Desk} from './left'; export const open = () => flag ? new Desk() : null;\n");
     expect(methods(refresh()).empty(), "a factory with multiple outcomes loses its target");
+}
+
+void generation_local_imports() {
+    // The same bare import can have a different package policy with a
+    // shared tsconfig, or a different tsconfig with a shared package.
+    const std::vector<std::string> paths{
+        "a/first/main.ts", "a/second/main.ts", "a/second/nested/main.ts", "b/main.ts",
+        "a/first/near.ts", "a/second/near.ts", "a/second/nested/near.ts", "b/near.ts",
+        "tsconfig.json", "a/second/tsconfig.json", "a/package.json", "b/package.json",
+        "lib/package.json", "lib/index.ts", "primary.ts", "alternate.ts"};
+    std::set<std::string> indexed(paths.begin(), paths.end());
+    std::vector<std::string> config(paths.size());
+    config[8] = R"({"compilerOptions":{"paths":{"panel":["./primary"]}}})";
+    config[9] = R"({"compilerOptions":{"paths":{"panel":["../../alternate"]}}})";
+    config[10] = R"({"dependencies":{"widget":"workspace:*"}})";
+    config[11] = "{}";
+    config[12] = R"({"name":"widget"})";
+    const auto verify = [&](bool swapped) {
+        std::vector<SourceRelationInputs> inputs(paths.size());
+        for (unsigned i = 0; i < 4; ++i)
+            for (auto module : {"panel", "widget", "./near"})
+                inputs[i].script.push_back({module, "", "", "source-import", 1});
+        bind_script_modules(paths, indexed, config, inputs, {});
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto& imports = inputs[i].imports;
+            const bool widget = (i != 3) != swapped;
+            const auto alias = !swapped && (i == 1 || i == 2) ? "alternate.ts" : "primary.ts";
+            expect(imports.size() == (widget ? 3u : 2u) &&
+                   imports.front().candidates == std::vector<std::string>{alias} &&
+                   (!widget || imports[1].candidates == std::vector<std::string>{"lib/index.ts"}) &&
+                   imports.back().candidates == std::vector<std::string>{paths[i + 4]},
+                   "module resolution crossed a directory, compiler, package or generation boundary");
+        }
+    };
+    verify(false);
+    std::swap(config[10], config[11]);
+    indexed.erase(paths[9]);
+    verify(true);
+
+    SourceRelationInputs calls;
+    calls.references.push_back({"local", "b/main.ts", "run", 1, "source-call"});
+    calls.references.push_back({"local", "b/main.ts", "run", 2, "source-callback"});
+    for (unsigned i = 0; i < 3; ++i)
+        calls.bindings.push_back({"local", "run", paths[i], "", 1, 1, "syntax-declaration", "", 1});
+    const auto ambiguous = resolve_source_relations({calls}, indexed);
+    expect(ambiguous.size() == 1 && ambiguous.front().status == "ambiguous" &&
+           ambiguous.front().resolved_path.empty(), "a third declaration or callback hid ambiguity");
+    calls.bindings.resize(1);
+    indexed.insert("alias/../primary.ts");
+    calls.imports.push_back({"b/main.ts", "bad", {"alias/../primary.ts"}, 3});
+    const auto unique = resolve_source_relations({calls}, indexed);
+    expect(unique.size() == 3 && unique[0].resolved_path == paths[0] &&
+           unique[1].resolved_path == paths[0] && unique[2].status == "unresolved",
+           "repeated targets bypassed path validation or retained ambiguity");
 }
 
 void module_impact(const fs::path& parent) {
@@ -4203,6 +5483,51 @@ void bound_inventory_checks(const Fixture& f) {
     expect(assess_source_discovery_freshness(bound).fully_verified, "restored publication verifies again");
 }
 
+Json reference_lookup(const std::string& name) {
+    return {{"view", "contract-lookup"}, {"keys", Json::array({
+        {{"protocol", "sql"}, {"role", "reference"}, {"name", name}}
+    })}};
+}
+
+void contract_lookup_checks(const fs::path& parent) {
+    Fixture f(parent);
+    for (int i = 0; i < 19; ++i)
+        f.write("src/piece" + std::to_string(i) + ".sql", "CREATE TABLE api.ledger (amount INT);\n");
+    f.write("src/one.sql", "CREATE TABLE freight.pallets (label TEXT);\n");
+    f.write("src/note.sql", "-- freight.pallets\nSELECT 1;\n");
+    f.write("src/wrong.sql", "CREATE TABLE bulk.pallets (label TEXT);\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    SourceDiscoveryIndex reader(binding);
+    const auto ledger = reader.contracts_at_snapshot(binding, reference_lookup("api.ledger")).at("analysis");
+    expect(ledger.at("files_checked") == 16 && ledger.at("candidates_truncated") &&
+           ledger.at("observed") == 16 && ledger.at("next_cursor").is_null(), "bounded contract file selection");
+    const auto lookup = reference_lookup("freight.pallets");
+    const auto reply = reader.contracts_at_snapshot(binding, lookup);
+    const auto& page = reply.at("analysis");
+    expect(reply.at("snapshot_id") == binding.generated_snapshot->id() && reply.at("verification_paths").size() == 2 &&
+           page.at("files_checked") == 2 && !page.at("candidates_truncated") &&
+           page.at("observed") == 1 && page.at("items")[0].at("path") == "src/one.sql",
+           "a text match alone is insufficient, and even discarded files must be verified");
+    auto other = binding;
+    other.generated_snapshot = GeneratedSnapshot::load(f.options);
+    rejected([&] { reader.contracts_at_snapshot(other, lookup); }, "source-discovery-binding-mismatch");
+    rejected([&] { reader.contracts_at_snapshot(binding, reference_lookup("pallets\" OR \"ledger")); },
+             "invalid-inspect-view");
+    rejected([&] { validate_inspection(lookup, ""); }, "invalid-inspect-view");
+    Json many = Json::array();
+    for (int i = 0; i < 9; ++i)
+        many.push_back(reference_lookup("freight.item" + std::to_string(i)).at("keys")[0]);
+    many.push_back(many.front());
+    bool truncated = false;
+    const auto request = contract_lookup_request(many, truncated);
+    expect(truncated && valid_contract_lookup(request) && request.at("keys").size() == 8,
+           "contract keys are bounded independently of item pagination");
+    f.write("src/note.sql", "-- freight.pallets\nSELECT 2;\n");
+    rejected([&] { reader.contracts_at_snapshot(binding, lookup); });
+}
+
 void large_automatic_source_checks(const fs::path& parent) {
     SourceFactPathResult tiny_files;
     tiny_files.paths.resize(8192);
@@ -4229,12 +5554,15 @@ void large_automatic_source_checks(const fs::path& parent) {
     const std::string broken = "int incomplete( { return BrokenRouteMarker;\n";
     f.write("batch/syntax.cpp", broken);
     f.write("src/owners.ts", "export class Grove {\n  harvest() {}\n  plant() {}\n}\n");
+    f.write("src/harbor.sql", "CREATE TABLE depot.manifests (key INT);\n");
     f.write("src/billing.cpp", billing_source());
     f.write("ui/rows.tsx", "export const FruitTable = () => <table />;\n");
     f.write("ui/front.tsx", "import { FruitTable as Rows } from './rows';\nconst view = <Rows />;\n");
     f.write("ui/back.jsx", "import { FruitTable } from './rows';\nconst view = <FruitTable />;\n");
     for (int i = 0; i < 20; ++i)
         f.write("theme/part" + std::to_string(i) + ".css", ".shared-ui-controls .tables { padding: 0; }\n");
+    discovery_test::add_property_routes(f);
+    native_definition_sources(f);
     depot_sources(f, 20);
     terminology_sources(f);
     glossary_sources(f);
@@ -4262,12 +5590,18 @@ void large_automatic_source_checks(const fs::path& parent) {
         binding.generated_snapshot = GeneratedSnapshot::load(f.options);
         const auto cache = f.base / "route-cache";
         auto reader = std::make_unique<SourceDiscoveryIndex>(binding, cache);
+        const auto paired = reader->contracts_at_snapshot(binding, reference_lookup("depot.manifests"));
+        expect(paired.at("analysis").at("items").size() == 1 &&
+               paired.at("analysis").at("items")[0].at("path") == "src/harbor.sql",
+               "contract discovery supports file vocabulary routing");
         const auto metrics = reader->preparation_metrics();
         expect(metrics.at("freshness_ms").get<double>() >= 0 && metrics.at("routing_ms").get<double>() >= 0 &&
                metrics.at("terminology_ms").get<double>() >= 0 &&
                metrics.at("freshness_ms").get<double>() + metrics.at("routing_ms").get<double>() +
                metrics.at("terminology_ms").get<double>() <= metrics.at("preparation_ms").get<double>(),
                "preparation reports distinct validation, routing and terminology phases");
+        const auto property = discovery_test::check_property_routes(f, *reader, binding);
+        check_native_definitions(*reader, binding, true);
         check_terminology_route(*reader, binding, true);
         check_glossary_route(*reader, binding, true);
         check_behavior_route(*reader, binding, true);
@@ -4391,6 +5725,9 @@ void large_automatic_source_checks(const fs::path& parent) {
                "repeated routing must preserve the verified ranges and text");
         reader.reset();
         SourceDiscoveryIndex restored(binding, cache);
+        check_native_definitions(restored, binding, true);
+        expect(discovery_test::check_property_routes(f, restored, binding) == property,
+               "restored file routing preserves property excerpts");
         expect(restored.context_at_snapshot(binding, "shared UI controls for tables").at("context") == ui,
                "restored file routing preserves JSX declaration and site evidence");
         expect(restored.context_at_snapshot(binding, "RoutedWitness").at("context") == projected,
@@ -4489,7 +5826,7 @@ void compound_hint_checks(const fs::path& parent) {
     SourceTerminology terms;
     terms.build(db.get(), f.options, sources);
     const auto hint = [&](std::string_view q) {
-        return terms.compound_hint(SourcePassageQuery(db.get(), q, true, false));
+        return terms.name_hints(SourcePassageQuery(db.get(), q, true, false)).compound;
     };
     const auto owner = hint("How are totals of each cart calculated?");
     expect(owner && owner->name == "compute_cart_totals", "nearby reversed concepts support a declaration hint");
@@ -4763,14 +6100,14 @@ class Equality {
     int ambiguous_links = 0;
     for (const auto& line : split_lines(links)) {
         if (line.empty()) continue;
-        const auto row = Json::parse(line);
-        if (row.at("path") == "workflows/Main/End.yml" &&
-            (row.at("kind") == "source-workflow-predecessor" || row.at("kind") == "source-resource-binding")) {
-            expect(row.at("status") == "ambiguous" && row.at("resolved_path") == "",
+        const auto row = parse_link_row(line);
+        if (row.path == "workflows/Main/End.yml" &&
+            (row.kind == "source-workflow-predecessor" || row.kind == "source-resource-binding")) {
+            expect(row.status == "ambiguous" && row.resolved_path.empty(),
                    "a reused relation must not choose between duplicate Retool identities");
             ++ambiguous_links;
         }
-        expect(row.at("path") != "Entry.cs" || row.at("target") != "Clamp" || row.at("status") != "resolved",
+        expect(row.path != "Entry.cs" || row.target != "Clamp" || row.status != "resolved",
                "a reused receiver must not select a method from an ambiguous C# type");
     }
     expect(ambiguous_links == 2, "both duplicated Retool identities must surface as ambiguous");
@@ -4801,6 +6138,13 @@ void c_call_path_checks(const fs::path& parent) {
         const auto fast = generate_outputs(f.options.profile, f.options.root, nullptr, &delta);
         expect(fast.files == generate_outputs(f.options.profile, f.options.root).files,
                "C graph from reused files matches full generation after a header change");
+        const auto has_payload = [&](const char* file, const char* key) {
+            for (const auto& line : split_lines(fast.files.at((kGeneratedDir / file).generic_string())))
+                if (!line.empty() && Json::parse(line).contains(key)) return true;
+            return false;
+        };
+        expect(has_payload("facts.jsonl", "f1") && has_payload("links.jsonl", "l1"),
+               "automatic C projects must publish compact facts and resolved relations");
         if (reused) expect(delta.reused() >= 5, "C recompares declarations with reused translation units");
         previous = std::move(delta.next);
         f.publish();
@@ -4828,6 +6172,71 @@ void c_call_path_checks(const fs::path& parent) {
     check(false);
     f.write("native.h", "long native_apply(int input);\n");
     check(false);
+}
+
+void call_vertex_checks(const fs::path& parent) {
+    Fixture f(parent);
+    std::string source, calls;
+    for (unsigned i = 0; i <= CallPath::max_probes; ++i) {
+        const auto name = "leaf" + std::to_string(i);
+        source += "void " + name + "() {}\n";
+        calls += name + "();\n";
+    }
+    f.write("src/branches.cpp", source + "void sweep() {\n" + calls + "}\n");
+    f.publish();
+    auto graph = load_source_graph(f.options);
+    const auto trace = [&](unsigned i) {
+        return static_call_path(graph, call_path_request("Trace sweep to leaf" + std::to_string(i)).value());
+    };
+    const auto last = trace(CallPath::max_probes - 1);
+    expect(last.status == "observed" && last.edges.size() == 1 &&
+           last.edges.front()->target == "leaf" + std::to_string(CallPath::max_probes - 1),
+           "the final allowed edge must still reach a terminal vertex");
+    expect(trace(CallPath::max_probes).status == "limited" && trace(0).status == "observed",
+           "a full traversal must stop at its probe bound without leaking visited IDs");
+    for (std::size_t v = 0; v + 1 < graph.call_offsets.size(); ++v)
+        for (auto j = graph.call_offsets[v]; j < graph.call_offsets[v + 1]; ++j) {
+            const auto& edge = graph.links.at(graph.calls_by_owner.at(j));
+            expect(edge.owner == v && edge.destination + std::size_t{1} < graph.call_offsets.size(),
+                   "a call row escaped its snapshot-local vertex range");
+        }
+}
+
+void cpp_default_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    const std::string source =
+        "struct Options { Options(int mode = {}) {} };\n"
+        "int rate() { return 1; }\n"
+        "int charge() { return rate(); }\n"
+        "int dispatch() {\n"
+        "  struct Local { Local(int flags = {}) {} };\n"
+        "  return charge();\n}\n";
+    f.write("billing.cpp", source +
+        "int option() { return 1; }\nint option(int flags = {}) { return flags; }\n");
+    f.publish();
+    auto bound = f.options;
+    bound.generated_snapshot = GeneratedSnapshot::load(bound);
+    const auto graph = reader_source_graph(bound);
+    const auto path = static_call_path(*graph, call_path_request("Trace dispatch to rate").value());
+    expect(path.status == "observed" && path.edges.size() == 2 && path.edges[0]->line == 6 &&
+           path.edges[1]->line == 3, "empty parameter defaults in skipped C++ scopes hid independent calls");
+    RetrievalSession session(bound.generated_snapshot, true);
+    const auto info = session.inspect("billing.cpp", "charge", "", {{"view", "context"}}).at("analysis");
+    expect(info.at("direct_sites") == 1 && info.at("outgoing_sites") == 1,
+           "inspection lost a C++ declaration next to an empty default");
+    const auto overloaded = session.inspect("billing.cpp", "option", "", {{"view", "context"}}).at("analysis");
+    expect(overloaded.at("gaps").dump().find("ambiguous-declaration") != std::string::npos &&
+           !overloaded.contains("direct_sites"), "a hidden overload must not turn into a unique declaration");
+    const auto syntax = inspect_source_syntax(source, "billing.cpp");
+    expect(syntax.complete || (syntax.error_nodes && info.at("gaps").dump().find("incomplete-syntax") != std::string::npos),
+           "known parser recovery must remain visible");
+    for (const auto* broken : {"struct Broken { void bad( ; };\n", "int rate( { return 2; }\n"}) {
+        const auto invalid = inspect_source_syntax(source + broken, "billing.cpp");
+        expect(!invalid.complete && invalid.cpp.empty(), "a real parse error must reject recovered C++ calls");
+    }
 }
 
 void cpp_reuse_checks(const fs::path& parent) {
@@ -6039,6 +7448,13 @@ void published_cache_transfer_checks(const fs::path& parent) {
                "query text and normalization tables cannot enter a transferred cache");
     }
     const auto transferred = prepared.preparation_metrics();
+    const auto check_transfer_phases = [](const Json& metrics) {
+        const auto before = metrics.at("transfer_before_ms").get<double>();
+        const auto after = metrics.at("transfer_after_ms").get<double>();
+        expect(before >= 0 && after >= 0 && before + after == metrics.at("transfer_verify_ms").get<double>(),
+               "cache write or unrelated work entered verification timings");
+    };
+    check_transfer_phases(transferred);
     expect(transferred.at("transfer_walks") == 4 &&
            transferred.at("transfer_inputs_ms") <= transferred.at("transfer_verify_ms"),
            "both byte passes require opening and closing input checks");
@@ -6068,6 +7484,7 @@ void published_cache_transfer_checks(const fs::path& parent) {
         expect(!fs::exists(directory), "wrong binding created a cache");
         const auto proof = staged.persist_published_copy(f.options, snapshot(generated), {}, directory, closing);
         const auto metrics = staged.preparation_metrics();
+        check_transfer_phases(metrics);
         expect(proof && closing.snapshot.snapshot_id == snapshot(generated) &&
                metrics.at("transfer_walks") == 4 &&
                metrics.at("transfer_inputs_ms") <= metrics.at("transfer_verify_ms"),
@@ -6141,8 +7558,14 @@ int main(int argc, char** argv) {
         shin::context::call_path_checks(argv[1]);
         shin::context::managed_member_paths(argv[1]);
         shin::context::c_call_path_checks(argv[1]);
+        shin::context::call_vertex_checks(argv[1]);
+        shin::context::cpp_default_checks(argv[1]);
         shin::context::cpp_reuse_checks(argv[1]);
         shin::context::passage_checks(argv[1]);
+        shin::context::decision_window_checks(argv[1]);
+        shin::context::decision_owner_checks(argv[1]);
+        shin::context::decision_site_checks(argv[1]);
+        shin::context::decision_inventory_checks(argv[1]);
         shin::context::chunk_score_checks();
         shin::context::posting_window_checks();
         shin::context::lexical_window_checks(argv[1]);
@@ -6160,6 +7583,7 @@ int main(int argc, char** argv) {
         shin::context::behavior_subject_checks(argv[1]);
         shin::context::call_hint_checks(argv[1]);
         shin::context::native_hint_checks(argv[1]);
+        shin::context::direct_native_definitions(argv[1]);
         shin::context::operation_hint_checks(argv[1]);
         shin::context::scoped_operation_checks(argv[1]);
         shin::context::compound_operation_checks(argv[1]);
@@ -6171,8 +7595,19 @@ int main(int argc, char** argv) {
         shin::context::glossary_location_checks(argv[1]);
         shin::context::repeated_partition_checks(argv[1]);
         shin::context::adjacent_declaration_checks(argv[1]);
+        shin::context::handler_context_checks(argv[1]);
+        shin::context::discovery_test::guard_checks(argv[1]);
+        shin::context::guard_delivery_checks(argv[1]);
+        shin::context::guard_effect_checks(argv[1]);
+        shin::context::decision_scope_checks(argv[1]);
+        shin::context::local_fact_range_checks(argv[1]);
+        shin::context::incomplete_body_checks(argv[1]);
+        shin::context::native_body_checks(argv[1]);
+        shin::context::discovery_test::property_write_checks(argv[1]);
+        shin::context::branch_owner_checks(argv[1]);
         shin::context::question_role_checks();
         shin::context::operation_statement_checks(argv[1]);
+        shin::context::contract_lookup_checks(argv[1]);
         shin::context::statement_search_checks(argv[1]);
         shin::context::implementation_detail_checks(argv[1]);
         shin::context::web_source_checks(argv[1]);
@@ -6182,6 +7617,7 @@ int main(int argc, char** argv) {
         shin::context::operation_checks(argv[1]);
         shin::context::java_mapping_markers();
         shin::context::http_wrapper_checks();
+        shin::context::literal_method_checks();
         shin::context::receiver_boundary_checks(argv[1]);
         shin::context::java_local_budget_checks(argv[1]);
         shin::context::graph_storage_checks(argv[1]);
@@ -6192,6 +7628,7 @@ int main(int argc, char** argv) {
         shin::context::script_receiver_checks(argv[1]);
         shin::context::script_dispatch_checks(argv[1]);
         shin::context::script_reuse_checks(argv[1]);
+        shin::context::generation_local_imports();
         shin::context::module_impact(argv[1]);
         shin::context::jsx_controls(argv[1]);
         shin::context::source_language_relation_checks(argv[1]);

@@ -54,9 +54,13 @@ inline constexpr std::uintmax_t kConcurrentSnapshotBytes = 8 * 1024 * 1024;
 // order, irrespective of the order in which large artifacts were hashed.
 void hash_snapshot_artifacts(const std::vector<std::uintmax_t>& sizes,
                              const std::function<void(std::size_t)>& hash_one);
+// A large refresh may lend two of its four reader slots to independent
+// source work on the caller's thread. If the callback did not run, the
+// caller must still do that work. No unverified artifact is exposed.
 VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root,
                                        std::uintmax_t maximum_payload_bytes,
-                                       std::uintmax_t maximum_file_bytes);
+                                       std::uintmax_t maximum_file_bytes,
+                                       const std::function<void()>& independent_audit = {});
 std::vector<std::string> publication_paths(const Json& manifest);
 void verify_snapshot_manifest_file(const fs::path& out_root);
 void verify_manifest_bytes(const fs::path& out_root, std::string_view expected);

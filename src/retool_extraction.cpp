@@ -1,4 +1,5 @@
 #include "context_internal.h"
+#include "inspection_inputs.h"
 #include "source_relations.h"
 
 namespace shin::context {
@@ -1172,6 +1173,34 @@ std::string workflow_field(const std::string& summary) {
 }
 
 } // namespace
+
+void inspect_retool_contracts(const std::string& path, const std::string& content, InspectionRows& rows) {
+    if (!path.starts_with("apps/")) { rows.gaps.emplace("unverified-retool-scope"); return; }
+    for (const auto& tag : scan_rsx_tags(content)) {
+        if (tag.closing || classify_rsx_symbol(tag.name) != "query") continue;
+        const auto read = [&](const char* key) {
+            const auto entry = tag.attribute_sources.find(key);
+            return entry == tag.attribute_sources.end() ? std::string{} : static_attribute(entry->second);
+        };
+        const auto resource = read("resourceName");
+        if (static_retool_id(resource) && !intrinsic_retool_resource(resource, read("resourceDisplayName")))
+            rows.add({{"protocol", "retool"}, {"role", "use"}, {"name", resource},
+                      {"line", tag.attribute_sources.at("resourceName").line}});
+        if (tag.name != "RESTQuery") continue;
+        const auto key = tag.attribute_sources.contains("path") ? "path" : "query";
+        const auto route = read(key);
+        const auto verb = read(tag.attribute_sources.contains("method") ? "method" : "type");
+        if (route.size() < 2 || route.size() > 240 || !route.starts_with('/') || route.starts_with("//") ||
+            route.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-") != route.npos ||
+            (verb != "GET" && verb != "POST" && verb != "PUT" && verb != "PATCH" && verb != "DELETE")) {
+            rows.gaps.emplace("unverified-rest-query");
+            continue;
+        }
+        rows.add({{"protocol", "http"}, {"role", "client"}, {"name", route}, {"method", verb},
+                  {"line", tag.attribute_sources.at(key).line}, {"hint", false}});
+    }
+    if (!rows.contract_keys && !rows.total) rows.gaps.emplace("no-static-contract-sites");
+}
 
 Json retool_generation_environment(const fs::path& root, const std::vector<std::string>& paths) {
     Json result = Json::array();

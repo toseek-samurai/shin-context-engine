@@ -1744,9 +1744,11 @@ MatchScore score_uncached(const SectionRow& section, const PreparedTermGroups& t
     auto fresh = lease.get() ? std::vector<FieldMatchInput>{} : section_match_fields(section);
     match = score_fields(lease.get() ? *lease.get() : fresh, term_groups, required_group_matches);
 #elif defined(SHIN_EXPERIMENT_ROW_BATCH)
-    auto* prepared = experiment::prepared_batch_fields(section);
-    auto fresh = prepared ? std::vector<FieldMatchInput>{} : section_match_fields(section);
-    match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches);
+    // A projected vocabulary belongs to one request. Only unprojected
+    // field scratch can be borrowed across independent batch stages.
+    auto* prepared = plan ? nullptr : experiment::prepared_batch_fields(section);
+    auto fresh = prepared ? std::vector<FieldMatchInput>{} : section_match_fields(section, plan);
+    match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches, plan, cache);
 #else
     auto fields = section_match_fields(section, plan);
     match = score_fields(fields, term_groups, required_group_matches, plan, cache);
@@ -1784,9 +1786,9 @@ MatchScore score_uncached(const FactRow& fact, const PreparedTermGroups& term_gr
     auto fresh = lease.get() ? std::vector<FieldMatchInput>{} : fact_match_fields(fact);
     match = score_fields(lease.get() ? *lease.get() : fresh, term_groups, required_group_matches);
 #elif defined(SHIN_EXPERIMENT_ROW_BATCH)
-    auto* prepared = experiment::prepared_batch_fields(fact);
-    auto fresh = prepared ? std::vector<FieldMatchInput>{} : fact_match_fields(fact);
-    match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches);
+    auto* prepared = plan ? nullptr : experiment::prepared_batch_fields(fact);
+    auto fresh = prepared ? std::vector<FieldMatchInput>{} : fact_match_fields(fact, plan);
+    match = score_fields(prepared ? *prepared : fresh, term_groups, required_group_matches, plan, cache);
 #else
     auto fields = fact_match_fields(fact, plan);
     match = score_fields(fields, term_groups, required_group_matches, plan, cache);

@@ -5,6 +5,16 @@
 
 namespace shin::context {
 
+// Borrows immutable manifest rows. No file contents, permissions, or
+// observations of the current worktree belong in this directory.
+class ScannedSourceDirectory {
+public:
+    explicit ScannedSourceDirectory(const Json& manifest);
+    const Json* find(std::string_view path) const;
+private:
+    std::vector<const Json*> rows_;
+};
+
 struct SourceReadRange {
     enum class Unit { line, byte };
     Unit unit;
@@ -12,6 +22,9 @@ struct SourceReadRange {
 };
 
 SourceReadRange parse_source_read_range(const Json& value);
+// The offsets must describe this exact content; parse the bounds first.
+std::pair<std::size_t, std::size_t> resolve_source_range(
+    const SourceReadRange& range, std::string_view content, const std::vector<std::size_t>& offsets);
 
 // Share a directory handle inside one synchronous verification phase.
 // The first read opens the root. Every call still reads and hashes the file.

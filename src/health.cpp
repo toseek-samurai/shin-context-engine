@@ -2,6 +2,7 @@
 #include "generation_admission.h"
 #include "validation_generation.h"
 #include "project_files.h"
+#include "profile_policy.h"
 #include "compact_terms.h"
 #include "generated_snapshot.h"
 #include "generated_row_decoder.h"
@@ -329,7 +330,7 @@ static void validate_profile_paths(const RuntimeOptions& options,
 
 static void validate_profile_source_facts(const RuntimeOptions& options,
                                    ProfileCheckCounts& counts,
-                                   std::vector<DoctorIssue>& issues) {
+                                   std::vector<DoctorIssue>& issues, bool verified_nonempty) {
     const Profile& profile = options.profile;
     for (const std::string& error : profile.source_fact_config_errors) {
         add_profile_issue(issues, counts, "error", "invalid-source-fact-configuration",
@@ -433,6 +434,7 @@ static void validate_profile_source_facts(const RuntimeOptions& options,
                           "sourceFactMaxFiles and sourceFactMaxFileBytes must be zero or positive.");
     }
     const auto observed_nonempty = [&] {
+        if (verified_nonempty) return true;
         if (!profile.automatic_project_files || !options.generation_admission) return false;
         const auto* audit = options.generation_admission->doctor_source_audit(options);
         if (!audit || !audit->scanned_files) return false;
@@ -847,19 +849,32 @@ static void validate_profile_eval_cases(const RuntimeOptions& options,
     }
 }
 
-ProfileCheckResult validate_profile(const RuntimeOptions& options, bool strict) {
+static ProfileCheckResult check_profile(const RuntimeOptions& options, bool strict, bool verified_nonempty) {
     ProfileCheckResult result;
     result.strict = strict;
     result.counts = count_profile_entries(options.profile);
     validate_profile_paths(options, result.counts, result.issues);
     validate_profile_document_policy(options.profile, result.counts, result.issues);
-    validate_profile_source_facts(options, result.counts, result.issues);
+    validate_profile_source_facts(options, result.counts, result.issues, verified_nonempty);
     validate_profile_topics(options.profile, result.counts, result.issues);
     validate_profile_aliases(options.profile, result.counts, result.issues);
     validate_profile_compound_query_policy(options.profile, result.counts, result.issues);
     validate_profile_eval_cases(options, result.counts, result.issues);
     validate_profile_pack_eval_cases(options, result.counts, result.issues);
     return result;
+}
+
+ProfileCheckResult validate_profile(const RuntimeOptions& options, bool strict) {
+    return check_profile(options, strict, false);
+}
+
+ProfileCheckResult validate_profile_at_close(const RuntimeOptions& options, const WorktreeInventory& inventory) {
+    // The live walk compares all selected paths, roles, limits and exclusions,
+    // then independently rechecks every file stamp. No caller-supplied count
+    // or cached nonempty flag can substitute for that walk.
+    require_worktree_stable(options, inventory);
+    return check_profile(options, true, options.profile.automatic_project_files &&
+                         !inventory.source_facts.empty() && worktree_observation_complete(inventory));
 }
 
 static void emit_profile_check_result_json(const RuntimeOptions& options, const ProfileCheckResult& result) {

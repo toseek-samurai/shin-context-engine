@@ -134,10 +134,10 @@ Json inspect_relations(const RuntimeOptions& options, const std::string& path, c
             auto& edge = items.back();
             edge["target_start_line"] = link.target_start_line;
             edge["target_end_line"] = link.target_end_line;
-            edge["target_range_origin"] = link.target_range_origin;
-            if (!link.target_class.empty()) edge["target_class"] = link.target_class;
-            if (link.call_resolution != CallResolution::direct)
-                edge["call_resolution"] = call_resolution_name(link.call_resolution);
+            edge["target_range_origin"] = link.resolution.range_origin;
+            if (!link.resolution.target_class.empty()) edge["target_class"] = link.resolution.target_class;
+            if (link.resolution.call != CallResolution::direct)
+                edge["call_resolution"] = call_resolution_name(link.resolution.call);
             if (!link.source_symbol.empty()) {
                 edge["source_symbol"] = link.source_symbol;
                 edge["source_start_line"] = link.source_start_line;
@@ -322,7 +322,7 @@ Json RetrievalSession::inspect(const std::string& path, const std::string& symbo
 
 int run_inspect(const RuntimeOptions& options, const std::vector<std::string>& args) {
     const auto invalid = [] {
-        throw_usage_error("invalid-inspect-arguments", "Use inspect PATH [--view surface|context|impact] [--symbol NAME] [--line N] [--changes JSON] [--cursor TOKEN] [--require-current].");
+        throw_usage_error("invalid-inspect-arguments", "Use inspect PATH [--view surface|context|impact|contracts] [--symbol NAME] [--line N] [--changes JSON] [--cursor TOKEN] [--require-current].");
     };
     if (args.empty()) invalid();
     bool current = false;

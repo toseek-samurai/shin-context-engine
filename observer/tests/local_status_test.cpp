@@ -7,6 +7,12 @@ using namespace shin::observer;
 
 namespace {
 void check_project_refresh_status() {
+    const Json retry{{"root", "/pending"}, {"phase", "blocked"}, {"active_issue", true},
+        {"recovering", true}, {"error_code", "refresh-not-current"}, {"query_ready", false}};
+    const auto waiting = local_status_text({{"command", "service-status"}, {"service_running", true},
+        {"telemetry", {{"project_states", Json::array({retry})}}}});
+    if (waiting.find("Shin retries automatically") == std::string::npos || waiting.find("timed out") != std::string::npos)
+        throw std::runtime_error("An unverified publication needs actionable retry guidance");
     const Json selecting{{"root", "/live"}, {"phase", "coalescing"}, {"query_ready", false},
         {"verified_source_selection", true}, {"query_phase", "verified-sources"}};
     const auto summary = local_status_text({{"command", "service-status"}, {"service_running", true},

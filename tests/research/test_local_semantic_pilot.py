@@ -128,6 +128,28 @@ class SemanticPilotTests(unittest.TestCase):
         (self.root / "owned.cpp").write_text("changed\n")
         self.assertEqual(sources_current(self.root, inventory["sources"]), ["owned.cpp"])
 
+    def test_compact_fact_projection_preserves_names_ranges_and_identifiers(self):
+        compact = {"id": "fact-1", "path": "owned.cpp", "record_type": "cpp-member-function",
+                   "f1": [1, 2, "root", "Published summary", "flush", ["Cache", "flush"], ["code"],
+                          "1234567890abcdef", 0, 0, 0, None]}
+        ordinary = {**self.row, "title": "cpp member-function flush"}
+        units, _ = self.units([compact])
+        self.assertEqual(units, self.units([ordinary])[0])
+        compact["f1"][-1] = self.row["title"]
+        self.assertEqual(self.units([compact])[0], self.units([self.row])[0])
+        content = (json.dumps(compact) + "\n").encode()
+        save(self.generated / "manifest.json", {"generated_file_integrity": {"algorithm": "fnv1a64", "files": [{
+            "path": "docs/kb/generated/facts.jsonl", "bytes": len(content),
+            "content_hash": publication_fingerprint(content)}]}})
+        (self.generated / "facts.jsonl").write_bytes(content)
+        rows, _ = read_bound_facts(self.generated, fingerprint(self.generated / "manifest.json"))
+        self.assertEqual(published_identifiers(rows[0]), ["Cache", "flush"])
+        for index, value in ((0, True), (1, 0), (5, ["same", "same"]), (7, "missing"), (10, 2)):
+            fields = list(compact["f1"])
+            fields[index] = value
+            with self.assertRaises(ValueError):
+                self.units([{**compact, "f1": fields}])
+
     def test_distinct_paths_never_share_provenance(self):
         (self.root / "other.cpp").write_text((self.root / "owned.cpp").read_text())
         units, _ = self.units([self.row, {**self.row, "path": "other.cpp"}])

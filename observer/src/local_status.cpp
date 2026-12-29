@@ -56,8 +56,9 @@ bool active_issue(const Json& project) {
 
 ProjectState project_state(const Json& project, bool connected) {
     if (!connected) return ProjectState::offline;
-    if (field(project, "phase") != "stopped" && active_issue(project) &&
-        field(project, "error_code") == "refresh-timeout" && field(project, "recovering") == true)
+    const auto& code = field(project, "error_code");
+    if (field(project, "phase") != "stopped" && active_issue(project) && field(project, "recovering") == true &&
+        (code == "refresh-timeout" || code == "refresh-not-current"))
         return ProjectState::retrying;
     if (active_issue(project) || field(project, "query_phase") == "blocked") return ProjectState::blocked;
     if (field(project, "phase") == "stopped") return ProjectState::stopped;
@@ -196,9 +197,12 @@ std::string local_status_text(const Json& status) {
         out << std::left << std::setw(11) << project_state_name(state) << std::setw(15) << observation_name(row)
             << std::setw(13) << (number(field(row, "last_check_age_ms"), 1000) + " s") << label(root) << '\n';
         if (state == ProjectState::verified_sources)
-            out << "  Search covers verified unchanged files while indexing continues.\n";
+            out << "  Search covers verified unchanged files and eligible edited definitions during indexing.\n";
         if (state == ProjectState::blocked) out << "  Issue: " << label(field(row, "error_code")) << '\n';
-        if (state == ProjectState::retrying) out << "  Verification timed out. Search resumes after the automatic check.\n";
+        if (state == ProjectState::retrying)
+            out << (field(row, "error_code") == "refresh-not-current"
+                ? "  Index verification is pending. Shin retries automatically. No project changes are needed.\n"
+                : "  Verification timed out. Search resumes after the automatic check.\n");
         if (state == ProjectState::current || state == ProjectState::standby) {
             if (partial_coverage(row)) out << "  Coverage: partial\n";
             if (quality_warning(row))

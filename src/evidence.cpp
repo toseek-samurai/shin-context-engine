@@ -29,7 +29,8 @@ bool test_source_path(const std::string& path) {
         path_has_segment(lower, "test-fixtures")) {
         return true;
     }
-    const std::string lower_name = to_lower(basename_of(path));
+    const auto name = std::string_view(path).substr(path.find_last_of("/\\") + 1);
+    const auto lower_name = to_lower(std::string(name));
     if (lower_name.find(".test.") != std::string::npos ||
         lower_name.find(".spec.") != std::string::npos ||
         lower_name.find("_test.") != std::string::npos ||
@@ -38,9 +39,7 @@ bool test_source_path(const std::string& path) {
         lower_name.find("-tests.") != std::string::npos) {
         return true;
     }
-    const std::string name = basename_of(path);
-    const std::size_t extension = name.find_last_of('.');
-    const std::string stem = extension == std::string::npos ? name : name.substr(0, extension);
+    const auto stem = name.substr(0, name.find_last_of('.'));
     return ends_with(stem, "Test") || ends_with(stem, "Tests");
 }
 

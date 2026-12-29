@@ -1,4 +1,5 @@
 #include "project_files.h"
+#include "execution_io.h"
 #include "generation_admission.h"
 #include "context_internal.h"
 #include "generated_io.h"
@@ -28,6 +29,43 @@ bool same_inventory(const WorktreeInventory& left, const WorktreeInventory& righ
 
 void changed() {
     throw_index_error("generation-admission-changed", "Qualified generation inputs or output changed during this request.");
+}
+
+// The opening fence just rediscovered the complete automatic selection,
+// including roles, caps and ignore directories. Read those exact keys under
+// the two publication locks. Never carry this list into another byte pass.
+std::unique_ptr<AuditedWorktree> audit_selected_sources(const RuntimeOptions& options,
+                                                       const WorktreeInventory& sources) {
+    using Entry = WorktreeInventory::Selection::value_type;
+    std::vector<const Entry*> small, large;
+    small.reserve(sources.source_facts.size());
+    const auto limit = static_cast<std::size_t>(options.profile.source_fact_max_file_bytes);
+    sources.for_each_file([&](const Entry& entry, const WorktreeSourceState* doc) {
+        const auto& [path, state] = entry;
+        if (state.path != path || state.status != "scanned" || !state.has_metadata ||
+            state.byte_count != state.metadata.byte_count || state.byte_count > limit ||
+            (doc && (doc->path != path || !doc->status.empty() || doc->metadata != state.metadata ||
+                     doc->byte_count != state.byte_count || doc->content_hash != state.content_hash))) changed();
+        constexpr auto per_worker = ProjectFiles::text_batch_bytes / ProjectFiles::max_text_workers;
+        (state.byte_count <= per_worker ? small : large).push_back(&entry);
+    });
+    const SourceReadBatch batch(options.root);
+    const auto verify = [&](const Entry& entry) {
+        const auto& [path, state] = entry;
+        try {
+            FileMetadata stamp;
+            const auto bytes = read_project_text(batch, path, state.byte_count, stamp, &state.metadata);
+            if (bytes.size() != state.byte_count || fnv1a64(bytes) != state.content_hash)
+                throw_source_changed_during_verification("verify-source-metadata");
+        } catch (const CliError& error) {
+            if (error.code() != "execution-input-too-large") throw;
+            throw_source_changed_during_verification("read-source-content");
+        }
+    };
+    parallel_for_indices(small.size(), [&](std::size_t i) { verify(*small[i]); },
+                         ProjectFiles::max_text_workers);
+    for (auto entry : large) verify(*entry);
+    return std::make_unique<AuditedWorktree>(sources, DoctorSourceAudit{small.size() + large.size()});
 }
 
 void verify_generation_binding(const RuntimeOptions& options, const fs::path& root, const fs::path& out_root,
@@ -83,31 +121,56 @@ std::map<std::string, bool> read_link_dependencies(const RuntimeOptions& options
     return dependencies;
 }
 
-std::size_t verify_files(const std::map<fs::path, FileFingerprint>& files,
+using OutputFiles = std::map<fs::path, FileFingerprint>;
+
+// The admission and the small output table stay immutable through the join.
+// Only the worker that opens a source needs to construct its absolute path.
+struct FileCheck {
+    const WorktreeInventory::Selection::value_type* source;
+    const OutputFiles::value_type* output;
+
+    std::uintmax_t size() const {
+        return source ? source->second.metadata.byte_count : output->second.metadata.byte_count;
+    }
+
+    void verify(const fs::path& root) const {
+        const auto check = [](const fs::path& path, const auto& expected) {
+            const auto current = fingerprint_file(path);
+            if (current.metadata != expected.metadata || current.content_hash != expected.content_hash) changed();
+        };
+        if (source) check(root / source->first, source->second);
+        else check(output->first, output->second);
+    }
+};
+
+std::size_t verify_files(const OutputFiles& files, const fs::path& root = {},
+                         const WorktreeInventory* sources = nullptr,
                          const std::function<void()>& load_snapshot = {},
                          unsigned workers = kMaxVerificationReaders) {
     // Many concurrent opens of small files contend for filesystem resources.
     // The bounded snapshot stream shares the same reader budget and starts
     // first so its largest artifact does not become a serial tail.
-    std::vector<const std::map<fs::path, FileFingerprint>::value_type*> selected;
-    selected.reserve(files.size());
-    for (const auto& entry : files) selected.push_back(&entry);
-    // The two published trees can sort after thousands of small sources.
-    // Front-load only large streams, without sorting the entire inventory.
-    const auto small = std::partition(selected.begin(), selected.end(), [](const auto* entry) {
-        return entry->second.metadata.byte_count >= kConcurrentSnapshotBytes;
+    std::vector<FileCheck> selected;
+    selected.reserve(files.size() + (sources ? sources->source_facts.size() + sources->documents.size() : 0));
+    for (const auto& entry : files) selected.push_back({nullptr, &entry});
+    if (sources) {
+        sources->for_each_file([&](const auto& entry, const WorktreeSourceState* other) {
+            if (other && (other->metadata != entry.second.metadata ||
+                          other->content_hash != entry.second.content_hash)) changed();
+            selected.push_back({&entry, nullptr});
+        });
+    }
+    // Front-load large streams without sorting the entire inventory.
+    const auto small = std::partition(selected.begin(), selected.end(), [](const auto& entry) {
+        return entry.size() >= kConcurrentSnapshotBytes;
     });
-    std::sort(selected.begin(), small, [](const auto* a, const auto* b) {
-        return a->second.metadata.byte_count > b->second.metadata.byte_count;
-    });
+    std::sort(selected.begin(), small, [](const auto& a, const auto& b) { return a.size() > b.size(); });
     parallel_for_indices(selected.size() + (load_snapshot ? 1 : 0), [&](std::size_t index) {
         if (load_snapshot) {
             if (index == 0) return load_snapshot();
             --index;
         }
-        const auto& [path, expected] = *selected[index];
-        const auto current = fingerprint_file(path);
-        if (current.metadata != expected.metadata || current.content_hash != expected.content_hash) changed();
+        selected[index].verify(root);
     }, workers);
     return selected.size();
 }
@@ -124,7 +187,8 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
           audit_automatic_sources && options.profile.automatic_project_files
           ? std::optional(DoctorSourceAudit{}) : std::nullopt),
       sources_(transferred ? *transferred : observation ? std::move(observation->inventory) :
-          observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr, unchanged_source_membership)),
+          observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr, unchanged_source_membership,
+                           observed_snapshot)),
       unchanged_source_membership_(std::move(unchanged_source_membership)) {
     if (expected_sources && !same_inventory(sources_, *expected_sources))
         throw_source_changed_during_verification("verify-source-metadata");
@@ -203,6 +267,35 @@ std::string generation_fingerprint(const RuntimeOptions& options, const Worktree
     return GenerationAdmission(options, nullptr, false, expected_sources).fingerprint();
 }
 
+bool GenerationAdmission::matches_qualification(const std::string& qualified_fingerprint) const {
+    return fingerprint_ == qualified_fingerprint && worktree_observation_complete(sources_) &&
+        (!source_audit_ || source_audit_->scanned_files == sources_.source_facts.size());
+}
+
+GenerationAdmission::PendingReader::PendingReader(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
+    std::function<bool()> membership, std::unique_ptr<AuditedWorktree> sources) {
+    if (!sources || !options.profile.automatic_project_files || !options.profile.bootstrap_only ||
+        options.generated_snapshot || options.generation_admission || !snapshot.manifest_bytes ||
+        !worktree_observation_complete(sources->inventory) ||
+        sources->audit.scanned_files != sources->inventory.source_facts.size()) changed();
+    observation_.reset(new GenerationAdmission(options, &snapshot, true, nullptr,
+                                               std::move(membership), std::move(sources)));
+}
+
+std::shared_ptr<const GenerationAdmission> GenerationAdmission::PendingReader::confirm(
+    const RuntimeOptions& options, const VerifiedSnapshot& snapshot, const std::string& qualified_fingerprint) && {
+    auto observed = std::move(observation_);
+    if (!observed || options.generated_snapshot || options.generation_admission ||
+        observed->refresh_manifest_ != snapshot.manifest_bytes ||
+        !observed->matches_qualification(qualified_fingerprint)) return {};
+    observed->verify_snapshot_bytes(snapshot);
+    // A quiet subscription may save only intermediate membership enumeration.
+    // Recheck the route, profile, source stamps, exclusions, links and outputs
+    // after the wait. The reader still owes the final full byte pass.
+    observed->verify_unchanged(options);
+    return observed;
+}
+
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::reuse(
     const RuntimeOptions& options, const std::string& qualified_fingerprint, const VerifiedSnapshot* observed_snapshot,
     std::function<bool()> unchanged_source_membership, bool audit_automatic_sources,
@@ -211,11 +304,7 @@ std::shared_ptr<const GenerationAdmission> GenerationAdmission::reuse(
         changed();
     auto observed = std::shared_ptr<GenerationAdmission>(new GenerationAdmission(options, observed_snapshot,
         audit_automatic_sources, nullptr, std::move(unchanged_source_membership), std::move(observation)));
-    if (observed->fingerprint_ != qualified_fingerprint || !worktree_observation_complete(observed->sources_))
-        return {};
-    if (const auto& audit = observed->source_audit_; audit &&
-        audit->scanned_files != observed->sources_.source_facts.size())
-        return {};
+    if (!observed->matches_qualification(qualified_fingerprint)) return {};
     return observed;
 }
 
@@ -446,15 +535,24 @@ std::size_t IdleGenerationCheckpoint::retained_bytes() const noexcept {
         storage(outputs_) + storage(links_);
 }
 
-void GenerationAdmission::append_source_files(std::map<fs::path, FileFingerprint>& files) const {
-    // Merge the ordered roles once. Native path order can differ from byte
-    // order, so end() is only a hint and any existing entry must still agree.
+const WorktreeInventory* GenerationAdmission::prepare_sources(
+    const RuntimeOptions& options, std::map<fs::path, FileFingerprint>& files) const {
+    // Automatic discovery produces unique relative names. In the common
+    // case all outputs also lie outside the project. A mixed tree or an
+    // explicit profile keeps native path deduplication and collision checks.
+    const auto outside = [&](const auto& output) {
+        const auto relative = output.first.lexically_relative(root_);
+        return !relative.empty() && *relative.begin() == "..";
+    };
+    if (options.profile.automatic_project_files && std::all_of(files.begin(), files.end(), outside))
+        return &sources_;
     sources_.for_each_file([&](const auto& source, const WorktreeSourceState* other) {
         const auto& [path, state] = source;
         if (other && (other->metadata != state.metadata || other->content_hash != state.content_hash)) changed();
         const auto entry = files.try_emplace(files.end(), root_ / path, FileFingerprint{state.metadata, state.content_hash});
         if (entry->second.metadata != state.metadata || entry->second.content_hash != state.content_hash) changed();
     });
+    return nullptr;
 }
 
 void GenerationAdmission::append_output_files(std::map<fs::path, FileFingerprint>& files) const {
@@ -470,9 +568,9 @@ void GenerationAdmission::verify_content(const RuntimeOptions& options) const {
     // byte pass. The final full inventory still fences every verified byte.
     verify_unchanged(options);
     std::map<fs::path, FileFingerprint> files;
-    append_source_files(files);
     append_output_files(files);
-    verify_files(files);
+    const auto* sources = prepare_sources(options, files);
+    verify_files(files, root_, sources);
     verify_unchanged(options, true);
 }
 
@@ -530,7 +628,7 @@ VerifiedSnapshot GenerationAdmission::verify_and_load_snapshot(
     const RuntimeOptions& options, std::uintmax_t max_bytes, std::uintmax_t max_file_bytes) const {
     verify_unchanged(options);
     std::map<fs::path, FileFingerprint> files;
-    append_source_files(files);
+    const auto* sources = prepare_sources(options, files);
     VerifiedSnapshot snapshot;
     // The first worker owns the snapshot task. Reserve only its additional
     // readers, so source and output streams together stay within the same cap.
@@ -541,7 +639,7 @@ VerifiedSnapshot GenerationAdmission::verify_and_load_snapshot(
         });
     const auto budget = worker_count_for_items(kMaxVerificationReaders);
     const auto snapshot_readers = large_snapshot && budget == kMaxVerificationReaders ? kRefreshSnapshotReaders : 1u;
-    verify_files(files, [&] {
+    verify_files(files, root_, sources, [&] {
         // A smaller budget serializes the nested reads, without switching
         // off the refresh loader's inventory and closing metadata checks.
         const ScopedWorkerLimit nested(snapshot_readers);
@@ -577,41 +675,65 @@ std::size_t GenerationAdmission::verify_content_together(const RuntimeOptions& o
     // checked against their own stamps and bytes, even on clone-capable disks.
     const bool audit_sources = capture && options.profile.automatic_project_files &&
         unchanged_source_membership_ && unchanged_source_membership_();
-    if (!audit_sources) append_source_files(files);
     append_output_files(files);
     other.append_output_files(files);
-    std::unique_ptr<AuditedWorktree> live;
-    std::future<std::size_t> outputs;
-    if (audit_sources) {
-        // Keep the native observation and the bounded text audit on their
-        // owner thread. Only independent output hashes can run alongside it.
-        // Two readers can start the largest artifact of each copy. Leave
-        // the rest of the host available while parsing and auditing sources.
-        constexpr unsigned output_readers = 2;
-        static_assert(ProjectFiles::max_text_workers + output_readers <= kMaxVerificationReaders);
-        if (worker_count_for_items(kMaxVerificationReaders) >= ProjectFiles::max_text_workers + output_readers &&
-            std::any_of(files.begin(), files.end(), [](const auto& entry) {
-                return entry.second.metadata.byte_count >= kConcurrentSnapshotBytes;
-            })) {
-            outputs = std::async([&files] {
-                return verify_files(files, {}, output_readers);
-            });
-        }
-        live = std::make_unique<AuditedWorktree>();
-        live->inventory = observe_worktree(options, &live->audit, unchanged_source_membership_);
-        if (!same_inventory(sources_, live->inventory) || !worktree_observation_complete(live->inventory)) changed();
-    }
+    const auto* sources = audit_sources ? nullptr : prepare_sources(options, files);
+    // The closing text audit always runs on its owner thread, with up to
+    // two independent streams hashing the largest artifacts of each copy.
+    constexpr unsigned shared_readers = 4;
+    static_assert(ProjectFiles::max_text_workers + 2 == shared_readers &&
+                  shared_readers <= kMaxVerificationReaders);
     auto readers = kMaxVerificationReaders;
+    auto output_readers = audit_sources ? 2u : 0u;
 #ifdef __APPLE__
-    // Opening many small files competes with the resident reader preloading
-    // the same tree. Leave room for it during the joint source/output pass.
-    if (!audit_sources && options.profile.automatic_project_files && sources_.source_facts.size() >= 512)
-        readers = 4;
+    if (!audit_sources && options.profile.automatic_project_files && sources_.source_facts.size() >= 512) {
+        readers = shared_readers;
+        // A single queue starts with four large hashes, then bursts into
+        // four small-file walks alongside the replacement reader. Dedicate
+        // one stream to the outputs only when the path sets are disjoint.
+        if (sources) output_readers = 1;
+    }
 #endif
-    const auto verified_files = (outputs.valid() ? outputs.get() : verify_files(files, {}, readers)) +
-        (live ? live->inventory.source_facts.size() : 0);
+    const auto verify_artifacts = [&files, output_readers] {
+        const auto start = SteadyClock::now();
+        const auto count = verify_files(files, {}, nullptr, {}, output_readers);
+        return std::pair{count, elapsed_ms_since(start)};
+    };
+    std::future<std::pair<std::size_t, double>> outputs;
+    if (output_readers && worker_count_for_items(readers) >= shared_readers &&
+        std::any_of(files.begin(), files.end(), [](const auto& entry) {
+            return entry.second.metadata.byte_count >= kConcurrentSnapshotBytes;
+        })) {
+        outputs = std::async(verify_artifacts);
+    }
+
+    std::unique_ptr<AuditedWorktree> live;
+    std::size_t verified_files = 0;
+    const auto start = SteadyClock::now();
+    if (audit_sources) {
+        live = audit_selected_sources(options, sources_);
+        verified_files = live->audit.scanned_files;
+    } else if (outputs.valid()) {
+        verified_files = verify_files({}, root_, sources, {}, readers - output_readers);
+    }
+    if (timings && (audit_sources || outputs.valid()))
+        timings->source_read_ms += elapsed_ms_since(start);
+    if (outputs.valid()) {
+        const auto [count, elapsed] = outputs.get();
+        verified_files += count;
+        if (timings) timings->artifact_read_ms += elapsed;
+    } else {
+        const auto queued = SteadyClock::now();
+        verified_files += verify_files(files, root_, sources, {}, readers);
+        if (timings) {
+            auto& duration = audit_sources ? timings->artifact_read_ms : timings->mixed_read_ms;
+            duration += elapsed_ms_since(queued);
+        }
+    }
+    // Close the source audit and both output reads together. This full
+    // inventory checks the rules and every stamp again after the last hash.
     verify_both();
-    if (capture) *capture = std::move(live);
+    if (live && unchanged_source_membership_()) *capture = std::move(live);
     return verified_files;
 }
 

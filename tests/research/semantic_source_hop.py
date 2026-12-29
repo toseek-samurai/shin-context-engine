@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import PurePosixPath
 
+from prepare_semantic_pilot import publication
 from reproject_semantic_identifiers import publication_fingerprint
 from run_local_semantic_pilot import candidate
 
@@ -29,9 +30,10 @@ def read_bound_links(generated, expected_manifest, max_bytes=300 * 1024 * 1024):
     for line in data.split(b"\n"):
         if not line:
             continue
-        row = json.loads(line)
+        row = publication.decode(line)
         if row.get("kind") not in ("source-reference", "source-payload"):
             continue
+        row = publication.projected_link(row)
         if not isinstance(row.get("path"), str) or type(row.get("line")) is not int or row["line"] < 1:
             raise ValueError("Invalid source link position")
         by_path.setdefault(row["path"], []).append(row)

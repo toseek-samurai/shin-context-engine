@@ -16,10 +16,7 @@ std::string source_image_seal(const IncrementalSources::Hash& digest, std::size_
                               const SourceCache::ReadRange& read);
 void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path& root);
 std::optional<bool> source_record_mode(sqlite3* db);
-void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, bool update);
-// Allocate ordered, disjoint ranges. Rebalance by a full build on exhaustion.
-bool assign_source_ranges(IncrementalSources& delta, bool use_prior);
-bool same_source_projection(const IncrementalSources::File& a, const IncrementalSources::File& b);
-void remove_changed_rows(sqlite3* db, const IncrementalSources& delta);
+void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, const SourceIndexPlan& plan);
+void remove_changed_rows(sqlite3* db, const SourceIndexPlan& plan);
 std::vector<std::int64_t> source_row_order(sqlite3* db, const std::map<std::string, std::string>& sources);
 }

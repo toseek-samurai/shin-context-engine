@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from .artifact import MAX_BYTES, MAX_UNITS, canonical, decode, publication_id, read, relative, require, sha
+from .artifact import MAX_BYTES, MAX_UNITS, canonical, decode, projected_fact, publication_id, read, relative, require, sha
 from .selection import metadata_path
 
 
@@ -57,6 +57,8 @@ def project_units(route, publication, files, exported):
             if not line:
                 continue
             row = decode(line)
+            if name == "facts.jsonl":
+                row = projected_fact(row)
             path = row["path"]
             require(relative(path), "unsafe-source-path")
             if metadata_path(path):

@@ -77,6 +77,11 @@ int main() {
             require(detail.find(shin::ui::tr("Automatic recovery")) != std::string::npos);
             require(detail.find(shin::ui::tr("Retrying check")) != std::string::npos);
             require(detail.find("shin-ce status --root PATH") != std::string::npos);
+            auto verification = recovery_snapshot;
+            verification.service["telemetry"]["project_states"][0]["error_code"] = "refresh-not-current";
+            const auto pending = render(verification, recovery_state);
+            require(pending.find(shin::ui::tr("Retrying check")) != std::string::npos);
+            require(pending.find(shin::ui::tr("Automatic recovery")) != std::string::npos);
         }
         shin::ui::set_language(shin::ui::Language::en);
         tui::State state; state.tab = 1;

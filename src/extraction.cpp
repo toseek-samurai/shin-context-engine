@@ -1,6 +1,7 @@
 #include "context_internal.h"
 #include "project_files.h"
 #include "execution_io.h"
+#include "worktree_state.h"
 #include "incremental_sources.h"
 #include "source_read.h"
 #include "source_routing.h"
@@ -1648,21 +1649,31 @@ static bool load_source_fact_content(const Profile& profile,
                               const std::string& path,
                               SourceFactSource& source,
                               std::string& content) {
-    const fs::path full_path = root / path;
     source.path = path;
-    std::error_code ec;
-    const auto file_size = fs::file_size(full_path, ec);
-    if (!ec) {
-        source.byte_count = file_size;
+    if (profile.automatic_project_files) {
+        // The automatic selection already excluded oversized files. Bind
+        // this fresh read to its own stamps, even on an extraction hit.
+        try {
+            content = read_project_text(*batch, path, profile.source_fact_max_file_bytes, source.metadata);
+        } catch (const CliError& error) {
+            if (error.code() != "execution-input-too-large") throw;
+            throw_source_changed_during_verification("read-source-content");
+        }
+        if (content.size() != source.metadata.byte_count)
+            throw_source_changed_during_verification("verify-source-metadata");
+        source.has_metadata = true;
+    } else {
+        const fs::path full_path = root / path;
+        std::error_code ec;
+        const auto size = fs::file_size(full_path, ec);
+        if (!ec && profile.source_fact_max_file_bytes > 0 &&
+            size > static_cast<std::uintmax_t>(profile.source_fact_max_file_bytes)) {
+            source.byte_count = size;
+            source.status = "skipped-large";
+            return false;
+        }
+        content = read_file(full_path);
     }
-    if (!ec && profile.source_fact_max_file_bytes > 0 &&
-        file_size > static_cast<std::uintmax_t>(profile.source_fact_max_file_bytes)) {
-        source.status = "skipped-large";
-        return false;
-    }
-    content = profile.automatic_project_files
-        ? read_project_text(*batch, path, static_cast<std::size_t>(profile.source_fact_max_file_bytes))
-        : read_file(full_path);
     source.byte_count = content.size();
     source.content_hash = fnv1a64(content);
     source.status = "scanned";
@@ -1672,7 +1683,8 @@ static bool load_source_fact_content(const Profile& profile,
 void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  const std::string& path, const std::string& content,
                                  std::vector<FactRow>& rows, SourceRelationInputs& relations,
-                                 const SourceMembership& selected_paths, bool file_routing, SyntaxChunking* routing) {
+                                 const SourceMembership& selected_paths, bool file_routing, SyntaxChunking* routing,
+                                 SourceFactSource* source) {
     const std::vector<std::string> lines = split_lines(content);
     const std::string ext = extension_of(path);
     const auto structured = structure_language(path, content);
@@ -1718,6 +1730,11 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
         }
         enrich_language_source_facts(profile, path, language, lines, syntax, rows);
         relations.cpp = std::move(syntax.cpp);
+        if (source) {
+            source->native_bodies = std::move(syntax.native_bodies);
+            for (auto& body : source->native_bodies)
+                body.span_hash = fnv1a64(std::string_view(content).substr(body.begin, body.end - body.begin));
+        }
     }
     if (profile.automatic_project_files && (rows.empty() || (!structured.empty() && !is_web_text_extension(ext))) &&
         !ProjectFiles::is_document(path)) {
@@ -1760,7 +1777,8 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
                                             const SourceFactPathResult& paths, IncrementalSources* reuse,
                                             std::vector<FactRow> document_facts,
-                                            std::span<const LinkRow> document_links) {
+                                            std::span<const LinkRow> document_links,
+                                            BuildPhaseTimings* timings, CandidateReads* candidate) {
     SourceFactBuildResult result;
     const bool large_corpus = profile.automatic_project_files && exceeds_eager_source_work(paths);
     result.file_routing = profile.automatic_project_files && needs_source_file_routing(paths);
@@ -1770,33 +1788,70 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     std::vector<std::string> configurations(paths.paths.size());
     std::optional<SourceReadBatch> batch;
     if (profile.automatic_project_files && !paths.paths.empty()) batch.emplace(root);
+    std::optional<CandidateReads> reads;
+    if (candidate) reads.emplace(candidate->take());
+    const bool can_restore = reads && batch && reuse && reuse->seed && SourceReadBatch::supports_recheck();
+    std::vector<unsigned char> reused_reads(can_restore ? paths.paths.size() : 0);
     auto scan_path = [&](std::size_t index, const std::string& path, std::vector<FactRow>& rows,
                          SourceFactSource& source, SourceRelationInputs& relations) -> bool {
-        std::string content;
-        if (!load_source_fact_content(profile, root, batch, path, source, content)) return false;
-        const auto hash = reuse ? reuse->digest(content) : std::string{};
-        // Even on a cache hit, resolve aliases against this generation's
-        // observed configuration. Never retain original config in the cache.
-        if (content.size() <= 128 * 1024 && module_configuration(path))
-            configurations[index] = content;
         std::size_t chunks = 0;
-        if (!reuse || !reuse->reuse(index, paths, hash, source, result.file_routing, large_corpus,
-                                    rows, relations, source.routing_terms, chunks)) {
-            SourceMembership::Observations dependencies;
-            const SourceMembership membership(paths.paths, reuse ? &dependencies : nullptr);
-            SyntaxChunking routing;
-            inspect_source_fact_content(profile, root, path, content, rows, relations, membership, large_corpus,
-                                        result.file_routing ? &routing : nullptr);
-            if (result.file_routing) {
-                chunks = routing.chunks.size();
-                source.routing_terms = source_routing_terms(path, content, routing);
-            }
-            if (reuse) reuse->remember(index, result.file_routing, large_corpus, dependencies,
-                                       rows, relations, source.routing_terms, chunks);
+        const auto restore = [&](std::string_view hash) {
+            return reuse->reuse(index, paths, hash, source, result.file_routing, large_corpus,
+                                rows, relations, chunks);
+        };
+        // Only provisional generation can borrow this tick's pinned read.
+        // The previous seal must match those exact bytes and all extraction
+        // dependencies. A live stamp alone can never supply an extraction.
+        const auto prior = can_restore ? reads->find(root, path, index) : std::nullopt;
+        bool restored = false;
+        if (prior) {
+            if (profile.source_fact_max_file_bytes <= 0 ||
+                prior->metadata.byte_count > static_cast<std::uintmax_t>(profile.source_fact_max_file_bytes))
+                throw_source_changed_during_verification("read-source-metadata");
+            source.path = path;
+            source.metadata = prior->metadata;
+            source.has_metadata = true;
+            source.status = "scanned";
+            source.byte_count = prior->metadata.byte_count;
+            source.content_hash = prior->content_hash;
+            restored = restore(prior->sha256);
         }
-        // Use the source bytes already in this scan, including on an
-        // extraction hit. Rebind test descriptions after resolving links.
-        collect_source_descriptions(source, content, rows);
+        if (restored && !module_configuration(path) && batch->recheck(path, prior->metadata)) {
+            reused_reads[index] = 1;
+        } else {
+            std::string content;
+            if (!load_source_fact_content(profile, root, batch, path, source, content)) return false;
+            if (reuse) {
+                const auto hash = reuse->digest(content);
+                if (!prior) restored = restore(hash);
+                else if (source.metadata != prior->metadata || source.content_hash != prior->content_hash ||
+                         hash != prior->sha256)
+                    throw_source_changed_during_verification("read-source-content");
+            }
+            if (content.size() <= 128 * 1024 && module_configuration(path))
+                configurations[index] = content;
+            SourceMembership::Observations dependencies;
+            if (!restored) {
+                const SourceMembership membership(paths.paths, reuse ? &dependencies : nullptr);
+                SyntaxChunking routing;
+                inspect_source_fact_content(profile, root, path, content, rows, relations, membership, large_corpus,
+                                            result.file_routing ? &routing : nullptr, &source);
+                if (result.file_routing) {
+                    chunks = routing.chunks.size();
+                    source.routing_terms = source_routing_terms(path, content, routing);
+                }
+            }
+            // Only a provisional handoff can consume stored observations.
+            // A pinned read, including validation, derives them independently.
+            source.descriptions.clear();
+            source.behaviors.clear();
+            source.java_write_keys = 0;
+            collect_source_descriptions(source, content, rows);
+            if (result.file_routing && path.ends_with(".java"))
+                source.java_write_keys = java_write_key_filter(content);
+            if (reuse && !restored)
+                reuse->remember(index, result.file_routing, large_corpus, dependencies, rows, relations, source, chunks);
+        }
         if (reuse) reuse->project_sealed_facts(index, path, rows);
         if (result.file_routing) {
             source_chunks.fetch_add(chunks, std::memory_order_relaxed);
@@ -1812,10 +1867,18 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     std::vector<SourceFactSource> sources_by_file(paths.paths.size());
     std::vector<SourceRelationInputs> relations_by_file(paths.paths.size());
     std::vector<unsigned char> scan_status(paths.paths.size(), 0);
+    // With a sealed prior image this is mostly small, independently fenced
+    // file reads. Share the verification ceiling and any tighter host limit.
+    // Keep the normal parser parallelism for a build without a seed.
+    const auto readers = reuse && reuse->seed ? kMaxVerificationReaders : std::numeric_limits<unsigned>::max();
+    const auto started = SteadyClock::now();
     parallel_for_indices(paths.paths.size(), [&](std::size_t index) {
         scan_status[index] = scan_path(index, paths.paths[index], rows_by_file[index], sources_by_file[index],
                                       relations_by_file[index]) ? 1 : 2;
-    });
+    }, readers);
+    if (timings) timings->source_extract_ms += elapsed_ms_since(started);
+    if (candidate) candidate->reused_files = std::count(reused_reads.begin(), reused_reads.end(), 1);
+    reads.reset();
     batch.reset();
     if (reuse) reuse->finish();
     result.file_routing = large_corpus || source_chunks.load() > kSourceIndexRows;
@@ -1867,8 +1930,11 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     std::set<std::string> partial;
     for (const auto& row : source_rows)
         if (row.record_type.ends_with("-syntax-incomplete")) partial.insert(row.path);
-    bind_script_modules(paths.paths, indexed_paths, configurations, relations_by_file, partial);
-    bind_cpp_calls(paths.paths, indexed_paths, relations_by_file);
+    if (reuse) reuse->bind(paths.paths, indexed_paths, configurations, relations_by_file, partial);
+    else {
+        bind_script_modules(paths.paths, indexed_paths, configurations, relations_by_file, partial);
+        bind_cpp_calls(paths.paths, indexed_paths, relations_by_file);
+    }
     result.relations = resolve_source_relations(relations_by_file, indexed_paths, document_links);
     return result;
 }

@@ -80,7 +80,9 @@ background qualification is pending. Submit the useful query once. The
 20-second readiness budget includes time queued in the adapter. Search and
 delivery take additional time. Do not poll or sleep.
 
-If `verified_source_selection=true`, use the unchanged sources Shin verifies.
+If `verified_source_selection=true`, ask the useful query once. An exact
+definition query can return `query_scope=verified-edited-source`. Use its
+snapshot only to read the returned file. Requery after a mismatch.
 A missing caller or definition remains inconclusive until the refresh finishes.
 `service-busy` indicates contention. Let active calls finish before retrying
 a useful read once. `refresh-timeout` refers to the background check. Follow
@@ -120,3 +122,9 @@ An empty indexed set cannot prove absence. For HTTP comparisons, query
 each allowed project first. If advertised, pass `compare_http` with the
 peer project, path and scoped snapshot to a file inspection with an explicit
 local snapshot. Verify path-only hints and keep both provenances separate.
+Use `compare_contracts` for HTTP, Kafka, JMS, SQL or Retool when advertised.
+If the schema allows it, omit only the peer path to find candidates in that
+project. Keep both explicit scoped snapshots and the local path. Verify each
+`peer_path`. Omit view, symbol, cursor and compare_http.
+Review hints, gaps and truncation. Page each file separately with
+`view=contracts`. Static matches do not prove runtime connections.

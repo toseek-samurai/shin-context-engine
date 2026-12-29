@@ -24,9 +24,14 @@ Json local_agent_skill(const fs::path& executable, const std::string& client, co
 Json refresh_managed_agent_skills(const fs::path& executable, const fs::path& user_home,
                                   char** environment, const std::string& kit_version);
 fs::path local_skill_location(const std::string& client, const fs::path& user_home, char** environment);
-// Re-read only this agent's explicit allowlist. Never enumerates registered roots.
-std::vector<fs::path> local_client_live_roots(const fs::path& executable, const fs::path& home,
-                                            const std::string& client, const fs::path& config);
+// Parse only this agent's allowlist. The caller must resolve the command
+// against the executing image every time, including a reused parse.
+struct ClientAllowlist {
+    fs::path command;
+    std::vector<fs::path> roots;
+};
+ClientAllowlist parse_client_allowlist(const std::string& bytes, const fs::path& home,
+                                      const std::string& client, const fs::path& config);
 Json local_client_connections(const fs::path& executable, const fs::path& root,
                               const fs::path& home, Json targets);
 Json local_client_connect(const fs::path& executable, const fs::path& root,

@@ -15,7 +15,7 @@ public:
     explicit SparseRowOffsets(std::string_view bytes) : bytes_(bytes) {}
 
     // nullopt keeps the ordinary bounded reader and its diagnostics.
-    std::optional<std::vector<RowOffset>> select(const std::set<int>& ids) const;
+    std::optional<std::vector<RowOffset>> select(const CandidateIds& ids) const;
 
 private:
     static constexpr std::size_t stride = 64;

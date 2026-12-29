@@ -116,9 +116,11 @@ int local_resident_worker() {
             if (error.code == "service-disconnected") return 0;
             throw;
         }
-        const auto result = resident->execute(frame, started);
-        output.write_frame(result.payload, 128 * 1024, deadline(2));
-        if (!result.reusable) {
+        const auto reusable = resident->dispatch(frame, started, [&](const Json& checkpoint, Clock::time_point until) {
+            output.write_frame(checkpoint.dump(), 128 * 1024, until);
+            return parse_json(input.read_frame(8192, until));
+        }, [&](const std::string& payload) { output.write_frame(payload, 128 * 1024, deadline(2)); });
+        if (!reusable) {
             output.finish_reply(deadline(2));
             return 0;
         }

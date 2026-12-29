@@ -43,13 +43,35 @@ Targets select_targets(InspectionRows& rows, const SyntaxFacts& syntax, const Js
     Targets targets;
     if (!syntax.supported || !syntax.complete) {
         rows.gaps.insert(syntax.supported ? "incomplete-syntax" : "unsupported-syntax");
-        return targets;
+        // The C++ collector commits only after a complete walk with no
+        // unknown syntax errors. Keep the gap visible even for a named
+        // declaration whose independent call sites were recovered.
+        if (symbol.empty() || syntax.language != "cpp" || syntax.cpp.empty()) return targets;
     }
     if (!symbol.empty()) {
         const int line = analysis.value("line", 0);
         for (const auto& decl : syntax.declarations)
             if ((decl.name == symbol || decl.qualified_name == symbol) && (!line || decl.line == line))
                 targets.push_back(&decl);
+        if (!syntax.complete && targets.size() == 1) {
+            // A declaration containing the gap is absent from declarations
+            // but can still be an overload. Require the independent walk to
+            // identify the same free function uniquely.
+            const auto& decl = *targets.front();
+            bool confirmed = false;
+            for (const auto& site : syntax.cpp) {
+                if (site.name != decl.name || (site.kind != "definition" && site.kind != "static" &&
+                    site.kind != "prototype" && site.kind != "static-prototype")) continue;
+                if (symbol != decl.name && site.scope + site.name != symbol) continue;
+                if (line && (line < site.line || line > site.end)) continue;
+                if (confirmed || site.line != decl.start_line) {
+                    rows.gaps.insert("ambiguous-declaration");
+                    return {};
+                }
+                confirmed = true;
+            }
+            if (!confirmed) return {};
+        }
         if (targets.size() != 1) {
             rows.gaps.insert(targets.empty() ? "no-matching-declaration" : "ambiguous-declaration");
             for (const auto* decl : targets) {
@@ -129,14 +151,14 @@ Sites select_sites(const SourceGraph& graph, const std::string& path, const Targ
             if (link.status != "resolved" || link.target_start_line <= 0 || !named_source_relation_kind(link.kind))
                 continue;
             const bool deferred = link.kind == "source-deferred-call";
-            if (!outgoing && (link.kind == "source-call" || deferred) && link.path == path && !link.target_class.empty())
+            if (!outgoing && (link.kind == "source-call" || deferred) && link.path == path && !link.resolution.target_class.empty())
                 ++sites.local_member_calls;
             const auto& name = outgoing ? link.source_symbol : link.target;
             const auto line = outgoing ? link.source_start_line : link.target_start_line;
             if (name.empty() || line <= 0) continue;
             const auto count = std::count_if(targets.begin(), targets.end(), [&](const auto* decl) {
                 if (!matches(*decl, name, line)) return false;
-                return outgoing || link.target_class.empty() || decl->qualified_name == link.target_class + "." + name;
+                return outgoing || link.resolution.target_class.empty() || decl->qualified_name == link.resolution.target_class + "." + name;
             });
             if (count > 1) rows.gaps.insert("ambiguous-site");
             if (count != 1) continue;
@@ -163,9 +185,9 @@ Json site_row(const GraphLink& link, const char* role) {
                 {"source_line", link.line}, {"target_path", link.resolved_path},
                 {"target_symbol", link.target}, {"target_start_line", link.target_start_line},
                 {"target_end_line", link.target_end_line}};
-    if (!link.target_class.empty()) row["target_class"] = link.target_class;
-    if (link.call_resolution != CallResolution::direct)
-        row["call_resolution"] = call_resolution_name(link.call_resolution);
+    if (!link.resolution.target_class.empty()) row["target_class"] = link.resolution.target_class;
+    if (link.resolution.call != CallResolution::direct)
+        row["call_resolution"] = call_resolution_name(link.resolution.call);
     if (!link.source_symbol.empty()) {
         row["source_symbol"] = link.source_symbol;
         row["source_start_line"] = link.source_start_line;

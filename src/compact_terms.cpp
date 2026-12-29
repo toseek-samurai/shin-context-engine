@@ -1,12 +1,10 @@
 #include "compact_terms.h"
+#include "build_storage.h"
 #include "generated_postings.h"
 #include "context_internal.h"
 #include <span>
 #include <climits>
 #include <type_traits>
-#ifdef __APPLE__
-#include <sys/mman.h>
-#endif
 
 namespace shin::context {
 namespace {
@@ -199,8 +197,8 @@ void store(std::string& out, std::size_t offset, std::uint64_t value, unsigned b
         out[offset + i] = static_cast<char>((value >> (8U * i)) & 255U);
 }
 
-// Full and incremental generation share the same block framing. Moving even
-// one term can change every restart, so only the posting payload is reusable.
+// A retained range always borrows from the same pinned input. Restart offsets
+// belong to the new dictionary even when every record in a block is identical.
 class TermWriter {
 public:
     TermWriter(std::string& out, const TermRowCounts& counts, std::size_t capacity)
@@ -216,13 +214,11 @@ public:
 
     template<class Emit>
     void append(std::string_view key, Emit emit) {
+        flush();
         if (count_ >= INT_MAX || count_ >= capacity_ || key.empty() || key.size() > 128 || key <= previous_) corrupt();
-        std::size_t shared = 0;
-        if (count_ % block_size == 0) {
-            store(out_, header_bytes + 8 * (count_ / block_size), out_.size(), 8);
-        } else {
-            while (shared < previous_.size() && shared < key.size() && previous_[shared] == key[shared]) ++shared;
-        }
+        const bool restart = count_ % block_size == 0;
+        const auto shared = restart ? 0 : shared_prefix(key);
+        if (restart) store(out_, header_bytes + 8 * (count_ / block_size), out_.size(), 8);
         ++count_;
         previous_ = key;
         const auto start = out_.size();
@@ -244,7 +240,35 @@ public:
         if (out_.size() - start > maximum_record_bytes) corrupt();
     }
 
+    // Both the key and the entire posting have already been checked. Inside
+    // a contiguous run the old predecessor is also the new one. At a join
+    // or a shifted restart, confirm the exact canonical prefix before copying.
+    void retain(std::string_view key, std::uint32_t id, std::string_view record,
+                std::string_view payload, MergedTerms& result) {
+        ++result.copied;
+        const bool restart = count_ % block_size == 0;
+        if (pending_.empty() || pending_.data() + pending_.size() != record.data()) {
+            flush();
+            if (key <= previous_) corrupt();
+        }
+        if (pending_.empty() || restart != (id % block_size == 0)) {
+            const auto shared = restart ? 0 : shared_prefix(key);
+            if (shared != static_cast<unsigned char>(record.front())) {
+                append(key, [&](std::string& bytes) { bytes.append(payload); });
+                return;
+            }
+        }
+        if (count_ >= INT_MAX || count_ >= capacity_) corrupt();
+        if (restart) store(out_, header_bytes + 8 * (count_ / block_size), out_.size() + pending_.size(), 8);
+        pending_ = {pending_.empty() ? record.data() : pending_.data(), pending_.size() + record.size()};
+        previous_ = key;
+        ++count_;
+        ++result.retained_records;
+        result.retained_bytes += record.size();
+    }
+
     std::size_t finish() {
+        flush();
         store(out_, 8, count_, 4);
         store(out_, header_bytes + 8 * blocks(count_), out_.size(), 8);
         const auto unused = table_end(capacity_) - table_end(count_);
@@ -256,6 +280,18 @@ public:
         return count_;
     }
 private:
+    std::size_t shared_prefix(std::string_view key) const {
+        std::size_t shared = 0;
+        while (shared < previous_.size() && shared < key.size() && previous_[shared] == key[shared]) ++shared;
+        return shared;
+    }
+
+    void flush() {
+        if (pending_.empty()) return;
+        out_.append(pending_);
+        pending_ = {};
+    }
+    std::string_view pending_;
     std::string& out_;
     std::size_t capacity_, count_ = 0;
     std::string previous_;
@@ -289,37 +325,11 @@ void encode_payload(std::string& out, std::string_view key, const Posting& posti
     }
 }
 
-std::pmr::memory_resource* run_storage() {
-#ifdef __APPLE__
-    // Large, short-lived runs otherwise remain resident in the process heap
-    // throughout validation and cache publication. No file-backed spill.
-    class Pages final : public std::pmr::memory_resource {
-        static constexpr bool large(std::size_t bytes, std::size_t alignment) {
-            return bytes >= 128 * 1024 && alignment <= alignof(std::max_align_t);
-        }
-        void* do_allocate(std::size_t bytes, std::size_t alignment) override {
-            if (!large(bytes, alignment)) return std::pmr::new_delete_resource()->allocate(bytes, alignment);
-            auto* data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-            if (data == MAP_FAILED) throw std::bad_alloc();
-            return data;
-        }
-        void do_deallocate(void* data, std::size_t bytes, std::size_t alignment) override {
-            if (large(bytes, alignment)) munmap(data, bytes);
-            else std::pmr::new_delete_resource()->deallocate(data, bytes, alignment);
-        }
-        bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
-    };
-    static Pages pages;
-    return &pages;
-#else
-    return std::pmr::new_delete_resource();
-#endif
-}
 } // namespace
 
 PostingRun::PostingRun(const GeneratedPostingMap& postings)
-    : compact_(run_storage()), offsets_(run_storage()), ends_(run_storage()),
-      keys_(run_storage()), rows_(run_storage()) {
+    : compact_(build_scratch_storage()), offsets_(build_scratch_storage()), ends_(build_scratch_storage()),
+      keys_(build_scratch_storage()), rows_(build_scratch_storage()) {
     std::vector<const GeneratedPostingMap::value_type*> ordered;
     ordered.reserve(postings.size());
     std::size_t bytes = 0, count = 0;
@@ -471,6 +481,14 @@ std::string encode_compact_terms(const TermPostingMap& postings, const TermRowCo
 MergedTerms encode_generated_terms(PostingBatches&& batches, const TermRowCounts& counts,
                                    BuildPhaseTimings* timings) {
     MergedTerms result;
+    // During a full build all runs are still live while this buffer grows.
+    // Avoid copying the dictionary at each capacity boundary. Bound only
+    // the reservation, never the encoded bytes or the validation pass.
+    constexpr std::size_t max_hint = 64U * 1024 * 1024;
+    std::size_t hint = 0;
+    for (const auto& run : batches)
+        hint += std::min(max_hint - hint, run.encoded_size_hint());
+    result.bytes.reserve(hint);
     {
         PostingCursor cursor(batches, timings);
         TermWriter writer(result.bytes, counts, cursor.capacity());
@@ -510,10 +528,12 @@ MergedTerms merge_generated_terms(std::string_view previous, const std::vector<i
         old_counts[i] = static_cast<std::uint32_t>(fixed_value(previous.substr(12 + i * 4, 4)));
         if (old_counts[i] > INT_MAX || counts[i] > INT_MAX) corrupt();
     }
-    if (old_counts[1] != old_to_new.size()) corrupt();
+    constexpr auto facts = static_cast<unsigned>(PostingKind::fact);
+    constexpr char fact_mask = 1U << facts;
+    if (old_counts[facts] != old_to_new.size()) corrupt();
     int last = -1;
     for (int row : old_to_new) {
-        if (row < -1 || (row >= 0 && (row <= last || static_cast<std::uint32_t>(row) >= counts[1]))) corrupt();
+        if (row < -1 || (row >= 0 && (row <= last || static_cast<std::uint32_t>(row) >= counts[facts]))) corrupt();
         if (row >= 0) last = row;
     }
     PostingCursor additions(delta, timings);
@@ -535,14 +555,37 @@ MergedTerms merge_generated_terms(std::string_view previous, const std::vector<i
             end = offset(id / block_size + 1);
             if (end <= begin || end > previous.size()) corrupt();
         }
+        const auto start = begin;
         const auto record = take_header(previous.substr(begin, end - begin), begin, end, id, key);
         const auto payload = previous.substr(record.payload, record.bytes);
         begin = record.end();
-        for (const auto member : members) (old.*member).clear();
-        decode_posting(payload, key, old_counts, &old);
+        const auto raw = previous.substr(start, begin - start);
         while (!additions.empty() && additions.key() < key) additions.emit(writer, counts);
         std::span<const GeneratedPostingRow> extra;
         if (!additions.empty() && additions.key() == key) extra = additions.take();
+        // A single fact has exactly one positive, canonical row delta.
+        // Its bounded key and one signed row fit the logical record budget.
+        // Validate even records that will be deleted by this edit.
+        if (extra.empty() && payload.size() >= 2 && payload[0] == fact_mask && payload[1] == 1) {
+            (void)logical_key_bytes(key);
+            auto tail = payload.substr(2);
+            const auto row = take_varint(tail);
+            if (!row || row > old_counts[facts] || !tail.empty()) corrupt();
+            const auto mapped = old_to_new[row - 1];
+            if (mapped < 0) continue;
+            if (mapped == static_cast<int>(row - 1)) {
+                writer.retain(key, id, raw, payload, result);
+                continue;
+            }
+            writer.append(key, [&](std::string& bytes) {
+                bytes.append(payload.substr(0, 2));
+                varint(bytes, static_cast<std::uint32_t>(mapped) + 1);
+            });
+            ++result.remapped;
+            continue;
+        }
+        for (const auto member : members) (old.*member).clear();
+        decode_posting(payload, key, old_counts, &old);
         bool facts_unchanged = true;
         std::size_t used = 0;
         for (int index : old.facts) {
@@ -554,8 +597,7 @@ MergedTerms merge_generated_terms(std::string_view previous, const std::vector<i
         }
         old.facts.resize(used);
         if (facts_unchanged && (used || !extra.empty()) && same_non_fact_rows(old, extra, counts)) {
-            writer.append(key, [&](std::string& bytes) { bytes.append(payload); });
-            ++result.copied;
+            writer.retain(key, id, raw, payload, result);
         } else if (used || !extra.empty()) {
             merged.clear();
             auto fact = old.facts.begin();

@@ -1,8 +1,10 @@
 #include "project_files.h"
 #include "validation_generation.h"
 #include "generation_admission.h"
+#include "incremental_sources.h"
 #include "context_internal.h"
 #include "generated_row_decoder.h"
+#include <exception>
 
 namespace shin::context {
 namespace {
@@ -46,21 +48,44 @@ std::string ValidationGeneration::open(const RuntimeOptions& options, const Work
     const std::lock_guard guard(mutex_);
     verify_binding(options);
     if (opened_ || generated_ || disabled_ || !audit_) changed();
-    // Either read after a staged build or consume the observer's complete
-    // post-build read. Both paths enforce the same binding and metadata.
+    input_timings_ = nullptr;
+    auto sources = observation ? std::move(observation->sources) : nullptr;
+    std::shared_ptr<const GeneratedOutput> opening;
+    if (expected && worktree_observation_complete(*expected)) {
+        sources = std::make_unique<AuditedWorktree>();
+        opening = std::make_shared<const GeneratedOutput>(generate_opening(options, *expected, *sources));
+        if (static_cast<std::uintmax_t>(opening->generated_bytes) > maximum_bytes_) opening.reset();
+        // Both passes have finished rendering. Keep the old segments only
+        // when acquire() still needs to build an uncached expectation.
+        else if (options.incremental_sources) options.incremental_sources->release_segments();
+    }
+    // Admission checks the complete observed inventory against the original,
+    // hashes the staged artifacts and closes with another full inventory.
+    const auto admission = SteadyClock::now();
     GenerationAdmission baseline(options, observation ? &observation->snapshot : nullptr, true, expected, {},
-                                 observation ? std::move(observation->sources) : nullptr);
+                                 std::move(sources));
+    if (!input_timings_.is_null()) input_timings_["input_admit_ms"] = elapsed_ms_since(admission);
     sources_ = std::move(baseline.sources_);
     audit_ = std::move(baseline.source_audit_);
+    opening_ = std::move(opening);
     opened_ = true;
     return baseline.fingerprint();
 }
 
 std::unique_ptr<AuditedWorktree> ValidationGeneration::finish_refresh(const RuntimeOptions& options) {
     const std::lock_guard guard(mutex_);
+    const auto release = SteadyClock::now();
     const bool transfer = opened_ && needs_close_ && !disabled_ && generated_ && audit_;
     disabled_ = true;
-    if (needs_close_) verify_inputs(options, true);
+    opening_.reset();
+    // Closing verifies the audited inputs and dependency set. The last
+    // output comparison has already finished, including on a failed gate.
+    generated_.reset();
+    if (needs_close_) {
+        const auto release_ms = elapsed_ms_since(release);
+        verify_inputs(options, true);
+        closing_timings_["release"] = release_ms;
+    }
     needs_close_ = false;
     unchanged_membership_ = {};
     if (!transfer) return {};
@@ -99,6 +124,7 @@ void ValidationGeneration::verify_inputs(const RuntimeOptions& options, bool clo
         }
     }
     fence();
+    const auto checked = SteadyClock::now();
     // Both inventories stay immutable under mutex_ through the worker join.
     // Merge in path order without copying all path names, hashes and stamps.
     std::vector<const WorktreeInventory::Selection::value_type*> selected;
@@ -118,13 +144,20 @@ void ValidationGeneration::verify_inputs(const RuntimeOptions& options, bool clo
     ++full_passes_;
     hash_files_ += selected.size();
     for (const auto* entry : selected) hash_bytes_ += entry->second.metadata.byte_count;
+    const auto hashed = SteadyClock::now();
     fence();
-    verification_ms_ += elapsed_ms_since(started);
+    const auto ended = SteadyClock::now();
+    const auto ms = [](auto span) { return std::chrono::duration<double, std::milli>(span).count(); };
+    verification_ms_ += ms(ended - started);
+    if (closing)
+        closing_timings_ = {{"before", ms(checked - started)}, {"bytes", ms(hashed - checked)},
+                            {"after", ms(ended - hashed)}};
 }
 
 std::shared_ptr<const GeneratedOutput> ValidationGeneration::acquire(const RuntimeOptions& options) {
     const std::lock_guard guard(mutex_);
     if (disabled_) return {};
+    std::exception_ptr superseded;
     try {
         verify_binding(options);
         if (generated_) {
@@ -147,7 +180,9 @@ std::shared_ptr<const GeneratedOutput> ValidationGeneration::acquire(const Runti
             for (const auto& source : sources_.source_facts) fact_paths_.push_back(source.first);
             retool_environment_ = retool_generation_environment(root_, fact_paths_);
         }
-        auto generated = std::make_shared<const GeneratedOutput>(generate_outputs(options.profile, root_, nullptr, options.incremental_sources.get()));
+        auto generated = std::move(opening_);
+        if (!generated) generated = std::make_shared<const GeneratedOutput>(
+            generate_outputs(options.profile, root_, nullptr, options.incremental_sources.get()));
         // Dependencies come from the newly computed expectation, never from a
         // possibly stale/forged index. A previously broken target matters too.
         const auto found = generated->files.find((kGeneratedDir / "links.jsonl").generic_string());
@@ -174,24 +209,34 @@ std::shared_ptr<const GeneratedOutput> ValidationGeneration::acquire(const Runti
         generated_ = std::move(generated);
         return generated_;
     } catch (const std::bad_alloc&) { throw; }
-    catch (const CliError& error) { fallback_reason_ = error.code(); }
+    catch (const CliError& error) {
+        fallback_reason_ = error.code();
+        // The publisher already staged a different inventory. A fresh
+        // generation from the new bytes cannot validate that candidate.
+        if (opened_ && options.validation_checkpoint && error.code() == "file-changed-during-verification")
+            superseded = std::current_exception();
+    }
     catch (const std::exception&) { fallback_reason_ = "observation-unavailable"; }
-    // A failed observation is not a failed gate. Discard reuse permanently for
-    // this invocation and let the normal independent commands produce diagnostics.
     ++invalidations_;
     disabled_ = true;
+    opening_.reset();
     generated_.reset();
+    if (superseded) std::rethrow_exception(superseded);
+    // Ordinary validation still runs independent commands for diagnostics.
     return {};
 }
 
 Json ValidationGeneration::metrics() const {
     const std::lock_guard guard(mutex_);
-    return {{"policy", "invocation-local-expected-generation-v1"}, {"reuses", reuses_},
+    Json result{{"policy", "invocation-local-expected-generation-v1"}, {"reuses", reuses_},
         {"invalidations", invalidations_}, {"inventory_checks", inventory_checks_},
         {"full_passes", full_passes_}, {"metadata_only_files", rechecked_metadata_files_},
         {"verified_source_files", hash_files_}, {"verified_source_bytes", hash_bytes_},
         {"verification_ms", verification_ms_}, {"retained_bytes", generated_ ? generated_->generated_bytes : 0},
         {"fallback_reason", fallback_reason_}};
+    if (!input_timings_.is_null()) result["candidate_inputs"] = input_timings_;
+    if (closing_timings_.is_object()) result["closing_ms"] = closing_timings_;
+    return result;
 }
 
 std::shared_ptr<const GeneratedOutput> validation_generated_output(const RuntimeOptions& options) {

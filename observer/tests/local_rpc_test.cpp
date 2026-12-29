@@ -19,6 +19,27 @@ int main() try {
     local_session_actions(session);
     auto request = local_rpc::reply("query-wait");
     request.update({{"command","query"},{"root","/fixture"},{"query","needle"},{"path",""},{"record",""},{"snapshot",""}});
+    auto lookup = request;
+    const Json key = {{"protocol","http"},{"role","client"},{"name","/parcels"},{"method","GET"}};
+    lookup.update({{"command","inspect"},{"query",""},{"snapshot","fnv1a64:0123456789abcdef"},
+                   {"analysis",{{"view","contract-lookup"},{"keys",Json::array({key})}}}});
+    local_rpc::validate_request(lookup);
+    for (const auto& change : Json::array({
+            {{"command","query"}}, {{"snapshot",""}}, {{"path","direct.ts"}}, {{"record","r"}},
+            {{"query","other"}}, {{"symbol","other"}}, {{"cursor","next"}}
+        })) {
+        auto invalid = lookup;
+        invalid.update(change);
+        refused("service-request-invalid", [&] { local_rpc::validate_request(invalid); });
+    }
+    for (const auto& change : Json::array({
+            {{"role","producer"}}, {{"protocol","unknown"}}, {{"method","EXEC"}}, {{"name","a OR b"}},
+            {{"name",true}}, {{"name",std::string(241,'x')}}, {{"path","other.ts"}}
+        })) {
+        auto invalid = lookup;
+        invalid["analysis"]["keys"][0].update(change);
+        refused("service-request-invalid", [&] { local_rpc::validate_request(invalid); });
+    }
     auto forged = request;
     forged["live_qualification"] = std::string(64, 'a');
     refused("service-request-invalid", [&] { local_rpc::validate_request(forged); });

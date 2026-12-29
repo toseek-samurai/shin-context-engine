@@ -12,7 +12,7 @@ contract discovery, before broad filesystem or other semantic searches. Known pa
 Do not duplicate successful searches. Give narrow delegates paths and evidence;
 request fresh discovery only when needed. No per-read calls or usage quotas.
 
-Use the installed local Shin service (`shin-generator-v31-block-lexical`),
+Use the installed local Shin service (`shin-generator-v32-compact-rows`),
 not an archived source checkout or an older project helper that builds indexes.
 
 1. If `shin_projects` is available, choose the exact host-allowed workspace
@@ -88,6 +88,12 @@ An empty indexed set cannot prove absence. For HTTP comparisons, query
 each allowed project first. If advertised, pass `compare_http` with the
 peer project, path and scoped snapshot to a file inspection with an explicit
 local snapshot. Verify path-only hints and keep both provenances separate.
+Use `compare_contracts` for HTTP, Kafka, JMS, SQL or Retool when advertised.
+If the schema allows it, omit only the peer path to find candidates in that
+project. Keep both explicit scoped snapshots and the local path. Verify each
+`peer_path`. Omit view, symbol, cursor and compare_http.
+Review hints, gaps and truncation. Page each file separately with
+`view=contracts`. Static matches do not prove runtime connections.
 
 ## Project setup and recovery
 
@@ -103,8 +109,8 @@ and safe reason code. Continue authorized work with direct sources and carry a
 persistent blocker into the handoff. Report engine misses to Shin with the
 original query and expected evidence. Maintain coverage by fixing the engine.
 
-When `verified_source_selection=true`, ask for unchanged sources during
-indexing. A `refreshing` answer with `retrieval_ready=true` is usable within
+When `verified_source_selection=true`, ask the useful query once. A temporary
+edited definition supports reads of its file only. Requery after a mismatch. A `refreshing` answer with `retrieval_ready=true` is usable within
 its stated scope. Missing paths and relationships are inconclusive.
 
 A status with `state=preparing` and `query_available=true` permits the useful
@@ -138,7 +144,7 @@ its enrollment. Shin verifies selected sources and may check the live
 inventory again when filesystem events are delayed.
 For `source_coverage.state=partial`, report omissions and use verified context
 when `retrieval_ready=true`, even if `canonical_ready=false`. Do not claim full
-coverage. Changed/deleted files remain withheld until qualified refresh.
+coverage. A `verified-edited-source` snapshot covers one file only.
 
 ## Optional handoff
 

@@ -58,6 +58,57 @@ inline bool local_gate_ready(bool bootstrap, std::string_view id, const Json& de
     return false;
 }
 
+// An asset outside the text inventory can change a documentation link
+// without changing a single indexed byte. This verdict permits a fresh
+// candidate only. The published generation still failed verification.
+inline bool needs_derived_output_rebuild(const Json& readiness) {
+    if (readiness.contains("error") || !readiness.contains("gates") ||
+        !readiness.contains("quality_reuse") || !readiness.contains("freshness")) return false;
+    const auto& gates = readiness.at("gates");
+    const auto& reuse = readiness.at("quality_reuse");
+    const auto& freshness = readiness.at("freshness");
+    if (!gates.is_array() || gates.size() != 4 || !reuse.is_object() || !freshness.is_object() ||
+        reuse.value("reused", Json()) != false || freshness.value("mode", Json()) != "full-generated-output" ||
+        freshness.value("current", Json()) != false || freshness.value("missing_files", Json()) != 0) return false;
+
+    const auto status = reuse.value("cache_status", Json());
+    const bool absent = status == "missing" || status == "invalid";
+    if (!absent && status != "miss") return false;
+    const auto count = freshness.value("stale_files", Json());
+    const auto manifest = (shin::context::kGeneratedDir / "manifest.json").generic_string();
+    // Omission counters alone can drift after a lost receipt. Link changes
+    // also invalidate an existing receipt through its dependency fingerprint.
+    Json expected = Json::array();
+    if (count == 2) expected.push_back((shin::context::kGeneratedDir / "links.jsonl").generic_string());
+    else if (count != 1 || !absent) return false;
+    expected.push_back(manifest);
+
+    bool profile = false, doctor = false, check = false, vacuum = false;
+    for (const auto& gate : gates) {
+        if (!gate.is_object() || gate.contains("error") || gate.value("attempted", Json()) != true) return false;
+        const auto id = gate.value("id", Json());
+        const auto state = gate.value("status", Json());
+        if (id == "profile-check") profile = state == "passed";
+        else if (id == "doctor") doctor = state == "passed";
+        else {
+            if (state != "failed" || !gate.contains("result")) return false;
+            const auto& result = gate.at("result");
+            if (!result.is_object() || result.contains("error") || result.value("ok", Json()) != false) return false;
+            if (id == "check" && result.contains("drift")) {
+                const auto& drift = result.at("drift");
+                check = drift.is_object() && drift.value("missing_files", Json()) == Json::array() &&
+                    drift.value("stale_files", Json()) == expected;
+            } else if (id == "vacuum" && result.contains("summary")) {
+                const auto& summary = result.at("summary");
+                vacuum = result.value("apply", Json()) == false && summary.is_object() &&
+                    summary.value("missing_files", Json()) == 0 && summary.value("orphan_files", Json()) == 0 &&
+                    summary.value("stale_files", Json()) == count;
+            }
+        }
+    }
+    return profile && doctor && check && vacuum;
+}
+
 inline void refresh_progress(const std::function<void(const std::string&)>& progress, const char* stage) noexcept {
     if (!progress) return;
     try { progress(stage); } catch (...) { return; /* Diagnostics never grant or revoke authority. */ }

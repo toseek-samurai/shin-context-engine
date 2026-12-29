@@ -27,10 +27,9 @@ struct LocalLiveQualification {
     using WarmCache = std::function<void(std::chrono::steady_clock::time_point)>;
     std::function<std::pair<std::string, std::string>(const WarmCache&)> await_publication;
     std::string committed_cache_seal;
-#ifdef __APPLE__
     // Only for a partial read after a complete stale observation of this head.
     std::string selection_inventory;
-#endif
+    std::string selection_edits;
 };
 struct LocalProjectRequest {
     std::string command;
@@ -79,6 +78,8 @@ struct LocalProjectRequest {
     std::shared_ptr<LocalQuerySession>* query_session = nullptr;
     // Process-owned background continuation, never imported from CLI/RPC/state.
     std::shared_ptr<LocalRefreshSession>* refresh_session = nullptr;
+    // Private coordinator hint. It can only abandon checkpoint reuse.
+    bool maintenance_change = false;
     LocalLiveQualification* live_qualification = nullptr;
 };
 

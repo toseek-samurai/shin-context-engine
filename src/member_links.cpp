@@ -1,5 +1,6 @@
 #include "structure_syntax_detail.h"
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -31,26 +32,16 @@ struct Method {
     Text parameter_type;
 };
 using Methods = std::map<Text, Method>;
-int arity(TSNode list) {
-    if (ts_node_is_null(list) || ts_node_has_error(list)) return -1;
-    int count = 0;
-    for (auto item = child(list, 0); !ts_node_is_null(item); item = ts_node_next_named_sibling(item)) {
-        const auto kind = node_type(item);
-        if (kind == "spread_parameter") return -1;
-        if (kind != "line_comment" && kind != "block_comment" && kind != "comment" && kind != "receiver_parameter") ++count;
-    }
-    return count;
-}
 
 // Even a class without an extends clause inherits Object overloads.
 // For equals(T), require the plain argument to have the declared type.
 // Object.wait(long[,int]) is final, so an overload is not unambiguous.
 bool local_call(Text name, const Method& method, TSNode args, Text content,
                 const Names& receivers, const std::set<Text>& shadowed) {
-    if (method.parameters < 0 || method.parameters != arity(args)) return false;
+    if (method.parameters < 0 || method.parameters != list_arity(args)) return false;
     if (name == "wait" && (method.parameters == 1 || method.parameters == 2)) return false;
     if (name != "equals" || method.parameters != 1) return true;
-    const auto arg = child(args, 0);
+    const auto arg = list_item(args, 0);
     if (node_type(arg) != "identifier" || method.parameter_type.empty()) return false;
     const auto value = identifier(arg, content);
     const auto it = receivers.find(value);
@@ -78,7 +69,7 @@ int csharp_arity(TSNode declaration) {
         if (node_type(node) == "type_parameter_list" || node_type(node) == "explicit_interface_specifier") return 0;
     for (auto param = child(parameters, 0); !ts_node_is_null(param); param = ts_node_next_named_sibling(param))
         if (node_type(param) != "parameter" && node_type(param) != "comment") return 0;
-    return arity(parameters) + 1;
+    return list_arity(parameters) + 1;
 }
 
 Text type_spelling(TSNode node, Text content, bool java) {
@@ -123,11 +114,59 @@ struct TypedMembers {
     std::string ns;
     Names imports;
     bool scoped_imports = false;
+    bool contracts = false;
 
     std::string qualified(Text type) const {
         if (type.empty()) return {};
         if (const auto named = imports.find(type); named != imports.end()) return named->second;
         return ns.empty() ? std::string(type) : ns + "." + std::string(type);
+    }
+
+    Text receiver_type(TSNode type) const {
+        if (contracts && java && node_type(type) == "generic_type") type = child(type, 0);
+        return type_spelling(type, out.content, java);
+    }
+
+    void destination(TSNode node, Text role) const {
+        if (node_type(node) != "string_literal") return;
+        const auto name = literal(node_text(node, out.content), true);
+        if (name != "." && name != "..") out.declaration(node, node, name, role);
+    }
+
+    // convertAndSend(message, postProcessor) uses the default destination.
+    // Do not turn an arbitrary message string into a cross-project key.
+    bool named_jms_send(TSNode args, int count, const Names& receivers, const Names& fields,
+                        const std::set<Text>& shadowed) const {
+        if (count == 3) return true;
+        if (count != 2) return false;
+        const auto value = list_item(args, 1);
+        const auto kind = node_type(value);
+        if (kind == "string_literal" || kind == "character_literal" || kind == "true" || kind == "false" ||
+            kind.ends_with("_integer_literal") || kind.ends_with("_floating_point_literal")) return true;
+        if (kind != "identifier") return false;
+        const auto name = identifier(value, out.content);
+        if (shadowed.contains(name)) return false;
+        const auto& types = receivers.contains(name) ? receivers : fields;
+        const auto it = types.find(name);
+        return it != types.end() && (it->second == "String" || it->second == "Object");
+    }
+
+    void listeners(TSNode method) const {
+        const auto modifiers = child(method, 0);
+        if (node_type(modifiers) != "modifiers") return;
+        for (auto a = child(modifiers, 0); !ts_node_is_null(a); a = ts_node_next_named_sibling(a)) {
+            const auto name = node_text(field(a, "name"), out.content);
+            const auto type = imports.contains(name) ? qualified(name) : std::string(name);
+            const bool kafka = type == "org.springframework.kafka.annotation.KafkaListener";
+            if (!kafka && type != "org.springframework.jms.annotation.JmsListener") continue;
+            TSNode target{};
+            for (auto pair = child(field(a, "arguments"), 0); !ts_node_is_null(pair); pair = ts_node_next_named_sibling(pair)) {
+                if (node_text(field(pair, "key"), out.content) != (kafka ? "topics" : "destination")) continue;
+                if (!ts_node_is_null(target)) { target = {}; break; }
+                target = field(pair, "value");
+            }
+            destination(target, kafka ? "kafka-consumer" : "jms-consumer");
+        }
     }
 
     void method(TSNode fn, const std::string& owner, const Names& fields, const Methods& local_methods, bool partial, int slot) const {
@@ -137,10 +176,10 @@ struct TypedMembers {
         auto body = field(fn, "body");
         if (ts_node_is_null(body)) return;
         Names receivers;
-        const auto args = field(fn, "parameters");
-        for (auto param = child(args, 0); !ts_node_is_null(param); param = ts_node_next_named_sibling(param))
+        const auto parameters = field(fn, "parameters");
+        for (auto param = child(parameters, 0); !ts_node_is_null(param); param = ts_node_next_named_sibling(param))
             register_type(receivers, identifier(field(param, "name"), out.content),
-                          type_spelling(field(param, "type"), out.content, java));
+                          receiver_type(field(param, "type")));
         // A local, lambda or pattern may shadow a receiver. Suppress that
         // spelling throughout the method instead of guessing a flow scope.
         std::set<Text> shadowed;
@@ -153,12 +192,16 @@ struct TypedMembers {
                 return false;
             }
             if (kind == "variable_declarator" || kind == "parameter" || kind == "formal_parameter" ||
-                kind == "enhanced_for_statement" || kind == "catch_formal_parameter" || kind == "type_pattern" ||
+                kind == "enhanced_for_statement" || kind == "catch_formal_parameter" || kind == "resource" ||
                 kind == "catch_declaration" || kind == "declaration_expression" || kind == "declaration_pattern" ||
                 kind == "var_pattern" || kind == "from_clause")
                 shadowed.insert(identifier(field(n, "name"), out.content));
             if (kind == "foreach_statement") shadowed.insert(identifier(field(n, "left"), out.content));
             if (kind == "implicit_parameter") shadowed.insert(identifier(n, out.content));
+            if (java && (kind == "record_pattern_component" || kind == "type_pattern"))
+                shadowed.insert(identifier(list_item(n, 1), out.content));
+            if (java && kind == "instanceof_expression")
+                shadowed.insert(identifier(field(n, "name"), out.content));
             if (kind == "lambda_expression" || kind == "anonymous_method_expression") {
                 auto params = field(n, "parameters");
                 if (node_type(params) == "identifier") shadowed.insert(identifier(params, out.content));
@@ -179,6 +222,20 @@ struct TypedMembers {
                 const auto arguments = field(n, "arguments");
                 const auto verb = identifier(field(callee, "name"), out.content);
                 if (verb == "MapGet" || verb == "MapPost" || verb == "MapPut" || verb == "MapDelete" || verb == "MapPatch") {
+                    if (contracts) {
+                        const auto receiver = identifier(field(callee, "expression"), out.content);
+                        const auto declared = receivers.find(receiver);
+                        const auto path = child(child(arguments, 0), 0);
+                        if (!shadowed.contains(receiver) && declared != receivers.end() &&
+                            (declared->second == "WebApplication" || declared->second == "IEndpointRouteBuilder") &&
+                            node_type(path) == "string_literal") {
+                            auto method = std::string(verb.substr(3));
+                            for (char& c : method) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+                            const auto value = node_text(path, out.content);
+                            if (value.size() > 2 && value.front() == '"' && value.back() == '"')
+                                route(out, path, method, value.substr(1, value.size()-2), "http-handler-hint");
+                        }
+                    }
                     const auto handler = child(child(arguments, 1), 0);
                     const auto target = identifier(handler, out.content);
                     if (node_type(handler) == "identifier" && !shadowed.contains(target) && !receivers.contains(target))
@@ -188,7 +245,7 @@ struct TypedMembers {
                 const bool local = node_type(callee) == "identifier";
                 const bool self = node_text(object, out.content) == "this";
                 const auto target = local ? identifier(callee, out.content) : verb;
-                const auto argument_count = arity(arguments) + 1;
+                const auto argument_count = list_arity(arguments) + 1;
                 if (target.empty() || !argument_count) continue;
                 std::string target_scope;
                 if (local || self) {
@@ -245,7 +302,16 @@ struct TypedMembers {
             if (java) {
                 if (!imports.contains(declared)) continue;
                 const auto target = qualified(declared);
-                const auto count = arity(field(n, "arguments"));
+                const auto args = field(n, "arguments");
+                const auto count = list_arity(args);
+                if (contracts && count >= 2) {
+                    const auto destination_arg = list_item(args, 0);
+                    if (member == "send" && target == "org.springframework.kafka.core.KafkaTemplate")
+                        destination(destination_arg, "kafka-producer");
+                    if (member == "convertAndSend" && target == "org.springframework.jms.core.JmsTemplate" &&
+                        named_jms_send(args, count, receivers, fields, shadowed))
+                        destination(destination_arg, "jms-producer");
+                }
                 if (!target.empty() && count >= 0) {
                     const auto before = out.facts.relations.size();
                     const auto caller = named_caller(n, body, slot);
@@ -262,23 +328,34 @@ struct TypedMembers {
         }
     }
 
-    // Accept only a single literal path. Arrays, expressions and composed
-    // annotations need a framework-aware reader.
-    Text mapping(TSNode owner, Text annotation) const {
+    // An absent or explicitly empty prefix contributes no bytes. An
+    // unknown prefix must prevent a match against the method path alone.
+    std::optional<Text> mapping(TSNode owner, Text annotation) const {
         const auto modifiers = child(owner, 0);
-        if (node_type(modifiers) != "modifiers") return {};
+        if (node_type(modifiers) != "modifiers") return Text{};
         for (auto a = child(modifiers, 0); !ts_node_is_null(a); a = ts_node_next_named_sibling(a)) {
-            if (node_text(field(a, "name"), out.content) != annotation) continue;
-            // Marker annotations have no argument list. Tree-sitter's count
-            // API requires a real node, even for a syntactically valid marker.
+            const auto name = node_text(field(a, "name"), out.content);
+            if (simple(name) != annotation) continue;
+            const Text resolved = imports.contains(name) ? Text(imports.find(name)->second) : name;
+            if (resolved != annotation && resolved != "org.springframework.web.bind.annotation." + std::string(annotation))
+                return std::nullopt;
             const auto args = field(a, "arguments");
-            if (ts_node_is_null(args) || ts_node_named_child_count(args) != 1) return "!";
-            const auto arg = child(args, 0);
-            if (node_type(arg) != "string_literal") return "!";
+            const auto count = ts_node_is_null(args) ? 0 : list_arity(args);
+            if (count == 0) return Text{};
+            if (count != 1) return std::nullopt;
+            auto arg = list_item(args, 0);
+            if (node_type(arg) == "element_value_pair") {
+                const auto key = node_text(field(arg, "key"), out.content);
+                if (key != "value" && key != "path") return std::nullopt;
+                arg = field(arg, "value");
+            }
+            if (node_type(arg) != "string_literal") return std::nullopt;
             const auto literal = node_text(arg, out.content);
-            return literal.size() > 2 ? literal.substr(1, literal.size() - 2) : "!";
+            if (literal.size() < 2 || literal.starts_with("\"\"\"") ||
+                literal.find_first_of("\\$") != Text::npos) return std::nullopt;
+            return literal.substr(1, literal.size() - 2);
         }
-        return {};
+        return Text{};
     }
 
     void type(TSNode node) const {
@@ -354,7 +431,7 @@ struct TypedMembers {
                     continue;
                 }
                 const auto params = field(d, "parameters");
-                const auto count = arity(params);
+                const auto count = list_arity(params);
                 if (method_name != "equals" && method_name != "wait")
                     out.facts.relations.back().member_arity = count + 1;
                 if (inherited) continue;
@@ -366,7 +443,7 @@ struct TypedMembers {
                 auto declaration = java ? d : child(d, 0);
                 if (!java) while (!ts_node_is_null(declaration) && node_type(declaration) != "variable_declaration")
                     declaration = ts_node_next_named_sibling(declaration);
-                auto type_name = type_spelling(field(declaration, "type"), out.content, java);
+                auto type_name = receiver_type(field(declaration, "type"));
                 for (auto v = child(declaration, 0); !ts_node_is_null(v); v = ts_node_next_named_sibling(v))
                     if (node_type(v) == "variable_declarator")
                         register_type(fields, identifier(field(v, "name"), out.content), type_name);
@@ -380,12 +457,14 @@ struct TypedMembers {
             if (node_type(d) != "method_declaration") continue;
             const auto decl = declarations.find(ts_node_start_byte(d));
             if (decl == declarations.end()) continue;
+            if (java && contracts) listeners(d);
             method(d, owner, fields, local_methods, partial, decl->second);
-            if (!java || base == "!" || node_type(child(d, 0)) != "modifiers") continue;
+            if (!java || !base || node_type(child(d, 0)) != "modifiers") continue;
             for (const auto& [tag, verb] : {std::pair{"GetMapping", "GET"}, {"PostMapping", "POST"},
                     {"PutMapping", "PUT"}, {"PatchMapping", "PATCH"}, {"DeleteMapping", "DELETE"}}) {
                 const auto part = mapping(d, tag);
-                if (part.starts_with('/')) route(out, field(d, "name"), verb, std::string(base) + std::string(part), "http-handler");
+                if (part && part->starts_with('/'))
+                    route(out, field(d, "name"), verb, std::string(*base) + std::string(*part), "http-handler");
             }
         }
     }
@@ -396,7 +475,23 @@ struct TypedMembers {
             const auto kind = node_type(n);
             if (kind == "class_declaration" || kind == "interface_declaration" || kind == "record_declaration" ||
                 (!java && kind == "struct_declaration")) {
-                type(n);
+                // A member type takes precedence over an import, but only
+                // within this owner. Keep sibling declarations independent.
+                std::optional<TypedMembers> local;
+                if (java) {
+                    for (auto member = child(field(n, "body"), 0); !ts_node_is_null(member);
+                         member = ts_node_next_named_sibling(member)) {
+                        const auto type = node_type(member);
+                        if (type != "class_declaration" && type != "interface_declaration" &&
+                            type != "record_declaration" && type != "enum_declaration" &&
+                            type != "annotation_type_declaration") continue;
+                        const auto name = identifier(field(member, "name"), out.content);
+                        if (!imports.contains(name) && !name.ends_with("Mapping")) continue;
+                        if (!local) local.emplace(*this);
+                        local->imports[std::string(name)].clear();
+                    }
+                }
+                (local ? *local : *this).type(n);
             } else if (!java && kind == "namespace_declaration") {
                 const auto name = type_spelling(field(n, "name"), out.content, false);
                 if (name.empty()) continue;
@@ -413,10 +508,11 @@ struct TypedMembers {
 };
 } // namespace
 
-void inspect_member_links(const Observations& out, TSNode root) {
+void inspect_member_links(const Observations& out, TSNode root, bool contracts) {
     const bool java = out.facts.language == "java";
     const auto collisions = colliding_methods(out.facts);
     TypedMembers members{out, collisions, java, out.facts.package_name, {}};
+    members.contracts = contracts;
     if (java) for (const auto& imp : out.facts.imports)
         register_type(members.imports, simple(imp.target), imp.target);
     for (auto n = child(root, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n)) {

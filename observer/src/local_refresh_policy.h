@@ -26,11 +26,46 @@ class SelectionDemand {
     using Clock = std::chrono::steady_clock;
 public:
     void served(Clock::time_point now) { until_ = now + kReaderDemandLifetime; }
+    bool recent(Clock::time_point now) const { return now < until_; }
     bool permits_preload(Clock::time_point now, bool constrained, bool busy) const {
-        return now < until_ && !constrained && !busy;
+        return recent(now) && !constrained && !busy;
     }
 private:
     Clock::time_point until_{};
+};
+
+// The swap is complete at transfer. The reader can still overlap the
+// publisher's qualification, but never gets authority from a stage name.
+struct DeferredPreload {
+    using Clock = std::chrono::steady_clock;
+    SelectionDemand demand;
+    Clock::time_point due;
+    bool pressure_retry;
+
+    static bool in_window(std::string_view stage) {
+        return stage == "source-cache-transfer" || stage == "qualification" ||
+               stage.starts_with("qualification-");
+    }
+
+    // Complete the last in-flight selection before borrowing its slot.
+    static std::optional<DeferredPreload> after_selection(SelectionDemand demand, Clock::time_point now,
+                                                          std::string_view stage) {
+        if (!in_window(stage) || !demand.recent(now)) return {};
+        return DeferredPreload{demand, now, false};
+    }
+
+    static std::optional<DeferredPreload> after_pressure(SelectionDemand demand, Clock::time_point now) {
+        const auto next = now + std::chrono::seconds(1);
+        if (!demand.recent(next)) return {};
+        return DeferredPreload{demand, next, true};
+    }
+    bool available(Clock::time_point now, PreloadSlot slot, bool room) const {
+        return now >= due && demand.recent(now) && slot == PreloadSlot::released && room;
+    }
+    std::string_view trigger(std::string_view stage) const {
+        if (!pressure_retry) return "recent-read";
+        return stage == "source-cache-transfer" ? "pressure-cleared" : "qualification-retry";
+    }
 };
 
 // Scheduling hints only. A periodic turn still verifies the live worktree.
@@ -79,6 +114,17 @@ public:
     static constexpr unsigned constrained_workers = 4;
     using Clock = RefreshIntent::Clock;
     struct Cpu { std::uint64_t busy, idle; };
+    // Dispatch and in-flight work share a single sampling budget. A first
+    // reading after a gap is only a baseline, so allow a second one sooner.
+    template<class Read>
+    void sample_if_due(Clock::time_point now, Read read) {
+        if (now < next_sample_) return;
+        next_sample_ = now + std::chrono::seconds(1);
+        if (const auto sample = read()) {
+            observe(*sample, now);
+            if (!cpu(now)) next_sample_ = now + std::chrono::milliseconds(250);
+        }
+    }
     void observe(Cpu sample, Clock::time_point now) {
         percent_.reset();
         if (previous_ && now > at_ && now - at_ <= std::chrono::seconds(5) &&
@@ -102,9 +148,16 @@ public:
         if (cpu(now).value_or(0) >= 85) return "cpu-load";
         return {};
     }
+    // A new optional job uses current pressure. A missing sample cannot
+    // establish recovery from an earlier constrained dispatch.
+    std::string_view preload_reason(Clock::time_point now, bool constrained) const {
+        if (const auto pressure = reason(now); !pressure.empty()) return pressure;
+        if (constrained && !cpu(now)) return "unknown-load";
+        return {};
+    }
 private:
     std::optional<Cpu> previous_;
     std::optional<double> percent_;
-    Clock::time_point at_{}, slow_until_{};
+    Clock::time_point at_{}, slow_until_{}, next_sample_{};
 };
 } // namespace shin::observer

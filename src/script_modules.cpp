@@ -97,17 +97,22 @@ struct Modules {
     std::map<std::string, Json> metadata;
     std::map<std::string, std::string> packages;
     std::map<std::string, Config> options;
-    std::map<Key, Matches> cache;
-    std::map<std::pair<std::string, bool>, std::string> nearest;
+    std::map<std::string, std::string> nearest_config, nearest_package;
+    std::map<Key, Matches> relative;
+    // Bare imports depend only on the nearest compiler and package
+    // scopes in this generation. The keys borrow stable map values.
+    std::map<std::tuple<std::string_view, std::string_view, std::string>, Matches> scoped;
 
     explicit Modules(const std::set<std::string>& paths) {
         files.reserve(paths.size());
         for (const auto& path : paths) files.insert(path);
     }
 
-    const std::string& closest(std::string dir, bool package) {
-        auto [at, first] = nearest.try_emplace({dir, package});
+    const std::string& closest(const std::string& start, bool package) {
+        auto& nearest = package ? nearest_package : nearest_config;
+        auto [at, first] = nearest.try_emplace(start);
         if (!first) return at->second;
+        auto dir = start;
         for (;;) {
             auto path = join(dir, package ? "package.json" : "tsconfig.json");
             if (files.contains(path)) return at->second = std::move(path);
@@ -117,6 +122,8 @@ struct Modules {
             }
             if (dir.empty()) return at->second;
             dir = fs::path(dir).parent_path().generic_string();
+            if (const auto parent = nearest.find(dir); parent != nearest.end())
+                return at->second = parent->second;
         }
     }
 
@@ -149,13 +156,12 @@ struct Modules {
 
     // Only explicit dependencies on a local workspace package or a listed
     // member of the same workspace may satisfy a bare package specifier.
-    void package(const std::string& dir, const std::string& module, Matches& hits) {
+    void package(const std::string& file, const std::string& module, Matches& hits) {
         const auto first = module.find('/');
         const auto slash = module.starts_with('@') && first != module.npos ? module.find('/', first + 1) : first;
         const auto name = module.substr(0, slash);
         auto p = packages.find(name);
         if (p == packages.end() || p->second.empty()) return;
-        const auto& file = closest(dir, true);
         if (!metadata.contains(file)) return;
         const auto& importer = metadata.at(file);
         bool local = file == p->second;
@@ -203,19 +209,19 @@ struct Modules {
     }
 
     const Matches& resolve(const std::string& dir, const std::string& module) {
-        auto [entry, first] = cache.try_emplace({dir, module});
-        auto& hits = entry->second;
-        if (!first || !safe(module)) return hits;
-        if (module == "." || module == "..") {
-            const auto index = join(dir, module + "/index");
-            if (!index.empty()) probe(index, hits, true);
-            return hits;
-        }
-        if (module.starts_with("./") || module.starts_with("../")) {
-            probe(join(dir, module), hits);
-            return hits;
+        static const Matches none;
+        if (!safe(module)) return none;
+        const bool index = module == "." || module == "..";
+        if (index || module.starts_with("./") || module.starts_with("../")) {
+            auto [at, fresh] = relative.try_emplace({dir, module});
+            if (fresh) probe(join(dir, index ? module + "/index" : module), at->second, index);
+            return at->second;
         }
         const auto& path = closest(dir, false);
+        const auto& importer = closest(dir, true);
+        auto [entry, first] = scoped.try_emplace({path, importer, module});
+        auto& hits = entry->second;
+        if (!first) return hits;
         auto [stored, fresh] = options.try_emplace(path);
         if (fresh) stored->second = config(path);
         const auto& opt = stored->second;
@@ -242,7 +248,7 @@ struct Modules {
             return hits;
         }
         if (!opt.base.empty()) probe(join(opt.base, module), hits);
-        if (hits.empty()) package(dir, module, hits);
+        if (hits.empty()) package(importer, module, hits);
         return hits;
     }
 };
@@ -341,16 +347,11 @@ struct Dispatch {
         return Key{result->first, std::move(name)};
     }
 
-    static bool metadata(const ScriptUse& use) {
-        return use.kind == "extends" || use.kind == "factory" ||
-               use.kind == "block-static" || use.kind == "block-instance" || use.kind == "block-own";
-    }
-
     void collect(const std::string& path, const SourceRelationInputs& input) {
         for (const auto& b : input.bindings)
             if (b.scope.starts_with("member:ts-")) methods.emplace(b.scope, b.symbol);
         for (const auto& use : input.script) {
-            if (!metadata(use)) continue;
+            if (!script_dispatch_metadata(use)) continue;
             auto target = local(path, use);
             if (!target) continue;
             if (use.kind == "extends" || use.kind == "factory") {
@@ -461,8 +462,14 @@ bool module_configuration(std::string_view path) {
 
 void bind_script_modules(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
                          const std::vector<std::string>& configurations,
-                         std::vector<SourceRelationInputs>& inputs, const std::set<std::string>& partial) {
-    if (std::none_of(inputs.begin(), inputs.end(), [](const auto& input) { return !input.script.empty(); })) return;
+                         std::vector<SourceRelationInputs>& inputs, const std::set<std::string>& partial,
+                         std::span<const unsigned char> retained) {
+    const auto needed = [&](std::size_t i) {
+        return !inputs[i].script.empty() && (retained.empty() || !retained[i]);
+    };
+    std::size_t first = 0;
+    while (first < inputs.size() && !needed(first)) ++first;
+    if (first == inputs.size()) return;
     Modules modules(indexed);
     Exports exports(partial);
     for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -497,10 +504,10 @@ void bind_script_modules(const std::vector<std::string>& paths, const std::set<s
     for (std::size_t i = 0; i < inputs.size(); ++i) dispatch.collect(paths[i], inputs[i]);
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         auto& input = inputs[i];
-        if (input.script.empty()) continue;
+        if (!needed(i)) continue;
         const auto dir = fs::path(paths[i]).parent_path().generic_string();
         for (auto& use : input.script) {
-            if (use.kind == "forward" || Dispatch::metadata(use)) continue;
+            if (use.kind == "forward" || script_dispatch_metadata(use)) continue;
             if (!use.kind.starts_with("source-")) {
                 dispatch.bind(paths[i], use, input);
                 continue;

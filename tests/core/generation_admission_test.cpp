@@ -2,11 +2,13 @@
 #include "generation_admission.h"
 #include "validation_generation.h"
 #include "incremental_sources.h"
+#include "profile_policy.h"
 #include "snapshot_verification.h"
 #include "generated_io.h"
 
 #include <chrono>
 #ifdef __APPLE__
+#include "project_leaf_macos.h"
 #include <sys/clonefile.h>
 #endif
 
@@ -72,6 +74,137 @@ void staged_blocks(const fs::path& base) {
            "missing clone source did not fall back to writing expected bytes");
 }
 
+#ifdef __APPLE__
+void closing_directory(const fs::path& base, const fs::path& registry) {
+    RuntimeOptions options;
+    options.root = fs::canonical(base) / "closing-stamps";
+    options.profile = make_profile("generic-source", registry);
+    const auto dir = options.root / "src";
+    for (int i = 0; i < 384; ++i) write(dir / ("part-" + std::to_string(i) + ".cc"), "1");
+    write(dir / "guide.md", "# Topic\n");
+    const auto live = observe_worktree_metadata(options);
+    const auto& names = live.fact_paths;
+    expect(names.size() == 385, "closing fixture lost a member");
+    const auto device = apfs::local_device(options.root);
+    apfs::DirectoryState before{};
+    if (!device || !before.read(dir, *device)) return;
+
+    // Change an unselected sibling after membership has been established.
+    // Keep its length and mtime, and keep the writer open during the read.
+    const auto last = options.root / names.back();
+    const auto mtime = fs::last_write_time(last);
+    std::fstream writer(last, std::ios::in | std::ios::out | std::ios::binary);
+    writer << "2" << std::flush;
+    expect(writer.good(), "closing writer failed");
+    fs::last_write_time(last, mtime);
+    apfs::ClosingStamps closing(options.root, names);
+    for (const auto& name : names)
+        expect(closing.next(name) == file_metadata(options.root / name), "closing stamp disagrees with stat");
+    writer.close();
+    const auto changed = observe_worktree_metadata(options);
+    expect(changed.payload != live.payload && changed.payload == worktree_metadata_payload(observe_worktree(options)),
+           "closing batch missed a sibling edit");
+
+    // Prove the entire run before releasing even its first row.
+    const auto first = names.front();
+    const auto rejects = [&] {
+        apfs::ClosingStamps incomplete(options.root, names);
+        expect(!incomplete.next(first), "unverified directory supplied a closing stamp");
+    };
+    fs::rename(last, dir / "renamed.cc");
+    rejects();
+    fs::rename(dir / "renamed.cc", last);
+    write(dir / ".extra", "excluded");
+    rejects();
+    expect(observe_worktree_metadata(options).payload == worktree_metadata_payload(observe_worktree(options)),
+           "mixed directory changed the serial observation");
+    fs::remove(dir / ".extra");
+    fs::remove(last);
+    fs::create_symlink(fs::path(first).filename(), last);
+    rejects();
+    fs::remove(last);
+    fs::create_directory(last);
+    rejects();
+
+    // A name accepted relative to the outer project is hidden when the
+    // directory itself becomes the project root. Both keys are absolute.
+    const auto app = options.root / "apps" / "widget";
+    write(app / ".positions", "layout");
+    const auto outer = observe_worktree_metadata(options);
+    expect(std::ranges::find(outer.fact_paths, "apps/widget/.positions") != outer.fact_paths.end(),
+           "outer project did not classify its layout");
+    options.root = app;
+    expect(observe_worktree_metadata(options).fact_paths.empty(), "nested root inherited the outer filename policy");
+}
+
+void directory_attributes(const fs::path& base, const fs::path& registry) {
+    const auto root = fs::canonical(base) / "directory-attributes";
+    const auto target = root / "target.cc";
+    write(target, "a");
+    const auto device = apfs::local_device(root);
+    if (!device) return;
+    for (int i = 0; i < 400; ++i) write(root / ("file-" + std::to_string(i) + ".cc"), "x");
+    fs::create_directory(root / "nested");
+    std::ofstream updating(target, std::ios::binary | std::ios::app);
+    updating << "later" << std::flush;
+    expect(updating.good(), "cannot prepare a concurrent writer");
+    apfs::DirectoryState before{};
+    if (!before.read(root, *device)) return; // unsupported directory generation
+    std::vector<apfs::Entry> entries;
+    expect(apfs::enumerate(root, before, entries, {}) && entries.size() == 402, "incomplete APFS enumeration");
+    for (const auto& entry : entries) {
+        const auto absolute = root / entry.name;
+        apfs::Entry named;
+        expect(apfs::named_entry(absolute.native(), entry.name, *device, named) && named.directory == entry.directory,
+               "APFS entry name or type disagrees");
+        if (entry.directory) {
+            expect(entry.name == "nested", "wrong APFS folder");
+        } else {
+            expect(named.file == entry.file && entry.file == file_metadata(absolute), "APFS file stamp differs from stat");
+        }
+    }
+    updating.close();
+    expect(!apfs::named_entry(target.native(), "Target.cc", *device, entries.front()),
+           "case-insensitive lookup accepted the wrong spelling");
+    RuntimeOptions options;
+    options.root = root;
+    options.profile = make_profile("generic-source", registry);
+    const auto expected = worktree_metadata_payload(observe_worktree(options));
+    struct Cancelled {};
+    unsigned checkpoints = 0;
+    try {
+        (void)apfs::enumerate(root, before, entries, [&] {
+            if (++checkpoints == 3) throw Cancelled{};
+        });
+        throw std::runtime_error("partial directory batch survived cancellation");
+    } catch (const Cancelled&) {}
+    expect(observe_worktree_metadata(options).payload == expected,
+           "cancelling a directory batch contaminated the next observation");
+    fs::rename(target, root / "replacement.cc");
+    expect(observe_worktree_metadata(options).payload != expected, "a wide directory rename went unnoticed");
+    fs::rename(root / "replacement.cc", target);
+    fs::create_symlink(target, root / "alias");
+    expect(!apfs::enumerate(root, before, entries, {}), "an unexpected entry was accepted");
+    expect(observe_worktree_metadata(options).payload == worktree_metadata_payload(observe_worktree(options)),
+           "a symlink changed automatic membership");
+
+    // The classification map can remember a file and an old descendant
+    // at the same time. Two such hints cover only one directory entry.
+    options.root = fs::canonical(base) / "replaced-kind";
+    const auto item = options.root / "item";
+    write(item, "a");
+    (void)observe_worktree(options);
+    fs::remove(item);
+    write(item / "child.cc", "b");
+    (void)observe_worktree(options);
+    write(options.root / "extra.cc", "c");
+    const auto updated = observe_worktree_metadata(options);
+    expect(updated.fact_paths == std::vector<std::string>{"extra.cc", "item/child.cc"} &&
+           updated.payload == worktree_metadata_payload(observe_worktree(options)),
+           "stale file and directory hints displaced a new sibling");
+}
+#endif
+
 void idle_membership(const fs::path& base, const fs::path& registry) {
     // No watcher is running. Compare the idle observation with a fresh
     // inventory after each edit, before the full scan can prime any new names.
@@ -85,8 +218,10 @@ void idle_membership(const fs::path& base, const fs::path& registry) {
     write(dir / "opaque.dat", std::string("a\0b", 3));
     const auto observe = [&] {
         const auto idle = observe_worktree_metadata(options);
+        const auto active = observe_interactive_worktree_metadata(options);
         const auto full = observe_worktree(options);
-        expect(!idle.payload.empty() && idle.payload == worktree_metadata_payload(full),
+        expect(!idle.payload.empty() && idle.payload == worktree_metadata_payload(full) &&
+               active.payload == idle.payload && active.fact_paths == idle.fact_paths,
                "idle selection differs from the full inventory");
         return idle;
     };
@@ -142,6 +277,94 @@ void idle_membership(const fs::path& base, const fs::path& registry) {
            interrupted.payload == observe().payload, "checkpoint callback lost a concurrent change");
 }
 
+void interactive_membership(const fs::path& base, const fs::path& registry) {
+    RuntimeOptions options;
+    options.root = fs::canonical(base) / "interactive-membership";
+    options.profile = make_profile("generic-source", registry);
+    // Include a shared document, a split directory and a short final batch.
+    const auto group = options.root / "src";
+    write(group / "guide.md", "# Guide\n");
+    for (int i = 0; i < 4100; ++i) write(group / ("unit-" + std::to_string(10000 + i) + ".ts"), "one");
+    const auto compare = [&] {
+        const auto active = observe_interactive_worktree_metadata(options);
+        const auto idle = observe_worktree_metadata(options);
+        expect(!active.payload.empty() && active.fact_paths == idle.fact_paths && active.payload == idle.payload &&
+               active.payload == worktree_metadata_payload(observe_worktree(options)),
+               "interactive metadata lost a path, role or stamp");
+        return active;
+    };
+    const auto initial = compare();
+    expect(initial.fact_paths.size() == 4101, "interactive fixture was capped");
+    struct Yield {};
+    unsigned checkpoints = 0;
+    const auto owner = std::this_thread::get_id();
+    try {
+        (void)observe_interactive_worktree_metadata(options, [&] {
+            expect(std::this_thread::get_id() == owner, "a helper ran the scheduling callback");
+            if (++checkpoints == 2) throw Yield{};
+        });
+        throw std::runtime_error("a yielded walk returned provisional metadata");
+    } catch (const Yield&) {}
+    expect(checkpoints == 2 && compare().payload == initial.payload, "a cancelled walk changed the next observation");
+    {
+        ScopedWorkerLimit serial(1);
+        expect(observe_interactive_worktree_metadata(options).payload == initial.payload,
+               "single-worker observations differ");
+    }
+    for (const auto i : {2047, 2048, 4095, 4096, 4100}) {
+        const auto path = options.root / initial.fact_paths[i];
+        const auto stamp = fs::last_write_time(path);
+        write(path, "two");
+        fs::last_write_time(path, stamp);
+    }
+    expect(compare().payload != initial.payload, "same-sized edits at worker boundaries were missed");
+    write(group / ".gitignore", "unit-14099.ts\n");
+    expect(compare().fact_paths.size() == 4100, "a late exclusion was lost");
+    fs::rename(group / "guide.md", group / "guide.ts");
+    expect(compare().fact_paths.front() == "src/guide.ts", "role change retained the old document");
+}
+
+void closing_profile_check(const fs::path& base, const fs::path& registry) {
+    RuntimeOptions options;
+    options.root = base / "closing-policy";
+    options.profile_dir = registry;
+    options.profile = make_profile("generic-source", registry);
+    fs::create_directories(options.root);
+    const auto check = [&](const WorktreeInventory& seen) {
+        const auto combined = validate_profile_at_close(options, seen);
+        const auto separate = validate_profile(options, true);
+        expect(combined.strict && combined.counts.errors == separate.counts.errors &&
+               combined.counts.warnings == separate.counts.warnings &&
+               combined.issues.size() == separate.issues.size(), "closing inventory changed the policy result");
+        for (std::size_t i = 0; i < combined.issues.size(); ++i)
+            expect(combined.issues[i].id == separate.issues[i].id &&
+                   combined.issues[i].path == separate.issues[i].path, "closing inventory hid a policy issue");
+        return combined;
+    };
+    const auto empty = observe_worktree(options);
+    expect(check(empty).counts.warnings != 0, "empty automatic project lost its warning");
+    const auto source = options.root / "sample.ts";
+    write(source, "export const value = 1;\n");
+    refuses([&] { (void)validate_profile_at_close(options, empty); });
+    const auto seen = observe_worktree(options);
+    expect(!check(seen).counts.warnings, "valid automatic source was not recognized");
+    options.profile.source_fact_extractors.clear();
+    expect(check(seen).counts.errors != 0, "a nonempty inventory bypassed an invalid extractor policy");
+    options.profile = make_profile("generic-source", registry);
+    const auto stamp = fs::last_write_time(source);
+    write(options.root / "new.ts", "export const value = 2;\n");
+    fs::remove(source);
+    fs::rename(options.root / "new.ts", source);
+    fs::last_write_time(source, stamp);
+    refuses([&] { (void)validate_profile_at_close(options, seen); });
+    const auto updated = observe_worktree(options);
+    write(options.root / ".gitignore", "unrelated.ts\n");
+    refuses([&] { (void)validate_profile_at_close(options, updated); });
+    const auto rebound = observe_worktree(options);
+    fs::remove(source);
+    refuses([&] { (void)validate_profile_at_close(options, rebound); });
+}
+
 void automatic_audit(const fs::path& base, const fs::path& registry) {
     RuntimeOptions options;
     options.root = base / "automatic";
@@ -190,11 +413,18 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
 
     options.profile.source_fact_max_files = 2;
     const auto capped = observe_worktree(options);
+    // A missing optional digest in the middle shifts every subsequent
+    // ordinal. A synthetic tag suffices here, no sealed image is loaded.
+    const auto tag = +[](const std::string& text) {
+        return text.empty() ? std::string{} : std::string(40, 'x') + fnv1a64(text);
+    };
+    CandidateReads captured(tag);
     audit = {};
-    const auto capped_audit = observe_worktree(options, &audit);
+    const auto capped_audit = observe_worktree(options, &audit, {}, nullptr, &captured);
     expect(capped_audit.source_fact_capped_files == 1 && capped_audit.source_facts == capped.source_facts &&
            audit.scanned_files == 2 && capped_audit.source_facts.contains("a-first.js"),
            "a cap audits the same sorted selection regardless of discovery order");
+    expect(!captured.find(options.root, "a-first.js"), "a capped walk exposed a partial staging table");
 
     // Cross both batch bounds, with a binary file and a large individual
     // read between small files. Cached classification must not skip the audit.
@@ -223,7 +453,7 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
            "interrupting a walk changed the next complete metadata observation");
     for (int attempt = 0; attempt < 2; ++attempt) {
         audit = {};
-        const auto batched = observe_worktree(options, &audit);
+        const auto batched = observe_worktree(options, &audit, {}, nullptr, &captured);
         const auto ordinary = observe_worktree(options);
         expect(batched.source_facts == ordinary.source_facts && batched.documents == ordinary.documents &&
                batched.source_facts.size() == 285 && audit.scanned_files == 285,
@@ -231,7 +461,26 @@ void automatic_audit(const fs::path& base, const fs::path& registry) {
         for (const auto& path : flagged)
             expect(batched.source_facts.at(path).content_hash == fnv1a64(read_file(options.root / path)),
                    "batched observation lost an original source binding");
+        const auto table = captured.take();
+        expect(!captured.find(options.root, "README.md") && !table.find(options.root, "batch/empty", 2),
+               "moved table or missing digest supplied an adjacent entry");
+        std::size_t ordinal = 0;
+        for (const auto& [path, file] : batched.source_facts) {
+            const auto item = table.find(options.root, path, ordinal++);
+            if (!file.byte_count) {
+                expect(!item, "an absent digest was inferred from file order");
+                continue;
+            }
+            expect(item && item->metadata == file.metadata && item->content_hash == file.content_hash &&
+                   item->sha256 == std::string(40, 'x') + file.content_hash,
+                   "packed digest or metadata crossed a file boundary");
+        }
     }
+    try {
+        (void)observe_worktree(options, &audit, []() -> bool { throw Interrupted{}; }, nullptr, &captured);
+        throw std::runtime_error("interrupted source handoff succeeded");
+    } catch (const Interrupted&) {}
+    expect(!captured.find(options.root, "a-first.js"), "interrupted handoff leaked a provisional digest");
 }
 
 void refresh_mismatch_evidence(const RuntimeOptions& options, const std::string& certificate) {
@@ -327,8 +576,7 @@ void streamed_link_checks(RuntimeOptions options, const fs::path& root, std::map
     }
 }
 
-void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::map<std::string, std::string> files) {
-    options.out_root = root;
+void pad_snapshot_artifacts(std::map<std::string, std::string>& files) {
     const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
     auto description = parse_json_text(files.at(manifest), "fixture");
     constexpr auto size = static_cast<std::size_t>(kConcurrentSnapshotBytes);
@@ -343,6 +591,14 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
         entry["content_hash"] = fnv1a64(content);
     }
     files.at(manifest) = description.dump();
+}
+
+void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::map<std::string, std::string> files) {
+    options.out_root = root;
+    constexpr auto size = static_cast<std::size_t>(kConcurrentSnapshotBytes);
+    const auto facts = (kGeneratedDir / "facts.jsonl").generic_string();
+    const auto docs = (kGeneratedDir / "documents.jsonl").generic_string();
+    pad_snapshot_artifacts(files);
     shin::generated_io::publish_snapshot(root, kGeneratedDir, files);
     std::uintmax_t bytes = 0;
     for (const auto& entry : files) bytes += entry.second.size();
@@ -358,6 +614,43 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
     }
     refuses([&] { load_refresh_snapshot(root, bytes - 1, size); });
     refuses([&] { load_refresh_snapshot(root, bytes, size - 1); });
+    const auto owner = std::this_thread::get_id();
+    const auto allowance = worker_count_for_items(kRefreshSnapshotReaders);
+    unsigned calls = 0;
+    const auto audit = [&] {
+        ++calls;
+        expect(std::this_thread::get_id() == owner && worker_count_for_items(8) == 2,
+               "overlapping audit left its owner or exceeded the shared budget");
+    };
+    refuses([&] { load_refresh_snapshot(root, bytes - 1, size, audit); });
+    refuses([&] { load_refresh_snapshot(root, bytes, size - 1, audit); });
+    {
+        const ScopedWorkerLimit reduced(3);
+        expect(load_refresh_snapshot(root, bytes, size, audit).snapshot_id == ordered.snapshot_id,
+               "reduced reader allowance changed the snapshot");
+    }
+    expect(!calls, "a rejected or constrained snapshot started an early audit");
+    const auto joint = load_refresh_snapshot(root, bytes, size, audit);
+    expect(joint.snapshot_id == ordered.snapshot_id && joint.fingerprints.size() == ordered.fingerprints.size() &&
+           calls == (allowance == kRefreshSnapshotReaders ? 1u : 0u),
+           "joint snapshot verification did not honor the available slots");
+    for (const auto& [path, value] : ordered.fingerprints) {
+        const auto& actual = joint.fingerprints.at(path);
+        expect(value.metadata == actual.metadata && value.content_hash == actual.content_hash,
+               "joint verification lost an artifact or bound the wrong stamp");
+    }
+    if (calls) {
+        bool cancelled = false;
+        try {
+            load_refresh_snapshot(root, bytes, size, [] { throw std::logic_error("cancel"); });
+        } catch (const std::logic_error&) { cancelled = true; }
+        expect(cancelled && worker_count_for_items(kRefreshSnapshotReaders) == allowance,
+               "failed audit leaked its reader limit");
+        refuses([&] { load_refresh_snapshot(root, bytes, size, [&] {
+            write(root / kGeneratedDir / "extra-during-audit", "unexpected");
+        }); });
+        fs::remove(root / kGeneratedDir / "extra-during-audit");
+    }
     {
         const auto lock = lock_index_for_read(root);
         const auto certificate = generation_fingerprint(options);
@@ -373,7 +666,6 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
         const ScopedWorkerLimit reduced(4);
         expect(proof->verify_and_load_snapshot(options, bytes, size).snapshot_id == ordered.snapshot_id,
                "reduced parallelism changed snapshot admission");
-        const auto owner = std::this_thread::get_id();
         const auto quiet = [&] {
             expect(std::this_thread::get_id() == owner, "source monitor left its owner thread");
             return true;
@@ -395,6 +687,9 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
     }
     write(root / kGeneratedDir / "extra", "unexpected");
     refuses([&] { load_refresh_snapshot(root, bytes, size); });
+    const auto before = calls;
+    refuses([&] { load_refresh_snapshot(root, bytes, size, audit); });
+    expect(calls == before, "audit ran before checking the complete output layout");
     fs::remove(root / kGeneratedDir / "extra");
     for (const auto& path : {facts, docs}) {
         const auto certificate = generation_fingerprint(options);
@@ -404,6 +699,7 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
         write(root / path, damaged);
         fs::last_write_time(root / path, stamp);
         refuses([&] { load_refresh_snapshot(root, bytes, size); });
+        refuses([&] { load_refresh_snapshot(root, bytes, size, audit); });
         expect(!GenerationAdmission::reuse(options, certificate),
                "large-file ordering skipped a same-length change in an artifact");
         write(root / path, files.at(path));
@@ -493,10 +789,59 @@ void check_metadata_batches(RuntimeOptions options, const fs::path& directory) {
         expect(count == files.source_facts.size() + expected_generated_relative_files(options).size() &&
                timing.membership_walks == 2, "joint verification lost a file or a complete inventory walk");
     }
+    // With generated files inside the project, use the native path table.
+    // A joint pass must still verify the same sources and both output trees.
+    auto nested = options;
+    nested.out_root = directory / ".nested-index";
+    shin::generated_io::publish_snapshot(nested.out_root, kGeneratedDir, generated.files);
+    const auto nested_lock = lock_index_for_read(nested.out_root);
+    const auto nested_proof = GenerationAdmission::reuse(nested, generation_fingerprint(nested));
+    expect(nested_proof && proof->verify_content_together(options, *nested_proof, nested) ==
+            files.source_facts.size() + 2 * expected_generated_relative_files(options).size(),
+           "overlapping verification lost a source or an output");
+    // Exercise the large-file scheduler, including a lower outer budget and
+    // independent output trees. Both passes still fence the whole inventory.
+    auto large = options, replica = options;
+    large.out_root = directory.parent_path() / "large-candidate";
+    replica.out_root = directory.parent_path() / "large-published";
+    auto artifacts = generated.files;
+    pad_snapshot_artifacts(artifacts);
+    for (auto* project : {&large, &replica})
+        shin::generated_io::publish_snapshot(project->out_root, kGeneratedDir, artifacts);
+    const auto large_lock = lock_index_for_read(large.out_root);
+    const auto replica_lock = lock_index_for_read(replica.out_root);
+    const auto candidate = GenerationAdmission::reuse(large, generation_fingerprint(large));
+    const auto published = GenerationAdmission::reuse(replica, generation_fingerprint(replica));
+    expect(candidate && published, "could not admit the large transfer fixture");
+    for (const unsigned cap : {1u, 3u, 4u, kMaxVerificationReaders}) {
+        ScopedWorkerLimit limit(cap);
+        AdmissionTimings timing;
+        const auto count = candidate->verify_content_together(large, *published, replica, nullptr, &timing);
+        expect(count == files.source_facts.size() + 2 * artifacts.size() && timing.membership_walks == 2,
+               "transfer partition dropped a path or an inventory fence");
+        if (worker_count_for_items(4) < 4) {
+            expect(timing.mixed_read_ms > 0 && timing.source_read_ms == 0 && timing.artifact_read_ms == 0,
+                   "a combined queue reported separate source and output timings");
+        }
+#ifdef __APPLE__
+        else {
+            expect(timing.mixed_read_ms == 0 && timing.source_read_ms > 0 && timing.artifact_read_ms > 0,
+                   "separate transfer streams were not measured independently");
+        }
+#endif
+    }
+    const auto artifact = replica.out_root / kGeneratedDir / "facts.jsonl";
+    const auto modified = fs::last_write_time(artifact);
+    auto bytes = read_file(artifact);
+    bytes.back() = '!';
+    write(artifact, bytes);
+    fs::last_write_time(artifact, modified);
+    refuses([&] { candidate->verify_content_together(large, *published, replica); });
     const auto stamp = fs::last_write_time(directory / last);
     write(directory / last, "new");
     fs::last_write_time(directory / last, stamp);
     refuses([&] { proof->verify_content_together(options, *proof, options); });
+    refuses([&] { candidate->verify_content_together(large, *candidate, large); });
     write(directory / last, "changed");
     refuses([&] { require_worktree_metadata_stable(options, files); });
 }
@@ -564,6 +909,50 @@ void check_identities(const RuntimeOptions& options, const std::string& certific
     refuses([&] { inconsistent->verify_content(options); });
 }
 
+void pending_reader(const RuntimeOptions& options, const std::string& certificate) {
+    const auto snapshot = load_verified_snapshot(options.out_root);
+    const auto prepare = [&](bool* quiet = nullptr, bool incomplete = false) {
+        auto input = std::make_unique<AuditedWorktree>();
+        input->inventory = observe_worktree(options, &input->audit);
+        if (incomplete) --input->audit.scanned_files;
+        return GenerationAdmission::PendingReader(options, snapshot, [quiet] { return quiet && *quiet; },
+                                                   std::move(input));
+    };
+    refuses([&] { (void)prepare(nullptr, true); });
+    auto first = prepare();
+    auto admitted = std::move(first).confirm(options, snapshot, certificate);
+    expect(admitted && admitted->fingerprint() == certificate, "pending reader required a live watch");
+    admitted->verify_content(options);
+    expect(!std::move(first).confirm(options, snapshot, certificate), "pending reader admitted twice");
+    auto wrong = prepare();
+    expect(!std::move(wrong).confirm(options, snapshot, "other") &&
+           !std::move(wrong).confirm(options, snapshot, certificate), "failed confirmation was replayed");
+    auto replaced = snapshot;
+    replaced.manifest_bytes = std::make_shared<const std::string>(snapshot.manifest_content());
+    expect(!prepare().confirm(options, replaced, certificate), "a second manifest observation replaced the first");
+    auto moved = options;
+    moved.root /= "other";
+    refuses([&] { (void)prepare().confirm(moved, snapshot, certificate); });
+
+    bool quiet = true;
+    auto interrupted = prepare(&quiet);
+    quiet = false;
+    write(options.root / "late.js", "export const edit = true;");
+    refuses([&] { (void)std::move(interrupted).confirm(options, snapshot, certificate); });
+    fs::remove(options.root / "late.js");
+    quiet = true;
+    auto changed = prepare(&quiet);
+    const auto source = options.root / "src/value.js";
+    const auto stamp = fs::last_write_time(source);
+    const auto original = options.root.parent_path() / "saved-value.js";
+    fs::rename(source, original);
+    write(source, "export function value() { return 9; }\n");
+    fs::last_write_time(source, stamp);
+    refuses([&] { (void)std::move(changed).confirm(options, snapshot, certificate); });
+    fs::remove(source);
+    fs::rename(original, source);
+}
+
 void test(const fs::path& base, const fs::path& registry) {
     staged_blocks(base);
     RuntimeOptions options;
@@ -589,6 +978,7 @@ void test(const fs::path& base, const fs::path& registry) {
     shin::generated_io::publish_snapshot(options.out_root, kGeneratedDir, output.files);
     const auto lock = lock_index_for_read(options.out_root);
     const auto certificate = generation_fingerprint(options);
+    pending_reader(options, certificate);
     check_identities(options, certificate);
     expect(assess_index_freshness(options, true).current, "qualification must be exact");
     options.generation_admission = GenerationAdmission::reuse(options, certificate);
@@ -714,14 +1104,25 @@ void test(const fs::path& base, const fs::path& registry) {
     expect(proof->verify_content_together(options, *proof, options) ==
            source_files + expected_generated_relative_files(options).size(), "same closure was read twice");
     std::unique_ptr<AuditedWorktree> captured;
-    expect(observed_membership->verify_content_together(options, *copy, destination, &captured) ==
+    AdmissionTimings audited;
+    expect(observed_membership->verify_content_together(options, *copy, destination, &captured, &audited) ==
                expected_files.size() && captured && captured->inventory.source_facts == inventory.source_facts &&
                captured->inventory.documents == inventory.documents &&
+               audited.membership_walks == 2 &&
                captured->audit.scanned_files == inventory.source_facts.size(),
            "closing audit omitted live sources or changed the joint byte count");
     copy->verify_observed_content(destination, load_verified_snapshot(destination.out_root), captured->inventory);
-    expect(unavailable_observation->verify_content_together(options, *copy, destination, &captured) ==
-               expected_files.size() && !captured, "lost observation returned a reusable source audit");
+    AdmissionTimings unavailable;
+    expect(unavailable_observation->verify_content_together(options, *copy, destination, &captured, &unavailable) ==
+               expected_files.size() && !captured && unavailable.membership_walks == 2,
+           "lost observation skipped an inventory or returned a reusable audit");
+    bool checking = false;
+    unsigned probes = 0;
+    const auto interrupted = GenerationAdmission::reuse(options, certificate, &verified,
+        [&] { return !checking || ++probes == 1; });
+    checking = true;
+    expect(interrupted->verify_content_together(options, *copy, destination, &captured) == expected_files.size() &&
+           probes >= 2 && !captured, "a source watch lost during the byte pass handed off its audit");
     RuntimeOptions misbound = destination;
     misbound.out_root = base / "foreign-index";
     refuses([&] { proof->verify_content_together(options, *copy, misbound); });
@@ -739,12 +1140,16 @@ void test(const fs::path& base, const fs::path& registry) {
     // admissions after restoring a fixture so metadata checks cannot mask gaps.
     const auto joint_negative = [&](auto mutate, auto restore) {
         const auto left = GenerationAdmission::reuse(options, certificate);
+        const auto watched = GenerationAdmission::reuse(options, certificate, nullptr, [] { return true; });
         const auto right = left->published_copy(options, destination);
         mutate();
         refuses([&] { left->verify_content_together(options, *right, destination); });
         captured = std::make_unique<AuditedWorktree>();
         refuses([&] { left->verify_content_together(options, *right, destination, &captured); });
         expect(!captured, "failed joint verification left an observation behind");
+        captured = std::make_unique<AuditedWorktree>();
+        refuses([&] { watched->verify_content_together(options, *right, destination, &captured); });
+        expect(!captured, "an unchanged event hint concealed a failed live audit");
         refuses([&] { left->published_copy(options, destination); });
         restore();
     };
@@ -759,6 +1164,8 @@ void test(const fs::path& base, const fs::path& registry) {
     }
     joint_negative([&] { write(options.root / "src/added.js", "export const x = 1;\n"); },
                    [&] { fs::remove(options.root / "src/added.js"); });
+    joint_negative([&] { fs::create_directory(options.root / "new-rule-scope"); },
+                   [&] { fs::remove(options.root / "new-rule-scope"); });
     joint_negative([&] { fs::remove(options.root / "target.bin"); },
                    [&] { write(options.root / "target.bin", "present"); });
     joint_negative([&] { write(options.root / "apps/CRM/metadata.json", "{}"); },
@@ -902,8 +1309,14 @@ int main(int argc, char** argv) {
     try {
         scoped_worker_limit();
         test(base, argv[1]);
+        closing_profile_check(base, argv[1]);
         automatic_audit(base, argv[1]);
+#ifdef __APPLE__
+        directory_attributes(base, argv[1]);
+        closing_directory(base, argv[1]);
+#endif
         idle_membership(base, argv[1]);
+        interactive_membership(base, argv[1]);
         std::filesystem::remove_all(base);
         std::cout << "generation admission boundaries passed\n";
         return 0;

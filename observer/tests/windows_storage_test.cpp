@@ -63,6 +63,7 @@ void readers_and_writers() {
     {
         StateStore writer(f.state, true);
         check(writer.writer_present() && reader.writer_present(), "writer not visible");
+        check(!reader.load() && !writer.load(), "initial writer must not imply a committed state");
         check(child(L"--busy " + quoted(f.state)) == 0, "cross-process writer exclusion");
         writer.save({{"generation", 1}});
         check(reader.load()->at("generation") == 1, "reader cannot read active writer state");
@@ -379,14 +380,18 @@ void concurrent_state_reads() {
     Fixture f;
     StateStore writer(f.state, true);
     writer.save({{"generation", 0}, {"payload", std::string(1024, 'a')}});
+    StateStore reader(f.state, false);
+    check(reader.load()->at("generation") == 0, "initial generation missing");
     std::atomic<bool> finished{false}; std::exception_ptr error;
+    std::latch start(2);
     std::jthread producer([&] {
+        start.arrive_and_wait();
         try {
             for (int i = 1; i <= 60; ++i) writer.save({{"generation", i}, {"payload", std::string(1024, static_cast<char>('a' + i % 20))}});
         } catch (...) { error = std::current_exception(); }
         finished = true;
     });
-    StateStore reader(f.state, false);
+    start.arrive_and_wait();
     do {
         try {
             const auto value = reader.load(); check(value.has_value(), "committed state disappeared");

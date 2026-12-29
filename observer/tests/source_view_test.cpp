@@ -7,11 +7,14 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <source_location>
 #include <sstream>
 
 namespace {
 using shin::observer::Json;
-void check(bool value) { if (!value) throw std::runtime_error("source view assertion failed"); }
+void check(bool value, std::source_location at = std::source_location::current()) {
+    if (!value) throw std::runtime_error("source view assertion failed at line " + std::to_string(at.line()));
+}
 
 Json body(std::string text, std::string path = "src/example.cpp") {
     return {{"path", path}, {"start_line", 7}, {"end_line", 9}, {"source_content_hash", "fnv1a64:1234567890123456"},
@@ -300,6 +303,18 @@ int main() {
             additional = true;
         }
         check(additional);
+        bool brief = false;
+        for (std::size_t limit = 2048; limit <= 3500; limit += 17) {
+            const auto packed = source_view(overflow, limit);
+            if (packed.find("Use bound SOURCE") == std::string::npos) continue;
+            const auto decoded = verify(packed);
+            check(packed.size() <= limit && !decoded.empty() &&
+                  packed.find("No execution proof") != std::string::npos);
+            if (decoded.contains(1)) check(decoded.at(1) == tiny);
+            if (decoded.contains(2)) check(decoded.at(2) == std::string(510, 'b'));
+            brief = true;
+        }
+        check(brief);
         auto mixed = envelope(Json::array({primary, excerpt, body(tiny, "extra.cpp")}));
         mixed["source_context"]["context"]["bodies"][1]["text"] = visible;
         bool mixed_marker = false;
@@ -386,6 +401,24 @@ int main() {
             overlap.push_back(body(std::string(780, 'a'), "src/example" + std::to_string(i) + ".cpp"));
         auto ordinary = verify(source_view(envelope(overlap), 8192));
         check(ordinary.contains(1) && !ordinary.contains(9));
+        // A checked operation can already be in a low-ranked body or
+        // in a supplement. Only its TEXT moves, never its SOURCE number.
+        for (const auto* role : {"selected", "related"}) {
+            auto request = envelope(overlap);
+            auto& checked = request["source_context"]["context"];
+            checked["bodies"][8].update({{"role", role}, {"guarded_operation", true}});
+            const auto promoted = source_view(request, 8192);
+            const auto contents = verify(promoted);
+            check(contents.size() == ordinary.size() && contents.at(9) == overlap[8].at("text").get<std::string>() &&
+                  promoted.find("\nSOURCE 1 ") < promoted.find("\nSOURCE 9 ") &&
+                  promoted.find("\nTEXT 9\n") < promoted.find("\nTEXT 1\n") &&
+                  promoted.find("guarded_operation") == std::string::npos);
+            checked["relation_scope"] = "selected-ranges-and-incoming-declared-references";
+            check(!verify(source_view(request, 8192)).contains(9));
+            checked.erase("relation_scope");
+            checked["policy"] = "verified-selected-spans";
+            check(!verify(source_view(request, 8192)).contains(9));
+        }
         // A whole import cannot crowd the ranked code out of a small view.
         auto oversized = overlap;
         oversized[9]["role"] = "related";

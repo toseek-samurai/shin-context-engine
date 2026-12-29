@@ -1,6 +1,7 @@
 #include "shin/observer/local_service.h"
 #include "shin/observer/local_mcp_bridge.h"
 #include "local_sessions.h"
+#include "local_edit_index.h"
 #include "shin/observer/local_publication.h"
 #include "shin/observer/local_service_platform.h"
 #include "shin/observer/local_rpc.h"
@@ -13,6 +14,7 @@
 #include "shin/observer/resident_retention.h"
 #include "local_startup.h"
 #include "local_refresh_pool.h"
+#include "local_wait_events.h"
 #include "local_refresh_recovery.h"
 #include "local_refresh_dispatch.h"
 #include "source_discovery.h"
@@ -37,7 +39,7 @@ constexpr std::size_t refusal_limit = 8;
 constexpr std::size_t resident_limit = kLocalResidentProjectLimit;
 constexpr std::size_t waiting_limit = 4;
 constexpr auto admission_wait_limit = std::chrono::seconds(5);
-constexpr auto execution_wait_limit = std::chrono::milliseconds(500);
+constexpr auto execution_wait_limit = kExecutionWaitLimit;
 constexpr const char* refresh_retry_advice =
     " Continue useful work with direct sources. If Shin would help at a later task checkpoint, "
     "try one fresh query for the same project and use its new snapshot for inspect/read. "
@@ -62,6 +64,7 @@ public:
     std::string method = "unknown", input, output, request_id, session_id, parent_request_id, model_id, snapshot;
     std::uint64_t admission_retries = 0, admission_order = 0;
     AdmissionWait wait_reason = AdmissionWait::preparation;
+    AdmissionIntervals intervals;
     double wait_ms = 0;
     std::chrono::milliseconds readiness_wait{admission_wait_limit};
     Clock::duration contention_left = execution_wait_limit;
@@ -72,9 +75,10 @@ public:
     bool resident_pending = false, admission_pending = false, waited_for_resident = false, diagnostic = false;
     bool selection_candidate = false, selection_attempted = false, request_counted = false;
     ReaderRetry reader_retry = ReaderRetry::none;
+    bool deferred_edit = false;
     bool session_operation() const { return method == "checkpoint" || method == "resume"; }
     bool can_select(const std::string& head) const {
-        return selection_candidate && !selection_attempted && (method == "query" || snapshot == head);
+        return selection_candidate && !selection_attempted && (method == "query" || snapshot == head || LocalEditIndex::token(snapshot));
     }
     bool selecting() const { return resident_pending && selection_attempted && !executed; }
     Clock::time_point readiness_deadline() const { return received + readiness_wait; }
@@ -85,7 +89,10 @@ public:
         if (admission_pending && wait_reason != AdmissionWait::preparation)
             contention_left = std::max(Clock::duration::zero(), deadline - now);
     }
-    void wait_for(AdmissionWait reason, Clock::time_point now) {
+    void wait_for(AdmissionWait reason, Clock::time_point now,
+                  AdmissionIntervals::Cause preparing = AdmissionIntervals::qualification) {
+        intervals.enter(reason == AdmissionWait::preparation ? preparing :
+            reason == AdmissionWait::project ? AdmissionIntervals::project : AdmissionIntervals::capacity, now);
         if (reason == AdmissionWait::preparation) {
             leave_contention(now);
             deadline = readiness_deadline();
@@ -100,7 +107,7 @@ public:
     // original admission deadline. Never replay a delivered request.
     void await_generation() {
         resident_pending = false;
-        wait_for(AdmissionWait::preparation, Clock::now());
+        wait_for(AdmissionWait::preparation, Clock::now(), AdmissionIntervals::publication);
         waited_for_resident = true;
         next_admission = {};
     }
@@ -117,23 +124,32 @@ struct Resident {
     enum class Scope { current, changed, selecting, replaced };
     enum class Preload { none, reading, waiting, warming_cache, confirmed };
     Preload preload = Preload::none;
+    std::string confirmation;
     SelectionDemand selection_demand;
+    bool retiring_selection = false;
     bool cache_requested = false;
     bool unconfirmed() const { return preload != Preload::none && preload != Preload::confirmed; }
     Scope scope = Scope::current;
     bool ready = false;
     bool current() const { return ready && scope == Scope::current; }
     std::optional<std::uint64_t> startup_revision;
-    std::string request_id, snapshot;
+    std::string request_id, peer_id, snapshot;
+    // Only until the end of this coordinator turn. Never delay a single
+    // read to form a pair or add a request to an already running command.
+    std::optional<Json> outgoing;
+    bool owns(const std::string& id) const {
+        return !id.empty() && (id == request_id || id == peer_id);
+    }
+    bool edit_checkpoint = false;
     Clock::time_point drain_until = Clock::time_point::max();
     void finish_request() {
-        request_id.clear();
-        drain_until = Clock::time_point::max();
+        request_id = std::exchange(peer_id, {});
+        edit_checkpoint = false;
+        if (request_id.empty()) drain_until = Clock::time_point::max();
     }
     Clock::time_point selection_not_before{};
-#ifdef __APPLE__
-    std::string selection_inventory;
-#endif
+    std::string selection_inventory, selection_edits;
+    std::uint64_t selection_cutoff = 0;
     Json preparation;
     Clock::time_point deadline = Clock::now() + std::chrono::seconds(60);
     Clock::time_point last_used = Clock::now();
@@ -203,6 +219,19 @@ public:
             connections.push_back(std::move(client));
         }
         for (auto& client : connections) process(*client);
+        for (auto it = residents.begin(); it != residents.end();) {
+            const auto current = it++;
+            auto& reader = *current->second;
+            if (!reader.outgoing) continue;
+            try {
+                reader.process.send(*reader.outgoing, Clock::now() + std::chrono::seconds(1));
+                if (!reader.peer_id.empty()) ++shared_read_pairs;
+                reader.outgoing.reset();
+            } catch (...) {
+                const auto root = current->first;
+                discard_resident(root, "resident-disconnected");
+            }
+        }
         std::erase_if(connections, [](const auto& client) { return client->done; });
         if (!stopping) start_readers();
     }
@@ -315,6 +344,10 @@ public:
             // on the primary. Only the failing project owes a fresh audit.
             if (intent.cause == RefreshCause::retry || project_blockers.contains(root))
                 payload["requalify"] = true;
+#ifdef __APPLE__
+            else if (intent.cause == RefreshCause::change)
+                payload["change_pending"] = true;
+#endif
             if (const auto prior = qualified.find(root); prior != qualified.end() &&
                 (prior->second.refresh_epoch != slot.generation || prior->second.first_reconciliation) &&
                 !prior->second.live_qualification.empty())
@@ -374,24 +407,33 @@ public:
                     auto& reader = *found->second;
                     if (reader.scope != Resident::Scope::selecting) return;
                     reader.scope = Resident::Scope::replaced;
-                    if (!reader.request_id.empty()) return;
+                    if (!reader.request_id.empty()) {
+                        reader.retiring_selection = true;
+                        return;
+                    }
                 }
                 try_preload(run, root);
             };
             auto reply = slot.worker->poll_reply(run.deadline.operation_deadline(), [&] {
                 return stopping || events.stopped() || run.deadline.expired();
             }, progress);
-            if (!reply) return {};
+            if (!reply) {
+                // Process the worker frames first. A completed publication
+                // must win over a timer that became due in the same turn.
+                if (run.deferred_preload && Clock::now() >= run.deferred_preload->due)
+                    try_preload(run, root);
+                return {};
+            }
             auto& result = *reply;
             if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
                 throw Error("refresh-worker-failed", "Invalid refresh worker response.");
             run.work.update(result.value("refresh_work", Json::object()));
             auto verified = result.value("live_qualification", std::string{});
             result.erase("live_qualification");
-#ifdef __APPLE__
             auto inventory = result.value("selection_inventory", std::string{});
+            auto edits = result.value("selection_edits", std::string{});
             result.erase("selection_inventory");
-#endif
+            result.erase("selection_edits");
             if (result.contains("error")) {
                 const auto& refusal = result.at("error");
                 Error error(refusal.at("code"), refusal.at("message"), refusal.value("diagnostic", Json()));
@@ -431,10 +473,11 @@ public:
                     !result.value("recovery_pending", false) && !result.contains("error") &&
                     observation.is_object() && observation.value("status", "") == "stale" &&
                     observation.value("snapshot_id", Json()) == found->second->snapshot && !project_blockers.contains(root)) {
+                    if (found->second->scope != Resident::Scope::selecting)
+                        found->second->selection_cutoff = admission_sequence;
                     found->second->scope = Resident::Scope::selecting;
-#ifdef __APPLE__
                     found->second->selection_inventory = std::move(inventory);
-#endif
+                    found->second->selection_edits = std::move(edits);
                     wake_admissions();
                 } else discard_resident(root, "project-updating");
             }
@@ -634,6 +677,12 @@ private:
         metric["parent_request_id"] = client.parent_request_id;
         metric["generation_id"] = client.snapshot.empty() ? "" : digest(client.snapshot);
         metric["wait_ms"] = client.wait_ms;
+        auto intervals = client.intervals.finish(Clock::now());
+        if (const auto it = metric.find("reader_wait_ms"); it != metric.end() && it->is_object()) {
+            for (auto key : AdmissionIntervals::reader_names)
+                if (it->contains(key)) intervals[key] = it->at(key);
+        }
+        if (!intervals.empty()) metric["wait_events_ms"] = std::move(intervals);
         metric["admission_retries"] = client.admission_retries;
         telemetry.request_result(client.root, client.method, metric);
         client.metric_recorded = true;
@@ -671,6 +720,26 @@ private:
             if (client->selecting()) {
                 client->wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - client->received).count();
                 if (code == "project-updating") client->await_generation();
+            }
+            // Publication can retire an automatic reader before its first
+            // reply reaches the service. This is the same one-shot retry as
+            // a rejected closing fence. The original FIFO ticket, snapshot,
+            // waiting capacity and deadline still apply. Never replay a
+            // session operation, a selection or a reply already in delivery.
+            if (code == "project-updating" && client->resident_pending && client->executed &&
+                !client->selection_attempted && client->reader_retry == ReaderRetry::none &&
+                (client->method == "query" || client->method == "read") &&
+                !client->done && !client->reply_sent && client->output.empty() &&
+                !project_blockers.contains(root) && !enrollment_errors.contains(root) &&
+                Clock::now() < client->readiness_deadline() && waiting_requests() < waiting_limit) {
+                const auto current = residents.find(root);
+                if (current != residents.end() && current->second->ready &&
+                    current->second->owns(client->request_id) &&
+                    current->second->preparation.value("refresh_selection", false)) {
+                    client->reader_retry = ReaderRetry::automatic;
+                    client->await_generation();
+                    continue;
+                }
             }
             // An admitted wait has not executed. A peer's cancellation or a
             // transient reader loss must not cancel it or reset its deadline.
@@ -728,14 +797,19 @@ private:
     }
 
     // Neither progress nor an early worker reply can qualify a project.
-    void try_preload(const RefreshRun& run, const std::string& root) noexcept {
+    void try_preload(RefreshRun& run, const std::string& root) noexcept {
         try {
+            const auto deferred = std::exchange(run.deferred_preload, std::nullopt);
             const auto active = active_workers();
-            if (resident_memory_limited || refreshes.both_active() || active >= worker_limit ||
-                project_blockers.contains(root) || enrollment_errors.contains(root) ||
-                std::any_of(residents.begin(), residents.end(), [](const auto& entry) { return !entry.second->ready; })) return;
             const auto reader = residents.find(root);
             const bool parked = reader != residents.end();
+            if (parked && reader->second->unconfirmed()) return;
+            const auto note = [&](std::string_view reason) { run.work["preload_decision"] = reason; };
+            if (resident_memory_limited) return note("memory-pressure");
+            if (refreshes.both_active() || active >= worker_limit ||
+                project_blockers.contains(root) || enrollment_errors.contains(root) ||
+                std::any_of(residents.begin(), residents.end(), [](const auto& entry) { return !entry.second->ready; }))
+                return note("busy");
             const auto slot = parked ? PreloadSlot::occupied :
                 run.retired_reader_last_used ? PreloadSlot::released : PreloadSlot::absent;
             const auto now = Clock::now();
@@ -746,10 +820,36 @@ private:
             });
             // A completed selection only advances an already planned replacement.
             // Do not promote its LRU age or compete with active requests.
-            if (!waiting && (!parked || !reader->second->selection_demand.permits_preload(
-                    now, run.constrained, active != 0 || waiting_requests() != 0))) return;
-            if (!RefreshCapacity::sample().refusal(refreshes.rss(), run.peak).empty()) return;
+            SelectionDemand demand;
+            if (!waiting) {
+                if (deferred) {
+                    if (!deferred->available(now, slot, residents.size() < resident_limit)) return note("no-demand");
+                    demand = deferred->demand;
+                } else if (parked) {
+                    if (reader->second->scope != Resident::Scope::replaced || !reader->second->request_id.empty())
+                        return note("busy");
+                    demand = reader->second->selection_demand;
+                }
+                if (!demand.recent(now)) return note("no-demand");
+            }
+            const auto& pressure = refreshes.pressure(now);
+            if (const auto cpu = pressure.cpu(now)) run.work["preload_cpu_pct"] = *cpu;
+            else run.work.erase("preload_cpu_pct");
+            if (!waiting) {
+                const auto reason = pressure.preload_reason(now, run.constrained || deferred.has_value());
+                const bool busy = active != 0 || waiting_requests() != 0;
+                if (!demand.permits_preload(now, !reason.empty(), busy)) {
+                    if (!busy && !reason.empty() && DeferredPreload::in_window(run.stage))
+                        run.deferred_preload = DeferredPreload::after_pressure(demand, now);
+                    return note(reason.empty() ? "busy" : reason);
+                }
+            }
+            if (!RefreshCapacity::sample().refusal(refreshes.rss(), run.peak).empty()) return note("capacity");
             prepare_resident(run.request, {}, waiting, {}, true);
+            const auto started = residents.find(root);
+            if (started != residents.end() && started->second->unconfirmed())
+                note(waiting ? "waiting" : deferred ? deferred->trigger(run.stage) : "recent-read");
+            else note("not-started");
         } catch (...) {
             // Optional scheduling cannot turn a successful publication into
             // a failure. Normal reader admission remains available.
@@ -765,6 +865,7 @@ private:
             throw Error("project-updating", "Publication changed before reader confirmation.");
         reader.process.send({{"kind", "published"}, {"snapshot", committed.snapshot},
             {"live_qualification", committed.live_qualification}}, Clock::now() + std::chrono::seconds(1));
+        reader.confirmation = committed.live_qualification;
         reader.preload = Resident::Preload::confirmed;
     }
 
@@ -845,6 +946,26 @@ private:
         residents.emplace(root, std::move(reader));
     }
 
+    // Freeze one group of peers present at this checkpoint. A previous
+    // deferral must never lose priority to a later arrival. The resident
+    // still owns its execution slot until it acknowledges the yield.
+    bool yield_edit(Resident& reader, const std::string& root) const {
+        if (reader.scope != Resident::Scope::selecting) return false;
+        bool active = false, waiting = false;
+        const auto now = Clock::now();
+        for (const auto& client : connections) {
+            if (client->done || client->root.string() != root || now >= client->deadline) continue;
+            if (client->selecting() && client->request_id == reader.request_id)
+                active = !client->deferred_edit;
+            if (!client->admission_pending || !client->can_select(reader.snapshot)) continue;
+            if (client->deferred_edit) return false;
+            waiting = true;
+        }
+        if (!active || !waiting) return false;
+        reader.selection_cutoff = admission_sequence;
+        return true;
+    }
+
     void poll_residents() {
         std::map<std::string, Error> remove;
         for (auto& [root, resident] : residents) {
@@ -860,6 +981,16 @@ private:
                         if (!reader.snapshot.empty()) confirm_preload(reader, qualified.at(root));
                     } else if (kind == "ready" && !reader.ready && reader.request_id.empty()) {
                         reader.preparation = frame.at("preparation");
+                        if (reader.preload == Resident::Preload::confirmed) {
+                            const auto current = qualified.find(root);
+                            if (current == qualified.end() || current->second.snapshot != reader.snapshot ||
+                                current->second.live_qualification != reader.confirmation ||
+                                !reader.preparation.value("live_checks_reused", false)) {
+                                remove.try_emplace(root, "project-updating", "Publication changed during reader confirmation.");
+                                continue;
+                            }
+                            reader.confirmation.clear();
+                        }
                         if (reader.unconfirmed() ||
                             (reader.preload == Resident::Preload::confirmed) !=
                                 reader.preparation.value("publication_preloaded", false) ||
@@ -909,19 +1040,29 @@ private:
                             reader.finish_request();
                         }
                         wake_admissions();
-                    } else if ((kind == "selection-pending" || kind == "selection-busy") &&
+                    } else if (kind == "edit-checkpoint" && frame.size() == 2 && reader.ready &&
+                               !reader.request_id.empty() && frame.at("request_id") == reader.request_id &&
+                               std::exchange(reader.edit_checkpoint, false)) {
+                        reader.process.send(Json{{"request_id", reader.request_id}, {"yield", yield_edit(reader, root)}},
+                                            Clock::now() + std::chrono::seconds(1));
+                    } else if ((kind == "selection-pending" || kind == "selection-busy" || kind == "selection-deferred") &&
                                reader.ready && !reader.request_id.empty() &&
                                frame.at("request_id") == reader.request_id) {
                         for (auto& client : connections) {
                             if (!client->selecting() || client->root.string() != root ||
                                 client->request_id != reader.request_id) continue;
                             client->await_generation();
-                            // Only an unsuccessful try-lock precedes all retrieval.
-                            // Keep the original FIFO ticket, capacity and deadline.
-                            if (kind == "selection-busy") {
+                            // No response was produced by either admission
+                            // probe. Keep the original ticket and deadline.
+                            if (kind == "selection-deferred") {
+                                if (client->deferred_edit || client->admission_order > reader.selection_cutoff)
+                                    throw Error("resident-frame-invalid", "Invalid edited source deferral.");
+                                client->deferred_edit = true;
                                 client->selection_attempted = false;
-                                // Publication holds the lock for every selection on
-                                // this reader. Share its backoff with the whole FIFO.
+                            } else if (kind == "selection-busy") {
+                                client->selection_attempted = false;
+                                // Every selection needs this reader's publication
+                                // lock and event stream. Share one backoff.
                                 const auto now = Clock::now();
                                 const auto interval = now - client->received < execution_wait_limit
                                     ? std::chrono::milliseconds(20) : std::chrono::milliseconds(100);
@@ -1033,7 +1174,12 @@ private:
         std::erase_if(residents, [&](const auto& entry) {
             const auto& reader = *entry.second;
             if (reader.scope != Resident::Scope::replaced || !reader.request_id.empty()) return false;
-            if (auto* slot = refreshes.find(entry.first)) slot->run->retired_reader_last_used = reader.last_used;
+            if (auto* slot = refreshes.find(entry.first)) {
+                auto& run = *slot->run;
+                run.retired_reader_last_used = reader.last_used;
+                if (reader.retiring_selection)
+                    run.deferred_preload = DeferredPreload::after_selection(reader.selection_demand, Clock::now(), run.stage);
+            }
             return true;
         });
     }
@@ -1041,8 +1187,12 @@ private:
     std::size_t active_workers() const {
         // A disconnected selection still owns its execution slot until the
         // reader acknowledges it or is retired. Count workers, not sockets.
-        const auto running = std::count_if(residents.begin(), residents.end(),
-            [](const auto& reader) { return !reader.second->request_id.empty(); });
+        std::size_t running = 0;
+        for (const auto& [root, reader] : residents) {
+            (void)root;
+            running += !reader->request_id.empty();
+            running += !reader->peer_id.empty();
+        }
         const auto sessions = std::count_if(connections.begin(), connections.end(),
             [](const auto& client) { return client->session_worker != nullptr; });
         return static_cast<std::size_t>(running + sessions);
@@ -1103,7 +1253,16 @@ private:
             throw Error("service-busy","The bounded request waiting capacity is full. Continue useful work and try a query later.",
                 admission_diagnostic("waiting-capacity"));
         const auto now = Clock::now();
-        client.wait_for(reason, now);
+        const auto& root = client.root.string();
+        auto preparing = AdmissionIntervals::qualification;
+        if (reason == AdmissionWait::preparation) {
+            if (qualified.contains(root)) preparing = AdmissionIntervals::reader;
+            else if (const auto* slot = refreshes.find(client.root);
+                     (slot && (slot->run->stage == "publication" || slot->run->stage == "source-cache-transfer")) ||
+                     (residents.contains(root) && residents.at(root)->scope == Resident::Scope::selecting))
+                preparing = AdmissionIntervals::publication;
+        }
+        client.wait_for(reason, now, preparing);
         client.next_admission = now + std::chrono::milliseconds(100);
     }
 
@@ -1154,6 +1313,7 @@ private:
                 {"resident_projects", Json::array()}, {"max_resident_projects", resident_limit},
                 {"max_registered_projects", kLocalServiceProjectLimit}, {"qualified_projects", Json::array()},
                 {"resident_evictions", resident_evictions}, {"resident_warm_requests", resident_warm_requests},
+                {"shared_read_pairs", shared_read_pairs},
                 {"resident_retention_bytes", kResidentRetentionBytes}, {"resident_memory_evictions", resident_memory_evictions},
                 {"resident_memory_limited", resident_memory_limited},
                 {"resident_errors", Json::object()},
@@ -1292,13 +1452,25 @@ private:
         // for its selection slot. A waiter for the next generation keeps
         // its original position as soon as a full reader is available.
         const bool session = client.session_operation();
-        const auto has_predecessor = [&](const Resident* selection = nullptr) {
+        const auto has_predecessor = [&](const Resident* selection = nullptr, const Resident* joining = nullptr) {
             return std::any_of(connections.begin(), connections.end(), [&](const auto& other) {
                 if (other.get() == &client || other->done || other->session_operation() != session ||
                     other->root != client.root) return false;
-                if (other->resident_pending || other->session_worker) return true;
-                return other->admission_pending && other->admission_order < client.admission_order &&
-                    (!selection || other->can_select(selection->snapshot));
+                if (other->resident_pending)
+                    return !joining || other->request_id != joining->request_id;
+                if (other->session_worker) return true;
+                if (!other->admission_pending) return false;
+                if (selection) {
+                    if (!other->can_select(selection->snapshot)) return false;
+                    // Only the group already waiting when the observer admitted
+                    // this selection competes for the first pass. Later arrivals
+                    // cannot starve an edited declaration.
+                    if (client.admission_order <= selection->selection_cutoff &&
+                        other->admission_order <= selection->selection_cutoff &&
+                        client.deferred_edit != other->deferred_edit)
+                        return !other->deferred_edit;
+                }
+                return other->admission_order < client.admission_order;
             });
         };
         if (session) {
@@ -1328,6 +1500,7 @@ private:
             auto worker = std::make_unique<LocalWorkerProcess>(executable, LocalWorkerRole::read);
             worker->send(payload, Clock::now() + std::chrono::seconds(1));
             client.worker_started = Clock::now();
+            client.intervals.enter(AdmissionIntervals::none, client.worker_started);
             client.executed = true;
             if (client.admission_pending)
                 client.wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - client.received).count();
@@ -1362,6 +1535,8 @@ private:
             client.selection_candidate = false;
             selection = false;
         }
+        if (!selection && command == "read" && LocalEditIndex::token(client.snapshot))
+            throw Error("source-snapshot-mismatch", "The edited file view has expired. Query the project again.");
         if (!selection && (resident == residents.end() || !resident->second->current())) {
             // Retain one bounded scheduling hint after a caller times out or
             // disconnects, so qualification can finish once another refresh ends.
@@ -1394,7 +1569,23 @@ private:
             client.next_admission = reader.selection_not_before;
             return;
         }
-        if (has_predecessor(selection ? &reader : nullptr) || !reader.request_id.empty()) {
+        const auto generation = qualified.find(found->first);
+        const bool shareable = !selection && reader.current() && !reader.unconfirmed() &&
+            !client.selection_attempted && client.reader_retry == ReaderRetry::none &&
+            (command == "query" || (command == "read" && client.snapshot == reader.snapshot)) &&
+            generation != qualified.end() && generation->second.snapshot == reader.snapshot &&
+            reader.preparation.value("refresh_selection", false);
+        std::optional<Json> pair;
+        if (shareable && reader.outgoing && reader.peer_id.empty() && id != reader.request_id &&
+            !resident_memory_limited && active_workers() < worker_limit &&
+            std::none_of(connections.begin(), connections.end(), [&](const auto& other) {
+                return other->admission_pending && other->root != client.root && !other->done;
+            })) {
+            auto proposed = Json::array({reader.snapshot, *reader.outgoing, request});
+            if (proposed.dump().size() + 1 <= request_limit) pair = std::move(proposed);
+        }
+        if (has_predecessor(selection ? &reader : nullptr, pair ? &reader : nullptr) ||
+            (!pair && !reader.request_id.empty())) {
             wait_for_admission(client,AdmissionWait::project,wait_for_ready);
             return;
         }
@@ -1408,14 +1599,33 @@ private:
         }
         auto frame = request;
         if (selection) frame["refresh_selection"] = true;
-#ifdef __APPLE__
         if (selection && !reader.selection_inventory.empty()) {
             frame["selection_inventory"] = reader.selection_inventory;
+            if (!reader.selection_edits.empty()) {
+                frame["selection_edits"] = reader.selection_edits;
+                if (frame.dump().size() + 1 > request_limit) frame.erase("selection_edits");
+            }
             if (frame.dump().size() + 1 > request_limit) frame.erase("selection_inventory");
         }
-#endif
+        if (selection && frame.contains("selection_edits") && !client.deferred_edit &&
+            client.admission_order <= reader.selection_cutoff &&
+            std::any_of(connections.begin(), connections.end(), [&](const auto& other) {
+                return other.get() != &client && !other->done && other->admission_pending &&
+                    other->root == client.root && other->admission_order <= reader.selection_cutoff &&
+                    other->can_select(reader.snapshot);
+            })) {
+            frame["defer_edit"] = true;
+            if (frame.dump().size() + 1 > request_limit) frame.erase("defer_edit");
+        } else if (selection && frame.contains("selection_edits") && !client.deferred_edit &&
+                   frame.dump().size() + 32 <= request_limit) {
+            frame["check_edit_waiters"] = true;
+        }
         client.leave_contention(Clock::now());
-        try { reader.process.send(frame, Clock::now() + std::chrono::seconds(1)); }
+        client.intervals.enter(AdmissionIntervals::none, Clock::now());
+        try {
+            if (shareable) reader.outgoing = pair ? std::move(*pair) : std::move(frame);
+            else reader.process.send(frame, Clock::now() + std::chrono::seconds(1));
+        }
         catch (...) { discard_resident(found->first, "resident-disconnected"); throw; }
         client.executed = !selection;
         if (selection) {
@@ -1424,7 +1634,9 @@ private:
         }
         if (client.admission_pending)
             client.wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - client.received).count();
-        reader.request_id = id;
+        if (pair) reader.peer_id = id;
+        else reader.request_id = id;
+        reader.edit_checkpoint = selection && frame.contains("check_edit_waiters");
         reader.last_used = Clock::now();
         client.request_id = id;
         client.resident_pending = true;
@@ -1536,9 +1748,11 @@ private:
                 // drain. No new dispatch can use this reader until its matching
                 // reply has been consumed. Never extend the original deadline.
                 const auto reader = residents.find(client.root.string());
-                if (client.selecting() && reader != residents.end() &&
-                    reader->second->request_id == client.request_id && Clock::now() < client.deadline) {
-                    reader->second->drain_until = std::min(client.deadline, Clock::now() + execution_wait_limit);
+                if (reader != residents.end() && reader->second->owns(client.request_id) &&
+                    (client.selecting() || !reader->second->peer_id.empty()) && Clock::now() < client.deadline) {
+                    const auto until = client.selecting() ? std::min(client.deadline, Clock::now() + execution_wait_limit)
+                                                         : client.deadline;
+                    reader->second->drain_until = std::min(reader->second->drain_until, until);
                     client.resident_pending = false;
                     record_result(client, {{"error_code", "client-disconnected"}});
                     client.done = true;
@@ -1605,6 +1819,7 @@ private:
     }
 
     fs::path home, directory, executable;
+    std::uint64_t shared_read_pairs = 0;
     Json mcp_runtime = nullptr;
     std::string executable_id;
     // Reverse destruction order keeps the endpoint until all workers have

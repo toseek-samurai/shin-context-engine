@@ -99,7 +99,12 @@ void validate_request(const Json& value) {
     if (string_field(value, "request_id", 96).empty())
         throw Error("service-request-invalid", "A request identity is required.");
     const auto command = string_field(value, "command", 32);
-    if (value.contains("symbol") || value.contains("cursor") || value.contains("analysis")) {
+    if (value.contains("analysis") && shin::context::valid_contract_lookup(value.at("analysis"))) {
+        if (command != "inspect" || !string_field(value, "path", 4096).empty() ||
+            !string_field(value, "query", 4096).empty() || !string_field(value, "record", 1024).empty() ||
+            string_field(value, "snapshot", 32).size() != 24 || value.contains("symbol") || value.contains("cursor"))
+            throw Error("service-request-invalid", "Contract lookup requires just the peer snapshot and keys.");
+    } else if (value.contains("symbol") || value.contains("cursor") || value.contains("analysis")) {
         if (command != "inspect" || string_field(value, "path", 4096).empty() ||
             !string_field(value, "record", 1024).empty() ||
             (value.contains("symbol") && string_field(value, "symbol", 128).empty()) ||

@@ -5,6 +5,8 @@
 
 namespace shin::context::structure {
 
+NativeBody native_body(TSNode node, std::string_view source);
+
 inline constexpr std::size_t kObservationLimit = 512;
 inline constexpr unsigned kPathDepthLimit = 64;
 
@@ -35,6 +37,24 @@ inline TSNode field(TSNode node, std::string_view name) {
 
 inline TSNode child(TSNode node, uint32_t index) {
     return ts_node_is_null(node) ? TSNode{} : ts_node_named_child(node, index);
+}
+
+// Named children include comments. In a list, only grammar children
+// occupy argument, parameter or binding positions.
+inline TSNode list_item(TSNode list, unsigned index) {
+    for (auto n = child(list, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n))
+        if (!ts_node_is_extra(n) && index-- == 0) return n;
+    return {};
+}
+
+inline int list_arity(TSNode list) {
+    if (ts_node_is_null(list) || ts_node_has_error(list)) return -1;
+    int count = 0;
+    for (auto n = child(list, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n)) {
+        if (node_type(n) == "spread_parameter") return -1;
+        if (!ts_node_is_extra(n) && node_type(n) != "receiver_parameter") ++count;
+    }
+    return count;
 }
 
 inline TSNode parent(TSNode node) {
@@ -114,7 +134,7 @@ inline void route(const Observations& out, TSNode node, std::string_view verb, s
 void inspect_python(const Observations& out, TSNode node);
 void inspect_python_links(const Observations& out, TSNode root);
 void inspect_script_links(const Observations& out, TSNode root);
-void inspect_member_links(const Observations& out, TSNode root);
+void inspect_member_links(const Observations& out, TSNode root, bool contracts);
 void inspect_cpp_calls(const Observations& out, TSNode root, bool c_file, bool header);
 void inspect_kotlin(const Observations& out, TSNode node);
 void inspect_gradle(const Observations& out, TSNode node, std::string_view path);

@@ -106,6 +106,127 @@ void fact_column_order() {
     expect(decode_generated_fact_row(line) == fact, "a failed row leaked its cursor into the next row");
 }
 
+void compact_source_rows() {
+    const auto rejects = [](auto decode, const auto& text) {
+        try { (void)decode(text); }
+        catch (const CliError& error) {
+            expect(error.code() == "index-corrupt", "unexpected compact row diagnostic");
+            return;
+        }
+        throw std::runtime_error("accepted damaged compact evidence");
+    };
+    FactRow fact;
+    fact.id = "source-0123456789abcdef";
+    fact.path = "src/é/widget.cpp";
+    fact.record_type = "cpp-member-function";
+    fact.line = fact.start_line = 23;
+    fact.end_line = 27;
+    fact.status = "active";
+    fact.authority_level = "source-fact";
+    fact.area = "ui";
+    fact.source = "source-fact:cpp";
+    fact.evidence_kind = "implementation-source";
+    fact.verification_level = "source-observed";
+    fact.range_origin = "syntax";
+    fact.symbol_name = "draw";
+    fact.title = "cpp member-function draw";
+    fact.summary = "quote \" and\nline";
+    fact.identifier_terms = {"draw", "widget"};
+    fact.topics = {"render", "ui"};
+    fact.span_hash = "fnv1a64:0123456789abcdef";
+    const auto encode = [](const FactRow& row) {
+        std::ostringstream out;
+        expect(write_compact_fact(out, row), "eligible fact not encoded");
+        const auto text = out.str();
+        expect(std::count(text.begin(), text.end(), '\n') == 1 && text.back() == '\n' &&
+               decode_generated_fact_row(text) == row &&
+               decode_generated_fact_row(Json::parse(text).dump()) == row, "compact fact round trip");
+        return Json::parse(text);
+    };
+    const auto packed = encode(fact);
+    expect(packed.at("f1").at(11).is_null(), "source title repeated");
+    auto alternate = fact;
+    alternate.status = "observed";
+    alternate.authority_level = "source-of-truth";
+    alternate.evidence_kind = "test-source";
+    alternate.title = "Custom title";
+    alternate.symbol_name.clear();
+    for (const auto* origin : {"syntax", "syntax-header", "lexical", "lexical-window", "payload-file"}) {
+        alternate.range_origin = origin;
+        expect(encode(alternate).at("f1").at(11) == alternate.title, "literal title lost");
+    }
+    const auto fallback = [&](auto change) {
+        auto row = fact; change(row);
+        std::ostringstream out;
+        expect(!write_compact_fact(out, row) && out.str().empty(), "lossy compact fact or partial output");
+    };
+    fallback([](auto& row) { --row.start_line; });
+    fallback([](auto& row) { row.authority_level = "primary"; });
+    fallback([](auto& row) { row.source = "source-fact:c"; });
+    fallback([](auto& row) { row.verification_level = "declared"; });
+    fallback([](auto& row) { row.evidence_kind = "reference-document"; });
+    fallback([](auto& row) { row.span_hash.clear(); });
+    fallback([](auto& row) { row.record_type = "unclassified"; });
+    for (const auto& [index, bad] : std::vector<std::pair<int, Json>>{
+        {0, 0}, {0, true}, {0, 1.5}, {1, 22}, {1, 2147483648LL}, {2, 0}, {3, nullptr}, {4, ""},
+        {5, Json::array({"same", "same"})}, {5, Json::array({std::string(129, 'x')})},
+        {5, std::vector<std::string>(257, "x")}, {6, Json::array({true})}, {7, "X123456789abcdef"},
+        {8, -1}, {8, 5}, {9, 2}, {10, 2}, {11, false}}) {
+        auto row = packed;
+        row["f1"][index] = bad;
+        rejects(decode_generated_fact_row, row.dump());
+    }
+    auto extra = packed;
+    extra["title"] = "contradictory";
+    rejects(decode_generated_fact_row, extra.dump());
+    auto short_row = packed;
+    short_row["f1"].erase(1);
+    rejects(decode_generated_fact_row, short_row.dump());
+    expect(decode_generated_fact_row(packed.dump()) == fact, "compact fact error poisoned parser");
+
+    LinkRow link;
+    link.path = "lib/queue.ts"; link.line = 33; link.kind = "source-call";
+    link.target = link.text = "start"; link.status = "resolved"; link.resolved_path = link.path;
+    const auto render = [](const LinkRow& row) {
+        std::ostringstream out;
+        expect(write_compact_link(out, row), "eligible edge not encoded");
+        const auto encoded = out.str();
+        const auto decoded = decode_generated_link_row(encoded);
+        const auto fields = [](const LinkRow& e) {
+            return std::tie(e.path, e.kind, e.text, e.target, e.status, e.resolved_path, e.line, e.target_start_line,
+                            e.target_end_line, e.target_range_origin, e.source_symbol, e.source_start_line,
+                            e.resolution_reason, e.target_class, e.call_resolution);
+        };
+        expect(fields(decoded) == fields(row), "compact edge changed an endpoint or provenance");
+        return Json::parse(encoded);
+    };
+    expect(render(link).at("l1") == Json::array({nullptr}), "same-file link duplicated its owner");
+    link.resolved_path = "lib/worker.ts"; link.target_start_line = 11; link.target_end_line = 16;
+    link.target_range_origin = "syntax-declaration"; link.source_symbol = "schedule"; link.source_start_line = 30;
+    link.target_class = "Worker"; link.call_resolution = CallResolution::inherited;
+    const auto edge = render(link);
+    for (const auto& [index, bad] : std::vector<std::pair<int, Json>>{
+        {0, ""}, {1, 0}, {2, 9}, {3, "guess"}, {4, ""}, {5, 34}, {6, "bad.class"}, {6, ""},
+        {7, "unknown"}, {7, "assigned-function"}}) {
+        auto row = edge;
+        row["l1"][index] = bad;
+        rejects(decode_generated_link_row, row.dump());
+    }
+    for (const auto& patch : {Json{{"status", "unresolved"}}, Json{{"kind", "markdown-link"}},
+                              Json{{"line", -1}}, Json{{"target", 1}}, Json{{"l1", Json::array({nullptr, 1})}}}) {
+        auto row = edge; row.update(patch);
+        rejects(decode_generated_link_row, row.dump());
+    }
+    link.target_class.clear();
+    link.call_resolution = CallResolution::assigned;
+    render(link);
+    link.text = "a different visible label";
+    std::ostringstream untouched;
+    expect(!write_compact_link(untouched, link) && untouched.str().empty(), "lost display text");
+    link.text = link.target; link.status = "ambiguous";
+    expect(!write_compact_link(untouched, link) && untouched.str().empty(), "invented resolved edge");
+}
+
 void source_fact_bounds() {
     const Json valid{{"id", "fact:fixture"}, {"path", "src/context.cpp"},
         {"evidence_kind", "reference-document"}, {"verification_level", "declared"},
@@ -170,6 +291,7 @@ int main() {
         expect_section(section(), true);
         malformed_rows();
         fact_column_order();
+        compact_source_rows();
         source_fact_bounds();
         Json method{{"path", "reader.ts"}, {"line", 8}, {"kind", "source-call"}, {"text", "flush"},
                     {"target", "flush"}, {"status", "resolved"}, {"resolved_path", "sink.ts"},

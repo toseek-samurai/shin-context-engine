@@ -118,7 +118,7 @@ A ready project can load its reader on demand.
 - [Incremental indexing](architecture.md#incremental-indexing) reuses verified
   work from unchanged files within the same kit. A new kit rebuilds derived
   indexes. During refresh, [partial results](architecture.md#source-access-during-an-automatic-refresh)
-  can show verified unchanged code while other files are still being indexed.
+  can show verified code and some edited definitions during indexing.
 
 ### Setup and coverage
 

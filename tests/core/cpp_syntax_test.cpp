@@ -102,6 +102,63 @@ void recovery_and_bounds() {
         require(has(inspect_source_syntax("int headerCall();", extension), "headerCall"), extension);
 }
 
+void annotated_bodies() {
+    const std::string check = "if (units > max_units) return false;";
+    const auto verify = [&](const char* path, const std::string& header, const std::string& name) {
+        const std::string source = "// lead\r\n" + header + "\r\n{\r\n  " + check +
+            "\r\n  return true;\r\n}\r\nint following() { return 0; }\r\n";
+        const auto facts = inspect_source_syntax(source, path);
+        require(!facts.complete && facts.error_nodes && facts.native_bodies.size() == 1 &&
+                !has(facts, "checkUnits") && has(facts, "following") && facts.cpp.empty(),
+                "a header gap must not become a definition or resolve calls");
+        const auto& range = facts.native_bodies.front();
+        const auto span = source.substr(range.begin, range.end - range.begin);
+        require(range.valid() && source.substr(range.name, range.name_end - range.name) == name &&
+                source[range.open] == '{' && span.ends_with("true;\r\n}") &&
+                shin::context::declaration_guards(span, path).empty(), "incorrect native body evidence");
+        const auto guards = shin::context::native_body_guards(span, path, range);
+        require(guards && guards->size() == 1 && guards->front().comparisons == 1 &&
+                guards->front().statement_begin == span.find(check) &&
+                guards->front().effect == shin::context::GuardEffect::none,
+                "only the rechecked comparison is available");
+        auto shifted = range;
+        ++shifted.name;
+        require(!shin::context::native_body_guards(span, path, shifted), "accepted shifted name");
+        shifted = range;
+        ++shifted.open;
+        require(!shin::context::native_body_guards(span, path, shifted), "accepted shifted brace");
+        require(!shin::context::native_body_guards(span + "\n", path, range), "accepted extra bytes");
+    };
+    verify("limits.c", "LIB_EXPORT result_t checkUnits(int units)", "checkUnits");
+    verify("limits.cpp", "RESTORE_OPTIONS\nbool Parcel::checkUnits(int units) const", "Parcel::checkUnits");
+    verify("limits.cc", "bool checkUnits(int units, char* lib_nonnull buffer)", "checkUnits");
+    verify("limits.c", "int API_CALL checkUnits(char* OUT buffer)", "checkUnits");
+    verify("limits.hpp", "template<class T> PUBLIC_API bool checkUnits(T units)", "checkUnits");
+    const std::string header = "LIB_EXPORT int checkUnits(int units) { ";
+    for (const auto& source : {header + check, header + "if (units > ) return 0; }",
+                               header + "foo( ; " + check + " }",
+                               "int checkUnits(int units) { " + check + " }",
+                               "int checkUnits(int a b) { " + check + " }",
+                               "API int checkUnits(int value { " + check + " }",
+                               "int outer() { " + header + check + " } }",
+                               "auto callback = [] { " + header + check + " } };",
+                               "/* " + header + check + " } */",
+                               "const char* s = R\"(" + header + check + " })\";"}) {
+        require(inspect_source_syntax(source, "limits.cpp").native_bodies.empty(),
+                "unexpected native body in broken, nested or unrelated syntax");
+    }
+    const auto nested = header + "auto work = [&] { " + check + " }; return 1; }";
+    const auto facts = inspect_source_syntax(nested, "limits.cpp");
+    require(facts.native_bodies.size() == 1, "missing outer body");
+    const auto body = shin::context::native_body_guards(nested, "limits.cpp", facts.native_bodies.front());
+    require(body && body->empty(), "a deferred guard cannot supply a check in its parent");
+    std::string repeated;
+    for (unsigned i = 0; i < shin::context::NativeBody::per_file; ++i) repeated += header + check + " }\n";
+    require(inspect_source_syntax(repeated, "limits.c").native_bodies.size() == shin::context::NativeBody::per_file &&
+            inspect_source_syntax(repeated + header + check + " }", "limits.c").native_bodies.empty(),
+            "over-budget files must not supply a partial native range set");
+}
+
 void conversion_operators() {
     const auto facts = inspect_source_syntax(
         "struct Conversion { operator const char*() const; };\n"
@@ -118,6 +175,7 @@ int main() {
         declarations();
         false_positives();
         recovery_and_bounds();
+        annotated_bodies();
         conversion_operators();
         std::cout << "C++ syntax tests passed\n";
         return 0;

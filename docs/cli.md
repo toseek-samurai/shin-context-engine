@@ -235,8 +235,11 @@ During refresh, `service-status` can show `query_phase=verified-sources` and
 automatic reader may return verified unchanged excerpts and explicit file
 reads during an update. These replies carry `state=refreshing`,
 `local_ready=false`, `retrieval_ready=true` and
-`freshness_contract.mode=refresh-selected-sources`. They do not establish
-full search coverage. Inspect, record reads and session operations still
+`freshness_contract.mode=refresh-selected-sources`. Exact definition questions
+can also return `query_scope=verified-edited-source` and
+`freshness_contract.mode=refresh-edited-source`. Use the temporary snapshot
+only to read that file. Query again after a snapshot mismatch.
+Neither mode establishes full search coverage. Inspect, record reads and session operations still
 require ordinary admission. The partial result expires with its snapshot.
 Monitor labels this state **Verified files**. A query or source read that loses
 its reader to an update before delivery can be admitted once more within its
@@ -269,6 +272,41 @@ While a refresh is active,
 `refresh_elapsed_ms`. The latter measures the whole background operation,
 including time before the request arrived. Under CPU or storage pressure,
 `work.parallelism_limit` reports a reduction in parallel work for that refresh.
+When the service considers warming a replacement reader, `work.preload_decision`
+reports the latest trigger or deferral. `work.preload_cpu_pct` is the CPU
+sample at that decision when available. The initial `work.cpu_busy_pct`
+can differ if machine load changed during the refresh.
+After pressure subsides, `pressure-cleared` means warming started during
+cache transfer. `qualification-retry` means it started during the subsequent
+checks. Both starts still require a verified publication before serving a query.
+
+On macOS, `work.candidate_saved_reads` counts the source files that avoided
+a second read during fact extraction. The confirming inventory already read
+their bytes. If `work.candidate_drain_retried` is true, staging asked the
+same monitor for fresh delivery after a delay. A zero saved count means
+extraction read all source files again. Use `work.validation_verified_source_files` and
+`work.validation_full_passes` to check the independent closing verification.
+
+If `validation-freshness` is slow, check `work.validation_freshness_ms`
+in the refresh journal. `comparison` includes acquiring the expected
+index and comparing the staged files. `bytes` measures the final source
+hash pass. `before` and `after` measure the checks around that pass.
+`checkpoint` and `release` measure the initial callback and the time to
+release retained generation data. The journal can omit timings when a
+step did not finish or the entry reached its size limit.
+
+For a long `admission` with `idle_checkpoint_miss`, check
+`work.metadata_open_ms` and `work.metadata_close_ms` for filesystem
+event waits and `work.metadata_verify_ms` for checkpoint verification.
+Only completed intervals can appear. A file change can invalidate the
+checkpoint during the first wait.
+
+On macOS, `work.metadata_open_detail` and `work.metadata_close_detail`
+can identify time spent waiting for another flush, FSEvents or callbacks.
+For a change notification, a `pending` or `timed-out` wait abandons the
+cached check and starts a full verification automatically. A timeout
+can include the stage in `waiting_on`. This is separate from a
+`refresh-timeout` for the whole refresh.
 
 ## Monitor and CLI
 
@@ -396,6 +434,7 @@ Multi-project MCP uses the corresponding `mcp_snapshot`.
 
 ```sh
 shin-ce inspect src/index.ts --snapshot SNAPSHOT_ID --view surface
+shin-ce inspect src/client.ts --snapshot SNAPSHOT_ID --view contracts
 shin-ce inspect src/orders.ts --snapshot SNAPSHOT_ID --view context --symbol saveEntry
 shin-ce inspect src/orders.ts --snapshot SNAPSHOT_ID --view impact \
   --changes '[{"start_line":42,"end_line":47},{"deleted":true}]'
@@ -404,6 +443,7 @@ shin-ce inspect src/orders.ts --snapshot SNAPSHOT_ID --view impact \
 | View | What to look for |
 | --- | --- |
 | `surface` | Public names at a JS/TS entry file. Follow `via` to the declaration. Look for a separate `type_line` when a name denotes both a type and a value. Only relative re-exports inside the scanned snapshot can be followed. Check `gaps` for unresolved packages, cycles or unsupported syntax. |
+| `contracts` | When advertised, inspect literal HTTP routes, Spring Kafka/JMS destinations, SQL objects or Retool resource IDs. Check the role, line and any hint. A matching name alone cannot establish runtime connectivity. |
 | `context` | The exact definition first, then available outgoing links, direct references and test or example sites. For multiple candidates, repeat with the declaration name's `--line N`. Use `shin_read` on the reported file and inclusive lines if `text_status` indicates a prefix or missing text. |
 | `impact` | Supply 1–16 current inclusive ranges for one file. Inspect changed declarations, direct sites and possible indirect callers separately. A deleted-only hunk has no current lines. Mark it with `{"deleted":true}` and review the previous revision separately. Shin does not run Git or recover deleted code. |
 
@@ -571,7 +611,7 @@ stop source observation. `project_state=refreshing` with
 background qualification. Neither state calls for re-enrollment or profile edits.
 
 If `verified_source_selection=true`, the service can already search
-unchanged files. Check [what a partial answer covers](native-client-setup.md#queries-during-preparation-and-refresh)
+unchanged files and some edited definitions. Check [what a partial answer covers](native-client-setup.md#queries-during-preparation-and-refresh)
 before drawing conclusions about missing code.
 
 When `query_available=true`, submit the useful `shin_query` once, even if
@@ -593,6 +633,11 @@ and `verification_phases_ms` for these probes.
 `notifications` measures the final filesystem event fence, `source_bytes`
 measures selected file verification, and `projection` measures response
 assembly. These intervals are part of `phase_ms.final_verification`.
+When the platform provides a thread CPU clock, `verification_thread_cpu_ms`
+reports CPU time for the same stages on the reader thread. Compare it
+with elapsed time to spot stalls. The difference can include time off CPU,
+I/O waits and work on other threads. It does not identify a particular
+cause. Neither per-stage breakdown is stored in the journal.
 `notification_wait_ms` measures the two required delivery checks separately.
 Each of `admission` and `final` includes a `total`. On macOS, `serialization`
 measures waiting for the stream lock, `native` measures the synchronous
@@ -603,12 +648,14 @@ that call. If an automatic project needs an independent worktree check,
 - `already-pending` means a previous drain is in flight. The reader starts
   independent verification immediately and must finish it.
 - `wait-expired` means this check's own drain exceeded the 10 ms wait
-  budget. If that drain completes during enumeration, the reader can
-  discard the partial walk and use the completed drain.
+  budget. The reader finishes independent verification even if the
+  notification arrives while it is checking files.
 
 In `notification_wait_ms`, `bounded_wait` measures the initial attempt
-including scheduling and root checks. `inventory` measures a completed walk
-and `interrupted_inventory` measures a discarded walk. Internal drain times
+including scheduling and root checks. `inventory` measures the completed
+walk for either fallback reason. On macOS a new request thread can reuse
+the reader's text and binary classifications for unchanged files. It still
+checks the live project tree and exclusion rules. Internal drain times
 are zero on fallback because the drain can finish later. The wait budget
 does not cap verification time. Each phase total includes its own checks.
 The journal retains only the aggregate request timings.
@@ -634,10 +681,36 @@ separate deadline of five seconds for native requests and up to 20 seconds
 for MCP queries. These limits apply to the service. The adapter also has a queue
 per connection.
 
-During refresh, a request waiting for
-the new snapshot keeps its place while the current reader handles eligible
-searches and pinned reads of verified, unchanged files. Requests eligible
-for the same reader run in arrival order. The service counts all intervals
+Two full queries or snapshot reads on the same automatic project can
+share one ready reader when they arrive in the same service turn.
+`service-status.shared_read_pairs` counts such dispatches since startup.
+They occupy both execution slots. The service keeps replies in order and
+checks each request independently. A later arrival still joins the queue.
+
+To diagnose latency, inspect `telemetry.request_metrics.recent` in
+`service-status`. Optional `wait_events_ms` entries report elapsed milliseconds.
+
+| Field | What it measures |
+| --- | --- |
+| `qualification`, `publication`, `reader` | Time admitted to the queue while the project qualifies, publishes or warms its reader |
+| `project`, `capacity` | Time queued behind a busy project or the service execution limit |
+| `index_lock`, `observation`, `source_index` | Time acquiring the publication lock, observation lock and shared source cursor |
+| `reply_order` | Time the second request waited for its turn to verify and deliver its result |
+| `notifications`, `source_check` | Time spent confirming filesystem events and checking selected file bytes |
+| `inventory` | Portion of `notifications` spent rechecking project membership on macOS when event delivery alone was insufficient |
+
+Only queue intervals are mutually exclusive. Reader measurements are part
+of execution and can include active work. Do not add them to the total
+request duration. An absent field means no measurable interval was reported.
+
+During refresh, a request waiting for the new snapshot keeps its place.
+When several requests are already queued at the first confirmed change,
+the reader can serve verified unchanged sources before starting the more
+expensive audit of an edited file. A long audit can also yield once to
+requests that arrived during its first part. The reader discards the
+unfinished selection and checks the edit again from scratch. Arrival
+order is preserved within each group. Further arrivals cannot jump ahead
+of a deferred edit. The service counts all intervals
 waiting for a busy reader or execution slot against the same 500 ms. Waiting
 for publication or a new snapshot uses the original preparation deadline.
 Internal retries never renew either budget.

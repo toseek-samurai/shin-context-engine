@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from prepare_semantic_pilot import published_identifiers
+from prepare_semantic_pilot import publication, published_identifiers
 from run_carry_forward_comparison import save
 from run_local_semantic_pilot import fingerprint, load_input
 from run_project_search_comparison import validate_spec
@@ -35,7 +35,8 @@ def read_bound_facts(generated, expected_manifest):
     entry = entries[0]
     if len(content) != entry["bytes"] or publication_fingerprint(content) != entry["content_hash"]:
         raise ValueError("Original published facts changed")
-    return [json.loads(line) for line in content.splitlines()], hashlib.sha256(content).hexdigest()
+    rows = [publication.projected_fact(publication.decode(line)) for line in content.splitlines()]
+    return rows, hashlib.sha256(content).hexdigest()
 
 
 def enrich_units(units, facts):

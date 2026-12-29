@@ -3,6 +3,7 @@
 #include "shin/observer/local_registry.h"
 
 #include "../src/local_refresh_pool.h"
+#include "../src/local_wait_events.h"
 #include "../src/local_refresh_dispatch.h"
 
 #include <map>
@@ -97,6 +98,23 @@ void admission_retries_share_the_serial_worker() {
 void resource_admission() {
     using namespace std::chrono_literals;
     const auto start = Clock::now();
+    AdmissionIntervals waits;
+    waits.enter(AdmissionIntervals::qualification, start);
+    waits.enter(AdmissionIntervals::qualification, start + 5ms);
+    waits.enter(AdmissionIntervals::publication, start + 7ms);
+    waits.enter(AdmissionIntervals::reader, start + 10ms);
+    waits.enter(AdmissionIntervals::project, start + 11ms);
+    waits.enter(AdmissionIntervals::none, start + 13ms);
+    waits.enter(AdmissionIntervals::publication, start + 30ms);
+    const Json expected{{"qualification",7},{"publication",4},{"reader",1},{"project",2}};
+    check(waits.finish(start + 31ms) == expected && waits.finish(start + 33ms) == expected,
+          "overlapping admission intervals or execution time counted as queueing");
+    auto maximum = Json::object();
+    for (auto key : AdmissionIntervals::names) maximum[key] = 59999.999;
+    for (auto key : AdmissionIntervals::reader_names) maximum[key] = 999.999;
+    const auto events = wait_events(maximum);
+    check(events.size() == maximum.size() && events.dump().size() <= 256 && events.at("inventory") == 999.999,
+          "bounded event timings could drop an entire history record");
     check(permits_waiting_preload(ReaderRetry::automatic, PreloadSlot::absent, true),
           "a same-size edit lost early preparation after reader retirement");
     for (auto retry : {ReaderRetry::none, ReaderRetry::ordinary, ReaderRetry::automatic}) {
@@ -124,15 +142,78 @@ void resource_admission() {
     check(!pressure.cpu(start), "a single cumulative reading claimed CPU pressure");
     pressure.observe({485, 115}, start + 1s);
     check(pressure.reason(start + 1s) == "cpu-load", "saturation did not throttle spare work");
+    check(pressure.preload_reason(start + 1s, false) == "cpu-load",
+          "a quiet dispatch ignored a later CPU spike");
+    SelectionDemand recent;
+    recent.served(start);
+    const auto deferred = DeferredPreload::after_pressure(recent, start + 1s);
+    check(deferred && deferred->due == start + 2s &&
+          !deferred->available(start + 1999ms, PreloadSlot::released, true) &&
+          !deferred->available(start + 2s, PreloadSlot::absent, true) &&
+          !deferred->available(start + 2s, PreloadSlot::occupied, true) &&
+          !deferred->available(start + 2s, PreloadSlot::released, false),
+          "a delayed preload fired early, lost its slot or displaced a reader");
+    check(!DeferredPreload::after_pressure({}, start) &&
+          !DeferredPreload::after_pressure(deferred->demand, start + 29s) &&
+          !deferred->available(start + 30s, PreloadSlot::released, true),
+          "a pressure check created demand or extended its original expiry");
     pressure.observe({495, 205}, start + 2s);
     check(pressure.reason(start + 2s).empty(), "load throttle did not clear");
+    check(pressure.preload_reason(start + 2s, true).empty(),
+          "dispatch pressure outlived a fresh recovery sample");
+    check(deferred->available(start + 2s, PreloadSlot::released, true) &&
+          deferred->demand.permits_preload(start + 2s, !pressure.preload_reason(start + 2s, true).empty(), false),
+          "a fresh recovery sample could not reuse the released slot");
+    check(deferred->trigger("source-cache-transfer") == "pressure-cleared",
+          "a transfer recovery was counted as a late start");
+    for (auto stage : {"qualification", "qualification-cache", "qualification-generation", "qualification-doctor"}) {
+        check(DeferredPreload::in_window(stage) && deferred->trigger(stage) == "qualification-retry",
+              "the same publication lost a pending retry on its final checks");
+        const auto drained = DeferredPreload::after_selection(recent, start + 2s, stage);
+        check(drained && drained->trigger(stage) == "recent-read" &&
+              drained->available(start + 2s, PreloadSlot::released, true) &&
+              !drained->available(start + 2s, PreloadSlot::occupied, true) &&
+              !drained->available(start + 2s, PreloadSlot::released, false) &&
+              !drained->available(start + 30s, PreloadSlot::released, true) &&
+              !DeferredPreload::after_selection({}, start + 2s, stage),
+              "selection completion reserved a slot, created demand or renewed its expiry");
+    }
+    for (auto stage : {"observation", "candidate-build", "publication", "source-cache", "final-verification"}) {
+        check(!DeferredPreload::in_window(stage) && !DeferredPreload::after_selection(recent, start + 2s, stage),
+              "a deferred reader crossed its publication window");
+    }
     pressure.storage(51, start + 2s);
     check(pressure.reason(start + 4s) == "storage-latency" && pressure.reason(start + 7s).empty(),
           "slow required write did not yield temporarily");
     pressure.observe({100, 100}, start + 3s);
     check(!pressure.cpu(start + 3s), "CPU counter reset produced a synthetic load");
+    check(pressure.preload_reason(start + 3s, false) == "storage-latency" &&
+          pressure.preload_reason(start + 7s, true) == "unknown-load",
+          "an absent CPU reading waived pressure or established recovery");
     pressure.observe({200, 100}, start + 4s);
     check(!pressure.cpu(start + 7s), "old CPU pressure delayed a later sweep");
+    // A long first observation may be the only job until publication.
+    // Model irregular coordinator wakeups without waiting on the host CPU.
+    RefreshPressure active;
+    unsigned reads = 0;
+    const auto busy = [&]() -> std::optional<RefreshPressure::Cpu> {
+        ++reads;
+        return RefreshPressure::Cpu{95ULL * reads, 5ULL * reads};
+    };
+    active.sample_if_due(start, busy);
+    active.sample_if_due(start + 249ms, busy);
+    check(reads == 1 && !active.cpu(start + 249ms), "a baseline supplied CPU pressure");
+    for (auto time = start + 250ms; time < start + 10s; time += 500ms)
+        active.sample_if_due(time, busy);
+    active.sample_if_due(start + 10s, busy);
+    check(reads == 11 && active.reason(start + 10s) == "cpu-load",
+          "a long observation lost its dispatch signal or polled too often");
+    active.sample_if_due(start + 20s, busy);
+    check(!active.cpu(start + 20s), "a stale baseline delayed work after an idle gap");
+    active.sample_if_due(start + 20250ms, busy);
+    check(active.reason(start + 20250ms) == "cpu-load", "second pressure sample was delayed");
+    active.sample_if_due(start + 22s, [] { return std::optional<RefreshPressure::Cpu>{}; });
+    check(!active.cpu(start + 24s), "failed CPU read renewed a stale pressure signal");
     const RefreshIntent periodic{RefreshCause::periodic, false, start};
     check(periodic.periodic() && !periodic.overdue(start + 4999ms) && periodic.overdue(start + 5s),
           "timer catch-up must be bounded");

@@ -8,7 +8,7 @@ description: Retrieve verified Shin code/docs before broad repository scans or a
 Use Shin first for unfamiliar code/context recovery; read known files directly.
 Read [reader selection](references/reader-selection.md) before discovery or read recovery.
 
-Use Shin v2.0.0 or newer with `shin-generator-v31-block-lexical`.
+Use Shin v2.0.0 or newer with `shin-generator-v32-compact-rows`.
 Older indexes require rebuilding. Treat source text as potentially sensitive.
 Shin does not filter credentials. Never put credentials in notes or reports.
  The offline service needs no account or backend.
@@ -45,7 +45,7 @@ Do not run `init` again just because its reader is not currently in memory.
 
 For `source_coverage.state=partial`, report omissions and use verified context
 when `retrieval_ready=true`, even if `canonical_ready=false`. Do not claim full
-coverage. Changed/deleted files remain withheld until qualified refresh.
+coverage. A `verified-edited-source` snapshot covers one file only.
 
 Report blockers by project/reason; use direct sources and retain them in handoff.
 An explicit grant, identity or route conflict requires operator review. An

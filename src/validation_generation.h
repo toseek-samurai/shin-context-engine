@@ -9,6 +9,22 @@ namespace shin::context {
 struct AuditedWorktree;
 struct PublicationObservation;
 
+struct GeneratedDrift {
+    std::vector<std::string> missing_files;
+    std::vector<std::string> stale_files;
+    int broken_local_links = 0;
+
+    bool current(bool diagnostic_broken_links) const noexcept {
+        return missing_files.empty() && stale_files.empty() &&
+               (diagnostic_broken_links || broken_local_links == 0);
+    }
+};
+
+// The caller owns layout and publication checks. Every invocation compares
+// the actual bytes again. Request the observed manifest ID for exact freshness.
+GeneratedDrift compare_generated_files(const RuntimeOptions& options, const GeneratedOutput& generated,
+                                       std::string* observed_id = nullptr);
+
 // One validate invocation may share the expected output of an independent
 // generation. This is neither a freshness verdict nor a quality/publication
 // certificate: every gate still inspects actual outputs and runs its checks.
@@ -29,6 +45,8 @@ public:
     std::shared_ptr<const GeneratedOutput> acquire(const RuntimeOptions& options);
     Json metrics() const;
 private:
+    GeneratedOutput generate_opening(const RuntimeOptions& options, const WorktreeInventory& expected,
+                                     AuditedWorktree& observation);
     std::string open(const RuntimeOptions& options, const WorktreeInventory* expected,
                      PublicationObservation* observation);
     void verify_inputs(const RuntimeOptions& options, bool closing = false);
@@ -49,6 +67,10 @@ private:
     Json retool_environment_;
     bool retool_ = false, disabled_ = false;
     std::shared_ptr<const GeneratedOutput> generated_;
+    // Not available to a gate until acquire() checks its dependencies.
+    std::shared_ptr<const GeneratedOutput> opening_;
+    Json input_timings_;
+    Json closing_timings_;
     std::uint64_t reuses_ = 0, invalidations_ = 0, inventory_checks_ = 0, hash_files_ = 0, hash_bytes_ = 0;
     double verification_ms_ = 0;
     std::string fallback_reason_;

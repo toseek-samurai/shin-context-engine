@@ -1,8 +1,13 @@
 #include "context_internal.h"
 #include "worktree_state.h"
 #include "project_files.h"
+#ifdef __APPLE__
+#include "snapshot_verification.h"
+#endif
 
 #include <chrono>
+#include <future>
+#include <ranges>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -135,11 +140,123 @@ void inventory_path_guards() {
         expect(!profile_relative_path_valid(name), "unsafe component accepted");
     expect(profile_relative_path_valid(".", true) && !profile_relative_path_valid("..", true),
            "allowing the project root also allowed its parent");
+#ifndef _WIN32
+    // Compare the common multi-component fast path with POSIX path
+    // iteration, including repeated separators and dot-like names.
+    const auto reference = [](const std::string& name) {
+        if (name.empty() || name.back() == '/' || name.find('\\') != name.npos) return false;
+        const fs::path path(name);
+        if (path.is_absolute()) return false;
+        for (const auto& part : path)
+            if (part.empty() || part == "." || part == "..") return false;
+        return true;
+    };
+    for (const auto* prefix : {"", "/", "a/", "src//dir/", ".hidden/", "../", "a/./"})
+        for (const auto* leaf : {"", "x", ".env", ".x/y", "..", ".", "a.b", "...", "a\\b", "x//./y"}) {
+            const auto path = std::string(prefix) + leaf;
+            expect(profile_relative_path_valid(path) == reference(path), "POSIX path checks disagree");
+        }
+#endif
     for (const auto* path : {"docs/kb/.shin-context", "DoCs/KB/.SHIN-Context-owner",
                             "before/../docs/./kb/.shin-context-backup/state"})
         expect(shin_internal_control_path(path), "normalized internal path became visible");
     for (const auto* path : {"docs/kb/help.md", "docs/other/.shin-context", "docs/kb/.shin-context/../public"})
         expect(!shin_internal_control_path(path), "unrelated path classified as an internal control");
+}
+
+void text_classification_boundaries(const fs::path& parent) {
+    Fixture fixture(parent);
+    Profile profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    profile.source_fact_max_files = 512;
+    profile.source_fact_max_file_bytes = 16384;
+    std::map<std::string, bool> expected;
+    const auto write = [&](std::string bytes, bool text) {
+        const auto name = "check-" + std::to_string(expected.size());
+        std::ofstream(fixture.root / name, std::ios::binary) << bytes;
+        expected.emplace(name, text);
+    };
+    write({}, true);
+    for (unsigned c = 0; c < 32; ++c) {
+        const bool allowed = c == 9 || c == 10 || c == 12 || c == 13;
+        for (const auto offset : {0, 31, 4095, 4096, 8192}) {
+            std::string data(8193, 'a');
+            data[offset] = static_cast<char>(c);
+            write(std::move(data), allowed);
+        }
+    }
+    const std::string prefix(4095, 'a');
+    write(prefix + "\xf0\x9f\x8c\x8d", true);
+    write(prefix + "\xf0\x9f\x8c", false);
+    write(prefix + "\xc0\x80", false);
+    write(prefix + '\x7f', true);
+    for (const auto mode : {ProjectFiles::Scan::full, ProjectFiles::Scan::verification}) {
+        std::set<std::string> visited;
+        const auto selected = ProjectFiles::scan(profile, fixture.root, [&](auto batch) {
+            for (const auto& item : batch) visited.insert(item.path);
+        }, {}, mode);
+        for (const auto& [name, text] : expected)
+            expect(selected.contains(name) == text && visited.contains(name) == text,
+                   "text classification changed at a control or UTF-8 boundary");
+    }
+}
+
+void fingerprint_classification(const fs::path& parent) {
+    Fixture fixture(parent);
+    RuntimeOptions options;
+    options.root = fixture.root;
+    auto& profile = options.profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    profile.source_fact_max_files = 300;
+    profile.source_fact_max_file_bytes = 1024 * 1024;
+    const auto& root = options.root;
+    std::ofstream(root / "binary", std::ios::binary).write("a\0b", 3);
+    std::ofstream(root / "large.txt") << std::string(ProjectFiles::text_batch_bytes + 1, 'x');
+    std::ofstream(root / "guide.md") << "# Example\n";
+    for (int i = 0; i < 260; ++i) std::ofstream(root / ("input-" + std::to_string(i))) << i;
+    const auto compare = [&] {
+        const auto actual = observe_worktree(options);
+        DoctorSourceAudit audit;
+        const auto reference = observe_worktree(options, &audit);
+        expect(actual.source_facts == reference.source_facts && actual.documents == reference.documents &&
+               actual.source_fact_candidate_files == reference.source_fact_candidate_files &&
+               actual.source_fact_capped_files == reference.source_fact_capped_files &&
+               actual.exclusions.revision == reference.exclusions.revision &&
+               audit.scanned_files == actual.source_facts.size(), "ordinary and audited fingerprints differ");
+        return actual;
+    };
+    const auto cold = compare();
+    expect(cold.source_facts.size() == 265 && cold.documents.contains("guide.md") &&
+           !cold.source_facts.contains("binary"), "cold selection changed text eligibility");
+    const auto classified = [&] {
+        std::set<std::string> delivered;
+        (void)ProjectFiles::scan(profile, root, [&](std::span<const ProjectFiles::VerifiedText> batch) {
+            for (const auto& item : batch)
+                expect(delivered.insert(item.path).second, "classification delivered a duplicate");
+        }, {}, ProjectFiles::Scan::fingerprint);
+        return delivered;
+    };
+    expect(classified().empty(), "a warm fingerprint walk requested a second read");
+    std::ofstream(root / "added") << "new";
+    expect(classified() == std::set<std::string>{"added"}, "new classification omitted or visited warm paths");
+    const auto stamp = fs::last_write_time(root / "input-0");
+    fs::remove(root / "input-0");
+    std::ofstream(root / "input-0") << "a";
+    fs::last_write_time(root / "input-0", stamp);
+    std::ofstream(root / "binary") << "now text";
+    std::ofstream(root / "input-1", std::ios::binary).put('\0');
+    std::ofstream(root / ".shinignore") << "input-2\n";
+    const auto mixed = compare();
+    expect(mixed.source_facts.at("input-0").content_hash == fnv1a64("a") &&
+           mixed.source_facts.contains("binary") && !mixed.source_facts.contains("input-1") &&
+           !mixed.source_facts.contains("input-2"), "mixed classifications hid a changed source");
+    profile.source_fact_max_files = 2;
+    std::ofstream(root / "aaa") << "first";
+    const auto capped = compare();
+    expect(capped.source_fact_capped_files > 0 && capped.source_facts.size() == 2 &&
+           capped.source_facts.contains("aaa"), "capping retained a provisional selection");
 }
 
 void automatic_membership_and_exclusion_fences(const fs::path& parent) {
@@ -297,6 +414,328 @@ void layered_project_ignore_rules(const fs::path& parent) {
     fs::create_symlink(root / "private/note", root / ".gitignore", ec);
     if (!ec) expect(ProjectFiles::scan(profile, root).contains("local/other.md"), "ignore Git rule symlinks");
 }
+
+void audited_selection_matches_full_discovery(const fs::path& parent) {
+    Fixture fixture(parent);
+    const auto& root = fixture.root;
+    Profile profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    profile.source_fact_max_file_bytes = 128;
+    const auto put = [&](const char* name, const std::string& bytes) {
+        std::ofstream(root / name, std::ios::binary) << bytes;
+    };
+    put("src/nested/binary", std::string("a\0b", 3));
+    put("guide.md", "# Guide\n");
+    put("src/.gitignore", "*.pending\n");
+    put(".shinignore", "ignored.txt\n");
+    using Bodies = std::map<std::string, std::string>;
+    const auto compare = [&] {
+        const auto read = [&](ProjectFiles::Scan mode) {
+            Bodies bodies;
+            auto files = ProjectFiles::scan(profile, root, [&](auto batch) {
+                for (const auto& file : batch) {
+                    expect(file.metadata.byte_count == file.content.size() && file.content_hash == fnv1a64(file.content) &&
+                           bodies.emplace(file.path, file.content).second,
+                           "audit returned a duplicate or mismatched source");
+                }
+            }, {}, mode);
+            expect(std::ranges::equal(files.sources.paths, std::views::keys(bodies)),
+                   "visitor coverage differs from the uncapped selection");
+            return std::pair{std::move(files), std::move(bodies)};
+        };
+        auto [fast, bytes] = read(ProjectFiles::Scan::reconciliation);
+        auto [full, reference] = read(ProjectFiles::Scan::full);
+        expect(bytes == reference && fast.summary() == full.summary() && fast.documents == full.documents &&
+               fast.exclusions.revision == full.exclusions.revision &&
+               fast.exclusions.directories == full.exclusions.directories,
+               "reconciled source audit differs from full enumeration");
+        return bytes;
+    };
+    const auto first = compare();
+    expect(first.contains("guide.md") && !first.contains("src/nested/binary") &&
+           !first.contains("src/ignored.txt"), "cold selection did not honor file types and exclusions");
+    expect(compare() == first, "warm audit skipped unchanged source bytes");
+    put("guide.md", std::string("a\0b", 3));
+    put("src/nested/binary", "now readable");
+    fs::rename(root / "src/nested/picked.cpp", root / "src/nested/renamed.cpp");
+    put("src/nested/new.cpp", "int answer;");
+    fs::remove(root / "src/.gitignore");
+    put(".shinignore", "renamed.cpp\n");
+    const auto changed = compare();
+    expect(!changed.contains("guide.md") && changed.at("src/nested/binary") == "now readable" &&
+           changed.at("src/nested/new.cpp") == "int answer;" && changed.contains("src/ignored.txt") &&
+           changed.contains("src/nested/ignored.pending") && !changed.contains("src/nested/renamed.cpp") &&
+           !changed.contains("src/nested/picked.cpp"), "stale name, classification or directory rule was reused");
+    std::error_code error;
+    fs::create_symlink(root / "src/ignored.txt", root / "src/nested/alias", error);
+    if (!error) expect(compare() == changed, "fallback exposed an alias or delivered provisional bytes");
+}
+
+void classification_handoff(const fs::path& parent) {
+    Fixture fixture(parent), other(parent);
+    RuntimeOptions options;
+    options.root = fs::canonical(fixture.root);
+    auto& profile = options.profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    const auto picked = options.root / "src/nested/picked.cpp";
+    const auto binary = options.root / "src/nested/payload";
+    std::ofstream(binary, std::ios::binary).write("a\0b", 3);
+    const auto known = observe_interactive_worktree_metadata(options);
+    const auto hints = take_project_classifications(options.root);
+    const auto peer = [&](const fs::path& root) {
+        return std::async(std::launch::async, [&] {
+            return ProjectFiles::scan(profile, root, {}, {}, ProjectFiles::Scan::verification, nullptr, {}, hints.get());
+        }).get();
+    };
+    const auto warm = peer(options.root);
+    expect(!known.payload.empty() && warm.sources.paths == known.fact_paths &&
+           warm.classification_reads == 0 && warm.omissions.binary_files == 1,
+           "a new reader thread reopened already classified files");
+    struct Cancel {};
+    bool cancelled = false;
+    try {
+        ProjectFiles::scan(profile, options.root, {}, [&] {
+            const auto concurrent = peer(options.root);
+            expect(concurrent.sources.paths == known.fact_paths && concurrent.classification_reads > 0,
+                   "a concurrent scan waited for or reused a busy classification table");
+            const auto nested = ProjectFiles::scan(profile, options.root, {}, {}, ProjectFiles::Scan::verification,
+                                                   nullptr, {}, hints.get());
+            expect(nested.sources.paths == known.fact_paths && nested.classification_reads > 0,
+                   "a reentrant scan did not use its independent fallback");
+            throw Cancel{};
+        }, ProjectFiles::Scan::verification, nullptr, {}, hints.get());
+    } catch (const Cancel&) {
+        cancelled = true;
+    }
+    expect(cancelled && peer(options.root).classification_reads == 0,
+           "a cancelled scan stranded a reader's classification table");
+    const auto unrelated = peer(other.root);
+    expect(unrelated.classification_reads > 0 && unrelated.omissions.binary_files == 0,
+           "one reader's hints authorized a different project");
+    const auto again = std::async(std::launch::async, [&] {
+        return observe_interactive_worktree_metadata(options, {}, hints.get());
+    }).get();
+    expect(again.payload == known.payload && again.fact_paths == known.fact_paths,
+           "the interactive fallback lost its independent observation");
+    const auto old_time = fs::last_write_time(binary);
+    const auto replacement = options.root / "other";
+    std::ofstream(replacement, std::ios::binary) << "abc";
+    fs::last_write_time(replacement, old_time);
+    fs::remove(binary);
+    fs::rename(replacement, binary);
+    std::ofstream(picked, std::ios::binary).write("a\0b", 3);
+    std::ofstream(options.root / "src/.gitignore") << "ignored.txt\n";
+    std::ofstream(options.root / "src/new.md") << "# New\n";
+    const auto changed = peer(options.root);
+    expect(changed.contains("src/nested/payload") && !changed.contains("src/nested/picked.cpp") &&
+           !changed.contains("src/ignored.txt") && changed.documents == std::vector<std::string>{"src/new.md"} &&
+           changed.classification_reads >= 3, "a stale type, rule or directory entry survived a handoff");
+    fs::remove(options.root / "src/new.md");
+    std::ofstream(options.root / ".shinignore") << "/src/nested/payload\n";
+    const auto now = peer(options.root);
+    expect(!now.contains("src/nested/payload") && now.documents.empty(),
+           "reader cache hid a removal or new project policy");
+}
+
+#ifdef __APPLE__
+void medium_audit_matches_serial_discovery(const fs::path& parent) {
+    Fixture fixture(parent);
+    const auto root = fs::canonical(fixture.root);
+    Profile profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    for (int i = 0; i < 32; ++i) {
+        const auto dir = root / ("lib-" + std::to_string(i));
+        fs::create_directory(dir);
+        for (int j = 0; j < 16; ++j)
+            std::ofstream(dir / ("file-" + std::to_string(j))) << i << "/" << j;
+    }
+    // The byte limit splits these siblings before the file count does.
+    for (int i = 0; i < 4; ++i)
+        std::ofstream(root / ("large-" + std::to_string(i))) << std::string(130 * 1024, static_cast<char>('a' + i));
+    VerifiedSnapshot hints;
+    const auto initial = ProjectFiles::scan(profile, root);
+    for (const auto& path : initial.sources.paths)
+        hints.source_facts.emplace(path, "never use this digest");
+    expect(has_large_project_classification(root) && !has_large_project_classification(root / "src"),
+           "medium audit did not isolate warm classifications by root");
+    fs::rename(root / "lib-9/file-3", root / "lib-9/new");
+    std::ofstream(root / "lib-4/file-1", std::ios::binary).write("a\0b", 3);
+    std::ofstream(root / "lib-6/.gitignore") << "file-2\n";
+    const auto read = [&](ProjectFiles::Scan mode, unsigned workers) {
+        const ScopedWorkerLimit limit(workers);
+        std::map<std::string, std::string> bodies;
+        const auto files = ProjectFiles::scan(profile, root, [&](auto batch) {
+            for (const auto& item : batch)
+                expect(item.content_hash == fnv1a64(item.content) && bodies.emplace(item.path, item.content).second,
+                       "incorrect or repeated medium audit read");
+        }, {}, mode, &hints);
+        expect(std::ranges::equal(files.sources.paths, std::views::keys(bodies)), "incomplete medium audit");
+        return bodies;
+    };
+    const auto cold = std::async(std::launch::async, [&] {
+        expect(!has_large_project_classification(root), "cold audit inherited another thread's hints");
+        return read(ProjectFiles::Scan::verification, 2);
+    }).get();
+    const auto warm = read(ProjectFiles::Scan::verification, 2);
+    expect(cold == warm && cold == read(ProjectFiles::Scan::full, 1) && cold.contains("lib-9/new") &&
+           !cold.contains("lib-9/file-3") && !cold.contains("lib-4/file-1") && !cold.contains("lib-6/file-2"),
+           "stale names, binary data or excluded files survived medium discovery");
+}
+
+void wide_reconciliation_matches_serial_discovery(const fs::path& parent) {
+    Fixture fixture(parent);
+    const auto root = fs::canonical(fixture.root);
+    Profile profile;
+    profile.automatic_project_files = true;
+    profile.source_fact_roots = {"."};
+    // Cross the 64-name prediction boundary and exhaust the shared batch
+    // between siblings. A streamed listing must not displace a saved slice.
+    for (int i = 0; i < 192; ++i) {
+        const auto dir = root / ("group-" + std::to_string(i));
+        fs::create_directory(dir);
+        const int count = i >= 70 && i < 100 ? 63 + i % 3 : (i == 190 ? 30 : 12);
+        for (int j = 0; j < count; ++j)
+            std::ofstream(dir / ("file-" + std::to_string(j))) << i << "/" << j;
+    }
+    fs::create_directory(root / "group-empty");
+    const auto read = [&](ProjectFiles::Scan mode, unsigned workers, const VerifiedSnapshot* hints = nullptr) {
+        const auto owner = std::this_thread::get_id();
+        ScopedWorkerLimit limit(workers);
+        std::map<std::string, std::string> bodies;
+        auto files = ProjectFiles::scan(profile, root, [&](auto batch) {
+            expect(std::this_thread::get_id() == owner, "visitor ran outside the selection thread");
+            for (const auto& file : batch)
+                expect(file.content_hash == fnv1a64(file.content) && bodies.emplace(file.path, file.content).second,
+                       "mismatched fingerprint or duplicate provisional visit");
+        }, {}, mode, hints);
+        expect(std::ranges::equal(files.sources.paths, std::views::keys(bodies)), "incomplete wide selection");
+        return std::pair{std::move(files), std::move(bodies)};
+    };
+    VerifiedSnapshot published;
+    const auto cold = [&](unsigned workers) {
+        // A fresh thread has no remembered file classifications, just like
+        // the speculative reader in a separate process.
+        return std::async(std::launch::async, [&] {
+            return read(ProjectFiles::Scan::verification, workers, &published);
+        }).get();
+    };
+    const auto compare = [&] {
+        auto [parallel, actual] = read(ProjectFiles::Scan::verification, 2);
+        auto [serial, reference] = read(ProjectFiles::Scan::full, 1);
+        expect(actual == reference && parallel.summary() == serial.summary() &&
+               parallel.sources.text_bytes == serial.sources.text_bytes &&
+               parallel.exclusions.directories == serial.exclusions.directories,
+               "parallel directory checks differ from fresh serial discovery");
+        auto [preload, audited] = cold(2);
+        expect(audited == reference && preload.summary() == serial.summary() &&
+               preload.documents == serial.documents && preload.sources.text_bytes == serial.sources.text_bytes &&
+               preload.exclusions.directories == serial.exclusions.directories,
+               "published names changed cold source coverage or exclusions");
+        auto [limited, checked] = cold(1);
+        expect(checked == reference && limited.summary() == serial.summary() &&
+               limited.documents == serial.documents && limited.sources.text_bytes == serial.sources.text_bytes &&
+               limited.exclusions.directories == serial.exclusions.directories &&
+               limited.exclusions.revision == serial.exclusions.revision,
+               "serial preload reused a stale name, body, or ignore policy");
+        return actual;
+    };
+    const auto original = read(ProjectFiles::Scan::full, 1);
+    expect(has_large_project_classification(root) && !has_large_project_classification(root.parent_path()) &&
+           !has_large_project_classification(root / "group-93"), "another root supplied warm scheduling hints");
+    for (const auto& path : original.first.sources.paths) published.source_facts.emplace(path, "unused digest");
+    expect(compare() == original.second, "warm sibling lookup changed the inventory");
+    // A late mismatch must release just the provisional names from this
+    // directory. Later siblings may reuse that space immediately.
+    fs::rename(root / "group-91/file-9", root / "group-91/replaced");
+    const auto replaced = compare();
+    expect(replaced.contains("group-91/replaced") && !replaced.contains("group-91/file-9") &&
+           replaced.at("group-92/file-64") == "92/64", "failed prediction crossed a listing boundary");
+    fs::rename(root / "group-91/replaced", root / "group-91/file-9");
+    // On APFS the first callbacks cover the wide root. Interrupt the
+    // following groups while the owner may be closing one batch and the
+    // helper is probing another. No helper may survive the interrupted scan.
+    struct Cancel {};
+    const auto owner = std::this_thread::get_id();
+    unsigned callbacks = 0;
+    try {
+        ScopedWorkerLimit limit(2);
+        (void)ProjectFiles::scan(profile, root, {}, {}, ProjectFiles::Scan::verification, nullptr, [&] {
+            expect(std::this_thread::get_id() == owner, "probe helper invoked the progress callback");
+            if (++callbacks == 6) throw Cancel{};
+        });
+        throw std::runtime_error("cancelled directory walk returned an inventory");
+    } catch (const Cancel&) {}
+    expect(read(ProjectFiles::Scan::verification, 2).second == original.second,
+           "cancelled directory walk affected the following scan");
+    expect(read(ProjectFiles::Scan::reconciliation, 2).second == original.second,
+           "periodic reconciliation changed the inventory");
+    expect(read(ProjectFiles::Scan::verification, 1).second == original.second,
+           "single-worker reconciliation changed the inventory");
+    // Give every queued parent a child. Include empty directories, rules
+    // scoped to one sibling, and paths that only a final partial batch sees.
+    for (int i = 0; i < 192; ++i) {
+        const auto child = root / ("group-" + std::to_string(i)) / "nested";
+        fs::create_directory(child);
+        if (i % 5 == 0) continue;
+        std::ofstream(child / "item.ts") << i;
+        if (i % 3 == 0) std::ofstream(child / ".gitignore") << "item.ts\n";
+    }
+    const auto nested = compare();
+    for (int i = 0; i < 192; ++i)
+        expect(nested.contains("group-" + std::to_string(i) + "/nested/item.ts") ==
+                   (i % 5 != 0 && i % 3 != 0), "a child inherited the wrong selection");
+    fs::rename(root / "group-99/file-0", root / "group-99/renamed");
+    fs::remove(root / "group-97/file-2");
+    fs::create_directory(root / "group-97/file-2");
+    std::ofstream(root / "group-97/file-2/child") << "new";
+    std::ofstream(root / "group-98/.gitignore") << "file-4\n";
+    fs::create_directory(root / "group-98/extra");
+    std::ofstream(root / "group-190/file-0") << "edit!";
+    std::ofstream(root / "group-96/file-0", std::ios::binary) << std::string("x\0y", 3);
+    std::ofstream(root / "group-95/new.md") << "new";
+    fs::rename(root / "group-94/file-0", root / "group-94/FILE-0");
+    const auto stamp = fs::last_write_time(root / "group-93/file-0");
+    std::ofstream(root / "group-93/file-0") << "edit";
+    fs::last_write_time(root / "group-93/file-0", stamp);
+    const auto changed = compare();
+    expect(changed.contains("group-99/renamed") && changed.at("group-97/file-2/child") == "new" &&
+           !changed.contains("group-98/file-4") && changed.at("group-190/file-0") == "edit!",
+           "a prediction hid a new file, exclusion or replacement");
+    expect(!changed.contains("group-96/file-0") && changed.at("group-95/new.md") == "new" &&
+           changed.contains("group-94/FILE-0") && !changed.contains("group-94/file-0") &&
+           changed.at("group-93/file-0") == "edit", "a published name concealed a live edit or type change");
+    published.source_facts.emplace("../outside", "invalid");
+    published.source_facts.emplace(std::string("group-93/\0alias", 15), "invalid");
+    published.source_facts.emplace("group-93/file-0/child", "stale");
+    expect(cold(2).second == changed, "invalid or conflicting names affected the cold selection");
+    const auto edit_after_selection = [&](ProjectFiles::Scan mode, const char* rule) {
+        bool edited = false, refused = false;
+        try {
+            ProjectFiles::scan(profile, root, [&](auto batch) {
+                // Full discovery can deliver other batches before entering
+                // this directory. Wait for evidence that its rule was read.
+                if (edited || !std::ranges::any_of(batch, [](const auto& file) {
+                        return file.path.starts_with("group-98/");
+                    })) return;
+                std::ofstream(root / "group-98/.gitignore") << rule;
+                edited = true;
+            }, {}, mode);
+        } catch (const CliError& error) {
+            refused = error.code() == "file-changed-during-verification";
+        }
+        expect(edited && refused, "the closing fence must reject an exclusion edit during the audit");
+    };
+    edit_after_selection(ProjectFiles::Scan::full, "file-3\n");
+    edit_after_selection(ProjectFiles::Scan::verification, "file-5\n");
+    fs::create_symlink(root / "group-99/file-3", root / "group-99/alias");
+    const auto retried = compare();
+    expect(retried.contains("group-98/file-4") && !retried.contains("group-98/file-5") &&
+           !retried.contains("group-99/alias"), "fallback retained provisional rules or exposed a symlink");
+}
+#endif
 
 void automatic_document_links_resolve_from_the_document(const fs::path& parent) {
     Fixture fixture(parent);
@@ -485,6 +924,52 @@ void actual_descriptor_exhaustion_is_safe(const fs::path& parent) {
 #endif
 }
 
+void manifest_order_and_edit_coverage(const fs::path& parent) {
+    Fixture fixture(parent);
+    RuntimeOptions options;
+    options.root = fixture.root;
+    auto& profile = options.profile;
+    profile.id = "comparison-fixture";
+    profile.config_hash = "fnv1a64:0123456789abcdef";
+    WorktreeInventory inventory;
+    const auto row = [](const char* path) {
+        return Json{{"path", path}, {"status", "scanned"}, {"bytes", 3}, {"content_hash", "old"}};
+    };
+    Json manifest{{"profile", profile.id}, {"generator_version", kGeneratorVersion},
+                  {"profile_config_hash", profile.config_hash}, {"profile_config", manifest_profile_config_identity(profile)},
+                  {"source_count", 0}, {"sources", Json::array()},
+                  {"source_fact_limits", {{"max_files", profile.source_fact_max_files},
+                                          {"max_file_bytes", profile.source_fact_max_file_bytes}}},
+                  {"source_fact_counts", {{"candidate_files", 4}, {"capped_files", 0}}}};
+    inventory.source_fact_candidate_files = 4;
+    for (const auto* path : {"a", "c", "d", "e"})
+        inventory.source_facts.emplace(path, WorktreeSourceState{path, "scanned", "old", 3, {}, false});
+    inventory.source_facts.at("a").content_hash = "new";
+    inventory.source_facts.at("d").status = "skipped-large";
+    auto& rows = manifest["source_fact_sources"];
+    rows = Json::array({row("a"), row("b"), row("d"), row("e")});
+    const auto ordered = compare_worktree(options, manifest, inventory, 4);
+    rows = Json::array({row("e"), row("b"), row("d"), row("a")});
+    expect(ordered == compare_worktree(options, manifest, inventory, 4), "manifest order changed the comparison");
+    const auto& changes = ordered.at("details");
+    expect(changes.size() == 4 && changes.at(0).at("path") == "a" &&
+           changes.at(0).at("baseline").at("content_hash") == "old" &&
+           changes.at(0).at("worktree").at("content_hash") == "new" &&
+           changes.at(1).at("change") == "removed" && changes.at(2).at("change") == "added" &&
+           changes.at(3).at("baseline").at("status") == "scanned", "ordered change details lost a field");
+    const auto limited = compare_worktree(options, manifest, inventory, 1);
+    expect(limited.at("summary") == ordered.at("summary") && limited.at("details_omitted") == 3 &&
+           limited.at("details").at(0) == changes.at(0), "detail budget suppressed another change");
+    for (const auto& bad : {row("e"), row("../outside"), Json{{"path", "f"}, {"bytes", -1}}}) {
+        rows.push_back(bad);
+        bool refused = false;
+        try { (void)compare_worktree(options, manifest, inventory, 0); }
+        catch (const CliError& error) { refused = error.code() == "worktree-manifest-invalid"; }
+        expect(refused, "zero detail limit accepted an invalid trailing row");
+        rows.erase(rows.end() - 1);
+    }
+}
+
 void changed_default_budgets_invalidate_unchanged_profile(const fs::path& parent) {
     Fixture fixture(parent);
     RuntimeOptions options;
@@ -519,8 +1004,17 @@ int main(int argc, char** argv) {
         shin::context::explicit_document_aliases_preserve_selection(argv[1]);
         shin::context::root_wiki_membership(argv[1]);
         shin::context::inventory_path_guards();
+        shin::context::text_classification_boundaries(argv[1]);
+        shin::context::fingerprint_classification(argv[1]);
+        shin::context::manifest_order_and_edit_coverage(argv[1]);
         shin::context::automatic_membership_and_exclusion_fences(argv[1]);
         shin::context::layered_project_ignore_rules(argv[1]);
+        shin::context::audited_selection_matches_full_discovery(argv[1]);
+        shin::context::classification_handoff(argv[1]);
+#ifdef __APPLE__
+        shin::context::medium_audit_matches_serial_discovery(argv[1]);
+        shin::context::wide_reconciliation_matches_serial_discovery(argv[1]);
+#endif
         shin::context::automatic_document_links_resolve_from_the_document(argv[1]);
         shin::context::explicit_document_inventory_at_scale(argv[1]);
         shin::context::errors_are_typed_and_safe();

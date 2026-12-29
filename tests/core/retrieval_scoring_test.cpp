@@ -260,9 +260,9 @@ void check_candidate_plans() {
             for (const auto& rows : input) lists.push_back(&rows);
             CandidatePlan plan(std::move(lists), required);
             exercised.insert(plan.strategy());
-            std::set<int> result;
+            CandidateIds result;
             plan.execute(result);
-            if (result != expected) throw std::runtime_error("candidate plan changed group votes");
+            if (!std::equal(result.begin(), result.end(), expected.begin(), expected.end())) throw std::runtime_error("candidate plan changed group votes");
         };
         verify(groups);
         verify(postings);

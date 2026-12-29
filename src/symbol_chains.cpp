@@ -121,17 +121,16 @@ std::optional<CallPathRequest> call_path_request(std::string_view question) {
 }
 
 namespace {
-bool verified_call(const GraphLink& edge) {
-    return edge.kind == "source-call" && edge.status == "resolved" && edge.source_start_line > 0 &&
-        edge.target_start_line > 0 && edge.target_range_origin == "syntax-declaration";
-}
-
 struct Endpoints {
-    std::set<Identity> candidates;
+    std::array<Identity, 3> candidates{};
+    std::size_t count = 0;
+    std::uint32_t vertex = GraphLink::absent;
     bool limited = false;
     Json examples() const {
         Json result = Json::array();
-        for (const auto& [file, symbol, line] : candidates)
+        auto ordered = candidates;
+        std::sort(ordered.begin(), ordered.begin() + count);
+        for (const auto& [file, symbol, line] : std::span(ordered).first(count))
             if (file.size() <= 256)
                 result.push_back({{"path", file}, {"symbol", symbol}, {"declaration_line", line}});
         return result;
@@ -164,7 +163,7 @@ Endpoints resolve(const SourceGraph& graph, const CallEndpoint& endpoint, const 
             if (probes == 0) { result.limited = true; return result; }
             --probes;
             const auto& edge = graph.links[*it++];
-            if (!verified_call(edge)) continue;
+            if (edge.destination == GraphLink::absent) continue;
             if (it != ids.end() && address(*it) == address_key)
                 it = std::upper_bound(it, ids.end(), address_key, [&](const auto& wanted, auto id) { return wanted < address(id); });
             if (qualified && checked.emplace(file, symbol, line).second) {
@@ -174,8 +173,12 @@ Endpoints resolve(const SourceGraph& graph, const CallEndpoint& endpoint, const 
                 if (!matches) { result.limited = true; continue; }
                 if (!*matches) continue;
             } else if (qualified) continue;
-            result.candidates.emplace(file, symbol, line);
-            if (result.candidates.size() == 3) return result;
+            const Identity candidate{file, symbol, line};
+            const auto used = std::span(result.candidates).first(result.count);
+            if (std::find(used.begin(), used.end(), candidate) != used.end()) continue;
+            result.vertex = incoming ? edge.destination : edge.owner;
+            result.candidates[result.count++] = candidate;
+            if (result.count == result.candidates.size()) return result;
         }
     }
     return result;
@@ -187,48 +190,54 @@ Endpoints resolve(const SourceGraph& graph, const CallEndpoint& endpoint, const 
 CallPath static_call_path(const SourceGraph& graph, const CallPathRequest& request, const CallQualifier& qualify) {
     const auto from = resolve(graph, request.from, qualify);
     const auto to = resolve(graph, request.to, qualify);
-    const auto& starts = from.candidates;
-    const auto& goals = to.candidates;
-    if (starts.size() > 1 || goals.size() > 1) {
+    if (from.count > 1 || to.count > 1) {
         CallPath path{"ambiguous", {}};
-        if (starts.size() > 1) path.from_candidates = from.examples();
-        if (goals.size() > 1) path.to_candidates = to.examples();
-        path.candidates = starts.size() > 1 ? path.from_candidates : path.to_candidates;
+        if (from.count > 1) path.from_candidates = from.examples();
+        if (to.count > 1) path.to_candidates = to.examples();
+        path.candidates = from.count > 1 ? path.from_candidates : path.to_candidates;
         return path;
     }
     if (from.limited || to.limited) return {"limited", {}};
-    if (starts.empty() || goals.empty() || *starts.begin() == *goals.begin()) return {"not-observed", {}};
-    const auto start = starts.begin(), goal = goals.begin();
-    struct Step { Identity owner; std::size_t previous; const GraphLink* edge; unsigned depth; };
-    std::vector<Step> queue{{*start, 0, nullptr, 0}};
-    std::set<Identity> seen{*start};
+    if (!from.count || !to.count || from.vertex == to.vertex) return {"not-observed", {}};
+
+    // The start plus at most one new vertex per charged probe. Keep scratch
+    // independent of project size and confined to this request.
+    using Id = std::uint32_t;
+    struct Step { Id vertex, previous, edge, depth; };
+    std::array<Step, CallPath::max_probes + 1> queue;
+    std::array<Id, CallPath::max_probes * 2> seen{};
+    const auto visit = [&](Id vertex) {
+        auto slot = vertex % seen.size();
+        while (seen[slot]) {
+            if (seen[slot] == vertex + 1) return false;
+            slot = (slot + 1) % seen.size();
+        }
+        seen[slot] = vertex + 1;
+        return true;
+    };
+    visit(from.vertex);
+    queue[0] = {from.vertex, 0, 0, 0};
+    Id tail = 1;
     bool limited = false;
     unsigned remaining = CallPath::max_probes;
-    for (std::size_t pos = 0; pos < queue.size(); ++pos) {
+    for (Id pos = 0; pos < tail; ++pos) {
         const auto current = queue[pos];
         if (current.depth == CallPath::max_hops) { limited = true; continue; }
-        const auto [path, name, line] = current.owner;
-        const auto& ids = graph.calls_by_owner;
-        const auto key = std::tie(name, path, line);
-        auto it = std::lower_bound(ids.begin(), ids.end(), key, [&](auto id, const auto& wanted) {
-            const auto& row = graph.links[id];
-            return std::tie(row.source_symbol, row.path, row.source_start_line) < wanted;
-        });
-        for (; it != ids.end(); ++it) {
-            const auto& edge = graph.links[*it];
-            if (edge.source_symbol != name || edge.path != path || edge.source_start_line != line) break;
+        const auto end = graph.call_offsets[current.vertex + 1];
+        for (auto i = graph.call_offsets[current.vertex]; i < end; ++i) {
             if (!remaining) return {"limited", {}};
             --remaining;
-            if (!verified_call(edge)) continue;
-            Identity next{edge.resolved_path, edge.target, edge.target_start_line};
-            if (!seen.insert(next).second) continue;
-            if (next == *goal) {
+            const auto id = graph.calls_by_owner[i];
+            const auto& edge = graph.links[id];
+            if (edge.destination == GraphLink::absent || !visit(edge.destination)) continue;
+            if (edge.destination == to.vertex) {
                 CallPath result{"observed", {&edge}};
-                for (auto back = pos; back; back = queue[back].previous) result.edges.push_back(queue[back].edge);
+                for (auto back = pos; back; back = queue[back].previous)
+                    result.edges.push_back(&graph.links[queue[back].edge]);
                 std::reverse(result.edges.begin(), result.edges.end());
                 return result;
             }
-            queue.push_back({next, pos, &edge, current.depth + 1});
+            queue[tail++] = {edge.destination, pos, id, current.depth + 1};
         }
     }
     return {limited ? "limited" : "not-observed", {}};

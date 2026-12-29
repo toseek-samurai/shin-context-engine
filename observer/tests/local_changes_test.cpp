@@ -84,13 +84,17 @@ void ordinary_changes_and_ignored_paths() {
     fs::create_directory(fixture.root / "ignored");
     write(fixture.root / "existing" / "deep" / "file", "before");
     write(fixture.root / "ignored" / "file", "before");
-    std::atomic<bool> absolute{true};
+    std::atomic<bool> absolute{true}, delivered{false}, ignored{false};
     LocalChanges changes({fixture.root}, [&](const fs::path& path, bool) {
         if (!path.is_absolute()) absolute.store(false);
         for (const auto& part : path.lexically_relative(fixture.root)) {
             if (part == "ignored" || part == "ignored-new" || part == "skip.txt") return false;
         }
         return true;
+    }, {}, {}, LocalChanges::Start::required, [&](const fs::path& path, bool) {
+        const auto relative = path.lexically_relative(fixture.root);
+        if (relative == "existing/deep/file") delivered.store(true);
+        if (relative == "ignored/file" || relative == "skip.txt") ignored.store(true);
     });
     // Native delivery can run before the constructor returns, including delayed
     // fixture preparation events. A healthy invalidation token need not be zero.
@@ -114,6 +118,7 @@ void ordinary_changes_and_ignored_paths() {
     changes.flush();
     check(changes.healthy() && changes.sequence() == before, "ignored path invalidated monitor");
     check(absolute.load(), "predicate received a relative path");
+    check(delivered && !ignored, "the event sink lost a path or bypassed the relevance filter");
 }
 
 void new_and_moved_directories() {
@@ -413,14 +418,17 @@ void concurrent_shared_root_subscriptions() {
     }
 }
 
-void only_the_callers_drain_can_stop_a_scan() {
+void late_delivery_never_confirms_a_query() {
     Fixture fixture;
+    const auto sibling = fixture.root / "sibling.cpp";
+    write(sibling, "int value = 1;");
+    const auto stamp = fs::last_write_time(sibling);
     std::atomic<bool> armed{false};
     std::promise<void> entered, resume;
     auto released = resume.get_future().share();
-    LocalChanges changes({fixture.root}, [&](const auto&, bool) {
-        if (armed.exchange(false)) { entered.set_value(); released.wait(); }
-        return true;
+    LocalChanges changes({fixture.root}, [&](const auto& path, bool) {
+        if (path.filename() == "wake" && armed.exchange(false)) { entered.set_value(); released.wait(); }
+        return path == sibling;
     });
     struct Release {
         std::promise<void>& signal;
@@ -434,20 +442,32 @@ void only_the_callers_drain_can_stop_a_scan() {
     write(fixture.root / "wake", "deliver after the scan begins");
     check(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
           "no event to delay for the read fence");
-    std::function<bool()> own, peer = [] { return true; };
     auto waiting = std::async(std::launch::async, [&] {
         LocalChanges::FlushTiming timing;
-        if (changes.flush_for_query(own, &timing) || !own || own() ||
+        if (changes.flush_for_query(&timing) ||
             timing.delivery != LocalChanges::Membership::timed_out) return false;
+        if (changes.flush_for_change(timing) || timing.delivery != LocalChanges::Membership::pending ||
+            timing.native_ms || timing.callbacks_ms || timing.waiting_on) return false;
         timing.inventory_ms = 1;
-        return !changes.flush_for_query(peer, &timing) && !peer &&
+        return !changes.flush_for_query(&timing) &&
                timing.delivery == LocalChanges::Membership::pending && timing.inventory_ms == 0;
     });
     const auto status = waiting.wait_for(std::chrono::seconds(1));
+    // The wake-up itself is irrelevant. Only the edit made after the
+    // timeout can invalidate this observation.
+    write(sibling, "int value = 2;");
+    fs::last_write_time(sibling, stamp);
     release.send();
     check(waiting.get() && status == std::future_status::ready, "a pending drain became a fresh confirmation");
-    await([&] { return own(); }, "the initiating call could not observe its completed drain");
-    check(!peer && changes.sequence() != before, "late completion erased an edit or certified a peer");
+    await([&] { return changes.sequence() != before; }, "late completion erased an edit");
+    await([&] { return changes.flush_for_query(); }, "fresh checks did not recover after late delivery");
+    LocalChanges::FlushTiming fresh;
+    await([&] { return changes.flush_for_change(fresh); }, "change probe did not recover after late delivery");
+    check(fresh.delivery == LocalChanges::Membership::quiet && !fresh.waiting_on &&
+          fresh.total_ms >= fresh.serialized_ms + fresh.native_ms + fresh.callbacks_ms,
+          "a completed change probe inherited timing from a prior drain");
+    await([&] { return changes.membership_since(before) == LocalChanges::Membership::changed; },
+          "the old observation survived late delivery");
 }
 
 void replaced_root_during_delayed_delivery() {
@@ -470,9 +490,8 @@ void replaced_root_during_delayed_delivery() {
     check(entered.get_future().wait_for(5s) == std::future_status::ready, "root delivery did not pause");
     fs::rename(root, fixture.root / "old");
     fs::create_directory(root);
-    std::function<bool()> completed;
     bool refused = false;
-    try { (void)reader.flush_for_query(completed); }
+    try { (void)reader.flush_for_query(); }
     catch (const Error& error) { refused = error.code == "project-updating"; }
     const bool lost = !reader.healthy() && !blocker.healthy() && reader.sequence() != before &&
                       reader.failure_reason() == "root-changed";
@@ -633,7 +652,7 @@ int main() {
         shared_loss_precedes_subscriber_notification();
         shared_roots_preserve_scope_lifetime_and_root_loss();
         concurrent_shared_root_subscriptions();
-        only_the_callers_drain_can_stop_a_scan();
+        late_delivery_never_confirms_a_query();
         replaced_root_during_delayed_delivery();
         shared_callback_does_not_pin_peer_teardown();
 #endif

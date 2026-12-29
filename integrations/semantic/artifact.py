@@ -68,6 +68,52 @@ def relative(value):
             and str(PurePosixPath(value)) == value and value != ".")
 
 
+def projected_fact(row):
+    """Expand only the columns consumed by the frozen source projection."""
+    require(isinstance(row, dict))
+    if "f1" not in row:
+        return row
+    fields = row["f1"]
+    require(set(row) == {"id", "record_type", "path", "f1"} and
+            all(isinstance(row[key], str) and row[key] for key in ("id", "record_type", "path")) and
+            isinstance(fields, list) and len(fields) == 12, "invalid-compact-fact")
+    start, end, area, summary, symbol, identifiers, topics, span, origin, evidence, policy, title = fields
+    language, _, kind = row["record_type"].partition("-")
+    require(language and kind and type(start) is int and type(end) is int and 1 <= start <= end <= 2147483647 and
+            all(isinstance(value, str) for value in (area, summary, symbol, span)) and
+            re.fullmatch("[0-9a-f]{16}", span) and
+            all(type(value) is int and 0 <= value < limit for value, limit in
+                ((origin, 5), (evidence, 2), (policy, 2))) and
+            isinstance(topics, list) and all(isinstance(topic, str) for topic in topics) and
+            isinstance(identifiers, list) and len(identifiers) <= 256 and
+            all(isinstance(term, str) and 0 < len(term.encode()) <= 128 for term in identifiers) and
+            len(set(identifiers)) == len(identifiers) and
+            (isinstance(title, str) or (title is None and symbol)), "invalid-compact-fact")
+    return {"id": row["id"], "record_type": row["record_type"], "path": row["path"],
+            "start_line": start, "end_line": end, "identifier_terms": identifiers,
+            "title": f"{language} {kind} {symbol}" if title is None else title, "summary": summary}
+
+
+def projected_link(row):
+    """Select the verified endpoint used by the one-hop reference reader."""
+    require(isinstance(row, dict))
+    if "l1" not in row:
+        return row
+    fields = row["l1"]
+    require(set(row) == {"path", "line", "kind", "target", "l1"} and
+            isinstance(row["target"], str) and isinstance(fields, list) and len(fields) in (1, 8),
+            "invalid-compact-link")
+    path = row["path"] if fields[0] is None else fields[0]
+    require(isinstance(path, str) and path, "invalid-compact-link")
+    if len(fields) == 8:
+        _, start, end, origin, owner, line, receiver, dispatch = fields
+        require(row["kind"] == "source-reference" and type(start) is int and type(end) is int and
+                1 <= start <= end <= 2147483647 and origin in ("rsx-opening-tag", "syntax-declaration") and
+                owner == receiver == dispatch == "" and type(line) is int and line == 0, "invalid-compact-link")
+    return {"path": row["path"], "line": row["line"], "kind": row["kind"], "target": row["target"],
+            "status": "resolved", "resolved_path": path}
+
+
 @contextmanager
 def bounded_file(path, limit, private=False):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -185,6 +231,7 @@ class Artifact:
             row = decode(line)
             require(isinstance(row, dict))
             if row.get("kind") in ("source-reference", "source-payload"):
+                row = projected_link(row)
                 require(relative(row.get("path")) and type(row.get("line")) is int and row["line"] > 0)
                 self.links.setdefault(row["path"], []).append(row)
         # Own matrix bytes, never a live mmap that can silently change generation.

@@ -41,6 +41,7 @@ struct RefreshRun {
     std::string stage;
     // Scheduling only. A replaced reader's slot is free for other projects.
     std::optional<Clock::time_point> retired_reader_last_used;
+    std::optional<DeferredPreload> deferred_preload;
     bool constrained = false;
     std::uint64_t peak = 0;
     double elapsed_ms = 0.0;
@@ -71,6 +72,7 @@ public:
     Slot* try_start(const LocalProjectRequest& request, const fs::path& executable,
                     const RefreshIntent& intent, bool readers_busy);
     Slot* find(const fs::path& root) noexcept;
+    const RefreshPressure& pressure(Clock::time_point now);
     void release(Slot& slot, bool discard) noexcept;
     void retire(const fs::path& root) noexcept;
     void wait_sources(std::vector<LocalReadySource>& sources, Clock::time_point& deadline);
@@ -83,8 +85,7 @@ private:
     std::uint64_t generation_ = 0, peak_concurrent_ = 0;
     RefreshCapacity capacity_;
     RefreshPressure pressure_;
-    Clock::time_point next_cpu_sample_{}, next_background_{};
-    void sample_pressure(Clock::time_point now);
+    Clock::time_point next_background_{};
     std::string_view refusal_;
 };
 } // namespace shin::observer

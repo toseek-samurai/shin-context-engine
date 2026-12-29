@@ -23,6 +23,9 @@ class PostingRun {
 public:
     explicit PostingRun(const GeneratedPostingMap& postings);
     std::size_t size() const { return compact_.empty() ? ends_.size() : compact_.size(); }
+    // Raw keys and one byte per posting give the encoder a cheap sizing
+    // hint. Neither repeated keys nor delta widths are known until merge.
+    std::size_t encoded_size_hint() const { return keys_.size() + offsets_.size() + rows_.size(); }
     std::string_view key(std::size_t i) const;
     // A narrow list borrows the caller's scratch until the next lookup.
     std::span<const GeneratedPostingRow> rows(std::size_t i, std::vector<GeneratedPostingRow>& scratch) const;
@@ -42,6 +45,7 @@ using PostingBatches = std::vector<PostingRun>;
 struct MergedTerms {
     std::string bytes;
     std::size_t count = 0, copied = 0, remapped = 0;
+    std::size_t retained_records = 0, retained_bytes = 0;
 };
 MergedTerms encode_generated_terms(PostingBatches&& batches, const TermRowCounts& counts,
                                    BuildPhaseTimings* timings = nullptr);

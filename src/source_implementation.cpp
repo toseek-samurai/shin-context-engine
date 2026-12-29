@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <compare>
+#include <limits>
 #include <re2/re2.h>
 #include <set>
 #include <tuple>
@@ -31,6 +33,37 @@ struct Window {
 
 Window range(const Json& row) {
     return {row.at("byte_start").get<std::size_t>(), row.at("byte_end").get<std::size_t>()};
+}
+
+bool verified_function(const FactRow& fact) {
+    return fact.range_origin == "syntax" && fact.verification_level == "source-observed" &&
+        fact.status == "active" && fact.source.starts_with("source-fact:") &&
+        (fact.record_type.ends_with("-function") || fact.record_type.ends_with("-method")) &&
+        fact.start_line >= 1 && fact.start_line <= fact.line && fact.line <= fact.end_line &&
+        !fact.symbol_name.empty() && !fact.span_hash.empty();
+}
+
+std::optional<SourceTerminology::Declaration> function_at(const RuntimeOptions& options, const std::string& path,
+        int line, std::string_view name, std::size_t& remaining) {
+    if (!remaining) return {};
+    const auto facts = probe_fact_lines(options, path, line, line, remaining);
+    if (!facts.complete) { remaining = 0; return {}; }
+    remaining -= facts.facts.size();
+    if (facts.facts.empty() || facts.facts.size() > 2) return {};
+    const auto owner = std::find_if(facts.facts.begin(), facts.facts.end(), verified_function);
+    if (owner == facts.facts.end() || owner->symbol_name != name || owner->start_line != line) return {};
+    const auto& fact = *owner;
+    // A PascalCase function may also carry a component role. Both facts
+    // consume budget. Only identical syntax evidence names one definition.
+    if (facts.facts.size() == 2) {
+        const auto& role = owner == facts.facts.begin() ? facts.facts.back() : facts.facts.front();
+        if (!role.record_type.ends_with("-component") || role.source != fact.source ||
+            role.status != fact.status || role.verification_level != fact.verification_level ||
+            role.range_origin != fact.range_origin || role.symbol_name != fact.symbol_name ||
+            role.start_line != fact.start_line || role.end_line != fact.end_line ||
+            role.span_hash != fact.span_hash) return {};
+    }
+    return SourceTerminology::Declaration{fact.symbol_name, fact.span_hash, fact.start_line, fact.end_line};
 }
 
 // All views borrow one already verified source. The glossary is
@@ -153,7 +186,757 @@ struct Excerpts {
     }
 };
 
+// The ordering is lexicographic. Repeating a word cannot buy a
+// more specific match or outweigh an explicitly requested label.
+struct DecisionRank {
+    bool literal, sets_limit, bound;
+    int condition;
+    int new_terms, operands;
+    bool equality, property;
+    int effects;
+    bool conditional, returns;
+    auto operator<=>(const DecisionRank&) const = default;
+    auto priority() const { return std::tie(literal, sets_limit, bound); }
+};
+
+struct DecisionLine {
+    DecisionRank rank;
+    std::size_t line;
+    std::uint64_t terms;
+    bool extra_property;
+};
+
+struct DecisionEvidence {
+    const SourcePassageQuery& words;
+    std::string_view question;
+    std::uint64_t limits, shown;
+    bool comparing, named, rejecting;
+
+    std::optional<DecisionLine> rank(std::size_t line, std::string_view source, std::string_view part,
+                                     std::string_view next, std::uint64_t subjects) const {
+        static const re2::RE2 numeric(R"(\b(?:size|length|count)\b(?:\(\))?\s*(?:==|>=|>|<=|<)\s*[1-9][0-9]*\b)");
+        static const re2::RE2 flag(R"(\b([a-zA-Z_]\w*)\s*=\s*(?:true|false)\b)");
+        static const re2::RE2 decision(R"(\b(?:return|throw|if|unless|case)\b|==|!=|>=|<=|\?)");
+        static const re2::RE2 member_call(R"((?:\.|->)[a-zA-Z_$]\w*\s*$)");
+        static const re2::RE2 key(R"rx([({,]\s*"([a-zA-Z_][\w.-]{1,95})")rx");
+        const bool branch = re2::RE2::PartialMatch(part, decision);
+        const bool bound = named && limits && re2::RE2::PartialMatch(part, numeric);
+        if (!branch && !bound && part.find(',') == part.npos) return {};
+        auto terms = words.word_bits(part) & ~subjects;
+        if (!named && (std::popcount(terms) < 3 ||
+            (part.find("==") == part.npos && part.find("!=") == part.npos &&
+             part.find(">=") == part.npos && part.find("<=") == part.npos))) return {};
+        const auto operands = terms;
+        const bool equality = comparing && (part.find("==") != part.npos || part.find("!=") != part.npos);
+        // A quoted property can vote only when the opener belongs to
+        // code. A comment or a string containing an example cannot vote.
+        std::string_view rest = source, label;
+        bool literal = false, property = false;
+        while (re2::RE2::FindAndConsume(&rest, key, &label)) {
+            const auto pos = source.find_last_of("({,", static_cast<std::size_t>(label.data() - source.data()));
+            if (part[pos] != source[pos]) continue;
+            // Ignore diagnostic sentences and codes passed to a free
+            // function unless the question spells out that exact label.
+            const bool quoted = mentions_identifier(question, label);
+            if (!quoted && (part[pos] != '(' || !re2::RE2::PartialMatch(part.substr(0, pos), member_call))) continue;
+            const auto bits = words.word_bits(label) & ~subjects;
+            terms |= bits;
+            property |= bits != 0;
+            literal |= quoted && label.find_first_of("-_.") != label.npos;
+        }
+        if (!bound && !literal && (!branch || !terms)) return {};
+        // Conditions often continue across a line break. Count the
+        // consequence once, without treating it as a second anchor.
+        const auto effect = words.word_bits(next) & ~subjects & ~terms;
+        std::string_view assigned;
+        const bool sets_limit = limits && branch &&
+            (re2::RE2::PartialMatch(part, flag, &assigned) || re2::RE2::PartialMatch(next, flag, &assigned)) &&
+            (words.word_bits(assigned) & limits);
+        if (!terms && !literal && !sets_limit && !(effect & limits)) return {};
+        return DecisionLine{{literal, sets_limit, bound, 0, std::popcount(terms & ~shown),
+                            std::popcount(operands), equality, property, std::popcount(effect),
+                            part.find('?') != part.npos, mentions_identifier(part, "return")},
+                            line, terms, property && operands != terms};
+    }
+
+    // Only parse a competing set within a single verified owner. Never
+    // charge a syntax tree to a single match or to an ordinary name lookup.
+    void distinguish(std::vector<DecisionLine>& choices, const Excerpts& file, std::size_t base,
+                     std::string_view span, std::string_view code, std::uint64_t subjects) const {
+        static const re2::RE2 check(R"((?i:\b(?:check|reject|validat|prevent|enforc|guard|refus|den[yi]|filter|skip|condition|avoid)\w*\b))");
+        if (!named || choices.size() < 2 ||
+            (!limits && !comparing && !re2::RE2::PartialMatch(question, check))) return;
+        const auto guards = declaration_guards(span, file.path);
+        auto guard = guards.begin();
+        for (auto& choice : choices) {
+            const auto begin = file.offsets[choice.line - 1] - base;
+            while (guard != guards.end() && guard->end <= begin) ++guard;
+            if (guard == guards.end()) break;
+            if (!choice.terms || guard->begin >= file.stop(choice.line) - base) continue;
+            auto& score = choice.rank;
+            score.condition = 1;
+            if (comparing) {
+                if (score.equality) score.condition += 1 + choice.extra_property;
+            } else if (rejecting && guard->action_end - guard->begin <= detail_bytes) {
+                // An exit controlled by multiple directly requested operands
+                // outweighs one new word in a later helper invocation.
+                const auto predicate = code.substr(guard->begin, guard->end - guard->begin);
+                static const re2::RE2 refusal(R"(^\s*(?:return\s+(?:false|nullptr|null|NULL|None)\b|throw\b|raise\b))");
+                const auto action = code.substr(guard->action_begin, guard->action_end - guard->action_begin);
+                if (guard->comparisons && std::popcount(words.word_bits(predicate) & ~subjects) >= 2 &&
+                    re2::RE2::PartialMatch(action, refusal))
+                    ++score.condition;
+                // Only a failure directly attached to this guard may lend
+                // words from its diagnostic to a rejection question.
+                static const re2::RE2 failure(R"(^\s*(?:throw\b|throw_\w+|raise\b))");
+                if (!re2::RE2::PartialMatch(action, failure)) continue;
+                auto diagnostic = span.substr(guard->action_begin, action.size());
+                diagnostic = diagnostic.substr(0, std::min(diagnostic.find("//"), diagnostic.find("/*")));
+                if (words.word_bits(diagnostic) & ~choice.terms & ~subjects) ++score.condition;
+            }
+        }
+    }
+};
+
 } // namespace
+
+std::optional<DecisionSite> DecisionSite::select(const SourcePreference& preference, std::string_view question,
+        const Json& bodies, std::span<const RelatedLink> relations, std::size_t selected) {
+    if (!selected || question.size() > 512 || !preference.passages || !preference.owner_index) return {};
+    static const re2::RE2 subject(
+        R"((?i:\b(?:does|did|can|should|could|would|is)\s+)(?:([A-Za-z_]\w{0,79})(?:::|[.#]))?([A-Za-z_]\w{1,79})\b)");
+    static const re2::RE2 prefix(R"(^\s*(?:([A-Za-z_]\w{0,79})(?:::|[.#]))?([A-Za-z_]\w{1,79}):\s+)");
+    DecisionSite site;
+    if (!re2::RE2::PartialMatch(question, prefix, &site.qualifier, &site.method)) {
+        const bool match = re2::RE2::PartialMatch(question, subject, &site.qualifier, &site.method);
+        const bool identifier = match && (!site.qualifier.empty() || (is_ascii_lower(site.method.front()) &&
+            site.method.find_first_of("_ABCDEFGHIJKLMNOPQRSTUVWXYZ") != site.method.npos));
+        if (!identifier) {
+            site = {};
+            const auto& lead = bodies.front();
+            if (!preference.passages->seeks_predicate() || lead.at("range_origin") != "implementation-window")
+                return site;
+            const auto& path = lead.at("path").get_ref<const std::string&>();
+            const int header = lead.at("start_line");
+            // A compound name in the leading signature can identify a
+            // declaration even when the question uses ordinary words.
+            for (const auto& owner : preference.owner_index->overlapping(path, header, header, true)) {
+                if (owner.first != header || std::popcount(preference.passages->word_bits(owner.name)) < 2) continue;
+                if (site.owner_line) return {};
+                site.method = owner.name;
+                site.owner_line = header;
+                site.inferred = true;
+            }
+            return site;
+        }
+    }
+
+    // Only already selected files are eligible. A graph observation must
+    // agree on both the target path and declaration start across call sites.
+    std::string_view target;
+    for (const auto& [edge, incoming] : relations) {
+        if (incoming || edge->kind != "source-call" || edge->target != site.method) continue;
+        if (edge->status != "resolved" || edge->resolution.range_origin != "syntax-declaration" ||
+            edge->target_start_line < 1 || edge->target_end_line < edge->target_start_line ||
+            edge->resolved_path.empty()) return {};
+        if (!target.empty() && (target != edge->resolved_path || site.owner_line != edge->target_start_line ||
+                               site.owner_end != edge->target_end_line)) return {};
+        target = edge->resolved_path;
+        site.owner_line = edge->target_start_line;
+        site.owner_end = edge->target_end_line;
+    }
+    if (!target.empty() && !preference.target_file.empty() && target != preference.target_file) return {};
+    if (target.empty()) target = preference.target_file;
+    bool ambiguous = false;
+    int best = 0;
+    for (std::size_t i = 0; i < selected; ++i) {
+        const auto& path = bodies[i].at("path").get_ref<const std::string&>();
+        if ((!target.empty() && path != target) || !source_implementation_candidate(path) ||
+            !source_program_path(path) || path.ends_with(".py")) continue;
+        if (site.owner_line) {
+            site.index = i;
+            return site;
+        }
+        // A start without a range can be a prototype. Prefer a known body.
+        auto owners = preference.owner_index->overlapping(path, 1, std::numeric_limits<int>::max(), true);
+        // A long file can exceed the name-only window through prototypes
+        // alone. The smaller range inventory has its own completeness check.
+        if (owners.empty())
+            owners = preference.owner_index->overlapping(path, 1, std::numeric_limits<int>::max(), false);
+        for (const auto& owner : owners) {
+            if (owner.name != site.method) continue;
+            const int strength = owner.last > owner.first ? 2 : 1;
+            if (strength > best) {
+                site.index = i;
+                ambiguous = false;
+                best = strength;
+            } else if (strength == best && bodies[site.index].at("path") != path) ambiguous = true;
+        }
+    }
+    if (!best) return {};
+    // A qualified member in the original lead can still be verified by
+    // its enclosing class. Never choose a tied alternative by file order.
+    if (ambiguous) {
+        if (site.qualifier.empty()) return {};
+        site.index = 0;
+    }
+    return site;
+}
+
+// Keep a declaration at the front. A question about a decision in that
+// declaration can have stronger evidence well beyond its opening lines.
+std::optional<Json> DecisionSite::excerpt(const RuntimeOptions& options, const SourcePreference& preference,
+        std::string_view question, const Json& bodies, const std::string& content, DecisionBudget* shared) const {
+    const auto& lead = bodies.at(index);
+    const auto& path = lead.at("path").get_ref<const std::string&>();
+    if ((!preference.target_file.empty() && preference.target_file != path) ||
+        !source_program_path(path) || path.ends_with(".py") || !source_implementation_candidate(path)) return {};
+    const auto& origin = lead.at("range_origin");
+    const bool partition = origin == "syntax-partition";
+    const bool explicit_name = !method.empty();
+    if (!explicit_name && origin != "implementation-window" && origin != "named-declaration-window" &&
+        !(partition && content.size() <= 24 * 1024)) return {};
+    if (std::count_if(bodies.begin(), bodies.end(), [&](const auto& row) { return row.at("path") == path; }) != 1)
+        return {};
+    const std::string_view text = content;
+    const auto offsets = source_line_offsets(content);
+    const Excerpts file{*preference.passages, bodies, text, offsets, lead, false, false};
+    const auto header = file.lead.at("start_line").get<int>();
+    const auto last = file.lead.at("end_line").get<int>();
+    static const re2::RE2 limit(R"((?i:\b(?:cap|caps|capped|limits?|bounds?|maximum|threshold|budget|quota)\b))");
+    static const re2::RE2 compare(R"((?i:\b(?:compare\w*|match\w*|equal\w*)\b))");
+    static const re2::RE2 reject(R"((?i:\b(?:reject|fail|throw|refus|den[yi]|invalid|error)\w*\b))");
+    const auto limits = re2::RE2::PartialMatch(question, limit) ?
+        file.query.word_bits("cap limit bound maximum threshold budget quota") : 0;
+    const bool comparing = re2::RE2::PartialMatch(question, compare);
+    // A strong comparison can also locate a helper in an already selected
+    // file. Report the helper's own name and never infer a call edge.
+    if (partition && !explicit_name && !comparing && !limits) return {};
+    DecisionBudget local;
+    auto& budget = shared ? *shared : local;
+    auto& records = budget.records;
+    const bool whole = partition || explicit_name;
+    const int from = comparing ? std::max(1, header - 80) : header;
+    const auto first_line = owner_line ? owner_line : (whole ? 1 : from);
+    const auto last_line = owner_line ? owner_line : (whole ? static_cast<int>(offsets.size()) : last);
+    auto declarations = preference.owner_index->declarations(options, file.path, first_line, last_line, records);
+    const auto named = [&](const auto& item) {
+        if (explicit_name) return method == item.symbol_name && (!owner_line || owner_line == item.start_line) &&
+                                  (!owner_end || owner_end == item.end_line);
+        return item.start_line == header && mentions_identifier(question, item.symbol_name);
+    };
+    // The compact glossary may have only a name for a function without
+    // behavior flags. The complete, bounded fact probe can supply its span.
+    std::optional<GeneratedPathProbe> facts;
+    if (inferred && owner_line && qualifier.empty() && declarations.empty()) {
+        // An inferred method already has a published start. A whole-file
+        // probe could spend the entire budget on unrelated names.
+        if (auto verified = function_at(options, file.path, owner_line, method, records))
+            declarations.push_back(std::move(*verified));
+    } else if (explicit_name && records && std::none_of(declarations.begin(), declarations.end(), named)) {
+        facts = probe_generated_path(options, file.path, records);
+        records = 0;
+        if (!facts->complete) return {};
+        for (const auto& fact : facts->facts) {
+            if (!named(fact) || !verified_function(fact) || fact.end_line <= fact.start_line) continue;
+            declarations.push_back({fact.symbol_name, fact.span_hash, fact.start_line, fact.end_line});
+        }
+    }
+    const auto owners = std::count_if(declarations.begin(), declarations.end(), named);
+    if (owners > 1 || (!owners && (explicit_name || (!comparing && !partition)))) return {};
+    auto& remaining = budget.bytes;
+    std::optional<DecisionRank> best;
+    bool tied = false;
+    std::size_t anchor = 0, first = 0, through = 0;
+    std::string_view owner;
+    const DecisionEvidence evidence{file.query, question, limits,
+        file.query.word_bits(file.lead.at("text").get_ref<const std::string&>()), comparing, owners != 0,
+        re2::RE2::PartialMatch(question, reject)};
+    for (const auto& item : declarations) {
+        if (owners && !named(item)) continue;
+        const auto start = static_cast<std::size_t>(item.start_line);
+        const auto stop = static_cast<std::size_t>(item.end_line);
+        if (stop > offsets.size() || (item.start_line >= header && item.end_line <= last)) continue;
+        const auto base = offsets[start - 1];
+        const auto span = text.substr(base, file.stop(stop) - base);
+        if (span.size() > remaining) return {};
+        remaining -= span.size();
+        if (fnv1a64(span) != item.span_hash)
+            throw_index_error("source-read-span-mismatch", "Selected declaration does not match its source bytes.", false);
+        const auto code = source_code_only(span);
+        if (explicit_name && !qualifier.empty()) {
+            const auto name = std::string(qualifier) + "::" + item.symbol_name;
+            if (!mentions_identifier(std::string_view(code).substr(0, code.find('{')), name)) {
+                if (!facts) {
+                    if (!records) return {};
+                    facts = probe_generated_path(options, file.path, records);
+                    records = 0;
+                }
+                if (!facts->complete || std::count_if(facts->facts.begin(), facts->facts.end(), [&](const auto& fact) {
+                    return fact.symbol_name == qualifier && fact.range_origin == "syntax" &&
+                        (fact.record_type.ends_with("-class") || fact.record_type.ends_with("-struct")) &&
+                        fact.start_line < item.start_line && item.end_line <= fact.end_line;
+                }) != 1) return {};
+            }
+        }
+        const auto subjects = owners ? file.query.word_bits(item.symbol_name) : 0;
+        std::vector<DecisionLine> choices;
+        for (auto line = start + 1; line <= std::min(stop, start + 159); ++line) {
+            const auto begin = offsets[line - 1], end = file.stop(line);
+            if (end - begin > detail_bytes || file.selected.intersects({begin, end})) continue;
+            const auto part = std::string_view(code).substr(begin - base, end - begin);
+            const auto next = line < stop && part.find(';') == part.npos ? std::string_view(code).substr(end - base,
+                std::min(detail_bytes, file.stop(line + 1) - end)) : std::string_view{};
+            const auto candidate = evidence.rank(line, text.substr(begin, end - begin), part, next, subjects);
+            if (!candidate) continue;
+            if (!choices.empty()) {
+                const auto order = candidate->rank.priority() <=> choices.front().rank.priority();
+                if (order < 0) continue;
+                if (order > 0) choices.clear();
+            }
+            choices.push_back(*candidate);
+        }
+        if (stop - start < 160) evidence.distinguish(choices, file, base, span, code, subjects);
+        for (const auto& candidate : choices) {
+            const auto& rank = candidate.rank;
+            if (best && rank < *best) continue;
+            if (best && rank == *best) { tied = true; continue; }
+            best = rank;
+            tied = false;
+            anchor = candidate.line;
+            first = start;
+            through = stop;
+            owner = item.symbol_name;
+        }
+    }
+    if (tied || !anchor || file.occupied({offsets[anchor-1], file.stop(anchor)})) return {};
+    // Reserve context on both sides of a multiline condition, without
+    // clipping a line or duplicating the selected header.
+    auto a = anchor, b = anchor;
+    while (a > first && anchor - a < 4 && file.stop(b) - offsets[a - 2] <= detail_bytes / 2 &&
+           !file.occupied({offsets[a - 2], offsets[a - 1]})) --a;
+    while (b < through && b - a + 1 < detail_lines && file.stop(b + 1) - offsets[a - 1] <= detail_bytes &&
+           !file.occupied({file.stop(b), file.stop(b + 1)})) ++b;
+    // If the declaration header did not fit, prioritize a whole tail
+    // over starting in the middle of its parameter list.
+    if (evidence.rejecting && best->condition > 1 && a > first && b < through && through - anchor < detail_lines &&
+        file.stop(through) - offsets[anchor - 1] <= detail_bytes &&
+        !file.occupied({file.stop(b), file.stop(through)})) {
+        b = through;
+        while (b - a >= detail_lines || file.stop(b) - offsets[a - 1] > detail_bytes) ++a;
+        const auto prefix = source_code_only(file.text.substr(offsets[first - 1],
+                                                              offsets[anchor - 1] - offsets[first - 1]));
+        const auto open = prefix.find('{');
+        if (open != prefix.npos && open >= offsets[a - 1] - offsets[first - 1])
+            a = file.line(offsets[first - 1] + open) + 1;
+    }
+    return file.excerpt(owner, a, b);
+}
+
+namespace {
+// Cheap vocabulary filter for the syntax probes. It can rule out
+// candidates or protect a visible answer, never establish control flow.
+int exit_coverage(const SourcePassageQuery& query, std::string_view code, std::uint64_t name) {
+    static const re2::RE2 action(R"(^\s*\{?\s*(?:return|throw|raise|continue|break)\b)");
+    int result = 0;
+    for (auto pos = code.find("if"); pos != code.npos; pos = code.find("if", pos + 2)) {
+        const auto window = code.substr(pos, detail_bytes);
+        const auto header = source_if_header(window);
+        if (header.empty() || !re2::RE2::PartialMatch(window.substr(header.size()), action)) continue;
+        const auto operands = query.word_bits(header.substr(header.find('(')));
+        if (!operands || !(name & ~operands)) continue;
+        result = std::max(result, std::popcount(name | operands));
+    }
+    return result;
+}
+
+struct DeclarationCursor {
+    std::size_t previous = std::numeric_limits<std::size_t>::max();
+    std::size_t at = 0;
+    int line = 1;
+    std::optional<std::string_view> read(std::size_t file, std::string_view content,
+            const SourceTerminology::Declaration& decl, std::size_t& remaining) {
+        // Stop at the relevant lines. Avoid a file-sized line table for
+        // the common case of a few candidates deep in a large source.
+        if (previous != file) { previous = file; line = 1; at = 0; }
+        if (line > decl.start_line) return std::nullopt;
+        while (line < decl.start_line) {
+            const auto next = content.find('\n', at);
+            if (next == content.npos) throw_index_error("source-read-invalid-range", "Declaration outside source.", false);
+            at = next + 1;
+            ++line;
+        }
+        const auto window = content.substr(at, remaining);
+        std::size_t end = 0;
+        for (int n = line; n <= decl.end_line; ++n) {
+            const auto next = window.find('\n', end);
+            if (next == window.npos) {
+                if (at + window.size() < content.size()) return std::nullopt;
+                if (n != decl.end_line) throw_index_error("source-read-invalid-range", "Declaration outside source.", false);
+                end = window.size();
+                break;
+            }
+            end = next + 1;
+        }
+        const auto span = window.substr(0, end);
+        remaining -= span.size();
+        if (fnv1a64(span) != decl.span_hash)
+            throw_index_error("source-read-span-mismatch", "Selected declaration does not match its source bytes.", false);
+        return span;
+    }
+};
+
+struct DecisionSpan {
+    std::size_t base;
+    int line;
+    std::string_view name, span;
+};
+
+std::string_view trim_line_ending(std::string_view span) {
+    if (span.ends_with('\n')) span.remove_suffix(1);
+    if (span.ends_with('\r')) span.remove_suffix(1);
+    return span;
+}
+
+bool matches_operand(const SourcePassageQuery& query, const SyntaxGuard& guard, std::string_view code) {
+    const auto& goal = query.guard_goal();
+    bool found = false;
+    for (const auto& source : guard.operands) {
+        if (!source.end || !(query.word_bits(code.substr(source.begin, source.end - source.begin)) & goal.operand))
+            continue;
+        if (source.member != goal.member) return false;
+        found = true;
+    }
+    return found;
+}
+
+std::optional<Json> decision_excerpt(const DecisionSpan& candidate, const std::string& path,
+                                     const Json& bodies, std::size_t begin, std::size_t action_end) {
+    const auto lead = std::find_if(bodies.begin(), bodies.end(), [&](const auto& row) {
+        return row.at("path") == path && row.at("role") == "selected";
+    });
+    if (lead == bodies.end()) return {};
+    const auto span = candidate.span;
+    auto first = span.rfind('\n', begin) + 1;
+    auto last = span.find('\n', action_end - 1);
+    last = last == span.npos ? span.size() : last + 1;
+    const auto overlaps = [&](std::size_t start) {
+        const Window window{candidate.base + start, candidate.base + last};
+        return std::any_of(bodies.begin(), bodies.end(), [&](const auto& row) {
+            return row.at("path") == path && window.intersects(range(row));
+        });
+    };
+    if (last - first > detail_bytes || overlaps(first)) return {};
+    if (last <= detail_bytes && !overlaps(0)) first = 0;
+    const auto bytes = span.substr(first, last - first);
+    const auto start = candidate.line + std::count(span.begin(), span.begin() + first, '\n');
+    return Json{{"path", path}, {"source_content_hash", lead->at("source_content_hash")},
+        {"byte_start", candidate.base + first}, {"byte_end", candidate.base + last},
+        {"start_line", start}, {"end_line", start + std::count(bytes.begin(), bytes.end() - 1, '\n')},
+        {"span_hash", fnv1a64(bytes)}, {"target_symbol", candidate.name},
+        {"range_origin", "implementation-detail"}};
+}
+
+// A complete small function can show what a local like "n" measures.
+// A glossary name alone cannot supply its bytes or prove a comparison.
+std::optional<Json> short_condition_owner(const RuntimeOptions& options, const SourcePassageQuery& query,
+        const Json& bodies, std::span<const DecisionSource> files, const SourceVocabulary::Target& target,
+        DecisionBudget& budget) {
+    const auto found = std::find_if(files.begin(), files.end(), [&](const auto& file) {
+        return file.path == target.path;
+    });
+    if (found == files.end() || !source_program_path(target.path) || !source_implementation_candidate(target.path) ||
+        !budget.records || !budget.probes || !budget.bytes) return {};
+    const auto fact = function_at(options, target.path, target.line, target.name, budget.records);
+    if (!fact || fact->end_line - fact->start_line >= static_cast<int>(detail_lines)) return {};
+    DeclarationCursor cursor;
+    const auto span = cursor.read(0, found->text, *fact, budget.bytes);
+    if (!span || span->size() > detail_bytes) return {};
+    // The next partition can start at the trailing newline of this one.
+    // Verify the published range first, then deliver whole lines without
+    // the shared separator.
+    const auto text = trim_line_ending(*span);
+    if (text.empty()) return {};
+    const DecisionSpan declaration{cursor.at, fact->start_line, target.name, text};
+    auto result = decision_excerpt(declaration, target.path, bodies, 0, text.size());
+    if (!result) return {};
+    --budget.probes;
+    const auto code = source_code_only(text);
+    for (const auto& guard : declaration_guards(text, target.path)) {
+        if (guard.controls_comparison && query.allows_comparison(
+                std::string_view(code).substr(guard.begin, guard.end - guard.begin))) return result;
+    }
+    return {};
+}
+
+// A wrapper may mention a field during setup and return the result of a
+// different function. Treat that spelling as a hint, never a call edge.
+bool covered_terms(const SourcePassageQuery& query, const Json& bodies, const std::string& path,
+                   std::string_view owner, std::uint64_t operands) {
+    static const re2::RE2 call(R"(\breturn\s+([a-zA-Z_]\w{0,79})\s*\()");
+    std::uint64_t shown = 0;
+    for (const auto& body : bodies) {
+        if (body.at("path") != path || body.at("role") != "selected") continue;
+        const auto visible = source_code_only(body.at("text").get_ref<const std::string&>());
+        shown |= query.word_bits(visible);
+        std::string_view rest(visible), callee;
+        while (re2::RE2::FindAndConsume(&rest, call, &callee))
+            if (callee == owner) return false;
+    }
+    return !(operands & ~shown);
+}
+
+// Every eligible function fits within 160 lines. Merge overlapping lookbacks
+// before probing so a block of nearby branches pays for each fact just once.
+std::optional<std::vector<SourceTerminology::Declaration>> branch_owners(
+        const RuntimeOptions& options, const DecisionSource& file,
+        std::span<const std::size_t> offsets, std::size_t& remaining) {
+    constexpr int max_lines = 160;
+    std::vector<int> lines;
+    int line = 1;
+    std::size_t prior = 0;
+    for (const auto offset : offsets) {
+        if (offset >= file.text.size()) return {};
+        line += static_cast<int>(std::count(file.text.begin() + prior, file.text.begin() + offset, '\n'));
+        prior = offset;
+        lines.push_back(line);
+    }
+    std::vector<SourceTerminology::Declaration> owners;
+    for (auto first = lines.begin(); first != lines.end();) {
+        auto last = first;
+        while (last + 1 != lines.end() && last[1] - *last <= max_lines) ++last;
+        const auto facts = probe_fact_lines(options, file.path, std::max(1, *first - max_lines + 1), *last, remaining);
+        if (!facts.complete) { remaining = 0; return {}; }
+        remaining -= facts.facts.size();
+        for (const auto& fact : facts.facts) {
+            if (!verified_function(fact) || fact.end_line - fact.start_line >= max_lines) continue;
+            const auto site = std::lower_bound(first, last + 1, fact.line);
+            if (site == last + 1 || *site > fact.end_line) continue;
+            if (!owners.empty() && fact.start_line <= owners.back().end_line) return {};
+            owners.push_back({fact.symbol_name, fact.span_hash, fact.start_line, fact.end_line});
+        }
+        first = last + 1;
+    }
+    return owners;
+}
+} // namespace
+
+// Name postings nominate declarations, never a result. A branch must
+// explain additional terms inside a complete, verified function body.
+// Include visible branches so a weaker hit cannot displace one in view.
+DecisionMatch decision_in_functions(const RuntimeOptions& options, const SourcePreference& preference,
+        const Json& bodies, std::span<const DecisionSource> files, const SourceTerminology::NameHints& hints,
+        DecisionBudget& budget) {
+    if (!preference.passages || !preference.owner_index || !preference.declarations.empty() ||
+        !preference.target_file.empty() || preference.prefers_files()) return {};
+    const auto& query = *preference.passages;
+    const auto& goal = query.guard_goal();
+    // A requested operation is mandatory for every contender. Keep its
+    // words out of the lexical comparison even if the name repeats them.
+    const bool focused = goal.actions != 0;
+    auto owners = hints.owners;
+    const auto key = [](const auto& owner) { return std::tie(owner.file, owner.line, owner.name); };
+    std::sort(owners.begin(), owners.end(), [&](const auto& a, const auto& b) { return key(a) < key(b); });
+    owners.erase(std::unique(owners.begin(), owners.end(), [&](const auto& a, const auto& b) {
+        return key(a) == key(b);
+    }), owners.end());
+
+    // Bound the possible branch score using the entire declaration.
+    // Parse only contenders, not the first few functions in source order.
+    struct Candidate : DecisionSpan {
+        std::size_t file;
+        int upper;
+        std::uint64_t subject;
+        std::string code;
+    };
+    std::vector<Candidate> candidates;
+    DeclarationCursor cursor;
+    for (const auto& owner : owners) {
+        if (owner.file >= files.size()) return {};
+        const auto& [path, text] = files[owner.file];
+        if (!source_program_path(path) || !source_implementation_candidate(path)) continue;
+        if (!budget.records) return {};
+        auto declarations = preference.owner_index->declarations(options, path, owner.line, owner.line, budget.records);
+        if (declarations.empty() && (owner.file == 0 || focused)) {
+            auto verified = function_at(options, path, owner.line, owner.name, budget.records);
+            if (!verified || verified->end_line - verified->start_line >= static_cast<int>(detail_lines)) continue;
+            declarations.push_back(std::move(*verified));
+        }
+        if (declarations.size() != 1) continue;
+        const auto& decl = declarations.front();
+        if (decl.symbol_name != owner.name || decl.end_line <= decl.start_line) continue;
+        const auto span = cursor.read(owner.file, text, decl, budget.bytes);
+        if (!span) return {};
+        const auto body = focused ? trim_line_ending(*span) : *span;
+        if (focused && (body.size() > detail_bytes ||
+                        decl.end_line - decl.start_line >= static_cast<int>(detail_lines))) continue;
+        if (body.find("if") == body.npos) continue;
+        const auto subject = query.word_bits(owner.name) & ~goal.actions;
+        if (focused && std::popcount(subject) < 2) continue;
+        auto code = source_code_only(body);
+        if (!mentions_identifier(code, decl.symbol_name)) continue;
+        const int upper = std::popcount((query.word_bits(code) | subject) & ~goal.actions);
+        if (upper < 3 || !exit_coverage(query, code, subject)) continue;
+        candidates.push_back({{cursor.at, decl.start_line, owner.name, body}, owner.file, upper, subject, std::move(code)});
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.upper > b.upper; });
+    std::array<int, 4> best{};
+    DecisionMatch winner;
+    bool tied = false;
+    for (const auto& candidate : candidates) {
+        if (candidate.upper < best.front()) break;
+        if (!budget.probes) return {};
+        --budget.probes;
+        const auto& path = files[candidate.file].path;
+        const auto name = candidate.subject;
+        const std::string_view code(candidate.code);
+        const auto guards = declaration_guards(candidate.span, path, focused);
+        for (const auto& guard : guards) {
+            if (!guard.comparisons || guard.action_end - guard.begin > detail_bytes) continue;
+            if (guard.effect != goal.effect) continue;
+            const auto test = code.substr(guard.begin, guard.end - guard.begin);
+            if (!query.allows_comparison(test)) continue;
+            const auto operands = query.word_bits(test) & ~goal.actions;
+            if (!operands || !(name & ~operands)) continue;
+            if ((operands & goal.operand) && !matches_operand(query, guard, code)) continue;
+            const auto action = query.word_bits(code.substr(guard.action_begin, guard.action_end - guard.action_begin));
+            auto begin = guard.begin;
+            std::uint64_t inputs = 0;
+            for (const auto& input : guard.inputs) {
+                if (!input.end || guard.action_end - input.begin > detail_bytes) continue;
+                const auto extra = query.word_bits(code.substr(input.begin, input.end - input.begin));
+                if (!(extra & ~(name | operands | action))) continue;
+                inputs |= extra;
+                begin = std::min(begin, input.begin);
+            }
+            const auto coverage = std::popcount((name | operands | action | inputs) & ~goal.actions);
+            if (coverage < 3) continue;
+            // Repeating the topic from the declaration on a field does
+            // not explain another part of the question.
+            const std::array rank{coverage, std::popcount(operands & ~name),
+                static_cast<int>(guard.comparisons), std::popcount(name)};
+            if (rank < best) continue;
+            if (rank == best) { tied = true; continue; }
+            best = rank;
+            tied = false;
+            winner = {};
+            if (!focused) {
+                winner.detail = decision_excerpt(candidate, path, bodies, begin, guard.action_end);
+                continue;
+            }
+            // A selected window may already show the branch but appear
+            // too late for compact delivery. Keep its bytes and locator.
+            const auto end = candidate.base + candidate.span.size();
+            for (std::size_t i = 0; i < bodies.size(); ++i) {
+                const auto& row = bodies[i];
+                if (row.at("path") == path && row.at("byte_start") <= candidate.base + guard.statement_begin &&
+                    row.at("byte_end") >= end) {
+                    winner.covered = i;
+                    break;
+                }
+            }
+            if (!winner.covered)
+                winner.detail = decision_excerpt(candidate, path, bodies, 0, candidate.span.size());
+        }
+    }
+    if ((!winner.detail && !winner.covered) || tied) return {};
+    // An already visible signature can lack a published range. Its words
+    // normally veto a tie. A verified operation contributes one additional
+    // concept and wins a tie with an unconfirmed lexical match.
+    for (const auto& body : bodies) {
+        if (body.at("range_origin") != "implementation-window") continue;
+        const auto code = source_code_only(body.at("text").get_ref<const std::string&>());
+        const auto open = code.find('(');
+        if (open == code.npos) continue;
+        const auto name = query.word_bits(std::string_view(code).substr(0, open));
+        if (std::popcount(name) < 2) continue;
+        const auto shown = exit_coverage(query, code, name);
+        if (focused ? shown > best[0] + 1 : shown >= best[0]) return {};
+    }
+    return winner;
+}
+
+// Search the other way round when a predicate, rather than a function
+// name, was in the lexical window. Use only complete published functions.
+// A name hit in a neighboring function cannot corroborate this branch.
+std::optional<Json> decision_from_branches(const RuntimeOptions& options, const SourcePassageQuery& query,
+        const Json& bodies, std::span<const DecisionSource> files, const BranchProbes& hints, DecisionBudget& budget) {
+    if (!query.seeks_guard() || hints.overflow || hints.sites.size() > BranchProbes::limit)
+        return {};
+    if (hints.exact_owner && hints.exact_owner->name == hints.requested_owner && !hints.requested_owner.empty()) {
+        if (auto body = short_condition_owner(options, query, bodies, files, *hints.exact_owner, budget)) return body;
+    }
+    if (hints.sites.empty()) return {};
+    // A visible branch competes with unseen alternatives, but if every
+    // candidate overlaps existing evidence there is nothing left to add.
+    if (std::all_of(hints.sites.begin(), hints.sites.end(), [&](const auto& site) {
+        return std::any_of(bodies.begin(), bodies.end(), [&](const auto& body) {
+            return body.at("path") == site.path && body.at("byte_start") <= site.offset &&
+                   site.offset < body.at("byte_end");
+        });
+    })) return {};
+    std::array<int, 4> best{};
+    std::optional<Json> winner;
+    bool tied = false;
+    DeclarationCursor cursor;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const auto& [path, text] = files[i];
+        std::vector<std::size_t> offsets;
+        for (const auto& site : hints.sites)
+            if (site.path == path) offsets.push_back(site.offset);
+        if (offsets.empty()) continue;
+        std::sort(offsets.begin(), offsets.end());
+        const auto owners = branch_owners(options, files[i], offsets, budget.records);
+        if (!owners) return {};
+        for (const auto& owner : *owners) {
+            if (!hints.requested_owner.empty() && hints.requested_owner != owner.symbol_name) continue;
+            if (!budget.probes) return {};
+            const auto span = cursor.read(i, text, owner, budget.bytes);
+            if (!span) return {};
+            const auto masked = source_code_only(*span);
+            const std::string_view code(masked);
+            auto header = code.substr(0, code.find_first_of("({"));
+            header = header.substr(0, header.find_last_not_of(" \t\r\n") + 1);
+            if (!header.ends_with(owner.symbol_name) || !mentions_identifier(header, owner.symbol_name)) continue;
+            const auto qualified = header.substr(header.find_last_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:") + 1);
+            const auto name = query.branch_terms(qualified);
+            const bool whole_name = query.branch_terms(owner.symbol_name).complete;
+            --budget.probes;
+            for (const auto& guard : declaration_guards(*span, path)) {
+                if (!guard.controls_comparison || guard.action_end <= guard.end ||
+                    guard.consequence_end - guard.statement_begin > detail_bytes ||
+                    !std::binary_search(offsets.begin(), offsets.end(), cursor.at + guard.statement_begin)) continue;
+                const auto branch = query.branch_evidence(
+                    code.substr(guard.statement_begin, guard.action_end - guard.statement_begin));
+                if (branch.strength() != hints.best ||
+                    !(guard.ends_in_exit || branch.clamp || branch.updates_operand || branch.uses_operand)) continue;
+                const auto& terms = branch.operands;
+                const auto direct = name.direct | terms.direct;
+                const int coverage = std::popcount(terms.all() | name.all());
+                if (!(name.direct & ~terms.all()) || coverage + branch.bound < 3 ||
+                    (std::popcount(direct) < 2 && !branch.clamp)) continue;
+                const std::array rank{coverage + branch.bound, std::popcount(direct) + whole_name,
+                    std::popcount(terms.direct), int(guard.comparisons > 1)};
+                if (rank < best) continue;
+                if (rank == best) { tied = true; continue; }
+                best = rank;
+                tied = false;
+                // A covered winner vetoes an unnecessary supplement.
+                // Do not drop it from the competition and reveal a runner-up.
+                if (hints.complement && !branch.bound && !branch.clamp && !branch.uses_operand &&
+                    !branch.updates_operand && covered_terms(query, bodies, path, owner.symbol_name, terms.direct)) {
+                    winner.reset();
+                    continue;
+                }
+                const DecisionSpan candidate{cursor.at, owner.start_line, owner.symbol_name, *span};
+                winner = decision_excerpt(candidate, path, bodies, guard.statement_begin, guard.consequence_end);
+            }
+        }
+    }
+    return tied ? std::nullopt : winner;
+}
 
 const GraphLink* asserted_implementation(const SourceGraph& graph, const Json& bodies, std::string_view query) {
     static const re2::RE2 explicit_request(R"rx((?i:\b(?:tests?|specs?|mocks?|fixtures?)\b)|[/"#_`])rx");
@@ -195,7 +978,7 @@ const GraphLink* asserted_implementation(const SourceGraph& graph, const Json& b
         const auto& link = graph.links.at(index);
         if (link.line != line || link.target != name ||
             (link.kind != "source-call" && link.kind != "source-construct")) continue;
-        if (link.status != "resolved" || link.target_range_origin != "syntax-declaration" ||
+        if (link.status != "resolved" || link.resolution.range_origin != "syntax-declaration" ||
             link.target_start_line < 1 || link.target_end_line < link.target_start_line ||
             !source_implementation_candidate(link.resolved_path) || found) return nullptr;
         found = &link;
@@ -233,7 +1016,7 @@ std::optional<LocalFunction> LocalFunction::find(const SourceGraph& graph, const
         for (const auto id : edges->second) {
             const auto& edge = graph.links[id];
             if (edge.kind != "source-call" || edge.status != "resolved" || edge.resolved_path != path ||
-                edge.target_range_origin != "syntax-declaration" || edge.target.empty() ||
+                edge.resolution.range_origin != "syntax-declaration" || edge.target.empty() ||
                 edge.target_start_line < 1 || edge.target_end_line < edge.target_start_line ||
                 (edge.line >= edge.target_start_line && edge.line <= edge.target_end_line)) continue;
             const bool definition = first <= edge.target_start_line && edge.target_end_line <= last;

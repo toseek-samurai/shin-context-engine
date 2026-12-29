@@ -296,12 +296,28 @@ void batch_source_fences(const fs::path& parent) {
     rejects([&] { (void)evidence.read(path, "", 5); }, "source-read-invalid-binding");
     rejects([&] { (void)evidence.read(path, fnv1a64("first"), 4); }, "execution-input-too-large");
     expect(batch.read(path, 5) == "first", "initial batch content");
+    FileMetadata stamp;
+    expect(batch.read_observed(path, 5, stamp) == "first" && stamp == file_metadata(root / path),
+           "the verified bytes lost their own stamp");
+    auto foreign = stamp;
+    ++foreign.file_id;
+    const auto original = stamp;
+    rejects([&] { (void)batch.read_observed(path, 5, stamp, &foreign); }, "file-changed-during-verification");
+    expect(stamp == original, "refused read replaced the caller's stamp");
+    expect(batch.read_observed(path, 5, stamp, &original) == "first", "matching stamp refused");
     rejects([&] { (void)batch.read(path, 4); }, "execution-input-too-large");
     rejects([&] { (void)batch.read("../example.cpp", 5); }, "unsafe-execution-file");
     fixture.write(path, "later");
     expect(batch.read(path, 5) == "later", "batch cached a file body");
     rejects([&] { (void)evidence.read(path, fnv1a64("first"), 5); }, "source-read-hash-mismatch");
     expect(evidence.read(path, fnv1a64("later"), 5) == "later", "each evidence read checks current bytes");
+    const auto prior = file_metadata(root / path);
+    const auto mtime = fs::last_write_time(root / path);
+    fs::rename(root / path, root / "other-file");
+    fixture.write(path, "later");
+    fs::last_write_time(root / path, mtime);
+    rejects([&] { (void)batch.read_observed(path, 5, stamp, &prior); }, "file-changed-during-verification");
+    expect(batch.read_observed(path, 5, stamp) == "later" && stamp != prior, "replacement reused the old stamp");
 #ifndef _WIN32
     const auto saved = fixture.base / "saved";
     fs::rename(root / "src", root / "real");
@@ -383,6 +399,23 @@ void exact_text_and_limits(const fs::path& parent) {
     expect(limited.at("complete") == false && limited.at("materialization_source_bytes") == 0,
            "oversized source not materialized");
     expect(limited.at("evidence").at("omissions")[0].at("reason") == "source-file-too-large", "explicit file cap");
+}
+
+void scanned_bindings() {
+    Json manifest = {{"source_fact_sources", Json::array()}};
+    auto& rows = manifest.at("source_fact_sources");
+    for (auto path : {"z.cpp", "a.cpp", "f.cpp"}) rows.push_back({{"path", path}, {"status", "scanned"}});
+    rows.push_back({{"path", "a.cpp"}, {"status", "excluded"}});
+    {
+        const ScannedSourceDirectory directory(manifest);
+        expect(directory.find("z.cpp") == &rows[0] && directory.find("a.cpp") == &rows[1] &&
+               directory.find("f.cpp") == &rows[2] && !directory.find("d.cpp") &&
+               !directory.find("zz.cpp"), "scanned path index changed manifest identity");
+    }
+    rows.push_back({{"path", "z.cpp"}, {"status", "scanned"}});
+    rejects([&] { (void)ScannedSourceDirectory(manifest); }, "source-read-invalid-binding");
+    rows.back().erase("path");
+    rejects([&] { (void)ScannedSourceDirectory(manifest); }, "source-read-invalid-binding");
 }
 
 void concurrent_source_change(const fs::path& parent, bool whole_file, bool selected_only = false) {
@@ -514,6 +547,7 @@ int main(int argc, char** argv) {
         shin::context::objective_c_bodies(argv[1]);
         shin::context::request_checks(argv[1]);
         shin::context::selected_snapshot(argv[1]);
+        shin::context::scanned_bindings();
         shin::context::range_and_path_safety(argv[1]);
         shin::context::batch_source_fences(argv[1]);
         shin::context::exact_text_and_limits(argv[1]);

@@ -725,6 +725,16 @@ bool platform_offers_native_removal() {
                 NSTask* task = [[NSTask alloc] init];
                 task.executableURL = [NSURL fileURLWithPath:cli];
                 task.arguments = argv;
+                // The foreground enrollment process builds and independently
+                // verifies a full generation before handing off to the service.
+                if ([command isEqualToString:@"project-add"]) {
+                    NSDictionary* inherited = NSProcessInfo.processInfo.environment;
+                    if (!inherited[@"MallocSpaceEfficient"]) {
+                        NSMutableDictionary* environment = [inherited mutableCopy];
+                        environment[@"MallocSpaceEfficient"] = @"1";
+                        task.environment = environment;
+                    }
+                }
                 NSPipe* pipe = [NSPipe pipe];
                 NSPipe* errors = [NSPipe pipe];
                 task.standardOutput = pipe;

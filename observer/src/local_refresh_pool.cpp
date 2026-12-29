@@ -39,6 +39,7 @@ bool RefreshRun::progress(const LocalWorkerProcess& worker, const Json& frame) {
     finish_stage(now, std::max(0.0, value - elapsed_ms));
     if (stage != name) next_rss_sample = now;
     stage = name;
+    if (!DeferredPreload::in_window(stage)) deferred_preload.reset();
     elapsed_ms = value;
     last_progress = now;
     sample(worker, now);
@@ -62,12 +63,10 @@ void RefreshRun::record(LocalTelemetry& telemetry, const char* outcome, const st
     } catch (...) { return; } // Diagnostics cannot change authority or results.
 }
 
-void LocalRefreshPool::sample_pressure(Clock::time_point now) {
-    if (now < next_cpu_sample_) return;
-    next_cpu_sample_ = now + std::chrono::seconds(1);
+static std::optional<RefreshPressure::Cpu> read_cpu_totals() {
     uv_cpu_info_t* cpus = nullptr;
     int count = 0;
-    if (uv_cpu_info(&cpus, &count) != 0) return;
+    if (uv_cpu_info(&cpus, &count) != 0) return {};
     RefreshPressure::Cpu totals{};
     for (int i = 0; i < count; ++i) {
         const auto& t = cpus[i].cpu_times;
@@ -75,10 +74,13 @@ void LocalRefreshPool::sample_pressure(Clock::time_point now) {
         totals.idle += t.idle;
     }
     uv_free_cpu_info(cpus, count);
-    if (count > 0) pressure_.observe(totals, now);
-    // After a quiet interval the first reading is only a baseline. Have
-    // a delta available by the time an ordinary pair clears its grace period.
-    if (!pressure_.cpu(now)) next_cpu_sample_ = now + std::chrono::milliseconds(250);
+    if (count <= 0) return {};
+    return totals;
+}
+
+const RefreshPressure& LocalRefreshPool::pressure(Clock::time_point now) {
+    pressure_.sample_if_due(now, read_cpu_totals);
+    return pressure_;
 }
 
 bool LocalRefreshPool::available(const RefreshIntent& intent, bool readers_busy) {
@@ -87,7 +89,7 @@ bool LocalRefreshPool::available(const RefreshIntent& intent, bool readers_busy)
     if (first.run && second.run) return false;
     const auto& busy = first.run ? first : second;
     const auto now = Clock::now();
-    sample_pressure(now);
+    pressure_.sample_if_due(now, read_cpu_totals);
     // The secondary has no retained checkpoint. Sending a timer tick there
     // would turn an inexpensive inventory check into a full audit.
     if (first.run && intent.periodic()) return false;
@@ -193,11 +195,18 @@ void LocalRefreshPool::retire(const fs::path& root) noexcept {
 }
 
 void LocalRefreshPool::wait_sources(std::vector<LocalReadySource>& sources, Clock::time_point& deadline) {
-    if (reconsider_ > Clock::now()) deadline = std::min(deadline, reconsider_);
+    const auto now = Clock::now();
+    if (reconsider_ > now) deadline = std::min(deadline, reconsider_);
+    // A lone inventory scan can outlast the CPU delta window before its
+    // publication is queued. Use existing wakeups, without arming a timer
+    // or changing the worker count of an already running operation.
+    if (slots_[0].run || slots_[1].run) pressure_.sample_if_due(now, read_cpu_totals);
     for (auto& slot : slots_) {
         if (!slot.run) continue;
         sources.push_back(slot.worker->readiness());
         deadline = std::min(deadline, slot.run->deadline.next_deadline());
+        if (slot.run->deferred_preload)
+            deadline = std::min(deadline, slot.run->deferred_preload->due);
     }
 }
 

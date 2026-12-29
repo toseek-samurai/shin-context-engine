@@ -4,6 +4,7 @@
 #include "shin/observer/local_project.h"
 #include "shin/observer/local_refresh_stages.h"
 #include "local_refresh_policy.h"
+#include "local_wait_events.h"
 #include "local_refresh_recovery.h"
 #include <array>
 #include <cmath>
@@ -28,6 +29,9 @@ std::string diagnostic_code(const Json& value) {
     })) return "unclassified";
     return text;
 }
+
+constexpr const char* input_timings[]{"input_select_ms", "input_extract_ms", "input_assemble_ms",
+    "input_fence_ms", "input_render_ms", "input_admit_ms", "input_user_ms", "input_system_ms"};
 
 // Keep the incident visible even when timings and stage RSS together exceed
 // the history row budget. Only compact diagnostics, never verification input.
@@ -58,6 +62,38 @@ void bound_refresh_work(Json& work, const std::string& last_stage) {
             "source_peer_checks", "source_membership_walks",
             "source_transfer_walks"})
         if (work.contains(key)) brief[key] = work.at(key);
+    for (const auto* key : input_timings)
+        if (work.contains(key)) brief[key] = work.at(key);
+    // A single additional counter can push the normal record over its cap.
+    // Fill the remaining space in priority order instead of dropping all
+    // evidence of independent validation and incremental work at once.
+    auto size = brief.dump().size();
+    const auto keep = [&](const std::string& key, const Json& value) {
+        // All keys here are known ASCII field names. Include the comma,
+        // quotes and colon, with the exact serialized size of the value.
+        const auto bytes = key.size() + 4 + value.dump().size();
+        if (size + bytes > kRefreshWorkLimitBytes) return;
+        brief[key] = value;
+        size += bytes;
+    };
+    for (const auto* key : {"preload_decision", "preload_cpu_pct", "validation_generation_runs", "validation_reuses", "validation_verified_source_bytes",
+            "source_cache_builds", "source_reused_files", "source_reused_extractions", "candidate_saved_reads",
+            "candidate_drain_retried",
+            "reused_binding_segments",
+            "retained_source_descriptors", "retained_source_segments", "validation_freshness_ms",
+            "source_persist_ms", "source_transfer_ms",
+            "source_transfer_verify_ms", "source_transfer_inputs_ms", "source_transfer_snapshot_ms",
+            "source_transfer_before_ms", "source_transfer_after_ms",
+            "source_transfer_source_read_ms", "source_transfer_artifact_read_ms", "source_transfer_mixed_read_ms",
+            "copied_term_records", "retained_term_records", "retained_term_bytes",
+            "reused_fact_rows", "reused_fact_bytes", "candidate_reused_bytes",
+            "transfer_observation_reused", "live_checks_reused", "remapped_fact_postings"}) {
+        if (const auto it = work.find(key); it != work.end()) keep(it.key(), *it);
+    }
+    // One extra counter should only displace fields that no longer fit.
+    // work was already filtered. Never draw values from the original report.
+    for (const auto& [key, value] : work.items())
+        if (!brief.contains(key)) keep(key, value);
     work = std::move(brief);
 }
 
@@ -225,7 +261,8 @@ void LocalTelemetry::record(const fs::path& root, const Json& state) {
                 value["next_action"] = advice->action;
     }
     const bool active_issue = phase == "blocked" || (phase == "checking" && project.completed_phase == "blocked");
-    const bool retrying = active_issue && value.at("error_code") == "refresh-timeout";
+    const bool retrying = active_issue && (value.at("error_code") == "refresh-timeout" ||
+        (value.at("error_code") == "refresh-not-current" && value.at("retry_after_ms") > 0));
     if (retrying) value["next_action"] = "wait-for-background-refresh";
     value["recovering"] = retrying || (!active_issue && (phase == "checking" || phase == "coalescing") &&
         result.is_object() && result.value("recovery_pending", false));
@@ -368,6 +405,8 @@ void LocalTelemetry::request_result(const fs::path& root, const std::string& met
     };
     row["service_duration_ms"] = bounded_ms(metadata.value("service_duration_ms", Json()));
     row["wait_ms"] = bounded_ms(metadata.value("wait_ms", Json()));
+    if (auto events = wait_events(metadata.value("wait_events_ms", Json())); !events.empty())
+        row["wait_events_ms"] = std::move(events);
     const auto retries = metadata.value("admission_retries", Json());
     row["admission_retries"] = retries.is_number_unsigned() && retries.get<std::uint64_t>() <= 1000 ? retries : Json(0);
     if (followed) ++observed_follow_ups;
@@ -409,8 +448,9 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         const auto number = value.get<double>();
         return std::isfinite(number) && number >= 0.0 && number <= max_refresh_ms ? value : Json(nullptr);
     };
-    static constexpr const char* work_fields[]{"retained_source_segments", "reused_fact_segments", "reused_fact_rows",
-        "reused_fact_bytes", "copied_term_records", "remapped_fact_postings", "candidate_reused_files", "candidate_reused_bytes",
+    static constexpr const char* work_fields[]{"retained_source_segments", "reused_binding_segments", "retained_source_descriptors", "reused_fact_segments", "reused_fact_rows",
+        "reused_fact_bytes", "copied_term_records",
+        "remapped_fact_postings", "candidate_reused_files", "candidate_reused_bytes", "candidate_saved_reads",
         "publication_cloned_files", "validation_metadata_only_files", "source_files", "source_bytes", "source_chunks",
         "source_cache_builds", "source_reused_files", "source_reused_chunks", "source_reused_extractions", "source_reused_documents",
         "source_read_scan_ms", "source_chunking_ms", "source_index_ms", "source_persist_ms",
@@ -424,23 +464,71 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         "validation_profile-check_ms", "validation_check_ms", "validation_doctor_ms", "validation_vacuum_ms",
         "validation_eval_ms", "validation_pack-eval_ms", "validation_adoption-check_ms",
         "source_transfer_ms", "source_transfer_verify_ms", "source_transfer_snapshot_ms",
-        "source_transfer_inputs_ms",
+        "source_transfer_inputs_ms", "source_transfer_before_ms", "source_transfer_after_ms",
+        "source_transfer_source_read_ms", "source_transfer_artifact_read_ms", "source_transfer_mixed_read_ms",
         "validation_generation_runs", "validation_reuses", "validation_verified_source_files", "validation_verified_source_bytes",
         "metadata_reconciliation_ms", "metadata_open_ms", "metadata_verify_ms", "metadata_close_ms",
         "worker_elapsed_ms", "queue_ms", "watch_write_ms"};
     Json work = Json::object();
     const auto supplied_work = report.value("work", Json());
     if (supplied_work.is_object()) {
-        for (const auto* key : work_fields) {
+        const auto number_field = [&](const char* key) {
             const auto value = supplied_work.value(key, Json());
-            if (!value.is_number()) continue;
+            if (!value.is_number()) return;
             const auto number = value.get<double>();
             if (std::isfinite(number) && number >= 0.0 && number <= 1.0e15) work[key] = value;
+        };
+        for (const auto* key : work_fields) number_field(key);
+        for (const auto* key : {"retained_term_records", "retained_term_bytes"}) {
+            const auto value = supplied_work.find(key);
+            if (value != supplied_work.end() && value->is_number_integer()) number_field(key);
+        }
+        for (const auto* key : input_timings) number_field(key);
+        for (const auto* key : {"metadata_open_detail", "metadata_close_detail"}) {
+            const auto detail = supplied_work.find(key);
+            if (detail == supplied_work.end() || !detail->is_object()) continue;
+            const auto state = diagnostic_code(detail->value("state", Json()));
+            if (state != "completed" && state != "timed-out" && state != "pending" && state != "unavailable")
+                continue;
+            Json kept{{"state", state}};
+            if (state == "completed") {
+                for (const auto* field : {"serialization_ms", "native_ms", "callbacks_ms"}) {
+                    const auto value = detail->find(field);
+                    if (value == detail->end() || !value->is_number()) continue;
+                    const auto ms = value->get<double>();
+                    if (std::isfinite(ms) && ms >= 0 && ms <= max_refresh_ms)
+                        kept[field] = std::round(ms * 1000.0) / 1000.0;
+                }
+            } else if (state == "timed-out") {
+                const auto stage = diagnostic_code(detail->value("waiting_on", Json()));
+                for (const auto* allowed : {"dispatch", "serialization", "native", "callbacks", "completion"})
+                    if (stage == allowed) kept["waiting_on"] = stage;
+            }
+            work[key] = std::move(kept);
+        }
+        if (const auto times = supplied_work.find("validation_freshness_ms");
+            times != supplied_work.end() && times->is_object()) {
+            Json kept = Json::object();
+            for (const auto* key : {"checkpoint", "comparison", "release", "before", "bytes", "after"}) {
+                const auto value = times->find(key);
+                if (value == times->end() || !value->is_number()) continue;
+                const auto ms = value->get<double>();
+                if (std::isfinite(ms) && ms >= 0 && ms <= max_refresh_ms)
+                    kept[key] = std::round(ms * 1000.0) / 1000.0;
+            }
+            if (!kept.empty()) work["validation_freshness_ms"] = std::move(kept);
         }
         const auto hit = supplied_work.value("idle_checkpoint_hit", Json());
         if (hit.is_boolean()) work["idle_checkpoint_hit"] = hit;
         const auto cpu = supplied_work.value("cpu_busy_pct", Json());
         if (cpu.is_number() && cpu >= 0 && cpu <= 100) work["cpu_busy_pct"] = cpu;
+        const auto preload_cpu = supplied_work.value("preload_cpu_pct", Json());
+        if (preload_cpu.is_number() && preload_cpu >= 0 && preload_cpu <= 100) work["preload_cpu_pct"] = preload_cpu;
+        const auto decision = supplied_work.value("preload_decision", Json());
+        for (const auto* value : {"waiting", "recent-read", "pressure-cleared", "qualification-retry",
+                                  "no-demand", "busy", "memory-pressure", "capacity",
+                                  "storage-latency", "cpu-load", "unknown-load", "not-started"})
+            if (decision == value) work["preload_decision"] = value;
         const auto limit = supplied_work.value("parallelism_limit", Json());
         if (limit.is_number_unsigned() && limit == RefreshPressure::constrained_workers)
             work["parallelism_limit"] = limit;
@@ -455,7 +543,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         const auto trigger = diagnostic_code(supplied_work.value("trigger", Json()));
         if (trigger == "enrollment" || trigger == "initial" || trigger == "change" ||
             trigger == "publication" || trigger == "retry" || trigger == "periodic") work["trigger"] = trigger;
-        for (const auto* key : {"live_checks_reused", "transfer_observation_reused", "validation_watch_reused",
+        for (const auto* key : {"live_checks_reused", "transfer_observation_reused", "validation_watch_reused", "candidate_drain_retried",
                                 "interactive", "temporary_worker"}) {
             const auto reused = supplied_work.value(key, Json());
             if (reused.is_boolean()) work[key] = reused;

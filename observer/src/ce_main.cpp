@@ -166,7 +166,7 @@ int run(int argc, char** argv, char** environment) {
                      "Read commands also accept --service to require an explicit-root service.\n"
                      "shin-ce identity [--root DIR] [--home DIR] (read-only local identity, not login)\n"
                      "shin-ce query TEXT [--root DIR] [--home DIR]\n"
-                     "shin-ce inspect PATH --snapshot ID [--view surface|context|impact] [--symbol NAME] [--line N] [--changes JSON] [--cursor TOKEN] [--root DIR] [--home DIR]\n"
+                     "shin-ce inspect PATH --snapshot ID [--view surface|context|impact|contracts] [--symbol NAME] [--line N] [--changes JSON] [--cursor TOKEN] [--root DIR] [--home DIR]\n"
                      "shin-ce read PATH --snapshot ID [--root DIR] [--home DIR]\n"
                      "shin-ce read --record ID --snapshot ID [--root DIR] [--home DIR]\n";
         return 0;

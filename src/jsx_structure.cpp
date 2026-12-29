@@ -541,6 +541,28 @@ struct Module {
         return {};
     }
 
+    Word fetch_method(TSNode args) const {
+        const auto count = list_arity(args);
+        if (count == 1) return "GET";
+        const auto options = list_item(args, 1);
+        if (node_type(options) != "object" || count != 2) return "?";
+        Word method;
+        for (auto prop = child(options, 0); !ts_node_is_null(prop); prop = ts_node_next_named_sibling(prop)) {
+            if (ts_node_is_extra(prop)) continue;
+            // A spread, computed key or duplicate may override a literal.
+            if (node_type(prop) != "pair") return "?";
+            const auto key = field(prop, "key");
+            const auto name = node_type(key) == "string" ? literal_path(key) : identifier(key, source);
+            if (name.empty() || name == "__proto__") return "?";
+            if (name != "method") continue;
+            if (!method.empty()) return "?";
+            method = literal_path(field(prop, "value"));
+            if (method != "GET" && method != "POST" && method != "PUT" && method != "HEAD" &&
+                method != "OPTIONS" && method != "PATCH" && method != "DELETE") return "?";
+        }
+        return method.empty() ? Word("?") : method;
+    }
+
     void http(const Observations& out, const Site& site) const {
         if (site.kind != "source-call" || !site.member.empty() || hidden(site) ||
             definitions.contains(site.local) || type_imports.contains(site.local)) return;
@@ -557,10 +579,10 @@ struct Module {
         if (node_type(call) == "await_expression") call = parent(call);
         const auto args = field(call, "arguments");
         if (ts_node_is_null(args)) return;
-        const Word verb = direct ? Word(fetch && ts_node_named_child_count(args) == 1 ? "GET" : "?")
+        const Word verb = direct ? (fetch ? fetch_method(args) : Word("?"))
                                  : wrapper_verb(it->second, args);
         if (verb.empty()) return;
-        const auto url = child(args, 0);
+        const auto url = list_item(args, 0);
         route(out, url, verb, route_path(url), direct ? "http-client" : "http-client-hint");
     }
 

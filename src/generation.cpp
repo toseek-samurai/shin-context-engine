@@ -8,6 +8,7 @@
 #include "document_lifecycle.h"
 #include "compact_terms.h"
 #include "generated_postings.h"
+#include "generated_row_decoder.h"
 #include "generated_io.h"
 #include "snapshot_verification.h"
 #include "source_read.h"
@@ -219,7 +220,7 @@ static std::string documents_jsonl(const std::vector<SourceDoc>& docs) {
             << ",\"topics\":" << json_string_array(doc.topics)
             << "}\n";
     }
-    return out.str();
+    return std::move(out).str();
 }
 
 static std::string decisions_jsonl(const std::vector<DecisionRow>& rows) {
@@ -243,7 +244,7 @@ static std::string decisions_jsonl(const std::vector<DecisionRow>& rows) {
             << ",\"topics\":" << json_string_array(row.topics)
             << "}\n";
     }
-    return out.str();
+    return std::move(out).str();
 }
 
 static std::string typed_references_jsonl(const std::vector<TypedReferenceRow>& rows) {
@@ -267,7 +268,7 @@ static std::string typed_references_jsonl(const std::vector<TypedReferenceRow>& 
             << ",\"topics\":" << json_string_array(row.topics)
             << "}\n";
     }
-    return out.str();
+    return std::move(out).str();
 }
 
 // Avoid repeatedly doubling a multi-megabyte stream while the input rows
@@ -286,11 +287,13 @@ static std::ostringstream row_stream(const Rows& rows, Estimate estimate) {
     return std::ostringstream(std::move(storage));
 }
 
-static std::string facts_jsonl(std::vector<FactRow> rows, const IncrementalSources::SegmentPlan& plan) {
-    auto out = row_stream(rows, [](const FactRow& row) {
-        return 640 + row.path.size() + row.title.size() + row.summary.size() + row.id.size() + row.source.size();
+static std::string facts_jsonl(std::vector<FactRow> rows, const FactPublicationPlan& plan,
+                              bool automatic) {
+    auto out = row_stream(rows, [automatic](const FactRow& row) {
+        return (automatic ? 232 : 640) + row.path.size() + row.title.size() + row.summary.size() + row.id.size() + row.source.size();
     });
     const auto render = [&](FactRow row) {
+        if (automatic && write_compact_fact(out, row)) return;
         out << "{"
             << "\"id\":" << json_string(row.id)
             << ",\"record_type\":" << json_string(row.record_type)
@@ -313,44 +316,21 @@ static std::string facts_jsonl(std::vector<FactRow> rows, const IncrementalSourc
         out << ",\"topics\":" << json_string_array(row.topics)
             << "}\n";
     };
-    std::size_t retained_bytes = 0;
     if (plan.ranges.empty()) {
         for (auto& row : rows) render(std::move(row));
     } else {
         for (const auto& range : plan.ranges) {
-            if (!range.retained.empty()) {
-                range.output->bytes = range.retained.size();
-                retained_bytes += range.retained.size();
-            } else {
-                const auto start = out.tellp();
-                for (auto i = range.begin; i < range.end; ++i) render(std::move(rows[i]));
-                range.output->bytes = static_cast<std::size_t>(out.tellp() - start);
-            }
+            if (range.prior_bytes) continue;
+            const auto start = out.tellp();
+            for (auto i = range.begin; i < range.end; ++i) render(std::move(rows[i]));
+            range.output().bytes = static_cast<std::size_t>(out.tellp() - start);
         }
     }
     if (!out) throw_index_error("fact-generation-failed", "Cannot render generated facts.");
-    auto fresh = std::move(out).str();
-    if (!retained_bytes) return fresh;
-
-    // All range lengths are known now. Copy the sealed spans directly to
-    // their final buffer without growing a stream around a large old image.
-    std::string joined;
-    if (retained_bytes > joined.max_size() - fresh.size())
-        throw_index_error("fact-generation-failed", "Generated facts exceed the string size limit.");
-    joined.reserve(retained_bytes + fresh.size());
-    std::string_view remaining = fresh;
-    for (const auto& range : plan.ranges) {
-        if (!range.retained.empty()) {
-            joined.append(range.retained);
-        } else {
-            const auto size = range.output->bytes;
-            if (size > remaining.size()) throw std::logic_error("Missing fresh fact range");
-            joined.append(remaining.substr(0, size));
-            remaining.remove_prefix(size);
-        }
-    }
-    if (!remaining.empty()) throw std::logic_error("Unexpected fresh fact range");
-    return joined;
+    // Retained ranges need their byte offsets and the fresh stream only.
+    // Drop the last row storage before allocating a contiguous publication.
+    if (!plan.old_to_new.empty()) std::vector<FactRow>{}.swap(rows);
+    return plan.join(std::move(out).str());
 }
 
 static std::string sections_jsonl(const std::vector<SectionRow>& rows) {
@@ -383,12 +363,13 @@ static std::string sections_jsonl(const std::vector<SectionRow>& rows) {
     return std::move(out).str();
 }
 
-static std::string links_jsonl(const std::vector<LinkRow>& rows) {
-    auto out = row_stream(rows, [](const LinkRow& row) {
-        return 192 + row.text.size() + row.path.size() + row.target.size() +
+static std::string links_jsonl(const std::vector<LinkRow>& rows, bool automatic) {
+    auto out = row_stream(rows, [automatic](const LinkRow& row) {
+        return (automatic ? 92 : 192) + row.text.size() + row.path.size() + row.target.size() +
                row.resolved_path.size() + row.source_symbol.size() + row.target_class.size();
     });
     for (const LinkRow& row : rows) {
+        if (automatic && write_compact_link(out, row)) continue;
         out << "{"
             << "\"path\":" << json_string(row.path)
             << ",\"line\":" << row.line
@@ -431,7 +412,7 @@ static std::string topics_jsonl(const Profile& profile, const std::map<std::stri
             << ",\"documents\":" << json_string_array(doc_ids)
             << "}\n";
     }
-    return out.str();
+    return std::move(out).str();
 }
 
 struct TermPostingWorkerState {
@@ -534,23 +515,30 @@ static PostingBatches build_term_postings(const GeneratedRows& rows, BuildPhaseT
     return batches;
 }
 
-static std::string row_offsets_tsv(const std::string& jsonl) {
-    std::ostringstream offsets_out;
-    long long offset = 0;
-    int row = 0;
+static std::string row_offsets_tsv(std::string_view jsonl, std::size_t row_count) {
+    // The count sizes the buffer only. Derive every offset from the final
+    // bytes, including retained ranges and rows without a trailing newline.
+    std::string result;
+    constexpr std::size_t max_hint = 64U * 1024 * 1024;
+    constexpr std::size_t estimated_row_bytes = 20;
+    result.reserve(std::min(row_count, max_hint / estimated_row_bytes) * estimated_row_bytes);
+    const auto number = [&](std::size_t value, char separator) {
+        char digits[std::numeric_limits<std::size_t>::digits10 + 1];
+        const auto end = std::to_chars(std::begin(digits), std::end(digits), value).ptr;
+        result.append(digits, end);
+        result.push_back(separator);
+    };
+    std::size_t row = 0;
     std::size_t pos = 0;
     while (pos < jsonl.size()) {
         const std::size_t newline = jsonl.find('\n', pos);
         const std::size_t end = newline == std::string::npos ? jsonl.size() : newline + 1;
-        const long long bytes = static_cast<long long>(end - pos);
-        if (bytes > 0) {
-            offsets_out << row << "\t" << offset << "\t" << bytes << "\n";
-            offset += bytes;
-            ++row;
-        }
+        number(row++, '\t');
+        number(pos, '\t');
+        number(end - pos, '\n');
         pos = end;
     }
-    return offsets_out.str();
+    return result;
 }
 
 static std::map<std::string, int> count_docs_by(const std::vector<SourceDoc>& docs, const std::string& field) {
@@ -595,7 +583,9 @@ static std::string manifest_json(const Profile& profile,
                           int broken_local_link_count,
                           const Json& document_lifecycle, const Json& project_files) {
     const auto glossary = generated_files.find(std::string(kSourceGlossaryFile));
-    std::ostringstream out;
+    auto out = row_stream(source_facts.sources, [](const SourceFactSource& source) {
+        return source.path.size() + source.content_hash.size() + source.status.size() + 96;
+    });
     out << "{\n"
         << "  \"schema_version\": \"shin.context.kb-enterprise.v1\",\n"
         << "  \"tool\": \"shin-context\",\n"
@@ -649,7 +639,10 @@ static std::string manifest_json(const Profile& profile,
         out << "    {\"path\":" << json_string(source.path)
             << ",\"status\":" << json_string(source.status)
             << ",\"content_hash\":" << json_string(source.content_hash)
-            << ",\"bytes\":" << source.byte_count << "}";
+            << ",\"bytes\":" << source.byte_count;
+        if (source_facts.file_routing && source.java_write_keys)
+            out << ",\"java_write_keys\":" << source.java_write_keys;
+        out << "}";
         if (i + 1 < source_facts.sources.size()) {
             out << ",";
         }
@@ -739,7 +732,7 @@ static std::string manifest_json(const Profile& profile,
         << "  \"warnings\": [],\n"
         << "  \"errors\": []\n"
         << "}\n";
-    return out.str();
+    return std::move(out).str();
 }
 
 static void append_generated_doc_rows(const Profile& profile,
@@ -775,15 +768,17 @@ static void append_generated_doc_rows(const Profile& profile,
 }
 
 static void append_generated_source_fact_rows(const Profile& profile, const fs::path& root,
-                                              GeneratedRows& rows, bool retain_source_rows, const ProjectFiles* project, IncrementalSources* reuse) {
+                                              GeneratedRows& rows, bool retain_source_rows, const ProjectFiles* project,
+                                              IncrementalSources* reuse, BuildPhaseTimings* timings, CandidateReads* candidate) {
     if (project && !retain_source_rows) {
         // The document offsets used by the decisions pass stay unchanged.
-        rows.source_facts = build_source_fact_rows(profile, root, project->sources, reuse, std::move(rows.facts), rows.links);
+        rows.source_facts = build_source_fact_rows(profile, root, project->sources, reuse, std::move(rows.facts),
+                                                  rows.links, timings, candidate);
         rows.facts = std::move(rows.source_facts.rows);
     } else {
-        rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources, reuse, {}, rows.links)
+        rows.source_facts = project ? build_source_fact_rows(profile, root, project->sources, reuse, {}, rows.links, timings)
                                     : build_source_fact_rows(profile, root, enumerate_source_fact_paths(profile, root),
-                                                             nullptr, {}, rows.links);
+                                                             nullptr, {}, rows.links, timings);
     }
     const auto append = [retain_source_rows](auto& combined, auto& source) {
         if (retain_source_rows) {
@@ -1040,12 +1035,16 @@ static void sort_generated_rows(GeneratedRows& rows) {
 }
 
 static GeneratedRows build_generated_rows(const Profile& profile, const fs::path& root,
-                                          bool retain_source_rows, BuildPhaseTimings* timings = nullptr, IncrementalSources* reuse = nullptr) {
+                                          bool retain_source_rows, BuildPhaseTimings* timings = nullptr,
+                                          IncrementalSources* reuse = nullptr, const WorktreeInventory* expected = nullptr,
+                                          const CandidateReadProvider& candidate = {}) {
     GeneratedRows rows;
     auto phase_start = SteadyClock::now();
     std::optional<ProjectFiles> project;
     if (profile.automatic_project_files) {
-        project = ProjectFiles::scan(profile, root);
+        project = ProjectFiles::scan(profile, root, {}, {}, expected ? ProjectFiles::Scan::verification
+                                                                   : ProjectFiles::Scan::reconciliation);
+        if (expected) expected->require_selection(project->documents, project->sources, project->exclusions);
         if (reuse) reuse->begin(project->sources);
         rows.project_files = project->summary();
         rows.project_files["git_ignore_directories"] = project->exclusions.directories;
@@ -1077,7 +1076,9 @@ static GeneratedRows build_generated_rows(const Profile& profile, const fs::path
     }
 
     phase_start = SteadyClock::now();
-    append_generated_source_fact_rows(profile, root, rows, retain_source_rows, project ? &*project : nullptr, reuse);
+    auto* reads = project && reuse && !expected && !retain_source_rows && candidate ? candidate() : nullptr;
+    append_generated_source_fact_rows(profile, root, rows, retain_source_rows, project ? &*project : nullptr,
+                                      reuse, timings, reads);
     if (project) {
         // Documents and lexical source spans must be views of the same bytes.
         auto source = rows.source_facts.sources.begin();
@@ -1145,7 +1146,6 @@ static GeneratedOutput render_generated_output(const Profile& profile,
                                         GeneratedRows& rows,
                                         BuildPhaseTimings* timings, IncrementalSources* reuse) {
     GeneratedOutput generated;
-    generated.fact_count = static_cast<int>(rows.facts.size());
     generated.document_count = static_cast<int>(rows.docs.size());
     generated.section_count = static_cast<int>(rows.sections.size());
     generated.link_count = static_cast<int>(rows.links.size());
@@ -1161,15 +1161,17 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     for (auto& file : rows.source_facts.sources) {
         decltype(file.descriptions){}.swap(file.descriptions);
         decltype(file.behaviors){}.swap(file.behaviors);
+        decltype(file.native_bodies){}.swap(file.native_bodies);
     }
     if (!glossary.empty()) generated.files.emplace(kSourceGlossaryFile, std::move(glossary));
     // The publication no longer needs individual edges after sorting.
     // Release their paths and owner strings before the postings and fact
     // buffers reach their peak. Keep the serialized artifact exactly once.
-    generated.files[(kGeneratedDir / "links.jsonl").generic_string()] = links_jsonl(rows.links);
+    generated.files[(kGeneratedDir / "links.jsonl").generic_string()] = links_jsonl(rows.links, profile.automatic_project_files);
     std::vector<LinkRow>().swap(rows.links);
-    generated.files[(kGeneratedDir / "document-rows.json").generic_string()] = render_document_row_index(rows);
-    const auto plan = reuse ? reuse->plan_facts(rows.facts) : IncrementalSources::SegmentPlan{};
+    auto plan = reuse ? reuse->plan_facts(rows.facts) : FactPublicationPlan{};
+    generated.fact_count = static_cast<int>(plan.ranges.empty() ? rows.facts.size() : plan.published_rows);
+    generated.files[(kGeneratedDir / "document-rows.json").generic_string()] = render_document_row_index(rows, &plan);
     if (timings) timings->json_render_ms += elapsed_ms_since(phase_start);
     phase_start = SteadyClock::now();
     // A batch owns a contiguous row range. Keep the maps stable until the
@@ -1182,12 +1184,15 @@ static GeneratedOutput render_generated_output(const Profile& profile,
             static_cast<std::uint32_t>(generated.fact_count), static_cast<std::uint32_t>(rows.decisions.size()),
             static_cast<std::uint32_t>(rows.contracts.size()), static_cast<std::uint32_t>(rows.runbooks.size())};
         const bool incremental = reuse && !plan.old_to_new.empty();
+        const auto prior = incremental ? reuse->previous_terms() : IncrementalSources::TermView{};
         auto rendered = incremental ?
-            merge_generated_terms(reuse->previous_terms(), plan.old_to_new, batches, counts, timings) :
+            merge_generated_terms(prior.bytes, plan.old_to_new, batches, counts, timings) :
             encode_generated_terms(std::move(batches), counts, timings);
         if (incremental) {
             reuse->copied_postings = rendered.copied;
             reuse->remapped_postings = rendered.remapped;
+            reuse->retained_term_records = rendered.retained_records;
+            reuse->retained_term_bytes = rendered.retained_bytes;
         }
         if (timings != nullptr) {
             timings->term_render_ms += elapsed_ms_since(phase_start);
@@ -1215,9 +1220,8 @@ static GeneratedOutput render_generated_output(const Profile& profile,
     generated.files[(kGeneratedDir / "decisions.jsonl").generic_string()] = decisions_jsonl(rows.decisions);
     generated.files[(kGeneratedDir / "contracts.jsonl").generic_string()] = typed_references_jsonl(rows.contracts);
     generated.files[(kGeneratedDir / "runbooks.jsonl").generic_string()] = typed_references_jsonl(rows.runbooks);
-    auto& fact_bytes = generated.files[(kGeneratedDir / "facts.jsonl").generic_string()];
-    fact_bytes = facts_jsonl(std::move(rows.facts), plan);
-    if (reuse) reuse->seal_segments(fact_bytes, generated.files.at((kGeneratedDir / "terms.lex").generic_string()));
+    // Consume the vocabulary before joining retained facts. Its per-file
+    // strings can otherwise overlap both large lexical artifacts.
     if (rows.source_facts.file_routing) {
         auto& output = generated.files[std::string(kSourceRoutingFile)];
         // The vocabulary and the serialized table coexist during this
@@ -1235,15 +1239,24 @@ static GeneratedOutput render_generated_output(const Profile& profile,
             output.push_back('\n');
         }
     }
+    auto& fact_bytes = generated.files[(kGeneratedDir / "facts.jsonl").generic_string()];
+    fact_bytes = facts_jsonl(std::move(rows.facts), plan, profile.automatic_project_files);
+    plan = {};
+    if (reuse) reuse->seal_segments(fact_bytes, generated.files.at((kGeneratedDir / "terms.lex").generic_string()));
     if (timings != nullptr) {
         timings->json_render_ms += elapsed_ms_since(phase_start);
     }
 
     phase_start = SteadyClock::now();
-    for (const auto* name : {"sections", "decisions", "contracts", "runbooks", "facts"}) {
-        const auto& content = generated.files.at((kGeneratedDir / (std::string(name) + ".jsonl")).generic_string());
-        generated.files[(kGeneratedDir / (std::string(name) + ".index.tsv")).generic_string()] = row_offsets_tsv(content);
-    }
+    const auto offsets = [&](const std::string& name, std::size_t count) {
+        const auto& content = generated.files.at((kGeneratedDir / (name + ".jsonl")).generic_string());
+        generated.files[(kGeneratedDir / (name + ".index.tsv")).generic_string()] = row_offsets_tsv(content, count);
+    };
+    offsets("sections", generated.section_count);
+    offsets("decisions", rows.decisions.size());
+    offsets("contracts", rows.contracts.size());
+    offsets("runbooks", rows.runbooks.size());
+    offsets("facts", generated.fact_count);
     if (timings != nullptr) {
         timings->row_index_render_ms += elapsed_ms_since(phase_start);
     }
@@ -1270,10 +1283,56 @@ static thread_local std::uint64_t generation_executions = 0;
 
 std::uint64_t generation_execution_count() { return generation_executions; }
 
-GeneratedOutput generate_outputs(const Profile& profile, const fs::path& root, BuildPhaseTimings* timings, IncrementalSources* reuse) {
+// A staged update needs both an independent expectation and a live audit.
+// Derive both from the same post-build reads, before rendering releases the
+// rows. No stamp, digest or body comes from the candidate or its manifest.
+GeneratedOutput ValidationGeneration::generate_opening(const RuntimeOptions& options, const WorktreeInventory& expected,
+                                                       AuditedWorktree& observation) {
+    ++generation_executions;
+    auto* reuse = options.incremental_sources.get();
+    BuildPhaseTimings timings;
+    const auto start = SteadyClock::now();
+    auto rows = build_generated_rows(options.profile, options.root, false, &timings, reuse, &expected);
+    auto& inventory = observation.inventory;
+    inventory.exclusions = ProjectIgnoreBinding::from_summary(rows.project_files);
+    inventory.source_fact_candidate_files = rows.source_facts.candidate_file_count;
+    inventory.source_fact_capped_files = rows.source_facts.capped_file_count;
+    for (const auto& file : rows.source_facts.sources) {
+        if (!file.has_metadata || file.status != "scanned" || file.byte_count != file.metadata.byte_count)
+            throw_source_changed_during_verification("verify-source-metadata");
+        inventory.source_facts.emplace_hint(inventory.source_facts.end(), file.path,
+            WorktreeSourceState{file.path, file.status, file.content_hash, file.byte_count, file.metadata, true});
+    }
+    if (inventory.source_fact_capped_files ||
+        inventory.source_facts.size() != static_cast<std::size_t>(inventory.source_fact_candidate_files))
+        throw_source_changed_during_verification("enumerate-source-entry");
+    // build_generated_rows already compared both reads of each document.
+    for (const auto& doc : rows.docs) {
+        auto state = inventory.source_facts.at(doc.path);
+        state.status.clear();
+        inventory.documents.emplace_hint(inventory.documents.end(), doc.path, std::move(state));
+    }
+    observation.audit.scanned_files = inventory.source_facts.size();
+    const auto rows_ms = elapsed_ms_since(start);
+    const auto fence = SteadyClock::now();
+    require_worktree_stable(options, inventory);
+    const auto fence_ms = elapsed_ms_since(fence);
+    const auto rendering = SteadyClock::now();
+    auto output = render_generated_output(options.profile, rows, nullptr, reuse);
+    const auto select_ms = timings.read_sources_ms + timings.document_rows_ms;
+    // The per-file interval is nested in row construction. Report disjoint
+    // wall times, never the sum of individual readers' running times.
+    input_timings_ = {{"input_select_ms", select_ms}, {"input_extract_ms", timings.source_extract_ms},
+        {"input_assemble_ms", std::max(0.0, rows_ms - select_ms - timings.source_extract_ms)},
+        {"input_fence_ms", fence_ms}, {"input_render_ms", elapsed_ms_since(rendering)}};
+    return output;
+}
+
+GeneratedOutput generate_outputs(const Profile& profile, const fs::path& root, BuildPhaseTimings* timings,
+                                 IncrementalSources* reuse, const CandidateReadProvider& candidate) {
     ++generation_executions;
     const auto total_start = SteadyClock::now();
-    auto rows = build_generated_rows(profile, root, /*retain_source_rows=*/false, timings, reuse);
+    auto rows = build_generated_rows(profile, root, /*retain_source_rows=*/false, timings, reuse, nullptr, candidate);
     GeneratedOutput output = render_generated_output(profile, rows, timings, reuse);
     if (timings != nullptr) {
         timings->total_generate_ms = elapsed_ms_since(total_start);
@@ -1307,17 +1366,6 @@ static Json generated_counts_json(const GeneratedOutput& generated) {
     };
 }
 
-struct GeneratedDrift {
-    std::vector<std::string> missing_files;
-    std::vector<std::string> stale_files;
-    int broken_local_links = 0;
-
-    bool current(bool diagnostic_broken_links) const noexcept {
-        return missing_files.empty() && stale_files.empty() &&
-               (diagnostic_broken_links || broken_local_links == 0);
-    }
-};
-
 struct GeneratedFileComparison {
     bool equal = true;
     std::uintmax_t bytes = 0;
@@ -1345,6 +1393,65 @@ bool generated_file_matches(const fs::path& path, std::string_view expected) {
     return compare_generated_file(path, expected).equal;
 }
 
+GeneratedDrift compare_generated_files(const RuntimeOptions& options, const GeneratedOutput& generated,
+                                       std::string* observed_id) {
+    enum class Status { equal, missing, stale };
+    struct Check {
+        const std::string& path;
+        const std::string& bytes;
+        Status status = Status::equal;
+    };
+    std::vector<Check> checks;
+    std::vector<std::uintmax_t> sizes;
+    checks.reserve(generated.files.size());
+    sizes.reserve(generated.files.size());
+    for (const auto& [path, expected] : generated.files) {
+        checks.push_back({path, expected});
+        sizes.push_back(expected.size());
+    }
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    if (observed_id) observed_id->clear();
+    const auto compare = [&](std::size_t i) {
+        auto& [path, expected, status] = checks[i];
+        const auto file = options.out_root / path;
+        if (!fs::exists(file)) {
+            status = Status::missing;
+            return;
+        }
+        const auto size = fs::file_size(file);
+        if (observed_id && path == manifest) {
+            // This unique entry owns the ID. Even after drift, consume the
+            // entire observed stream, including a mismatching tail.
+            std::string_view remaining = expected;
+            bool equal = size == expected.size();
+            const auto actual = stream_snapshot_file(file, size, [&](std::string_view block) {
+                if (!equal) return;
+                equal = remaining.starts_with(block);
+                if (equal) remaining.remove_prefix(block.size());
+            });
+            *observed_id = actual.content_hash;
+            if (!equal || !remaining.empty()) status = Status::stale;
+        } else if (size != expected.size() || !generated_file_matches(file, expected)) {
+            status = Status::stale;
+        }
+    };
+    // Respect a tighter enclosing budget and retain the serial order for
+    // standalone commands. Large refresh artifacts can use two streams.
+    if (options.validation_generation && options.profile.automatic_project_files) {
+        const ScopedWorkerLimit limit(2);
+        hash_snapshot_artifacts(sizes, compare);
+    } else {
+        for (std::size_t i = 0; i < checks.size(); ++i) compare(i);
+    }
+    GeneratedDrift drift;
+    drift.broken_local_links = generated.broken_local_link_count;
+    for (const auto& check : checks) {
+        if (check.status == Status::missing) drift.missing_files.push_back(check.path);
+        if (check.status == Status::stale) drift.stale_files.push_back(check.path);
+    }
+    return drift;
+}
+
 static GeneratedDrift inspect_generated_output_drift(const RuntimeOptions& options, const GeneratedOutput& generated) {
     std::set<std::string> expected_files;
     for (const auto& [path, content] : generated.files) {
@@ -1352,23 +1459,7 @@ static GeneratedDrift inspect_generated_output_drift(const RuntimeOptions& optio
         expected_files.insert(path);
     }
     verify_snapshot_filesystem(options.out_root, expected_files);
-    GeneratedDrift drift;
-    drift.broken_local_links = generated.broken_local_link_count;
-    for (const auto& [path, expected] : generated.files) {
-        fs::path full_path = options.out_root / path;
-        if (!fs::exists(full_path)) {
-            drift.missing_files.push_back(path);
-            continue;
-        }
-        if (fs::file_size(full_path) != expected.size()) {
-            drift.stale_files.push_back(path);
-            continue;
-        }
-        if (!generated_file_matches(full_path, expected)) {
-            drift.stale_files.push_back(path);
-        }
-    }
-    return drift;
+    return compare_generated_files(options, generated);
 }
 
 static void emit_build_result(const RuntimeOptions& options, const GeneratedOutput& generated, bool published) {

@@ -197,7 +197,7 @@ std::string preview_from_line_range(const std::vector<std::string>& lines,
                                     std::size_t max_chars);
 std::string extract_json_key_line(const std::string& line);
 
-Profile make_profile(const std::string& id, const fs::path& profile_dir);
+Profile make_profile(const std::string& id, const fs::path& profile_dir, std::string* validated_bytes = nullptr);
 std::optional<std::string> find_existing_adoption_marker(const fs::path& root);
 std::vector<std::string> detect_topics(const Profile& profile,
                                        const std::string& path,
@@ -239,11 +239,13 @@ EvidenceProvenance infer_record_evidence_provenance(const std::string& path,
 bool evidence_kind_valid(std::string_view value) noexcept;
 bool verification_level_valid(std::string_view value) noexcept;
 SourceFactPathResult enumerate_source_fact_paths(const Profile& profile, const fs::path& root);
+class CandidateReads;
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root);
 SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::path& root,
                                             const SourceFactPathResult& paths, IncrementalSources* reuse = nullptr,
                                             std::vector<FactRow> document_facts = {},
-                                            std::span<const LinkRow> document_links = {});
+                                            std::span<const LinkRow> document_links = {},
+                                            BuildPhaseTimings* timings = nullptr, CandidateReads* candidate = nullptr);
 SourceScanCorpus build_source_scan_corpus(const Profile& profile, const fs::path& root);
 void add_source_fact_row(std::vector<FactRow>& rows,
                          const Profile& profile,
@@ -272,7 +274,7 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
                                  const std::string& path, const std::string& content,
                                  std::vector<FactRow>& rows, SourceRelationInputs& relations,
                                  const SourceMembership& selected_paths, bool file_routing = false,
-                                 SyntaxChunking* routing = nullptr);
+                                 SyntaxChunking* routing = nullptr, SourceFactSource* source = nullptr);
 void apply_syntax_source_facts(const Profile& profile, const std::string& path,
                                const SyntaxFacts& syntax, const std::vector<std::string>& lines,
                                std::string& language, std::vector<FactRow>& rows,
@@ -290,9 +292,13 @@ void scan_retool_source_facts(const Profile& profile,
 void finalize_retool_source_facts(const Profile& profile, std::span<FactRow> rows);
 DiscoveryResult discover_project(const fs::path& root, const ProjectFiles* project = nullptr);
 
+// Called synchronously, at most once, after live discovery and document
+// parsing. A declined handoff leaves the ordinary pinned reads in place.
+using CandidateReadProvider = std::function<CandidateReads*()>;
 GeneratedOutput generate_outputs(const Profile& profile,
                                  const fs::path& root,
-                                 BuildPhaseTimings* timings = nullptr, IncrementalSources* reuse = nullptr);
+                                 BuildPhaseTimings* timings = nullptr, IncrementalSources* reuse = nullptr,
+                                 const CandidateReadProvider& candidate = {});
 int run_build(const RuntimeOptions& options);
 int run_check(const RuntimeOptions& options);
 int run_vacuum(const RuntimeOptions& options, const std::vector<std::string>& args);
@@ -312,7 +318,8 @@ bool section_has_non_body_query_match(const SectionRow& row, const PreparedTermG
                                      bool include_document_identity = true);
 std::vector<FieldMatchInput> fact_match_fields(const FactRow& row, const FieldKeyPlan* plan = nullptr);
 bool identifier_word_boundary(std::string_view text, std::size_t index);
-std::string render_document_row_index(const GeneratedRows& rows);
+struct FactPublicationPlan;
+std::string render_document_row_index(const GeneratedRows& rows, const FactPublicationPlan* plan = nullptr);
 std::set<std::string> whole_document_paths(const RuntimeOptions& options, const Json* manifest = nullptr);
 RetrievalUnitKey retrieval_unit_key(const SectionRow& row, const std::set<std::string>& documents);
 RetrievalUnitKey retrieval_unit_key(const FactRow& row, const std::set<std::string>& documents);
@@ -512,6 +519,10 @@ void for_each_generated_fact_matching_terms(
 GeneratedPathProbe probe_generated_path(const RuntimeOptions& options,
                                         const std::string& path,
                                         std::size_t max_rows_per_store = 512);
+// Only facts.jsonl is ordered by (path, line). These are identifier
+// lines, not proof that a declaration encloses the requested interval.
+GeneratedPathProbe probe_fact_lines(const RuntimeOptions& options, const std::string& path,
+                                    int first, int last, std::size_t max_rows);
 void for_each_jsonl_line_if_exists(const fs::path& path,
                                    const std::function<void(const std::string&)>& handle);
 SectionRow parse_section_row(std::string_view line);

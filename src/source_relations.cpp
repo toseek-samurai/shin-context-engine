@@ -170,13 +170,15 @@ bool jsx_usage_site(const GraphLink& link) noexcept {
 std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationInputs>& inputs,
                                              const std::set<std::string>& indexed_paths,
                                              std::span<const LinkRow> documents) {
-    using Key = std::pair<std::string, std::string>;
-    std::map<Key, std::vector<const SourceBinding*>> bindings;
+    // Inputs are immutable through the join. No consumer may pick one
+    // declaration from an ambiguous key, so retain just that distinction.
+    using Key = std::pair<std::string_view, std::string_view>;
+    std::map<Key, const SourceBinding*> bindings;
     CSharpTypes csharp_types;
     std::map<std::string_view, std::string_view> namespaces;
     std::vector<LinkRow> links;
     std::size_t input_count = 0;
-    std::set<std::pair<std::string_view, std::string_view>> imported_symbols;
+    std::set<Key> imported_symbols;
     std::set<std::string_view> csharp_receiver_members;
     const auto local_symbol = [](std::string_view scope) {
         return scope.starts_with(kPythonSymbolScope) || scope.starts_with(kScriptExportScope) || scope.starts_with(kScriptLocalScope) ||
@@ -193,6 +195,18 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
         }
     }
     links.reserve(input_count);
+    // Repeated imports can share a verified target from the immutable
+    // indexed set. A collision or a new spelling requires a fresh check.
+    std::array<std::string_view, 2048> targets{};
+    const auto target_valid = [&](const std::string& path) {
+        if (path.empty() || project_path_too_long(path)) return false;
+        auto& slot = targets[std::hash<std::string_view>{}(path) % targets.size()];
+        if (slot == path) return true;
+        const auto found = indexed_paths.find(path);
+        if (found == indexed_paths.end() || !relative_source_path(*found)) return false;
+        slot = *found;
+        return true;
+    };
     for (const SourceRelationInputs& input : inputs) {
         for (const SourceBinding& binding : input.bindings) {
             if (binding.scope == "csharp-type") {
@@ -214,7 +228,8 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             require_relation_budget(++input_count);
             if (!binding.scope.empty() && !binding.symbol.empty() &&
                 indexed_paths.contains(binding.declaration_path)) {
-                bindings[{binding.scope, binding.symbol}].push_back(&binding);
+                auto [at, unique] = bindings.emplace(Key{binding.scope, binding.symbol}, &binding);
+                if (!unique) at->second = nullptr;
                 if (binding.scope.starts_with("member:property:") && !input.namespaces.empty())
                     namespaces.emplace(binding.declaration_path, input.namespaces.front());
             }
@@ -224,8 +239,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             if (!source_relation_kind(link.kind) || !indexed_paths.contains(link.path)) {
                 throw std::logic_error("Invalid structural source relation adapter output.");
             }
-            link.status = relative_source_path(link.resolved_path) && indexed_paths.contains(link.resolved_path)
-                              ? "resolved" : "unresolved";
+            link.status = target_valid(link.resolved_path) ? "resolved" : "unresolved";
             if (link.status != "resolved") link.resolved_path.clear();
             links.push_back(std::move(link));
         }
@@ -264,15 +278,15 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             // Dependency names can designate external packages. Only a
             // matching in-project declaration is evidence of a local edge.
             if (function_reference_kind(reference.kind) &&
-                (found == bindings.end() || found->second.size() != 1 || !found->second.front()->function_value))
+                (found == bindings.end() || !found->second || !found->second->function_value))
                 continue;
             if (found == bindings.end() && (reference.scope.starts_with("member:") ||
                 reference.kind == "source-dependency" || reference.kind == "source-implements" ||
                 reference.kind == "source-resource-binding")) continue;
             std::string target;
             std::string status = "unresolved";
-            if (found != bindings.end() && found->second.size() == 1) {
-                const auto& binding = *found->second.front();
+            if (found != bindings.end() && found->second) {
+                const auto& binding = *found->second;
                 if (reference.member_arity && binding.member_arity != reference.member_arity) continue;
                 if (reference.kind == "source-member") {
                     const auto ns = namespaces.find(binding.declaration_path);
@@ -280,7 +294,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                                                           ns->second) == input.namespaces.end()) continue;
                 }
                 target = binding.payload_path.empty() ? binding.declaration_path : binding.payload_path;
-                if (relative_source_path(target) && indexed_paths.contains(target)) status = "resolved";
+                if (target_valid(target)) status = "resolved";
             } else if (found != bindings.end()) {
                 status = "ambiguous";
             }
@@ -291,7 +305,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             links.push_back({reference.path, reference.kind, reference.target_symbol,
                              reference.target_symbol, status, std::move(target), reference.line});
             if (status == "resolved") {
-                const auto& binding = *found->second.front();
+                const auto& binding = *found->second;
                 if (!binding.declared_name.empty()) links.back().target = binding.declared_name;
                 if (binding.payload_path.empty() && binding.end_line >= binding.line && binding.line > 0) {
                     if (binding.range_origin != "rsx-opening-tag" && binding.range_origin != "syntax-declaration")
@@ -315,7 +329,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             if (!indexed_paths.contains(import.path)) continue;
             std::set<std::string> matched;
             for (const std::string& candidate : import.candidates) {
-                if (relative_source_path(candidate) && indexed_paths.contains(candidate)) matched.insert(candidate);
+                if (target_valid(candidate)) matched.insert(candidate);
             }
             const std::string status = matched.empty() ? "unresolved" : matched.size() == 1 ? "resolved" : "ambiguous";
             links.push_back({import.path, "source-import", import.target, import.target, status,
@@ -339,11 +353,52 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
 namespace {
 enum class LinkText { retain, discard };
 
+// Merge the two existing sorted indexes. Equal declaration keys get the
+// same ID whether they appear as callers, callees or both. A leaf owns
+// an empty range. No third name table or sort is needed.
+void index_call_vertices(SourceGraph& graph) {
+    const auto caller = [&](std::size_t i) {
+        const auto& row = graph.links[graph.calls_by_owner[i]];
+        return std::tie(row.source_symbol, row.path, row.source_start_line);
+    };
+    const auto callee = [&](std::size_t i) {
+        const auto& row = graph.links[graph.named_callers[i]];
+        return std::tie(row.target, row.resolved_path, row.target_start_line);
+    };
+    static_assert(2 * kMaxRelationInputs < GraphLink::absent);
+    const auto out = graph.calls_by_owner.size(), in = graph.named_callers.size();
+    std::size_t i = 0, j = 0;
+    while (i < out || j < in) {
+        const auto key = j == in || (i < out && caller(i) < callee(j)) ? caller(i) : callee(j);
+        const auto vertex = static_cast<std::uint32_t>(graph.call_offsets.size());
+        graph.call_offsets.push_back(static_cast<std::uint32_t>(i));
+        while (i < out && caller(i) == key)
+            graph.links[graph.calls_by_owner[i++]].owner = vertex;
+        while (j < in && callee(j) == key) {
+            auto& row = graph.links[graph.named_callers[j++]];
+            // Only direct calls to observed declarations establish a hop.
+            if (row.kind == "source-call" && row.status == "resolved" && row.source_start_line > 0 &&
+                row.target_start_line > 0 && row.resolution.range_origin == "syntax-declaration")
+                row.destination = vertex;
+        }
+    }
+    graph.call_offsets.push_back(static_cast<std::uint32_t>(out));
+    graph.call_offsets.shrink_to_fit();
+}
+
 SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
     const fs::path path = options.out_root / kGeneratedDir / "links.jsonl";
     SourceGraph graph;
     const auto& empty = *graph.relation_labels.emplace().first;
-    const std::string* last_symbol = &empty;
+    // Bounded construction scratch. Collisions only lose sharing, never
+    // identity. No hash table survives on the resident reader.
+    std::array<const std::string*, 2048> spellings{};
+    const auto spelling = [&](std::string& value) -> const std::string& {
+        if (value.empty()) return empty;
+        auto& slot = spellings[std::hash<std::string_view>{}(value) % spellings.size()];
+        if (!slot || *slot != value) slot = &graph.relation_strings.emplace_back(std::move(value));
+        return *slot;
+    };
     const auto label = [&](std::string& value) -> const std::string& {
         // Kind and status also occur on document links. Preserve unknown
         // spellings without growing a dictionary with every distinct value.
@@ -353,6 +408,17 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         const auto it = graph.relation_labels.find(value);
         if (it != graph.relation_labels.end()) return *it;
         return graph.relation_strings.emplace_back(std::move(value));
+    };
+    const auto resolution = [&](LinkRow& row) -> const GraphResolution& {
+        // Runs of calls usually share all four fields. Reuse the record
+        // only on an exact match, including receiver and dispatch kind.
+        if (!graph.links.empty()) {
+            const auto& prior = graph.links.back().resolution;
+            if (prior.key() == std::tie(row.call_resolution, row.target_range_origin,
+                                        row.resolution_reason, row.target_class)) return prior;
+        }
+        return *graph.resolutions.insert({label(row.target_range_origin), label(row.resolution_reason),
+                                          std::move(row.target_class), row.call_resolution}).first;
     };
     auto append = [&](std::string_view line) {
         require_relation_budget(graph.links.size() + 1);
@@ -392,19 +458,13 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         // use only locators and typed targets, so discard it one row at a time.
         const auto& display = text == LinkText::retain && !link.text.empty()
             ? graph.relation_strings.emplace_back(std::move(link.text)) : empty;
-        // Most edges have no source symbol. Consecutive calls often have
-        // the same spelling. Share only the string, never the owner location.
-        const auto* symbol = &empty;
-        if (!link.source_symbol.empty()) {
-            if (*last_symbol != link.source_symbol)
-                last_symbol = &graph.relation_strings.emplace_back(std::move(link.source_symbol));
-            symbol = last_symbol;
-        }
-        graph.links.push_back({*source, label(link.kind), display, std::move(link.target),
-            label(link.status), *destination, link.line, link.target_start_line, link.target_end_line,
-            label(link.target_range_origin), *symbol, link.source_start_line,
-            label(link.resolution_reason), link.target_class.empty() ? empty :
-                *graph.target_classes.emplace(std::move(link.target_class)).first, link.call_resolution});
+        const auto& kind = !graph.links.empty() && graph.links.back().kind == link.kind
+            ? graph.links.back().kind : label(link.kind);
+        const auto& status = !graph.links.empty() && graph.links.back().status == link.status
+            ? graph.links.back().status : label(link.status);
+        graph.links.push_back({*source, kind, display, spelling(link.target),
+            status, *destination, spelling(link.source_symbol), resolution(link),
+            link.line, link.target_start_line, link.target_end_line, link.source_start_line});
         const auto& edge = graph.links.back();
         if (!edge.source_symbol.empty() && (edge.kind == "source-call" || edge.kind == "source-construct"))
             graph.calls_by_owner.push_back(index);
@@ -451,6 +511,7 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         return std::tie(left.source_symbol, left.path, left.source_start_line, a) <
                std::tie(right.source_symbol, right.path, right.source_start_line, b);
     });
+    index_call_vertices(graph);
     return graph;
 }
 

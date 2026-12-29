@@ -2,6 +2,7 @@
 #include "compact_terms.h"
 #include "generated_io.h"
 #include "snapshot_verification.h"
+#include <future>
 
 #ifdef _WIN32
 #include "shin/windows/file.h"
@@ -291,7 +292,8 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
                                  std::uintmax_t maximum_payload_bytes,
                                  std::uintmax_t maximum_file_bytes,
                                  const std::function<void(std::string_view)>& consume,
-                                 unsigned readers) {
+                                 unsigned readers,
+                                 const std::function<void()>& independent_audit = {}) {
     if (shin::generated_io::publication_in_progress(out_root)) {
         throw CliError(
             "publication-incomplete", "index",
@@ -497,9 +499,21 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
         for (const auto& entry : snapshot.files) order.push_back(&entry.second);
         std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->bytes > b->bytes; });
         std::vector<FileFingerprint> verified(order.size());
-        parallel_for_indices(order.size(), [&](std::size_t i) {
+        const auto verify_slot = [&](std::size_t i) {
             verified[i] = verify_file(*order[i]);
-        }, readers);
+        };
+        // Keep the manifest, layout and size gates before either task. An
+        // audit cannot read the provisional snapshot or publish its result.
+        constexpr unsigned audit_readers = 2;
+        if (independent_audit && readers == kRefreshSnapshotReaders &&
+            worker_count_for_items(readers) == readers) {
+            auto artifacts = std::async([&] {
+                parallel_for_indices(order.size(), verify_slot, readers - audit_readers);
+            });
+            const ScopedWorkerLimit limit(audit_readers);
+            independent_audit();
+            artifacts.get();
+        } else parallel_for_indices(order.size(), verify_slot, readers);
         for (std::size_t i = 0; i < order.size(); ++i)
             snapshot.fingerprints.emplace(order[i]->path, std::move(verified[i]));
     } else {
@@ -526,9 +540,11 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
 }
 
 VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root, std::uintmax_t maximum_payload_bytes,
-                                       std::uintmax_t maximum_file_bytes) {
+                                       std::uintmax_t maximum_file_bytes,
+                                       const std::function<void()>& independent_audit) {
     static_assert(kRefreshSnapshotReaders <= kMaxVerificationReaders);
-    return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, {}, kRefreshSnapshotReaders);
+    return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, {}, kRefreshSnapshotReaders,
+                           independent_audit);
 }
 
 Json verified_snapshot_description(const VerifiedSnapshot& snapshot) {

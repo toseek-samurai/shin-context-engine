@@ -248,7 +248,9 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
     else { output += paths; output += coordinates; }
     for (const auto& body : bodies)
         require_view(body.at("state") == "complete" && body.at("text").is_string());
-    output += "Not execution/answer proof. For omitted target_symbol, query that symbol; otherwise inspect/read the returned path.\n";
+    constexpr std::string_view note =
+        "Not execution/answer proof. For omitted target_symbol, query that symbol; otherwise inspect/read the returned path.\n";
+    output += note;
     for (std::size_t i = 0; i < bodies.size(); ++i) {
         const auto& body = bodies[i];
         Json locator = context ? Json::array() : Json::object();
@@ -307,7 +309,7 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         const auto rank = [&](std::size_t i) {
             const auto& body = bodies[i];
             const auto origin = body.value("range_origin", "");
-            if (!incoming && origin == "operation-window") return 0;
+            if (!incoming && (origin == "operation-window" || body.value("guarded_operation", false))) return 0;
             if (body.value("role", "") == "related") {
                 if (incoming)
                     return origin == "declared-reference-site" ? 0 : 5;
@@ -374,7 +376,22 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         // Compressing omissions must never displace an admitted excerpt.
         available += room - space;
         for (const auto i : order) if (admit(i)) added = true;
-        if (added) output.replace(guide_at, short_guide.size(), grouped_guide);
+        // Only the grouped-line format has a shorter guide. Leave
+        // individual labels and ordinary single-line responses alone.
+        constexpr std::string_view brief =
+            "Use bound SOURCE (locator_columns). Join TEXT JSON from Lline+byte, even mid-line. Count newlines. No execution proof. Read gaps.\n";
+        constexpr auto saving = grouped_guide.size() + note.size() - brief.size();
+        static_assert(brief.size() < grouped_guide.size() + note.size());
+        bool compact = false;
+        if (std::any_of(individual.begin(), individual.end(), [](const auto& part) { return !part.empty(); })) {
+            available += saving;
+            for (const auto i : order) if (admit(i)) compact = true;
+            if (!compact) available -= saving;
+        }
+        if (compact) {
+            output.replace(guide_at, short_guide.size() + note.size(), brief);
+            added = true;
+        } else if (added) output.replace(guide_at, short_guide.size(), grouped_guide);
         // Prefer individual line labels for higher priority fragments when
         // there is room. If nothing was gained, restore the original view.
         for (const auto i : order) {

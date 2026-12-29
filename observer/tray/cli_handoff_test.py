@@ -1,5 +1,6 @@
 """Real Monitor CLI pipes and AppKit exit, without an installation or network."""
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -42,13 +43,19 @@ with tempfile.TemporaryDirectory(prefix='shin-monitor-cli-') as temporary:
     for mode in ('project-ready', 'project-error', 'project-service-error'):
         project_cli = base / ('fake-' + mode)
         arguments = base / (mode + '.args')
+        environment = dict(os.environ, SHIN_FIXTURE_VALUE='retained')
+        environment.pop('MallocSpaceEfficient', None)
+        if mode == 'project-error':
+            environment['MallocSpaceEfficient'] = '0'
+        expected = environment.get('MallocSpaceEfficient', '1')
         project_cli.write_text('#!/bin/sh\nif [ "$1" = client-targets ]; then printf \'%s\\n\' \'{"ok":true,"targets":[]}\'; exit 0; fi\n'
+            + f'[ "$MallocSpaceEfficient" = "{expected}" ] && [ "$SHIN_FIXTURE_VALUE" = retained ] || exit 3\n'
             + 'printf \'%s\\n\' "$@" > ' + shlex.quote(str(arguments)) + '\nexec ' + shlex.quote(str(tool))
             + ' --cli-helper ' + shlex.quote(mode) + ' fixture\n')
         project_cli.chmod(0o700)
         output = base / (mode + '.json')
         child = subprocess.run([str(tool), '--cli-host', str(project_cli), str(base / 'absent-home'), mode, str(output)],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=15, env=environment)
         assert child.returncode == 0, (mode, child.stderr)
         reply = json.loads(output.read_text())
         assert reply['progress_before_completion'] and reply['window_stayed_visible'] and reply['controls_locked'], reply

@@ -2661,7 +2661,17 @@ public:
         return controller && (samples == 0 || state.at("ticks").get<std::uint64_t>() < samples);
     }
 
-    bool ready() {
+    bool selection_retry_due(const LocalRefreshDispatch* dispatch, RefreshIntent::Clock::time_point now,
+                             RefreshIntent::Clock::time_point& deadline) const {
+        if (!dispatch || !may_retry_for_selection || failures || storage_retry ||
+            monitor_requalification || !changes->healthy() || !dispatch->selection_waiting(request.root)) return false;
+        const auto retry = last_completed + kEditConfirmation;
+        if (now >= retry) return true;
+        deadline = std::min(deadline, retry);
+        return false;
+    }
+
+    bool ready(const LocalRefreshDispatch* dispatch, RefreshIntent::Clock::time_point& reader_deadline) {
         const auto now = std::chrono::steady_clock::now();
         if (changes->sequence() != epoch || !changes->healthy()) {
             epoch = changes->sequence();
@@ -2675,7 +2685,13 @@ public:
                 due = std::min(due, last_completed + (fresh_change ? kEditConfirmation : std::chrono::milliseconds(1000)));
             }
         }
-        if (now < due) return false;
+        // Do not move the ordinary timer. If the waiter leaves before
+        // capacity is granted, withdraw only its early place in the queue.
+        // A prepared turn already owns the durable checking state.
+        if (now < due && !prepared_turn && !selection_retry_due(dispatch, now, reader_deadline)) {
+            queued.reset();
+            return false;
+        }
         if (!queued && !prepared_turn) queued = now;
         return true;
     }
@@ -2735,6 +2751,10 @@ public:
         }
         tick_before = state.at("ticks").get<std::uint64_t>();
         if (storage_retry) controller->recover_pending();
+        // Only a turn that started outside a burst may advance a retry.
+        // Persisted checking and dispatch deferrals belong to this same turn.
+        const auto& phase = state.at("phase");
+        may_retry_for_selection = phase == "starting" || phase == "current" || phase == "partial";
         state["phase"] = "checking";
         const auto before_write = RefreshIntent::Clock::now();
         controller->save(state);
@@ -2840,11 +2860,13 @@ public:
         idle_checks = idle ? std::min(idle_limit, idle_checks + 1) : 0;
         const bool confirm_edit = state.at("phase") == "coalescing" && result.value("ok", false) &&
             !request.maintenance_worktree.empty() && monitor_stable && !monitor_requalification && !confirming;
-        // A read interrupted by an edit has no worktree to confirm. Keep its
-        // ordinary retry delay, but do not spend the first stable observation's
-        // short confirmation or rearm it in the middle of a burst.
+        // A read interrupted by an edit has no worktree to confirm. A
+        // waiting selection can advance the first retry, never the next
+        // interruption. Keep the separate stable confirmation unchanged.
         const bool interrupted = !result.value("ok", false) &&
             result.value("retry_reason", "") == "file-changed-during-verification";
+        may_retry_for_selection = may_retry_for_selection && interrupted && changes->healthy() &&
+            state.at("refresh_authority") == "private-bootstrap";
         confirming = state.at("phase") == "coalescing" && (confirming || !interrupted);
         changed_during_check = !monitor_stable;
         state["retry_after_ms"] = failures ?
@@ -2952,6 +2974,7 @@ private:
     bool monitor_requalification = false;
     bool dirty = false;
     bool confirming = false, changed_during_check = false;
+    bool may_retry_for_selection = false;
     std::optional<RefreshIntent::Clock::time_point> queued;
     std::optional<RefreshIntent> prepared_turn;
     std::string last_monitor_error;
@@ -3206,7 +3229,7 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
             auto& watch = watches[(next_watch + offset) % watches.size()];
             if (watch->pending(samples)) {
                 pending = true;
-                if (watch->refreshing() || starting(*watch) || !watch->ready()) continue;
+                if (watch->refreshing() || starting(*watch) || !watch->ready(dispatch, reader_deadline)) continue;
                 const auto turn = watch->intent(false);
                 // A timer cannot consume the spare. Keep its queue age for
                 // the primary and consider real reader demand below.
@@ -3239,7 +3262,8 @@ Json run_local_watch_loop(const LocalProjectRequest& input, const std::vector<fs
             });
             if (watch == watches.end() || !(*watch)->pending(samples) || (*watch)->refreshing() || starting(**watch)) continue;
             (*watch)->wake_for_reader();
-            if (prefer_reader && !selected && admission == admissions.end() && (*watch)->ready()) selected = watch->get();
+            if (prefer_reader && !selected && admission == admissions.end() &&
+                (*watch)->ready(dispatch, reader_deadline)) selected = watch->get();
         }
         const bool prioritized = selected || admission != admissions.end();
         if (!prioritized && (!admission_served || due.empty())) admission = next_admission;

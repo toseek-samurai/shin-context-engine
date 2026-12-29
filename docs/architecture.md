@@ -3341,14 +3341,20 @@ with stop-token cancellation instead of waking every 100 ms. None of these
 scheduling hints grants publication authority or changes qualification budgets.
 
 After a healthy change notification for a current or partially ready project,
-the next check can run 100 ms after the previous check completed. The first
-stable worktree observation can request confirmation after 100 ms. This is
-a scheduling floor. An interrupted source read keeps its normal delay.
-It provides no worktree to confirm, so the first successful quiet observation
-can still request one short confirmation. Further interruptions in the same
-burst cannot renew it. Repeated observations, events during verification, a
-degraded watcher and failures keep their ordinary retry rules. Publication
-still requires a matching second observation and all qualification checks.
+the next check can run 100 ms after the previous check completed. If a file
+changes during the initial check or a check of a settled private project,
+one fresh observation can start 100 ms after the interruption. This earlier
+turn requires a healthy monitor and a live query or file read that the
+parked reader could serve after a successful observation. A status probe,
+session operation or retained demand hint cannot request it. Until the
+coordinator grants capacity, cancellation leaves the ordinary retry timer
+in force. The watch reports that ordinary delay in `retry_after_ms`.
+
+An interrupted check contributes no evidence. The first successful quiet
+observation can still request confirmation after 100 ms. Further interruptions
+in the same burst, degraded monitoring and failures keep their ordinary
+retry rules. These intervals are scheduling floors. Publication still
+requires a matching second observation and all qualification checks.
 
 The private SQLite reader groups small reads in a window of up to 64 KiB per
 open image. It never shares bytes across handles or publications. Verification

@@ -266,10 +266,18 @@ void resource_admission() {
 class ControlledDispatch final : public LocalRefreshDispatch {
 public:
     std::function<bool(const fs::path&)> warming;
+    std::function<bool(const fs::path&)> selecting;
+    unsigned interruptions = 0;
+    bool occupied = false, capacity_checked = false;
     bool reader_warming(const fs::path& root) const override { return warming && warming(root); }
+    bool selection_waiting(const fs::path& root) const override { return selecting && selecting(root); }
     bool primary_idle() const override { return !active.contains(held); }
     bool available(const RefreshIntent& intent) override {
         urgent = intent.interactive;
+        if (occupied) {
+            capacity_checked = true;
+            return false;
+        }
         if (active.contains(held) && intent.periodic()) return false;
         if (intent.interactive && refuse_reader) return false;
         return active.size() < 2;
@@ -296,6 +304,10 @@ public:
         if (root == held) return {};
         const auto workspace_id = active.at(root);
         active.erase(root);
+        if (interruptions) {
+            --interruptions;
+            throw Error("file-changed-during-verification", "interrupted observation");
+        }
         if (root == failed) throw Error("refresh-worker-disconnected", "fixture worker stopped");
         if (root == detached) {
             const auto directory = home / "projects" / digest(root.string());
@@ -317,6 +329,66 @@ public:
     std::map<fs::path, std::string> active;
     std::vector<fs::path> starts, readers;
 };
+
+void selection_after_interruption(const LocalProjectRequest& project) {
+    using namespace std::chrono_literals;
+    enum class Demand { retained, cancelled, lost_capacity, waiting };
+    for (const auto scenario : {Demand::retained, Demand::cancelled, Demand::lost_capacity, Demand::waiting}) {
+        ControlledDispatch pool;
+        pool.interruptions = 2;
+        bool live = scenario != Demand::retained;
+        bool finished = false, healthy = false;
+        unsigned races = 0, probes = 0;
+        Clock::time_point reported{}, early{};
+        pool.selecting = [&](const fs::path& root) {
+            check(root == project.root && races == 1, "another interruption renewed the reader retry");
+            ++probes;
+            return live;
+        };
+        const auto admit = [&](const auto&) {
+            return Json{{"refresh_authority", "private-bootstrap"},
+                        {"workspace_identity", project.maintenance_workspace_identity}};
+        };
+        const auto report = [&](const auto&, const Json& state) {
+            if (state.at("phase") == "checking") return;
+            check(state.at("phase") == "coalescing" && state.at("retry_after_ms") == 1000 &&
+                  state.at("publications") == 0 && state.at("failures") == 0,
+                  "interruption changed normal backoff or publication state");
+            ++races;
+            healthy = state.at("change_monitor_healthy").get<bool>();
+            pool.occupied = scenario == Demand::lost_capacity && healthy;
+            reported = Clock::now();
+        };
+        // Keep a demand hint even after cancellation. Inspect the scheduled
+        // deadline, not how quickly a loaded host resumes a sleeping thread.
+        const auto demand = [&] { return std::vector{project.root}; };
+        const auto wait = [&](Clock::time_point deadline) {
+            if (!races || !pool.active.empty()) return;
+            if (pool.occupied && pool.capacity_checked) {
+                pool.occupied = live = false; // Cancel before a slot becomes available.
+                return;
+            }
+            if (races == 1 && healthy && live) {
+                check(deadline <= reported + 100ms, "live selection kept the idle retry timer");
+                early = deadline;
+                if (scenario == Demand::cancelled) live = false;
+                std::this_thread::sleep_until(deadline);
+                return;
+            }
+            if (!live && early != Clock::time_point{})
+                check(deadline == early + 900ms, "cancelled selection left an early scan armed");
+            finished = true;
+        };
+        const auto stop = Clock::now() + 4s;
+        run_local_watch_loop(project, {project.root}, 3, [&] { return finished || Clock::now() >= stop; },
+                             {}, {}, report, admit, demand, nullptr, wait, &pool);
+        const auto expected = healthy && scenario == Demand::waiting ? 2u : 1u;
+        check(finished && !pool.invalid && pool.starts.size() == expected && races == expected &&
+              (!healthy || probes > 0), "interrupted reader retry was lost, repeated or granted to stale demand");
+        check(!healthy || scenario != Demand::lost_capacity || pool.capacity_checked,
+              "early retry bypassed worker capacity");
+    }
+}
 
 void check_reader_turn(const LocalProjectRequest& project) {
     ControlledDispatch pool;
@@ -417,6 +489,7 @@ void concurrent_admissions() {
             {"workspace_identity", entry.maintenance_workspace_identity}, {"prepared_snapshot", "preserved"}});
     }
     check_reader_turn(registered.front());
+    selection_after_interruption(registered.front());
     stalled_primary_and_waiting_readers(registered);
     ControlledDispatch pool;
     pool.home = input.home;

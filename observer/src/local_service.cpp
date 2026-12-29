@@ -284,6 +284,19 @@ public:
         return current != qualified.end() && current->second.first_reconciliation &&
                current->second.snapshot == reader->second->snapshot;
     }
+    bool selection_waiting(const fs::path& root) const override {
+        const auto found = residents.find(root.string());
+        if (found == residents.end()) return false;
+        const auto& reader = *found->second;
+        if (!reader.ready || reader.scope != Resident::Scope::changed || reader.retiring_selection ||
+            reader.startup_revision || !reader.preparation.value("refresh_selection", false)) return false;
+        const auto now = Clock::now();
+        return std::any_of(connections.begin(), connections.end(), [&](const auto& client) {
+            return client->admission_pending && client->wait_reason == AdmissionWait::preparation &&
+                !client->done && !client->reply_sent && client->output.empty() && now < client->deadline &&
+                client->root == root && client->can_select(reader.snapshot);
+        });
+    }
     bool primary_idle() const override { return refreshes.primary_idle(); }
     bool available(const RefreshIntent& intent) override {
         return refreshes.available(intent, active_workers() >= worker_limit);

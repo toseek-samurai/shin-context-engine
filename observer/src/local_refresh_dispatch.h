@@ -9,6 +9,9 @@ class LocalRefreshDispatch {
 public:
     virtual ~LocalRefreshDispatch() = default;
     virtual bool reader_warming(const fs::path& root) const = 0;
+    // A live, undelivered request for the parked reader. Retained demand
+    // (including status probes) cannot advance an interrupted observation.
+    virtual bool selection_waiting(const fs::path& root) const = 0;
     // Only the primary retains checkpoints for periodic reconciliation.
     // Queue selection still needs available() and dispatch-time admission.
     virtual bool primary_idle() const = 0;

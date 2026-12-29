@@ -20,6 +20,12 @@ Core and Observer are versioned independently; `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
+### Next preview in source
+
+The [dev.176 candidate](releases/v2.0.5-dev.176.md) adds verified answers
+for some edited definitions during indexing and compares static contracts
+between two selected projects. The downloads above still point to dev.175.
+
 ### Changes in dev.175
 
 [Trace a call by file and line](cli.md#follow-a-path-between-two-functions)
@@ -118,7 +124,8 @@ A ready project can load its reader on demand.
 - [Incremental indexing](architecture.md#incremental-indexing) reuses verified
   work from unchanged files within the same kit. A new kit rebuilds derived
   indexes. During refresh, [partial results](architecture.md#source-access-during-an-automatic-refresh)
-  can show verified code and some edited definitions during indexing.
+  can show verified code, including some edited definitions
+  in the dev.176 source candidate.
 
 ### Setup and coverage
 

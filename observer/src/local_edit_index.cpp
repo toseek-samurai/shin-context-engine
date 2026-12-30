@@ -13,6 +13,44 @@ namespace core = shin::context;
 constexpr std::size_t max_edit_bytes = 256 * 1024;
 constexpr std::size_t max_fragment_bytes = 4096;
 
+struct EditProof {
+    std::string_view files, journal;
+};
+
+// A complete inventory supports a named file even when the observer also
+// proved a small delta. Only that second proof admits a journal search.
+EditProof parse_proof(std::string_view value) {
+    const auto valid = [](std::string_view hash) {
+        return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == hash.npos;
+    };
+    if (valid(value)) return {{}, value};
+    if (!value.starts_with(LocalEditIndex::content_tag)) return {};
+    const auto prefix = LocalEditIndex::content_tag.size();
+    if (!valid(value.substr(prefix, 64))) return {};
+    const auto files = value.substr(0, prefix + 64);
+    value.remove_prefix(files.size());
+    if (value.empty()) return {files, {}};
+    if (value.front() != ':' || !valid(value.substr(1))) return {};
+    return {files, value.substr(1)};
+}
+
+// The separate metadata digest binds order, path, role and identity. Bind
+// the corresponding content fingerprints in that exact order. Both ends
+// are private workers of the same local kit.
+std::optional<std::uint64_t> fingerprint(std::string_view value) {
+    if (value.size() != 24 || !value.starts_with("fnv1a64:")) return {};
+    std::uint64_t number = 0;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data() + 8, end, number, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+    return number;
+}
+
+std::string content_digest(const core::ProjectFiles::HashHints& hashes) {
+    return std::string(LocalEditIndex::content_tag) + digest(std::string(
+        reinterpret_cast<const char*>(hashes.data()), hashes.size() * sizeof(hashes.front())));
+}
+
 [[noreturn]] void invalid_edit() {
     throw Error("source-snapshot-mismatch", "The edited file view has expired. Query the project again.");
 }
@@ -52,6 +90,25 @@ Json read_edit(const LocalProjectRequest& request, const std::string& text, cons
             {"range", request.source_range}, {"evidence", std::move(evidence)}};
 }
 } // namespace
+
+bool LocalEditIndex::valid_proof(std::string_view proof) {
+    const auto parsed = parse_proof(proof);
+    return !parsed.files.empty() || !parsed.journal.empty();
+}
+
+std::string LocalEditIndex::content_proof(const core::WorktreeInventory& inventory, std::string_view journal) {
+    if (inventory.source_facts.empty() || !core::worktree_observation_complete(inventory)) return {};
+    core::ProjectFiles::HashHints hashes;
+    hashes.reserve(inventory.source_facts.size());
+    for (const auto& [path, file] : inventory.source_facts) {
+        const auto value = fingerprint(file.content_hash);
+        if (!value || !file.has_metadata || file.path != path) return {};
+        hashes.push_back(*value);
+    }
+    auto proof = content_digest(hashes);
+    if (!journal.empty()) proof.append(":").append(journal);
+    return proof;
+}
 
 void LocalEditIndex::note(const fs::path& relative, bool directory) {
     const auto path = relative.generic_string();
@@ -95,7 +152,16 @@ std::optional<LocalEditIndex::Selection> LocalEditIndex::select(const LocalProje
     if (!reading && symbol.empty()) return {};
     const auto constraint = reading ? request.path : core::source_query_file_constraint(request.query);
     std::set<std::string> paths;
-    {
+    const auto proof = parse_proof(observed.edits);
+    const bool scoped = !constraint.empty() && !proof.files.empty();
+    if (scoped) {
+        // Only a previously scanned, explicitly named file can take this
+        // route. A basename guess, new file or an unanswered global search
+        // has no rights derived from the private inventory.
+        if (!sources.contains(constraint)) return {};
+        paths.insert(constraint);
+    } else {
+        if (proof.journal.empty()) return {};
         const std::lock_guard lock(mutex_);
         if (uncertain_ || hints_.empty()) return {};
         paths = hints_;
@@ -117,11 +183,17 @@ std::optional<LocalEditIndex::Selection> LocalEditIndex::select(const LocalProje
         remaining -= text.size();
         const auto hash = core::fnv1a64(text);
         if (found->second->at("content_hash") == hash) continue;
-        edits.push_back(Json::array({path, hash}));
-        if (edits.size() > max_edits) return {};
+        if (!scoped) {
+            edits.push_back(Json::array({path, hash}));
+            if (edits.size() > max_edits) return {};
+        }
         if (!constraint.empty() && path != constraint) continue;
+        // The full proof binds every ordered file fingerprint. Delayed
+        // notifications can advance between requests with identical inputs.
+        // Journal-only tokens still require the original delivery epoch.
+        const auto token_epoch = proof.files.empty() ? observed.epoch : 0;
         const auto id = "edit-v1:" + digest(Json::array({config.binding_key, observed.base, observed.inventory,
-            observed.edits, observed.epoch, path, digest(text)}).dump()).substr(0, 24);
+            observed.edits, token_epoch, path, digest(text)}).dump()).substr(0, 24);
         if (reading) {
             if (request.snapshot != id) invalid_edit();
             selected.emplace(Selection{path, hash, id, before, read_edit(request, text, hash)});
@@ -142,7 +214,8 @@ std::optional<LocalEditIndex::Selection> LocalEditIndex::select(const LocalProje
                 {"collection_ms", 0.0}, {"context", std::move(context)}}});
         }
     }
-    if (!selected || digest(edits.dump()) != observed.edits) return {};
+    if (!selected || (!scoped && digest(edits.dump()) != proof.journal)) return {};
+    selected->scoped = scoped;
     return selected;
 }
 
@@ -151,11 +224,24 @@ void LocalEditIndex::verify(const core::RuntimeOptions& options, const Observati
                             core::ProjectFileClassifications* classifications) const {
     // Even a completed flush can predate an addition in a sibling folder.
     // Re-enumerate membership, roles, ignore rules and stamps unconditionally.
-    const auto live = core::observe_interactive_worktree_metadata(options, progress, classifications);
+    core::ProjectFiles::HashHints hashes;
+    const auto live = core::observe_interactive_worktree_metadata(options, progress, classifications,
+                                                                 selected.scoped ? &hashes : nullptr);
+    const auto path = std::lower_bound(live.fact_paths.begin(), live.fact_paths.end(), selected.path);
     if (live.payload.empty() || digest(live.payload) != observed.inventory ||
-        !std::binary_search(live.fact_paths.begin(), live.fact_paths.end(), selected.path) ||
+        path == live.fact_paths.end() || *path != selected.path ||
         core::file_metadata(options.root / selected.path) != selected.metadata)
         throw Error("project-updating", "Edited source inventory changed during selection.");
+    if (selected.scoped) {
+        const auto value = fingerprint(selected.hash);
+        if (!value || hashes.size() != live.fact_paths.size())
+            throw Error("project-updating", "Edited source verification is incomplete.");
+        // Never use a cached fingerprint as evidence for the returned file.
+        // Its bytes were read by select() and will be re-read before delivery.
+        hashes[static_cast<std::size_t>(path - live.fact_paths.begin())] = *value;
+        if (content_digest(hashes) != parse_proof(observed.edits).files)
+            throw Error("project-updating", "Edited source differs from the complete observation.");
+    }
 }
 
 } // namespace shin::observer

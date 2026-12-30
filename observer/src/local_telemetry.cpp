@@ -81,7 +81,8 @@ void bound_refresh_work(Json& work, const std::string& last_stage) {
             "candidate_drain_retried",
             "reused_binding_segments",
             "retained_source_descriptors", "retained_source_segments", "validation_freshness_ms",
-            "source_persist_ms", "source_transfer_ms", "source_transfer_joint_bytes",
+            "source_persist_ms", "source_cache_update_bytes", "source_cache_retained_bytes",
+            "source_transfer_ms", "source_transfer_joint_bytes",
             "source_transfer_verify_ms", "source_transfer_inputs_ms", "source_transfer_snapshot_ms",
             "source_transfer_before_ms", "source_transfer_after_ms", "source_transfer_load_ms", "source_transfer_bind_ms",
             "source_transfer_source_read_ms", "source_transfer_artifact_read_ms", "source_transfer_mixed_read_ms",
@@ -469,6 +470,8 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         "source_transfer_source_read_ms", "source_transfer_artifact_read_ms", "source_transfer_mixed_read_ms",
         "validation_generation_runs", "validation_reuses", "validation_verified_source_files", "validation_verified_source_bytes",
         "metadata_reconciliation_ms", "metadata_open_ms", "metadata_verify_ms", "metadata_close_ms",
+        "metadata_selection_ms", "metadata_stamps_ms", "metadata_links_ms", "metadata_outputs_ms",
+        "metadata_user_ms", "metadata_system_ms",
         "worker_elapsed_ms", "queue_ms", "watch_write_ms"};
     Json work = Json::object();
     const auto supplied_work = report.value("work", Json());
@@ -480,7 +483,9 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
             if (std::isfinite(number) && number >= 0.0 && number <= 1.0e15) work[key] = value;
         };
         for (const auto* key : work_fields) number_field(key);
-        for (const auto* key : {"retained_term_records", "retained_term_bytes", "source_transfer_joint_bytes"}) {
+        for (const auto* key : {"retained_term_records", "retained_term_bytes", "source_transfer_joint_bytes",
+                                "source_cache_update_bytes", "source_cache_retained_bytes", "metadata_files",
+                                "metadata_classification_reads", "metadata_classification_bytes"}) {
             const auto value = supplied_work.find(key);
             if (value != supplied_work.end() && value->is_number_integer()) number_field(key);
         }

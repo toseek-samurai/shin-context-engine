@@ -13,6 +13,8 @@
 #include "../ui/model_projects.h"
 #include "../ui/request_timing.h"
 #include "../ui/project_search_history.h"
+#include "../ui/code_graph_session.h"
+#include "../ui/code_graph_tour.h"
 #include "../ui/retained_charts.h"
 #include "../ui/service_activity.h"
 #include "../ui/session_activity.h"
@@ -38,18 +40,20 @@ struct ViewState {
     std::shared_ptr<ProfileReviewChannel> profile_review;
     std::string agent_access_root;
     std::shared_ptr<const Json> agent_access;
+    std::shared_ptr<shin::ui::graph::Channel> graph;
 
     bool connected() const { return connection.connected(); }
 };
 struct ClientSettingsLocation { fs::path executable, user_home; char** environment = nullptr; };
 
-// IPC never runs on the AppKit/render thread. No subprocess, publication or
-// per-project query is triggered by viewing the panel.
+// Status polling and explicit graph requests have independent workers.
+// Merely showing the panel never searches a project.
 class Monitor {
 public:
     explicit Monitor(fs::path home, fs::path usage_file = {}, ClientSettingsLocation clients = {}) :
         home(std::move(home)), usage_path(std::move(usage_file)), clients(std::move(clients)),
-        profile_review(std::make_shared<ProfileReviewChannel>()), worker([this](std::stop_token stop) { poll(stop); }) {}
+        profile_review(std::make_shared<ProfileReviewChannel>()), graph(std::make_shared<shin::ui::graph::Channel>(this->home)),
+        worker([this](std::stop_token stop) { poll(stop); }) {}
     void show_agent_access(const std::string& root) {
         std::lock_guard lock(mutex);
         if (access_root == root) return;
@@ -68,6 +72,7 @@ public:
         state.connection.check_freshness(Clock::now());
         auto value = state;
         value.profile_review = profile_review;
+        value.graph = graph;
         return value;
     }
     std::atomic<bool> visible{false};
@@ -298,6 +303,7 @@ private:
     std::size_t access_revision = 0;
     std::size_t usage_revision = 1;
     std::shared_ptr<ProfileReviewChannel> profile_review;
+    std::shared_ptr<shin::ui::graph::Channel> graph;
     std::mutex mutex;
     ViewState state;
     std::jthread worker;
@@ -1282,7 +1288,7 @@ void render_projects(const ViewState& view, const Json& telemetry, const Json& h
 
 void configure_imgui() {
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    ImGui::SetCurrentContext(ImGui::CreateContext());
     monitor_motion = MonitorMotion{};
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
@@ -1334,6 +1340,7 @@ void configure_imgui() {
     style.Colors[ImGuiCol_TextSelectedBg] = {sand.x, sand.y, sand.z, .22f};
 }
 
+#include "monitor_graph.h"
 #include "monitor_secondary.h"
 #include "monitor_preferences.h"
 

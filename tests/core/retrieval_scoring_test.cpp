@@ -272,6 +272,15 @@ void check_candidate_plans() {
     check({{0, 2001}, {}, common, {1, 2001}}, 2);
     const int high = std::numeric_limits<int>::max();
     check({{high, 1}, {high, 2}}, 2);
+    // A sparse intersection may skip many earlier values, keep the last
+    // common ID or terminate when a required list ends. A relaxed threshold
+    // on the same lists must still include partial matches.
+    const std::vector<std::set<int>> spaced{
+        {0, 20, 10000, high}, {1, 10, 20, 300, high}, {2, 20, 900, 10000, high}};
+    check(spaced, 3);
+    check(spaced, 2);
+    check({{20, 10000, high}, {1, 2, 20, 21}, {20, 10000, high}}, 3);
+    check({{0, 1}, {1000, 2000}, {1000, high}}, 3);
     check({{high, high - 1}, {high - 1, high - 2}}, 1);
     check(std::vector<std::set<int>>(256, {1, 2}), 256);
     std::mt19937 random(703);

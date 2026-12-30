@@ -4,6 +4,7 @@
 namespace shin::context {
 struct SnapshotLoadLimits;
 struct PublicationObservation;
+struct VerifiedSnapshot;
 struct PreloadedSourceCache;
 // An opaque temporary SQLite copy, never a reader. A publisher hint may
 // schedule this work, but only a committed receipt can admit the copy.
@@ -38,7 +39,7 @@ public:
     // Private automatic writer only. An absent or damaged prior image falls
     // back to generating all sources under the ordinary admission checks.
     static void seed_update(const RuntimeOptions& options, const fs::path& cache_directory,
-                            const std::string& snapshot, const std::string& seal);
+                            const std::string& snapshot, const std::string& seal, VerifiedSnapshot* captured = nullptr);
     ~SourceDiscoveryIndex();
     SourceDiscoveryIndex(const SourceDiscoveryIndex&) = delete;
     SourceDiscoveryIndex& operator=(const SourceDiscoveryIndex&) = delete;

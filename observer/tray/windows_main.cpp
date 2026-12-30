@@ -273,6 +273,7 @@ void register_icon() {
 #include "windows_command.h"
 #include "windows_management.h"
 #include "windows_updates.h"
+#include "windows_graph.h"
 
 float dashboard_height_limit(float dpi) {
     MONITORINFO info{sizeof(info)};
@@ -328,6 +329,7 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wparam,LPARAM lpara
         return 0;
     }
     try {
+        if (message == graph_message) { show_graph_window(); return 0; }
         shin_imgui_win32_scale(test_mode?test_dpi_scale:static_cast<float>(GetDpiForWindow(window))/96.0f);
         if(ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(window,message,wparam,lparam)) return 1;
         if(taskbar_created && message==taskbar_created) { register_icon();return 0; }
@@ -415,8 +417,8 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wparam,LPARAM lpara
     return DefWindowProcW(window,message,wparam,lparam);
 }
 
-void save_frame(const fs::path& path) {
-    ComPtr<ID3D11Texture2D> source; checked(swap_chain->GetBuffer(0,IID_PPV_ARGS(&source)),"Cannot read frame.");
+void save_frame(const fs::path& path, IDXGISwapChain* surface = nullptr) {
+    ComPtr<ID3D11Texture2D> source; checked((surface ? surface : swap_chain.Get())->GetBuffer(0,IID_PPV_ARGS(&source)),"Cannot read frame.");
     D3D11_TEXTURE2D_DESC description{};source->GetDesc(&description);
     description.Usage=D3D11_USAGE_STAGING;description.BindFlags=0;description.CPUAccessFlags=D3D11_CPU_ACCESS_READ;description.MiscFlags=0;
     ComPtr<ID3D11Texture2D> copy;checked(device->CreateTexture2D(&description,nullptr,&copy),"Cannot stage frame.");
@@ -863,8 +865,38 @@ ViewState synthetic_view() {
     return state;
 }
 
+#include "graph_fixture_test.h"
+void graph_render_test(const fs::path& output) {
+    const auto* primary = ImGui::GetCurrentContext();
+    for (const auto* scenario : {"code-map", "code-graph", "code-tour"}) {
+        graph_render_fixture(scenario);
+        show_graph_window();
+        if (!graph_panel || graph_panel == panel || !graph_graphics.context || graph_graphics.context == primary)
+            throw std::runtime_error("Graph surface is not independent.");
+        for (int i = 0; i < 4 || (graph_graphics.motion.active && i < 120); ++i) {
+            if (i == 1 && std::string_view(scenario) == "code-tour") graph_pause_fixture();
+            draw_graph_window();
+            if (graph_graphics.motion.active) Sleep(10);
+        }
+        if (graph_graphics.motion.active) throw std::runtime_error("Graph animation did not settle.");
+        save_frame(output / (std::string(scenario) + ".png"), graph_swap.Get());
+        if (std::string_view(scenario) == "code-tour") {
+            graph_check_fixture([] {
+                SendMessageW(graph_panel, WM_KEYDOWN, VK_ESCAPE, 1);
+                SendMessageW(graph_panel, WM_KEYUP, VK_ESCAPE, 1);
+            });
+            graph_check_observation();
+        }
+        if (ImGui::GetCurrentContext() != primary) throw std::runtime_error("Graph switched desktop context.");
+        SendMessageW(graph_panel, WM_CLOSE, 0, 0);
+        if (graph_panel || graph_graphics.context || graph_window.live || !IsWindow(panel))
+            throw std::runtime_error("Graph did not close independently.");
+    }
+}
+
 int render_test(const fs::path& output, bool shell) {
     fs::create_directories(output);
+    graph_render_test(output);
     check_update_worker();
     const auto launch_attempts=check_update_launch_errors();
     auto state=synthetic_view();
@@ -1075,10 +1107,15 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
                     render_frame(preview_mode?synthetic_view():monitor->snapshot());
                     checked(swap_chain->Present(1,0),shin::ui::tr("Monitor graphics device was lost."));
                 }
-                MsgWaitForMultipleObjectsEx(0,nullptr,desktop_renderable()?(monitor_motion.active?16:50):INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                if (graph_renderable() && monitor && graph_window.frame(*monitor)) draw_graph_window();
+                const DWORD panel_wait = desktop_renderable() ? (monitor_motion.active ? 16 : 50) : INFINITE;
+                const DWORD graph_wait = graph_renderable() ? (graph_graphics.motion.active ? 16 :
+                    (graph_window.redraw || code_graph.pending ? 40 : 800)) : INFINITE;
+                MsgWaitForMultipleObjectsEx(0,nullptr,std::min(panel_wait,graph_wait),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             }
             exit_code=0;
         }
+        if (graph_panel) DestroyWindow(graph_panel);
         ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();
     } catch(const std::exception& error) {
         if(test_mode) {
@@ -1087,6 +1124,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
         }
         else MessageBoxW(nullptr,wide(error.what()).c_str(),L"Shin Monitor",MB_OK|MB_ICONERROR);
     }
+    if (graph_panel) DestroyWindow(graph_panel);
     if(tray.hIcon) {Shell_NotifyIconW(NIM_DELETE,&tray);DestroyIcon(tray.hIcon);}
     release_check.reset();monitor.reset();preferences.reset();
     if(report) DestroyWindow(report);

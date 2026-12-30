@@ -402,14 +402,16 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
         target_link_libraries(shin-source-discovery-reuse-bench PRIVATE shin-source-discovery-provider)
         add_executable(shin-resident-storage-bench tests/benchmarks/resident_storage_bench.cpp)
         target_link_libraries(shin-resident-storage-bench PRIVATE shin-source-discovery-provider)
-        add_test(NAME shin-context-source-discovery COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR})
+        add_test(NAME shin-context-source-discovery COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR} --search)
+        add_test(NAME shin-context-source-discovery-index COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR} --index)
         add_test(NAME shin-context-source-discovery-capacity COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR} --capacity)
         add_test(NAME shin-context-large-automatic-source COMMAND shin-source-discovery-tests ${CMAKE_CURRENT_BINARY_DIR} --large-automatic)
-        # The 10,001-file fixture can occupy most of a test window on NTFS.
-        # Give it an independent result and keep these storage-heavy cases
-        # out of each other's way in the four-slot qualification workload.
-        set_tests_properties(shin-context-source-discovery shin-context-source-discovery-capacity
-            shin-context-large-automatic-source PROPERTIES TIMEOUT 60 PROCESSORS 4)
+        # NTFS publication and large fixtures can each occupy most of a test
+        # window. Report them independently and serialize the storage-heavy
+        # cases in the four-slot qualification workload.
+        set_tests_properties(shin-context-source-discovery shin-context-source-discovery-index
+            shin-context-source-discovery-capacity shin-context-large-automatic-source
+            PROPERTIES TIMEOUT 60 PROCESSORS 4)
     endif()
 endif()
 if(BUILD_TESTING AND SHIN_CONTEXT_BUILD_CLI)

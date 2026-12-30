@@ -667,6 +667,14 @@ in an already indexed file against the current edit. Only that file is
 available through its temporary snapshot. The result cannot establish
 project-wide uniqueness, callers or impact. Query again if it expires.
 
+During a large refactor, include the exact project-relative path if known,
+for example `Where is calculateTotal defined in src/cart.ts?`. Shin can
+verify that edited file even when other files were added or removed.
+The path must have been indexed before the edit and must still be eligible.
+A new file, an ambiguous definition or a project-wide question can require
+the new index. If the wait ends with `project-updating`, continue with
+authorized local sources and return to Shin for callers after publication.
+
 Use `shin_read` with an explicit path and the returned snapshot for a file or
 range. In a multi-project connection, keep the same project and use its
 `mcp_snapshot`. The old token expires when the replacement is published.

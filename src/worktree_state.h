@@ -52,6 +52,16 @@ struct WorktreeMetadataObservation {
     std::vector<std::string> fact_paths;
 };
 
+// Optional diagnostics for a completed background scan. Classification
+// includes binary files, but excludes rule files and generated artifacts.
+struct MetadataScanStats {
+    double selection_ms = 0;
+    double stamps_ms = 0;
+    std::size_t files = 0;
+    std::size_t reads = 0;
+    std::uintmax_t read_bytes = 0;
+};
+
 struct DoctorSourceAudit {
     std::size_t scanned_files = 0;
 };
@@ -108,12 +118,13 @@ void require_worktree_metadata_stable(const RuntimeOptions& options, const Workt
 std::string worktree_metadata_payload(const WorktreeInventory& inventory);
 // A checkpoint can modify a later entry. Preserve its observation order.
 WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options,
-                                                       const std::function<void()>& checkpoint = {});
+                                                       const std::function<void()>& checkpoint = {},
+                                                       MetadataScanStats* stats = nullptr);
 // The same complete observation for a waiting reader. There is no ordered
 // callback, so independent directory probes and closing stamps can overlap.
 WorktreeMetadataObservation observe_interactive_worktree_metadata(
     const RuntimeOptions& options, const std::function<void()>& progress = {},
-    ProjectFileClassifications* classifications = nullptr);
+    ProjectFileClassifications* classifications = nullptr, std::vector<std::uint64_t>* hashes = nullptr);
 class Fnv1a64Hasher;
 void hash_worktree_identity(Fnv1a64Hasher& hash, const RuntimeOptions& options, const WorktreeInventory& inventory);
 std::string worktree_id(const RuntimeOptions& options, const WorktreeInventory& inventory);

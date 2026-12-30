@@ -4,6 +4,7 @@
 #include "local_sessions.h"
 #include "source_read.h"
 #include "inspection_analysis.h"
+#include "local_graph_map.h"
 #include <algorithm>
 
 namespace shin::observer::local_rpc {
@@ -99,7 +100,13 @@ void validate_request(const Json& value) {
     if (string_field(value, "request_id", 96).empty())
         throw Error("service-request-invalid", "A request identity is required.");
     const auto command = string_field(value, "command", 32);
-    if (value.contains("analysis") && shin::context::valid_contract_lookup(value.at("analysis"))) {
+    if (value.contains("analysis") && graph_map_request(value.at("analysis"))) {
+        if (command != "inspect" || !string_field(value, "path", 4096).empty() ||
+            !string_field(value, "query", 4096).empty() || !string_field(value, "record", 1024).empty() ||
+            string_field(value, "snapshot", 32).size() != 24 || value.contains("symbol") || value.contains("cursor") ||
+            value.contains("mcp_runtime") || !value.contains("diagnostic") || value.at("diagnostic") != true)
+            throw Error("service-request-invalid", "Project map requires a local diagnostic inspection and a snapshot.");
+    } else if (value.contains("analysis") && shin::context::valid_contract_lookup(value.at("analysis"))) {
         if (command != "inspect" || !string_field(value, "path", 4096).empty() ||
             !string_field(value, "query", 4096).empty() || !string_field(value, "record", 1024).empty() ||
             string_field(value, "snapshot", 32).size() != 24 || value.contains("symbol") || value.contains("cursor"))

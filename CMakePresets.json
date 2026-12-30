@@ -56,7 +56,7 @@
       "execution": { "noTestsAction": "error", "jobs": 2 },
       "filter": {
         "include": {
-          "name": "^(shin-context-(windows-smoke|windows-source-cache|windows-long-paths|source-discovery(-capacity)?|large-automatic-source|publisher-ownership|qualified-query|source-read|generated-row-decoder|warm-snapshot|source-observation|retrieval-scoring|request-scoring|benchmark-smoke)|shin-windows-file)$"
+          "name": "^(shin-context-(windows-smoke|windows-source-cache|windows-long-paths|source-discovery(-(index|capacity))?|large-automatic-source|publisher-ownership|qualified-query|source-read|generated-row-decoder|warm-snapshot|source-observation|retrieval-scoring|request-scoring|benchmark-smoke)|shin-windows-file)$"
         }
       }
     }

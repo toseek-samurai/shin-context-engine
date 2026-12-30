@@ -1,4 +1,5 @@
 #include "source_cache.h"
+#include "changed_pages.h"
 #include "context_internal.h"
 
 #include <cerrno>
@@ -7,6 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#if defined(__APPLE__)
+#include <sys/clonefile.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 
 namespace shin::context {
 namespace {
@@ -45,6 +52,49 @@ bool same(const struct stat& a, const struct stat& b) {
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
         a.st_mode == b.st_mode && a.st_uid == b.st_uid && a.st_nlink == b.st_nlink &&
         am.tv_sec == bm.tv_sec && am.tv_nsec == bm.tv_nsec && ac.tv_sec == bc.tv_sec && ac.tv_nsec == bc.tv_nsec;
+}
+
+// A cold or resized image takes the normal exclusive-create path. Never
+// follow a link or patch the original. Both slots belong to the same locked
+// cache directory, and only a new, private inode may be written.
+Fd clone_image(int directory, const char* source, const char* pending, std::size_t size) {
+#if defined(__APPLE__) || defined(FICLONE)
+    Fd original(::openat(directory, source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (original.value < 0) return Fd{};
+    const auto before = status(original.value);
+    private_file(before);
+    if (before.st_size != static_cast<off_t>(size)) return Fd{};
+#ifdef __APPLE__
+    if (::fclonefileat(original.value, directory, pending, CLONE_NOOWNERCOPY)) return Fd{};
+    Fd copy(::openat(directory, pending, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK));
+    checked(copy.value >= 0);
+#else
+    Fd copy(::openat(directory, pending, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    checked(copy.value >= 0);
+    if (::ioctl(copy.value, FICLONE, original.value)) {
+        checked(::unlinkat(directory, pending, 0) == 0);
+        return Fd{};
+    }
+#endif
+    const auto info = status(copy.value);
+    private_file(info);
+    checked(info.st_dev == before.st_dev && info.st_ino != before.st_ino && info.st_size == before.st_size,
+            "source-cache-file-changed");
+    return copy;
+#else
+    (void)directory; (void)source; (void)pending; (void)size;
+    return Fd{};
+#endif
+}
+
+void write_range(int fd, std::size_t offset, std::string_view bytes) {
+    while (!bytes.empty()) {
+        const auto count = ::pwrite(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        checked(count > 0);
+        offset += static_cast<std::size_t>(count);
+        bytes.remove_prefix(static_cast<std::size_t>(count));
+    }
 }
 Fd directory_at(const fs::path& path) {
     checked(path.is_absolute() && path.lexically_normal() == path, "source-cache-invalid-directory");
@@ -132,7 +182,7 @@ bool SourceCache::read_image(const ReadImage& visit) const {
     return true;
 }
 
-void SourceCache::save_image(std::size_t size, const WriteImage& produce) const {
+void SourceCache::save_image(std::size_t size, const WriteImage& produce, Update* update) const {
     checked(!read_only_);
     checked(size <= maximum_bytes);
     impl_->verify_directory();
@@ -140,19 +190,37 @@ void SourceCache::save_image(std::size_t size, const WriteImage& produce) const 
     impl_->check_name(impl_->pending);
     // Only our fixed pending slot is recoverable. Unknown files are untouched.
     checked(::unlinkat(impl_->directory.value, impl_->pending.c_str(), 0) == 0 || errno == ENOENT);
-    Fd file(::openat(impl_->directory.value, impl_->pending.c_str(),
-                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    Fd file;
+    if (update && size >= 1024 * 1024)
+        file = clone_image(impl_->directory.value, impl_->name.c_str(), impl_->pending.c_str(), size);
+    const bool cloned = file.value >= 0;
+    if (!cloned) file = Fd(::openat(impl_->directory.value, impl_->pending.c_str(),
+                                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     checked(file.value >= 0);
     private_file(status(file.value));
-    std::size_t remaining = size;
+    constexpr std::size_t window = 64 * 1024;
+    auto buffer = cloned ? std::make_unique_for_overwrite<char[]>(window) : nullptr;
+    std::size_t remaining = size, retained = 0;
     produce([&](std::string_view bytes) {
         checked(bytes.size() <= remaining);
+        auto position = size - remaining;
+        if (!cloned) {
+            write_range(file.value, position, bytes);
+            remaining -= bytes.size();
+            return;
+        }
         while (!bytes.empty()) {
-            const auto count = ::write(file.value, bytes.data(), bytes.size());
-            if (count < 0 && errno == EINTR) continue;
-            checked(count > 0);
-            remaining -= static_cast<std::size_t>(count);
-            bytes.remove_prefix(static_cast<std::size_t>(count));
+            const auto chunk = bytes.substr(0, window);
+            ssize_t count;
+            do {
+                count = ::pread(file.value, buffer.get(), chunk.size(), static_cast<off_t>(position));
+            } while (count < 0 && errno == EINTR);
+            checked(count == static_cast<ssize_t>(chunk.size()), "source-cache-file-changed");
+            retained += patch_changed_pages({buffer.get(), chunk.size()}, chunk,
+                [&](std::size_t at, std::string_view changed) { write_range(file.value, position + at, changed); });
+            bytes.remove_prefix(chunk.size());
+            position += chunk.size();
+            remaining -= chunk.size();
         }
     });
     checked(remaining == 0 && status(file.value).st_size == static_cast<off_t>(size));
@@ -160,11 +228,14 @@ void SourceCache::save_image(std::size_t size, const WriteImage& produce) const 
     impl_->verify_directory();
     impl_->check_name(impl_->name);
     struct stat named {};
+    const auto completed = status(file.value);
+    private_file(completed);
     checked(::fstatat(impl_->directory.value, impl_->pending.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
-            same(status(file.value), named), "source-cache-file-changed");
+            same(completed, named), "source-cache-file-changed");
     checked(::renameat(impl_->directory.value, impl_->pending.c_str(),
                        impl_->directory.value, impl_->name.c_str()) == 0);
     checked(::fsync(impl_->directory.value) == 0);
     impl_->verify_directory();
+    if (update) *update = {size, retained};
 }
 }

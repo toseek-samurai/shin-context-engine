@@ -76,6 +76,7 @@ public:
     bool selection_candidate = false, selection_attempted = false, request_counted = false;
     ReaderRetry reader_retry = ReaderRetry::none;
     bool deferred_edit = false;
+    unsigned selection_interruptions = 0;
     bool session_operation() const { return method == "checkpoint" || method == "resume"; }
     bool can_select(const std::string& head) const {
         return selection_candidate && !selection_attempted && (method == "query" || snapshot == head || LocalEditIndex::token(snapshot));
@@ -1087,7 +1088,8 @@ private:
                                std::exchange(reader.edit_checkpoint, false)) {
                         reader.process.send(Json{{"request_id", reader.request_id}, {"yield", yield_edit(reader, root)}},
                                             Clock::now() + std::chrono::seconds(1));
-                    } else if ((kind == "selection-pending" || kind == "selection-busy" || kind == "selection-deferred") &&
+                    } else if ((kind == "selection-pending" || kind == "selection-busy" ||
+                                kind == "selection-deferred" || kind == "selection-interrupted") &&
                                reader.ready && !reader.request_id.empty() &&
                                frame.at("request_id") == reader.request_id) {
                         for (auto& client : connections) {
@@ -1101,7 +1103,10 @@ private:
                                     throw Error("resident-frame-invalid", "Invalid edited source deferral.");
                                 client->deferred_edit = true;
                                 client->selection_attempted = false;
-                            } else if (kind == "selection-busy") {
+                            } else if (kind == "selection-busy" ||
+                                       (kind == "selection-interrupted" && ++client->selection_interruptions <= 2)) {
+                                // A notification burst can straddle both fences.
+                                // Bound discarded audits even under continuous edits.
                                 client->selection_attempted = false;
                                 // Every selection needs this reader's publication
                                 // lock and event stream. Share one backoff.

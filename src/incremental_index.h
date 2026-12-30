@@ -14,7 +14,8 @@ struct SourceCacheSeed {
 
 std::string source_image_seal(const IncrementalSources::Hash& digest, std::size_t size,
                               const SourceCache::ReadRange& read);
-void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path& root);
+void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path& root,
+                         VerifiedSnapshot* captured = nullptr);
 std::optional<bool> source_record_mode(sqlite3* db);
 void save_source_records(sqlite3* db, IncrementalSources& delta, bool routed, const SourceIndexPlan& plan);
 void remove_changed_rows(sqlite3* db, const SourceIndexPlan& plan);

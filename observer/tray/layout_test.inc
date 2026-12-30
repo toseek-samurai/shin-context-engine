@@ -2,6 +2,7 @@
 #import <QuartzCore/CATransaction.h>
 #include <iostream>
 #include "updates_window_test.inc"
+#include "graph_fixture_test.h"
 
 @interface RemovalActionProbe : NSObject<NSApplicationDelegate>
 @property(nonatomic) BOOL received;
@@ -64,7 +65,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("new failed qualification was reported as partial success");
             const fs::path output = argv[1];
             fs::create_directories(output);
-            [NSApplication sharedApplication];
+            [ShinApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
             [NSApp finishLaunching];
             RemovalActionProbe* removal_probe = [[RemovalActionProbe alloc] init];
@@ -244,6 +245,18 @@ int main(int argc, char** argv) {
             configure_imgui();
             ImGui_ImplMetal_Init(device);
             load_icons(device);
+            auto* tray_context = ImGui::GetCurrentContext();
+            graphWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1140, 740)
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+                backing:NSBackingStoreBuffered defer:NO];
+            graphWindow.releasedWhenClosed = NO;
+            ShinView* graph_view = [[ShinView alloc] init];
+            graph_view.graphSurface = YES;
+            graphWindow.delegate = graph_view;
+            graphWindow.contentViewController = graph_view;
+            if (!graph_view.view || !graph_graphics.context || graph_graphics.context == tray_context ||
+                ImGui::GetCurrentContext() != tray_context)
+                throw std::runtime_error("Graph must not replace the status panel's context.");
             dashboard_view = 1;
             const Json base{{"id", "fixture"}, {"name", "Example Workspace"}, {"root", "/fixture/workspace"},
                 {"phase", "current"}, {"last_completed_phase", "current"}, {"active_issue", false},
@@ -254,7 +267,7 @@ int main(int argc, char** argv) {
             unsigned rendered = 0;
             for (const auto maximum_size : {ImVec2{520, 680}, ImVec2{620, 810}, ImVec2{400, 560}, ImVec2{448, 620}, ImVec2{432, 460}, ImVec2{360, 440}, ImVec2{280, 340}, ImVec2{280, 240}}) {
                 if (fit_test && maximum_size.x != 520) continue;
-                for (const auto* scenario : {"project-analytics", "project-analytics-single", "project-analytics-empty", "project-analytics-verified", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "profile-partial", "blocked", "worker-lost", "index-limit", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
+                for (const auto* scenario : {"code-map", "code-tour", "code-graph", "code-search", "project-analytics", "project-analytics-single", "project-analytics-empty", "project-analytics-verified", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "profile-partial", "blocked", "worker-lost", "index-limit", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
                      "projection-partial", "timing-live-partial", "timing-live", "timing-retained", "timing-missing", "timing-offline", "timing-empty", "timing-partial",
                      "overview", "overview-hourly", "overview-warning", "overview-warning-short", "search-warning", "search-warning-details", "search-warning-invalid", "search-warning-opened", "settings", "settings-history", "about", "about-current", "about-checking", "about-error", "project-settings", "project-disconnect", "language-live-en", "language-live-ru", "language-live-auto", "sessions", "sessions-project", "sessions-partial", "sessions-full", "sessions-full-end", "sessions-empty", "sessions-notes", "sessions-details", "sessions-reorder-back", "sessions-unavailable", "sessions-omitted", "models", "models-partial", "models-stale", "models-details", "route-review", "profile-review", "profile-review-loading", "profile-review-error",
                      "profile-review-stale", "profile-review-waiting", "profile-review-success", "profile-review-partial", "profile-review-failed", "profile-review-disabled"}) {
@@ -263,7 +276,11 @@ int main(int argc, char** argv) {
                     const bool test_journal_input = kind == "sessions-reorder-back";
                     const bool test_status_updating = kind.ends_with("-status-updating");
                     if ((test_journal_input || test_status_updating || kind == "overview-hourly") && maximum_size.x != 520) continue;
-                    auto limit = maximum_size;
+                    const bool graph_test = kind.starts_with("code-");
+                    if (graph_test && maximum_size.x != 520 && maximum_size.x != 400) continue;
+                    std::optional<GraphGraphics::Scope> graph_scope;
+                    if (graph_test) graph_scope.emplace(graph_graphics);
+                    auto limit = graph_test ? (maximum_size.x == 520 ? ImVec2{1140,740} : ImVec2{684,502}) : maximum_size;
                     if (kind == "overview-warning-short") limit.y = 420;
                     auto size = limit;
                     if (kind == "overview-warning-short") size.y = 280;
@@ -521,6 +538,11 @@ int main(int argc, char** argv) {
                             {"searches", count > 1 ? 86 : count}, {"errors", count > 1 ? 2 : 0}, {"diagnostic", 3},
                             {"mean_ms", count > 1 ? 92 : 40}, {"recent", std::move(recent)}}});
                     }
+                    graph_window.close();
+                    view.graph = std::make_shared<shin::ui::graph::Channel>("/fixture");
+                    if (graph_test) {
+                        graph_render_fixture(kind);
+                    }
                     selected = kind.starts_with("projects") || kind == "project-states" ? "" : "fixture";
                     project_page = kind == "projects-last-page" ? 100 : 0;
                     if (kind == "cold") { view = ViewState{}; selected.clear(); }
@@ -542,9 +564,10 @@ int main(int argc, char** argv) {
                     UiAction first_journal_action{};
                     const bool changing_overview = fit_test && kind.starts_with("overview-warning");
                     float overview_height = 0;
-                    const int frames = check_actions ? 18 : changing_overview ? 14 :
+                    const int frames = graph_test ? 19 : check_actions ? 18 : changing_overview ? 14 :
                         test_journal_input ? 10 : fit_test ? 8 : 3;
                     for (int frame = 0; frame < frames; ++frame) {
+                        if (kind == "code-tour" && frame == 1) graph_pause_fixture();
                         // Begin on the real short first-run page, then deliver
                         // a project with a warning under a smaller screen cap.
                         if (kind == "overview-warning-short" && frame == 3) {
@@ -635,7 +658,7 @@ int main(int argc, char** argv) {
                         }
                         id<NSApplicationDelegate> previous_delegate = NSApp.delegate;
                         if (kind == "settings") NSApp.delegate = storageApp;
-                        try { preferred = render(frame_view, fit_test ? limit.y : 0); } catch (const std::exception& e) { throw std::runtime_error(kind + " " + std::to_string(static_cast<int>(size.x)) + ": " + e.what()); }
+                        try { if (graph_test) render_graph_window(); else preferred = render(frame_view, fit_test ? limit.y : 0); } catch (const std::exception& e) { throw std::runtime_error(kind + " " + std::to_string(static_cast<int>(size.x)) + ": " + e.what()); }
                         if (kind == "settings") NSApp.delegate = previous_delegate;
                         if (test_journal_input && (frame == 1 || frame == 5) && !ImGui::IsAnyItemActive())
                             throw std::runtime_error("synthetic mouse down did not reach the journal control");
@@ -737,6 +760,11 @@ int main(int argc, char** argv) {
                             return action.chart == 54 && action.label == shin::ui::tr("Context partially available");
                         });
                         if (visible == ui_actions.end()) throw std::runtime_error("partial coverage not visible: " + context);
+                        if (std::none_of(ui_actions.begin(), ui_actions.end(), [](const auto& a) {
+                                return a.chart == graph_open && !a.enabled;
+                            }) || std::none_of(ui_actions.begin(), ui_actions.end(), [](const auto& a) {
+                                return a.chart == 138 && a.label == shin::ui::tr("The code graph requires full source coverage.");
+                            })) throw std::runtime_error("partial graph controls have no explanation: " + context);
                     }
                     if (kind == "first-run") {
                         const auto setup = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& action) {
@@ -802,7 +830,9 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("diagnostic text overlaps footer: " + context + " " + action.label);
                         if (timing_open && action.chart >= 60 && action.chart <= 69 && action.origin.y + action.size.y > size.y - 34)
                             throw std::runtime_error("timing content overlaps footer: " + context + " " + action.label);
-                        if (action.chart >= 90 && action.origin.y + action.size.y > size.y - 39 + .5f)
+                        // Only the tray has a fixed navigation footer. The
+                        // independent resizable graph uses its entire viewport.
+                        if (!graph_test && action.chart >= 90 && action.origin.y + action.size.y > size.y - 39 + .5f)
                             throw std::runtime_error("session content overlaps footer: " + context + " " + action.label);
                     }
                     if (kind == "projects") {
@@ -862,6 +892,42 @@ int main(int argc, char** argv) {
                     if (kind == "search-warning-details" && size.y >= 620 &&
                         std::none_of(ui_actions.begin(), ui_actions.end(), [](const auto& a) { return a.chart == 126 && a.label.find("docs/access.md") != std::string::npos; }))
                         throw std::runtime_error("warning details omit their expected owner");
+                    if (kind == "code-graph" && size.y >= 560) {
+                        const auto visible_nodes = std::count_if(ui_actions.begin(), ui_actions.end(), [](const auto& a) {
+                            return a.chart == graph_node && a.item_id && !a.informational && a.enabled;
+                        });
+                        if (visible_nodes != 6) throw std::runtime_error("missing graph nodes: " + context);
+                        graph_action(graph_back, {});
+                        if (!code_graph.focus.path.empty() || !graph_window.live)
+                            throw std::runtime_error("graph Back lost the file chooser");
+                    }
+                    if (kind == "code-tour") {
+                        if (monitor_motion.active) throw std::runtime_error("Paused presentation is still drawing.");
+                        graph_check_fixture([] {
+                            for (auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
+                                auto event = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0
+                                    timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:graphWindow.windowNumber
+                                    context:nil characters:@"\033" charactersIgnoringModifiers:@"\033" isARepeat:NO keyCode:53];
+                                [NSApp sendEvent:event];
+                            }
+                        });
+                        graph_check_observation();
+                    }
+                    if (kind == "code-map") {
+                        if (graph_layout.islands.size() != 16 || monitor_motion.active)
+                            throw std::runtime_error("project map did not settle");
+                        graph_action(graph_zoom_in, {});
+                        if (graph_window.camera.zoom <= 1) throw std::runtime_error("graph zoom failed");
+                        graph_action(graph_fit, {});
+                        if (graph_window.camera.zoom != 1) throw std::runtime_error("graph fit failed");
+                        view.data["instance_id"] = "fixture-service";
+                        graph_pause_fixture();
+                        view.data["telemetry"]["project_states"][0]["publications"] = 13;
+                        graph_window.observe(view);
+                        if (graph_window.tour.active() || code_graph.adjacent || code_graph.map ||
+                            code_graph.failure != "source-snapshot-mismatch")
+                            throw std::runtime_error("publication changed without retiring the graph");
+                    }
                     if (kind == "current") {
                         const auto actions = std::find_if(ui_actions.begin(), ui_actions.end(), [](const auto& a) { return a.chart == project_settings; });
                         if (actions == ui_actions.end() || !actions->enabled)
@@ -968,6 +1034,9 @@ int main(int argc, char** argv) {
                 dashboard_view != 3 || settings_view != SettingsPage::history || selected != "b")
                 throw std::runtime_error("a late detach replaced the current page");
             project_disconnection = {};
+            [graphWindow close];
+            if (graphWindow || graph_graphics.context || ImGui::GetCurrentContext() != tray_context)
+                throw std::runtime_error("Closing the graph disturbed the status panel.");
             ImGui_ImplMetal_Shutdown(); ImGui::DestroyContext();
             std::cout << rendered << " Metal renders and 4 native Storage renders: bounds, counter alignment and nonblank pixels passed\n";
             return 0;

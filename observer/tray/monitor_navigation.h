@@ -13,10 +13,15 @@ enum MonitorAction : int {
     open_homebrew_guide = 173, journal_back = 174, compact_view = 175,
     about_updates = 176, history_settings = 177, back_to_settings = 178, back_from_journal_entry = 179,
     choose_language = 181, journal_session_details = 182, open_journal_record = 183,
-    remove_shin = 184, check_updates = 110, last_update_result = 111, review_update = 86
+    remove_shin = 184, check_updates = 110, last_update_result = 111, review_update = 86,
+    graph_open = 190, graph_back, graph_find, graph_results, graph_more, graph_focus, graph_next_site,
+    graph_forward, graph_previous, graph_home, graph_match, graph_node, graph_related, graph_more_groups, graph_enter,
+    graph_zoom_in, graph_zoom_out, graph_tour, graph_pause, graph_skip, graph_exit, graph_fit
 };
 enum class ProjectPage { overview, settings, exclusions, disconnect };
 ProjectPage project_view = ProjectPage::overview;
+void platform_show_graph(const std::string& project, const std::string& root, const std::string& name);
+void graph_action(int code, const std::string& target);
 enum class SettingsPage { overview, history };
 SettingsPage settings_view = SettingsPage::overview;
 int utility_return_view = 0;
@@ -65,6 +70,12 @@ void select_project(const std::string& id) {
 }
 
 void activate(int code, const std::string& target = {}) {
+    if (code == graph_open && dashboard_view == 1 && !selected.empty() && selected == diagnostic_project &&
+        !diagnostic_root.empty()) {
+        platform_show_graph(selected, diagnostic_root, diagnostic_name);
+        return;
+    }
+    if (code > graph_open && code <= graph_fit) { graph_action(code, target); return; }
     if (code == -1 && dashboard_view == 1 && !target.empty()) select_project(target);
     else if (code == about_updates) activate(about);
     else if (code >= 10 && code <= about) {

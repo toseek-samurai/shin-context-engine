@@ -40,7 +40,12 @@ struct AdmissionTimings {
 class IdleGenerationCheckpoint {
 public:
     using Digest = std::string (*)(const std::string&);
-    void verify(const RuntimeOptions& options) const;
+    struct Verification {
+        MetadataScanStats scan;
+        double links_ms = 0;
+        double outputs_ms = 0;
+    };
+    Verification verify(const RuntimeOptions& options) const;
     std::size_t retained_bytes() const noexcept;
 
 private:

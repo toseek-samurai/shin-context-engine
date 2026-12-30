@@ -34,9 +34,10 @@ SourceCache::~SourceCache() = default;
 bool SourceCache::read_image(const ReadImage& visit) const {
     return checked([&] { return impl_->cache->read_image(maximum_bytes, visit); }, "source-cache-unsafe-file");
 }
-void SourceCache::save_image(std::size_t size, const WriteImage& produce) const {
+void SourceCache::save_image(std::size_t size, const WriteImage& produce, Update* update) const {
     if (read_only_) cache_error("source-cache-io");
     if (size > maximum_bytes) cache_error("source-cache-io");
     checked([&] { impl_->cache->save_image(size, produce); }, "source-cache-unsafe-file");
+    if (update) *update = {size, 0};
 }
 }

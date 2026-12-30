@@ -358,7 +358,8 @@ void IncrementalSources::SegmentBytes::append(std::string& out, std::size_t offs
 }
 
 void IncrementalSources::load_segments(const fs::path& root, std::size_t facts, std::size_t terms,
-                                      const std::string& fact_hash, const std::string& term_hash) {
+                                      const std::string& fact_hash, const std::string& term_hash,
+                                      VerifiedSnapshot* captured) {
     release_segments();
     if (!facts || !terms || facts > max_segment_bytes || terms > max_segment_bytes - facts ||
         fact_hash.size() != 64 || term_hash.size() != 64) return;
@@ -375,18 +376,26 @@ void IncrementalSources::load_segments(const fs::path& root, std::size_t facts, 
         offset += segment.bytes;
     }
     if (offset != facts || !rows) return;
-    const auto read = [&](const char* name, std::size_t size) {
+    const auto read = [&](const char* name, std::size_t size, std::string VerifiedSnapshot::*member) {
+        const auto path = kGeneratedDir / name;
+        if (captured && captured->out_root == root && (captured->*member).size() == size) {
+            const auto entry = captured->fingerprints.find(path.generic_string());
+            if (entry != captured->fingerprints.end() && entry->second.metadata.byte_count == size &&
+                file_metadata(root / path) == entry->second.metadata) {
+                return std::move(captured->*member);
+            }
+        }
         std::string content;
         content.reserve(size);
-        stream_snapshot_file(root / kGeneratedDir / name, size,
+        stream_snapshot_file(root / path, size,
             [&](std::string_view block) { content.append(block); });
         return content;
     };
     // The caller holds the old head's lock. Hash the exact in-memory copies
     // bound by the sealed image before exposing either to the two passes.
-    auto jsonl = read("facts.jsonl", facts);
+    auto jsonl = read("facts.jsonl", facts, &VerifiedSnapshot::captured_facts);
     if (digest(jsonl) != fact_hash) return;
-    auto lex = read("terms.lex", terms);
+    auto lex = read("terms.lex", terms, &VerifiedSnapshot::captured_terms);
     if (digest(lex) != term_hash) return;
     prior_facts_.heap = std::move(jsonl);
     prior_terms_.heap = std::move(lex);

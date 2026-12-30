@@ -92,7 +92,8 @@ std::vector<std::int64_t> source_row_order(sqlite3* db, const std::map<std::stri
     return result;
 }
 
-void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path& root) {
+void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path& root,
+                         VerifiedSnapshot* captured) {
     auto blocks = statement(db, "SELECT id,payload FROM source_segments ORDER BY id");
     std::size_t capacity = IncrementalSources::max_extractions;
     visit_descriptors(db, [&](const Json& row, std::int64_t first, std::size_t count) {
@@ -144,7 +145,7 @@ void load_source_records(sqlite3* db, IncrementalSources& delta, const fs::path&
     delta.prior_environment = header.at(6).get<std::string>();
     check(delta.prior_environment.empty() || delta.prior_environment.size() == 64);
     delta.load_segments(root, header.at(2).get<std::size_t>(), header.at(3).get<std::size_t>(),
-                        header.at(4).get<std::string>(), header.at(5).get<std::string>());
+                        header.at(4).get<std::string>(), header.at(5).get<std::string>(), captured);
 }
 
 std::optional<bool> source_record_mode(sqlite3* db) {

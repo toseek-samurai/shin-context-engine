@@ -32,6 +32,9 @@ struct VerifiedSnapshot {
     // Byte observations from this load, reusable only with matching metadata
     // and the same output root; callers still fence content before completion.
     std::map<std::string, FileFingerprint> fingerprints;
+    // Opt-in writer input. Each worker fills a different slot during the
+    // normal integrity pass. Available only after the whole load succeeds.
+    std::string captured_facts, captured_terms;
 };
 
 fs::path canonical_snapshot_root(const std::string& value,
@@ -62,7 +65,8 @@ std::string hash_snapshot_artifact(std::string_view bytes, const std::function<v
 VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root,
                                        std::uintmax_t maximum_payload_bytes,
                                        std::uintmax_t maximum_file_bytes,
-                                       const std::function<void()>& independent_audit = {});
+                                       const std::function<void()>& independent_audit = {},
+                                       bool capture_segments = false);
 std::vector<std::string> publication_paths(const Json& manifest);
 void verify_snapshot_manifest_file(const fs::path& out_root);
 void verify_manifest_bytes(const fs::path& out_root, std::string_view expected);

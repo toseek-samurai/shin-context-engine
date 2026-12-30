@@ -91,7 +91,7 @@ void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::s
 void inspect_build_links(const std::string& path, const std::string& content,
                          const SourceMembership& files, SourceRelationInputs& links);
 std::vector<LinkRow> resolve_source_relations(
-    const std::vector<SourceRelationInputs>& inputs,
+    std::vector<SourceRelationInputs> inputs,
     const std::set<std::string>& indexed_paths, std::span<const LinkRow> documents = {});
 
 // Shared metadata for inspection and evidence. Most relations have no

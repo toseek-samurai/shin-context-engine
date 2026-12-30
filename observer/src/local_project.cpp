@@ -29,6 +29,7 @@
 #include "local_route_guard.h"
 #include "local_index_rebuild.h"
 #include "local_refresh_session.h"
+#include "local_edit_index.h"
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -37,6 +38,13 @@
 #include <uv.h>
 
 namespace shin::observer {
+std::optional<RefreshCpu> RefreshCpu::sample() noexcept {
+    uv_rusage_t usage{};
+    if (uv_getrusage(&usage) != 0) return {};
+    const auto ms = [](const uv_timeval_t& t) { return t.tv_sec * 1000.0 + t.tv_usec / 1000.0; };
+    return RefreshCpu{ms(usage.ru_utime), ms(usage.ru_stime)};
+}
+
 namespace {
 namespace core = shin::context;
 
@@ -222,19 +230,6 @@ struct PublishedQualification {
     CurrentObservation observation;
 };
 
-// One refresh worker owns this interval. Sum CPU across its readers. If
-// process accounting is unavailable, keep the wall timings on their own.
-struct InputCpu {
-    double user_ms, system_ms;
-
-    static std::optional<InputCpu> sample() noexcept {
-        uv_rusage_t usage{};
-        if (uv_getrusage(&usage) != 0) return {};
-        const auto ms = [](const uv_timeval_t& t) { return t.tv_sec * 1000.0 + t.tv_usec / 1000.0; };
-        return InputCpu{ms(usage.ru_utime), ms(usage.ru_stime)};
-    }
-};
-
 PublishedQualification publish_refreshed(const core::RuntimeOptions& options, const Config& config, const fs::path& workspace,
                        const fs::path& home, const std::string& expected_worktree,
                        const std::function<void()>& verify_authority, LocalPublication* grant = nullptr,
@@ -273,12 +268,14 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
                 throw Error("refresh-base-changed", "Damaged publication changed before preparation.");
             base = repair->snapshot;
         } else {
-            const auto published = core::load_refresh_snapshot(options.out_root, config.max_snapshot_bytes, config.max_file_bytes);
+            const bool seed = !grant && previous.is_object() && options.incremental_sources;
+            auto published = core::load_refresh_snapshot(options.out_root, config.max_snapshot_bytes,
+                                                         config.max_file_bytes, {}, seed);
             base = published.snapshot_id;
-            if (!grant && previous.is_object() && previous.at("snapshot_id") == base &&
+            if (seed && previous.at("snapshot_id") == base &&
                 previous.at("manifest_sha256") == digest(published.manifest_content()))
                 core::SourceDiscoveryIndex::seed_update(options, config.state_dir / "source-cache", base,
-                                                        previous.at("source_image_seal"));
+                                                        previous.at("source_image_seal"), &published);
         }
     }
     LocalStorageReservation storage(home, options.out_root, 2 * config.max_snapshot_bytes + 512ULL * 1024 * 1024,
@@ -342,7 +339,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         source_watch = watch_sources(options);
     }
     refresh_progress(progress, "candidate-inputs");
-    const auto cpu_start = InputCpu::sample();
+    const auto cpu_start = RefreshCpu::sample();
     std::vector<std::string> validation_args{"--strict", "--summary"};
     if (grant && !marker.empty()) {
         validation_args.push_back("--marker");
@@ -368,7 +365,7 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
             if (!observed || !validation.quiet()) source_fence();
         };
     }
-    const auto cpu_end = InputCpu::sample();
+    const auto cpu = RefreshCpu::since(cpu_start);
     refresh_progress(progress, "candidate-validation");
     auto checked = prepare_with_source_fence(verify_authority, source_fence, [&] {
         return grant ? core_result([&] { return validate_refresh_candidate(prepared_options, config.profile_dir,
@@ -457,9 +454,9 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         {"source_index_ms", metrics.at("sql_index_ms")}, {"source_persist_ms", metrics.at("persist_ms")}};
     if (staging_probes == 2) work["candidate_drain_retried"] = true;
     validation.record(work);
-    if (cpu_start && cpu_end && cpu_end->user_ms >= cpu_start->user_ms && cpu_end->system_ms >= cpu_start->system_ms) {
-        work["input_user_ms"] = cpu_end->user_ms - cpu_start->user_ms;
-        work["input_system_ms"] = cpu_end->system_ms - cpu_start->system_ms;
+    if (cpu) {
+        work["input_user_ms"] = cpu->user_ms;
+        work["input_system_ms"] = cpu->system_ms;
     }
     if (checked.contains("preparation") && checked.at("preparation").contains("candidate_inputs"))
         work.update(checked.at("preparation").at("candidate_inputs"));
@@ -481,7 +478,8 @@ PublishedQualification publish_refreshed(const core::RuntimeOptions& options, co
         work["retained_term_bytes"] = segments->retained_term_bytes;
         work["remapped_fact_postings"] = segments->remapped_postings;
     }
-    for (const auto* key : {"freshness_ms", "membership_ms", "membership_walks", "inputs_ms", "outputs_ms", "terminology_ms", "routing_ms",
+    for (const auto* key : {"cache_update_bytes", "cache_retained_bytes", "freshness_ms", "membership_ms",
+                            "membership_walks", "inputs_ms", "outputs_ms", "terminology_ms", "routing_ms",
                             "transfer_ms", "transfer_load_ms", "transfer_bind_ms", "transfer_joint_bytes",
                             "transfer_verify_ms", "transfer_before_ms", "transfer_after_ms",
                             "transfer_snapshot_ms", "transfer_inputs_ms", "transfer_walks",
@@ -2202,7 +2200,8 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                 const auto metadata = core::worktree_metadata_payload(expected->inventory);
                 if (!metadata.empty()) {
                     request.live_qualification->selection_inventory = digest(metadata);
-                    request.live_qualification->selection_edits = std::move(edits);
+                    request.live_qualification->selection_edits = checking_automatic
+                        ? LocalEditIndex::content_proof(expected->inventory, edits) : std::move(edits);
                 }
             }
             result["phase"] = "coalescing";

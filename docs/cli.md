@@ -238,7 +238,9 @@ reads during an update. These replies carry `state=refreshing`,
 `freshness_contract.mode=refresh-selected-sources`. Exact definition questions
 can also return `query_scope=verified-edited-source` and
 `freshness_contract.mode=refresh-edited-source`. Use the temporary snapshot
-only to read that file. Query again after a snapshot mismatch.
+only to read that file. During a larger refactor, include the exact relative
+path in a definition question to let Shin check a previously indexed file
+independently of unrelated edits. Query again after a snapshot mismatch.
 Neither mode establishes full search coverage. Inspect, record reads and session operations still
 require ordinary admission. The partial result expires with its snapshot.
 Monitor labels this state **Verified files**. A query or source read that loses
@@ -300,6 +302,20 @@ For a long `admission` with `idle_checkpoint_miss`, check
 event waits and `work.metadata_verify_ms` for checkpoint verification.
 Only completed intervals can appear. A file change can invalidate the
 checkpoint during the first wait.
+
+When a background check is slow, compare `metadata_selection_ms`,
+`metadata_stamps_ms`, `metadata_links_ms` and `metadata_outputs_ms` inside
+`metadata_verify_ms`. The worker's CPU time is the sum of `metadata_user_ms`
+and `metadata_system_ms` when both are available. `metadata_files` counts
+selected source files. `metadata_classification_reads` and
+`metadata_classification_bytes` count bodies read to distinguish text from
+binary files, excluding rule files and index artifacts. A warm scan can
+verify every selected path with zero classification reads.
+
+For an incremental cache update, subtract `source_cache_retained_bytes`
+from `source_cache_update_bytes` to get the logical SQLite bytes written.
+Actual disk allocation depends on the filesystem. A shortened journal
+entry may omit counters. Missing values give no measurement.
 
 On macOS, `work.metadata_open_detail` and `work.metadata_close_detail`
 can identify time spent waiting for another flush, FSEvents or callbacks.

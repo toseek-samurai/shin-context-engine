@@ -6,7 +6,7 @@
 #include <mutex>
 #include <set>
 
-namespace shin::context { class ProjectFileClassifications; }
+namespace shin::context { class ProjectFileClassifications; struct WorktreeInventory; }
 
 namespace shin::observer {
 
@@ -15,6 +15,13 @@ namespace shin::observer {
 class LocalEditIndex {
 public:
     static constexpr int max_edits = 8;
+    // The complete inventory and the optional small edit set prove
+    // different things. Neither digest sends a path list to the reader.
+    static constexpr std::string_view content_tag = "files:";
+    static constexpr std::size_t max_proof_bytes = content_tag.size() + 64 + 1 + 64;
+    static bool valid_proof(std::string_view proof);
+    static std::string content_proof(const shin::context::WorktreeInventory& inventory,
+                                     std::string_view journal = {});
     static bool token(std::string_view value) {
         return value.size() == 32 && value.starts_with("edit-v1:") &&
             value.find_first_not_of("0123456789abcdef", 8) == value.npos;
@@ -24,6 +31,7 @@ public:
         std::string path, hash, snapshot;
         shin::context::FileMetadata metadata;
         Json source;
+        bool scoped = false;
     };
     struct Observation {
         std::string_view base, inventory, edits;

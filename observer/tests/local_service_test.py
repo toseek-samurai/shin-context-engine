@@ -1015,6 +1015,71 @@ class LocalServiceTests(unittest.TestCase):
             self.assertNotIn('source_context', json.dumps(denied))
             self.assertNotIn('584;', json.dumps(denied))
 
+    def test_scoped_definition_does_not_spend_its_budget_on_a_sibling(self):
+        other = self.root / 'neighbor.js'
+        other.write_text('export const old = 1;\n')
+        self.init()
+        self.start()
+        question = 'Where is readLimit defined in limits.js?'
+        self.assertTrue(self.raw('query', query=question)['ok'])
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            with (self.workspace() / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                other.write_text('// another edit\n' * 17000)
+                (self.root / 'limits.js').write_text('export function readLimit() { return 481; }\n')
+            self.wait_service_state(lambda s: any(p.get('verified_source_selection')
+                for p in s['telemetry']['project_states']), timeout=15)
+            answer = self.raw('query', query=question)
+            self.assertTrue(answer['ok'], answer.get('error'))
+            result = answer['result']
+            self.assertEqual(result['query_scope'], 'verified-edited-source')
+            self.assertIn('return 481;', result['source_context'])
+            self.assertNotIn('another edit', result['source_context'])
+            read = self.raw('read', path='limits.js', snapshot=result['snapshot_id'])
+            self.assertTrue(read['ok'], read.get('error'))
+            self.assertIn('return 481;', read['result']['source_context'])
+
+    def test_scoped_definition_survives_large_edits_and_membership_changes(self):
+        for i in range(36):
+            (self.root / f'peer{i}.ts').write_text(f'export const limit{i} = 1;\n')
+        self.init()
+        self.start()
+        question = 'Where is readLimit defined in limits.js?'
+        head = self.raw('query', query=question)['result']['snapshot_id']
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            with (self.workspace() / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for i in range(35):
+                    (self.root / f'peer{i}.ts').write_text(f'export const limit{i} = 2;\n')
+                (self.root / 'peer35.ts').unlink()
+                (self.root / 'added.js').write_text('export function readLimit() { return 803; }\n')
+                (self.root / 'limits.js').write_text('export function readLimit() { return 716; }\n')
+            answer = self.raw('query', query=question, readiness_wait_ms=20000)
+            self.assertTrue(answer['ok'], answer.get('error'))
+            result = answer['result']
+            self.assertEqual(result['query_scope'], 'verified-edited-source')
+            self.assertFalse(result['local_ready'])
+            self.assertFalse(result['answer_complete'])
+            self.assertIn('return 716;', result['source_context'])
+            self.assertNotIn('return 803;', result['source_context'])
+            self.assertNotIn('return 7;', result['source_context'])
+            token = result['snapshot_id']
+            self.assertTrue(token.startswith('edit-v1:'))
+            self.assertNotEqual(head, token)
+            self.assertNotIn('selection_edits', json.dumps(self.raw('service-status')))
+            again = self.raw('read', path='limits.js', snapshot=token)
+            self.assertTrue(again['ok'], again.get('error'))
+            self.assertIn('return 716;', again['result']['source_context'])
+            denied = self.raw('read', path='added.js', snapshot=token)
+            self.assertFalse(denied['ok'])
+            self.assertNotIn('source_context', json.dumps(denied))
+            (self.root / '.shinignore').write_text('/limits.js\n')
+            denied = self.raw('read', path='limits.js', snapshot=token)
+            self.assertFalse(denied['ok'])
+            self.assertNotIn('716;', json.dumps(denied))
+
     def test_verified_reads_progress_while_earlier_requests_need_the_new_generation(self):
         (self.root / 'stable.js').write_text('export function vintageOak() { return 98761; }\n')
         self.init()

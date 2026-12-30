@@ -1998,6 +1998,7 @@ struct SourceDiscoveryIndex::Impl {
     void build_index(sqlite3* raw, const SourceIndexPlan* plan);
     bool retain_file(const SourceIndexPlan::Entry& entry);
     bool incremental = false, partitioned = false;
+    SourceCache::Update cache_update;
     std::vector<std::int64_t> row_ids;
     std::vector<std::uint16_t> token_counts;
     SourcePostings postings;
@@ -2128,7 +2129,7 @@ std::map<std::string, std::string> source_bindings(const Profile& profile, const
 }
 
 void SourceDiscoveryIndex::seed_update(const RuntimeOptions& options, const fs::path& directory,
-                                       const std::string& snapshot, const std::string& seal) {
+                                       const std::string& snapshot, const std::string& seal, VerifiedSnapshot* captured) {
     if (!options.incremental_sources || !options.profile.automatic_project_files || seal.size() != 64) return;
     auto& delta = *options.incremental_sources;
     SourceCache cache(directory, fnv1a64(source_cache_identity(options).dump()).substr(8), SourceCache::Open::preserve_pending);
@@ -2154,7 +2155,7 @@ void SourceDiscoveryIndex::seed_update(const RuntimeOptions& options, const fs::
         if (!mode || saved.at("binding") !=
             source_cache_binding(options, profile_config_hash(options.profile), snapshot)) return;
         seed->routed = *mode;
-        load_source_records(raw, delta, options.out_root);
+        load_source_records(raw, delta, options.out_root, captured);
         require(delta.previous.size() == saved.at("files"), "source-cache-records");
         delta.seed = std::move(seed);
     } catch (const Json::exception&) { delta.previous.clear(); delta.release_segments(); }
@@ -2889,7 +2890,8 @@ void SourceDiscoveryIndex::Impl::persist(SourceCache& cache, const Json& binding
     execute(database.get(), "INSERT INTO chunks(chunks) VALUES('integrity-check');");
     check_time("cache serialization");
     auto* delta = partitioned ? options.incremental_sources.get() : nullptr;
-    auto seal = save_source_cache(database.get(), cache, deadline, delta ? &delta->digest : nullptr);
+    auto seal = save_source_cache(database.get(), cache, deadline, delta ? &delta->digest : nullptr,
+                                  incremental && delta ? &cache_update : nullptr);
     if (delta) delta->seal = std::move(seal);
 }
 
@@ -3161,6 +3163,7 @@ Json SourceDiscoveryIndex::Impl::preparation_metrics() const {
             {"cache_status", persisted_cache && cache_status == "disabled" ? "persisted" : cache_status},
             {"index_builds", cache_status == "restored" || incremental ? 0 : 1},
             {"cache_preloaded", cache_preloaded},
+            {"cache_update_bytes", cache_update.image_bytes}, {"cache_retained_bytes", cache_update.retained_bytes},
             {"incremental", incremental}, {"reused_files", reused_files}, {"reused_chunks", reused_chunks},
             {"reused_extractions", options.incremental_sources ? options.incremental_sources->reused() : 0},
             {"reused_documents", options.incremental_sources ? options.incremental_sources->reused_documents : 0},

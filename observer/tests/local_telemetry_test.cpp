@@ -607,6 +607,10 @@ int telemetry_scenario() {
                           {"input_extract_ms", -1.0}, {"input_render_ms", "/private"},
                           {"input_system_ms", std::numeric_limits<double>::infinity()},
                           {"input_user_ms", true}, {"input_select_ms", 1.1e15},
+                          {"metadata_selection_ms", -1}, {"metadata_classification_reads", "/private"},
+                          {"metadata_files", 1.5}, {"metadata_classification_bytes", 3.5},
+                          {"metadata_user_ms", false}, {"metadata_stamps_ms", std::numeric_limits<double>::infinity()},
+                          {"source_cache_update_bytes", 2.5}, {"source_cache_retained_bytes", -1},
                           {"metadata_verify_ms", "/private"}, {"metadata_close_ms", true}}}});
             if (!over_bound.snapshot().at("refresh_diagnostics").back().at("work").empty()) return 47;
             const Json timings{{"checkpoint",0.012},{"comparison",8.5},{"release",0.2},
@@ -626,6 +630,9 @@ int telemetry_scenario() {
                 if (over_bound.snapshot().at("refresh_diagnostics").back().at("work") != deferred_work) return 102;
             }
             const Json idle_work{{"idle_checkpoint_hit", true}, {"metadata_reconciliation_ms", 8.0},
+                {"metadata_selection_ms", 2.0}, {"metadata_stamps_ms", 1.5}, {"metadata_links_ms", 0.5},
+                {"metadata_outputs_ms", 0.75}, {"metadata_user_ms", 1.25}, {"metadata_system_ms", 2.0},
+                {"metadata_files", 7}, {"metadata_classification_reads", 1}, {"metadata_classification_bytes", 73},
                 {"metadata_open_ms", 0.5}, {"metadata_verify_ms", 5.25}, {"metadata_close_ms", 1.75}};
             over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"phase", "current"},
                 {"work", idle_work}});
@@ -754,10 +761,14 @@ int telemetry_scenario() {
                 trimmed.at("retained_term_bytes") != large.at("retained_term_bytes") ||
                 trimmed.at("source_transfer_before_ms") != 12.25 || trimmed.at("source_transfer_after_ms") != 9.873 ||
                 !trimmed.contains("qualification_doctor_ms") || trimmed.contains("raw_path")) return 104;
+            large["source_cache_update_bytes"] = 8388608;
+            large["source_cache_retained_bytes"] = 8380416;
             large["preload_decision"] = "pressure-cleared";
             over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", large}});
             const auto recovered = over_bound.snapshot().at("refresh_diagnostics").back().at("work");
             if (recovered.at("preload_decision") != "pressure-cleared" ||
+                recovered.at("source_cache_update_bytes") != 8388608 ||
+                recovered.at("source_cache_retained_bytes") != 8380416 ||
                 recovered.dump().size() > kRefreshWorkLimitBytes || recovered.contains("raw_path")) return 105;
             large["preload_decision"] = "qualification-retry";
             over_bound.refresh_result("/private/project", {{"outcome", "success"}, {"work", large}});

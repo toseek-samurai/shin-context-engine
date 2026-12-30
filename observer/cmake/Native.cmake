@@ -168,6 +168,16 @@ if(SHIN_OBSERVER_SOURCE_DISCOVERY)
     endif()
     target_link_libraries(shin-observer-native PRIVATE ${SHIN_NATIVE_SQLITE})
     if(BUILD_TESTING)
+        add_executable(shin-ui-graph-tests "${SHIN_OBSERVER_ROOT}/ui/code_graph_test.cpp")
+        target_link_libraries(shin-ui-graph-tests PRIVATE shin-observer-native)
+        target_compile_options(shin-ui-graph-tests PRIVATE ${SHIN_NATIVE_WARNINGS})
+        add_test(NAME shin-ui-graph COMMAND shin-ui-graph-tests)
+        if(NOT WIN32)
+            add_test(NAME shin-ui-graph-service COMMAND ${Python3_EXECUTABLE} -B
+                "${SHIN_OBSERVER_ROOT}/tests/code_graph_test.py" $<TARGET_FILE:shin-ui-graph-tests>
+                $<TARGET_FILE:shin-ce> "${SHIN_OBSERVER_ROOT}/../profiles")
+            set_tests_properties(shin-ui-graph-service PROPERTIES TIMEOUT 60)
+        endif()
         # This boundary is shared by standalone Observer and embedded builds.
         # The recorder uses the real delivery projection from shin-observer-native.
         set(replay_dir "${SHIN_OBSERVER_ROOT}/../tests/research")
@@ -194,11 +204,23 @@ if(SHIN_OBSERVER_SOURCE_DISCOVERY)
         add_executable(shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/tests/local_idle_refresh_test.cpp")
         target_link_libraries(shin-local-idle-refresh-tests PRIVATE shin-observer-native)
         target_compile_options(shin-local-idle-refresh-tests PRIVATE ${SHIN_NATIVE_WARNINGS})
-        add_test(NAME shin-local-idle-refresh COMMAND shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/../profiles")
+        if(WIN32)
+            # The handoff and recovery fixtures each own a fresh NTFS tree.
+            # Keep the persistent worker's entire lifecycle in one process.
+            add_test(NAME shin-local-idle-refresh COMMAND shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/../profiles" --worker)
+            add_test(NAME shin-local-refresh-handoff COMMAND shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/../profiles" --handoff)
+            set_tests_properties(shin-local-refresh-handoff PROPERTIES TIMEOUT 60)
+        else()
+            add_test(NAME shin-local-idle-refresh COMMAND shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/../profiles")
+        endif()
         add_test(NAME shin-local-incremental COMMAND shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/../profiles" --incremental)
         set_tests_properties(shin-local-incremental PROPERTIES TIMEOUT 90)
         add_test(NAME shin-local-metadata-audit COMMAND shin-local-idle-refresh-tests "${SHIN_OBSERVER_ROOT}/../profiles" --metadata-audit)
         set_tests_properties(shin-local-idle-refresh PROPERTIES TIMEOUT 60)
+        if(WIN32)
+            set_tests_properties(shin-local-idle-refresh shin-local-refresh-handoff shin-local-incremental
+                PROPERTIES RESOURCE_LOCK shin-refresh-publication)
+        endif()
         if(APPLE)
             add_test(NAME shin-local-worker-descriptors COMMAND /usr/bin/env -i LC_ALL=C
                 $<TARGET_FILE:shin-local-idle-refresh-tests> "${SHIN_OBSERVER_ROOT}/../profiles" --descriptor-pressure)

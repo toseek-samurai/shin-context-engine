@@ -173,6 +173,32 @@ Monitor has two main tabs, **Overview** and **Projects**. The footer opens **Jou
 agent access and settings. The journal leads to call details, response timing
 and agent token history.
 
+In a development build that includes **Code graph**, select **Projects → project → Code graph**.
+The project map opens in a separate resizable window. Drag to pan, scroll
+over a folder to zoom in and use **Fit** to reset the view. Pause briefly
+at high zoom to preview the next level inside the folder. Double-click
+to fly into it. **Back** returns to the previous position and scale.
+The map shows directed pairs on this page separately from links to other
+pages. Select a group with off-page links and choose **Show related group**
+to start a page at its first connected neighbor outside the current view.
+**Back** returns to the original group.
+The graph requires full source coverage. A partially available project
+can still answer searches over verified files. If Monitor briefly loses
+contact, it hides the graph and rechecks the view when the same snapshot returns.
+Open a file to explore its incoming and outgoing relationships.
+**Search** takes a symbol, a file name or a question. Select a neighboring
+file to see the source line. **Next site** cycles through its other links.
+**Focus here** recenters the view. **Back** retraces your steps. If the
+index changes, reopen **Project map** or repeat the search. Counts and
+arrows describe indexed static relationships. See [scope and limits](architecture.md#monitor-code-graph).
+
+**Start tour** hides the inspector and loops through the current map and
+one connected folder when available. **Space** pauses or resumes, **Right**
+advances to the next stop and **Esc** returns to your map. You can also
+use the buttons along the top. System reduced motion settings replace
+flights with direct cuts. Project names, paths and counts are visible
+during a tour. The tour does not open source text.
+
 The macOS Sand panel fits its contents within the available screen space.
 Its standard size is up to 520 × 680 points, or 400 × 560 in compact view.
 Longer pages scroll. Windows has a notification-area panel and a resizable

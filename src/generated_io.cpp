@@ -1,4 +1,5 @@
 #include "generated_io.h"
+#include "changed_pages.h"
 
 #include <algorithm>
 #include <array>
@@ -573,10 +574,12 @@ StagingReuse patch_clone(const fs::path& target, std::string_view content) {
         const auto position = static_cast<off_t>(offset);
         const auto count = ::pread(file.fd, buffer.data(), block.size(), position);
         if (count < 0) throw std::runtime_error("Cannot compare private snapshot clone");
-        if (std::string_view(buffer.data(), static_cast<std::size_t>(count)) == block)
-            matched += block.size();
-        else if (::pwrite(file.fd, block.data(), block.size(), position) != static_cast<ssize_t>(block.size()))
-            throw std::runtime_error("Cannot write private snapshot clone");
+        const std::string_view previous(buffer.data(), static_cast<std::size_t>(count));
+        matched += patch_changed_pages(previous, block, [&](std::size_t at, std::string_view changed) {
+            const auto n = ::pwrite(file.fd, changed.data(), changed.size(), position + static_cast<off_t>(at));
+            if (n != static_cast<ssize_t>(changed.size()))
+                throw std::runtime_error("Cannot write private snapshot clone");
+        });
     }
     if (info.st_size > static_cast<off_t>(content.size()) &&
         ::ftruncate(file.fd, static_cast<off_t>(content.size())))

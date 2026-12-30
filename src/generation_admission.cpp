@@ -552,17 +552,23 @@ std::unique_ptr<const IdleGenerationCheckpoint> GenerationAdmission::idle_checkp
     return result;
 }
 
-void IdleGenerationCheckpoint::verify(const RuntimeOptions& options) const {
+IdleGenerationCheckpoint::Verification IdleGenerationCheckpoint::verify(const RuntimeOptions& options) const {
+    Verification result;
     verify_generation_binding(options, root_, out_root_, profile_hash_);
-    const auto live = observe_worktree_metadata(options);
+    const auto live = observe_worktree_metadata(options, {}, &result.scan);
     if (live.payload.empty() || digest_(live.payload) != source_metadata_) changed();
+    const auto links_start = SteadyClock::now();
     verify_links(options, links_);
     if (!retool_environment_.empty() &&
         digest_(retool_generation_environment(root_, live.fact_paths).dump()) != retool_environment_) changed();
+    result.links_ms = elapsed_ms_since(links_start);
+    const auto outputs_start = SteadyClock::now();
     const auto paths = expected_generated_relative_files(options);
     verify_snapshot_filesystem(out_root_, {paths.begin(), paths.end()});
     for (const auto& [path, metadata] : outputs_)
         if (file_metadata(out_root_ / path) != metadata) changed();
+    result.outputs_ms = elapsed_ms_since(outputs_start);
+    return result;
 }
 
 std::size_t IdleGenerationCheckpoint::retained_bytes() const noexcept {

@@ -42,6 +42,9 @@ std::shared_ptr<ProjectFileClassifications> take_project_classifications(const f
 bool has_large_project_classification(const fs::path& root);
 
 struct ProjectFiles {
+    // Request-local guesses only. A caller must independently verify the
+    // complete inventory, the ordered hash vector and all selected bytes.
+    using HashHints = std::vector<std::uint64_t>;
     static constexpr unsigned max_text_workers = 2;
     static constexpr std::size_t text_batch_bytes = 512 * 1024;
     struct VerifiedText {
@@ -56,6 +59,7 @@ struct ProjectFiles {
     SourceFactPathResult sources;
     // Includes visitor reads. Local instrumentation only, never published.
     std::size_t classification_reads = 0;
+    std::uintmax_t classification_bytes = 0;
     ProjectFileCounts omissions;
     ProjectIgnoreBinding exclusions;
 
@@ -72,7 +76,8 @@ struct ProjectFiles {
                              const std::function<void()>& checkpoint = {}, Scan mode = Scan::reconciliation,
                              const VerifiedSnapshot* name_hints = nullptr,
                              const std::function<void()>& progress = {},
-                             ProjectFileClassifications* classifications = nullptr);
+                             ProjectFileClassifications* classifications = nullptr,
+                             HashHints* hashes = nullptr);
     static bool is_document(const std::string& path);
     bool contains(const std::string& path) const;
     std::string link_status(const std::string& path) const;

@@ -828,6 +828,12 @@ static void append_generated_source_fact_rows(const Profile& profile, const fs::
             combined.insert(combined.end(), source.begin(), source.end());
         } else if (combined.empty()) {
             combined = std::move(source);
+        } else if (combined.size() <= source.capacity() - source.size() && combined.size() < source.size()) {
+            // The resolved graph already reserved this prefix. Preserve the
+            // exact document-first input order, including ties in the sort.
+            source.insert(source.begin(), std::make_move_iterator(combined.begin()),
+                          std::make_move_iterator(combined.end()));
+            combined = std::move(source);
         } else {
             auto owned = std::move(source);
             combined.insert(combined.end(), std::make_move_iterator(owned.begin()), std::make_move_iterator(owned.end()));

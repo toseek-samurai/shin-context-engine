@@ -343,7 +343,8 @@ enum class UpdateScreen { idle, checking, offer, current, checkFailed, starting,
 - (BOOL)accessibilityPerformPress { if (self.activate) self.activate(); return YES; }
 @end
 
-@interface ShinView : NSViewController<MTKViewDelegate>
+@interface ShinView : NSViewController<MTKViewDelegate, NSWindowDelegate>
+@property(nonatomic) BOOL graphSurface;
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, ShinAction*>* actionElements;
@@ -351,10 +352,41 @@ enum class UpdateScreen { idle, checking, offer, current, checkFailed, starting,
 
 static std::unique_ptr<Monitor> monitor;
 static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
+static NSWindow* graphWindow;
+
+// ImGui's Cocoa backend installs local event monitors. Route mouse, text
+// input and keyboard callbacks to the receiving surface before dispatch.
+@interface ShinApplication : NSApplication
+@end
+@implementation ShinApplication
+- (void)sendEvent:(NSEvent*)event {
+    if (!graphWindow || event.window != graphWindow || !graph_graphics.context) {
+        [super sendEvent:event];
+        return;
+    }
+    auto* prior = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(graph_graphics.context);
+    graph_window.redraw = 3;
+    @try {
+        // ImGui's text responder consumes cancelOperation: before the view
+        // controller sees it. Keep Escape local to editors and popups.
+        if (event.type == NSEventTypeKeyDown && event.keyCode == 53 &&
+            !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            if (!event.isARepeat) [graphWindow.contentViewController cancelOperation:nil];
+        } else [super sendEvent:event];
+    }
+    @finally { ImGui::SetCurrentContext(prior); }
+}
+@end
 
 @implementation ShinView
 - (void)cancelOperation:(id)sender {
     (void)sender;
+    if (self.graphSurface) {
+        if (!graph_window.back()) [self.view.window performClose:nil];
+        graph_window.redraw = 3;
+        return;
+    }
     [NSApp sendAction:@selector(closePanel:) to:NSApp.delegate from:nil];
 }
 - (void)loadView {
@@ -363,7 +395,7 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
         os_log_error(OS_LOG_DEFAULT, "ShinMonitor lifecycle: Metal device unavailable");
         [NSApp terminate:nil]; return;
     }
-    load_icons(self.device);
+    if (!self.graphSurface) load_icons(self.device);
     self.queue = [self.device newCommandQueue];
     MTKView* view = [[MTKView alloc] initWithFrame:NSMakeRect(0, 0, 520, 680) device:self.device];
     view.delegate = self;
@@ -373,13 +405,22 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
     self.actionElements = [NSMutableDictionary dictionary];
     view.accessibilityElement = YES;
     view.accessibilityRole = NSAccessibilityGroupRole;
-    configure_imgui();
+    std::optional<GraphGraphics::Scope> scope;
+    if (self.graphSurface) {
+        graph_graphics.create();
+        scope.emplace(graph_graphics);
+    } else configure_imgui();
     ImGui_ImplMetal_Init(self.device);
     ImGui_ImplOSX_Init(view);
 }
 - (void)drawInMTKView:(MTKView*)view {
     if (!view.window.isVisible || !monitor) return;
-    const auto snapshot = monitor->snapshot();
+    std::optional<GraphGraphics::Scope> scope;
+    if (self.graphSurface) {
+        if (!graph_graphics.context || !(view.window.occlusionState & NSWindowOcclusionStateVisible) ||
+            !graph_window.frame(*monitor)) return;
+        scope.emplace(graph_graphics);
+    }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = {static_cast<float>(view.bounds.size.width), static_cast<float>(view.bounds.size.height)};
     const float scale = static_cast<float>(view.window.screen.backingScaleFactor);
@@ -392,8 +433,14 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
     ImGui_ImplOSX_NewFrame(view);
     ImGui::NewFrame();
     float fitted_height = 0;
-    try { fitted_height = render(snapshot, monitor_panel_height_limit); } catch (...) { ImGui::EndFrame(); return; }
-    monitor->show_agent_access(dashboard_view == 1 && snapshot.connected() ? diagnostic_root : std::string{});
+    try {
+        if (self.graphSurface) render_graph_window();
+        else {
+            const auto snapshot = monitor->snapshot();
+            fitted_height = render(snapshot, monitor_panel_height_limit);
+            monitor->show_agent_access(dashboard_view == 1 && snapshot.connected() ? diagnostic_root : std::string{});
+        }
+    } catch (...) { ImGui::EndFrame(); return; }
     const NSInteger frame_rate = monitor_motion.active ? 60 : 20;
     if (view.preferredFramesPerSecond != frame_rate) view.preferredFramesPerSecond = frame_rate;
     NSMutableArray* accessible = [NSMutableArray array];
@@ -414,7 +461,8 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
         const NSRect local = NSMakeRect(action.origin.x, view.bounds.size.height - action.origin.y - action.size.y,
                                        action.size.x, action.size.y);
         element.accessibilityFrameInParentSpace = local;
-        const auto project = action.project;
+        const auto project = self.graphSurface ? graph_window.project : action.project;
+        const BOOL graphAction = self.graphSurface;
         const auto target = action.target;
         const int chart = action.chart;
         const bool enabled = action.enabled;
@@ -422,7 +470,9 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
         element.activate = ^{
             if (!enabled || informational) return;
             if (chart >= 0) {
-                if (project.empty() || project == selected) activate(chart, target);
+                if (graphAction) {
+                    if (graph_window.live && project == graph_window.project) graph_action(chart, target);
+                } else if (project.empty() || project == selected) activate(chart, target);
             } else activate(-1, project);
         };
         [accessible addObject:element];
@@ -439,15 +489,73 @@ static float monitor_panel_height_limit = 680, monitor_panel_fitted_height = 0;
     [command commit];
     // Resize the retained popover after rendering, never its Metal target during
     // an in-flight frame. AppKit keeps the existing status-item anchor and focus.
-    if (std::abs(fitted_height - view.bounds.size.height) > 1) {
+    if (!self.graphSurface && std::abs(fitted_height - view.bounds.size.height) > 1) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (view.window.visible)
                 [NSApp sendAction:@selector(fitPanelToContent:) to:NSApp.delegate from:@(fitted_height)];
         });
     }
 }
-- (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
+- (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size {
+    (void)view; (void)size;
+    if (self.graphSurface) graph_window.redraw = 3;
+}
+- (void)windowDidChangeOcclusionState:(NSNotification*)note {
+    NSWindow* window = note.object;
+    ((MTKView*)self.view).paused = !(window.occlusionState & NSWindowOcclusionStateVisible);
+    graph_window.redraw = 3;
+}
+- (void)windowWillClose:(NSNotification*)note {
+    if (note.object != graphWindow) return;
+    ((MTKView*)self.view).paused = YES;
+    graphWindow.delegate = nil;
+    graph_window.close();
+    if (graph_graphics.context) {
+        {
+            GraphGraphics::Scope scope(graph_graphics);
+            ImGui_ImplOSX_Shutdown();
+            ImGui_ImplMetal_Shutdown();
+        }
+        graph_graphics.destroy();
+    }
+    graphWindow = nil;
+}
 @end
+
+namespace {
+void platform_show_graph(const std::string& project, const std::string& root, const std::string& name) {
+    const auto id_copy = project, path = root, title = name;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!monitor) return;
+        graph_window.open(id_copy, path, title);
+        [NSApp sendAction:@selector(closePanel:) to:NSApp.delegate from:nil];
+        if (!graphWindow) {
+            auto* window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1140, 740)
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                backing:NSBackingStoreBuffered defer:NO];
+            graphWindow = window;
+            window.releasedWhenClosed = NO;
+            window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+            window.acceptsMouseMovedEvents = YES;
+            auto* controller = [[ShinView alloc] init];
+            controller.graphSurface = YES;
+            window.delegate = controller;
+            const auto frame = window.frame;
+            window.contentViewController = controller;
+            window.contentMinSize = NSMakeSize(680, 480);
+            [window setFrame:[window constrainFrameRect:frame toScreen:NSScreen.mainScreen] display:NO];
+            [window center];
+            [window setFrameAutosaveName:@"ShinGraphWindow"];
+            ((MTKView*)controller.view).paused = NO;
+        }
+        graphWindow.title = [NSString stringWithFormat:@"%@ — %@", ui_text("Code graph"),
+                                [NSString stringWithUTF8String:title.c_str()]];
+        [NSApp activate];
+        [graphWindow makeKeyAndOrderFront:nil];
+    });
+}
+} // namespace
 
 @interface ShinApp : NSObject<NSApplicationDelegate, NSPopoverDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSMenuItemValidation> {
     Json _storageStatus;
@@ -1535,7 +1643,7 @@ bool platform_offers_native_removal() {
     self.outsideMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown
         handler:^(NSEvent* event) { (void)event; [weakSelf closePanel:nil]; }];
     self.escapeMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent*(NSEvent* event) {
-        if (event.keyCode == 53 && weakSelf.popover.shown) {
+        if (event.keyCode == 53 && weakSelf.popover.shown && event.window != graphWindow) {
             if (!back_from_panel_page()) [weakSelf closePanel:nil];
             return nil;
         }
@@ -1706,6 +1814,7 @@ bool platform_offers_native_removal() {
     // AppKit closes remaining windows after this callback. Detach their live
     // presentation before destroying the model; late close events stay harmless.
     [self closePanel:nil];
+    [graphWindow close];
     ((MTKView*)self.content.view).paused = YES;
     monitor.reset();
     if (ImGui::GetCurrentContext()) {
@@ -1772,7 +1881,7 @@ int main(int argc, char** argv) {
                 version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-") != std::string::npos) return 2;
             return shin::observer::release_update_progress_viewer(argv[2], shin::ui::language_for(language));
         }
-        [NSApplication sharedApplication];
+        [ShinApplication sharedApplication];
         initialize_language();
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         ShinApp* delegate = [[ShinApp alloc] init];

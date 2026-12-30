@@ -137,14 +137,15 @@ usage message; invoke it from `tests/integration/`, `tests/tooling/` or
 verification and source-only boundaries.
 
 Use `ctest --test-dir /tmp/shin-core-build -R '^shin-context-source-discovery'`
-to run both the functional checks and the 10,001-file capacity check. The
-latter has its own CTest result so storage latency cannot consume the time
-reserved for search, graph and cache assertions. Both Windows smoke presets
-include both checks.
+to run the search, index and 10,001-file capacity checks. Both Windows smoke
+presets require all three. Each has a separate 60-second CTest limit and
+reserves four slots so the storage-heavy fixtures run separately. Running
+`shin-source-discovery-tests <scratch-directory>` directly still executes
+both search and index checks.
 
-The functional check compares streamed private cache images with SQLite's
+The index check compares streamed private cache images with SQLite's
 own serialization, including a partial last block and an interrupted write.
-It compares resident posting windows with SQLite BM25 on dense and sparse
+The search check compares resident posting windows with SQLite BM25 on dense and sparse
 row IDs, including ties, uncached terms, interrupted scans and recycling.
 It also checks path and fragment projections, repeated identifiers and
 the scores and offsets of required and optional declaration matches.
@@ -302,6 +303,13 @@ boundaries. Idle reuse must report no content revalidation; changed inputs must
 enter the ordinary full path. Fixtures and copied worker executables remain in
 owner-private temporary directories. This source test does not qualify an
 installed package or measure fan speed.
+
+On Windows, `shin-local-idle-refresh` keeps the persistent worker and
+its dependent checks in one process. `shin-local-refresh-handoff` covers
+the independent handoff, recovery and canonical authority fixtures.
+The desktop smoke preset requires both tests with 60 seconds each.
+They share a CTest resource lock with `shin-local-incremental` so that
+separate publication workloads do not compete for storage.
 
 `shin-local-refresh-races` runs the same native scenarios on Windows and POSIX.
 The Windows fixture creates an owner-private temporary directory; POSIX keeps

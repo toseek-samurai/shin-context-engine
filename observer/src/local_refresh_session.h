@@ -15,6 +15,19 @@
 #endif
 
 namespace shin::observer {
+// CPU across all threads in this refresh worker, including joined readers.
+// A blocked or descheduled worker still accrues wall time.
+struct RefreshCpu {
+    double user_ms, system_ms;
+    static std::optional<RefreshCpu> sample() noexcept;
+    static std::optional<RefreshCpu> since(const std::optional<RefreshCpu>& start) noexcept {
+        if (!start) return {};
+        const auto end = sample();
+        if (!end || end->user_ms < start->user_ms || end->system_ms < start->system_ms) return {};
+        return RefreshCpu{end->user_ms - start->user_ms, end->system_ms - start->system_ms};
+    }
+};
+
 // An automatic refresh may transfer its live observations within one
 // invocation and one uninterrupted publication lock. Never serialized.
 struct CurrentObservation {
@@ -134,12 +147,27 @@ public:
     struct CheckpointTimings {
         std::optional<LocalChanges::FlushTiming> open, close;
         std::optional<double> verify;
-        void append_to(Json& work, [[maybe_unused]] bool detailed) const {
+        std::optional<shin::context::IdleGenerationCheckpoint::Verification> checks;
+        std::optional<RefreshCpu> cpu;
+        void append_to(Json& work, std::size_t room) const {
             if (open) work["metadata_open_ms"] = open->total_ms;
             if (verify) work["metadata_verify_ms"] = *verify;
             if (close) work["metadata_close_ms"] = close->total_ms;
+            if (checks && room >= 2048) {
+                work["metadata_selection_ms"] = checks->scan.selection_ms;
+                work["metadata_stamps_ms"] = checks->scan.stamps_ms;
+                work["metadata_links_ms"] = checks->links_ms;
+                work["metadata_outputs_ms"] = checks->outputs_ms;
+                work["metadata_files"] = checks->scan.files;
+                work["metadata_classification_reads"] = checks->scan.reads;
+                work["metadata_classification_bytes"] = checks->scan.read_bytes;
+                if (cpu) {
+                    work["metadata_user_ms"] = cpu->user_ms;
+                    work["metadata_system_ms"] = cpu->system_ms;
+                }
+            }
 #ifdef __APPLE__
-            if (!detailed) return;
+            if (room < 1024) return;
             const auto describe = [](const LocalChanges::FlushTiming& wait) -> Json {
                 using Status = LocalChanges::Membership;
                 if (wait.delivery == Status::pending) return {{"state", "pending"}};
@@ -265,9 +293,11 @@ public:
         }
         try {
             const auto lock = core::lock_index_for_read(options.out_root);
+            const auto cpu_start = RefreshCpu::sample();
             const auto verifying = std::chrono::steady_clock::now();
-            checkpoint_->verify(options);
+            timings_.checks = checkpoint_->verify(options);
             const auto verified = std::chrono::steady_clock::now();
+            timings_.cpu = RefreshCpu::since(cpu_start);
             timings_.verify = std::chrono::duration<double, std::milli>(verified - verifying).count();
             if (!deliver(timings_.close.emplace(), bounded)) return false;
             if (!changes_->healthy() || changes_->sequence() != qualified_epoch_ ||
@@ -297,7 +327,7 @@ public:
             }
             // Never let optional timings crowd out the worker diagnostics
             // or turn a valid checkpoint into a full qualification.
-            if (bytes + 512 <= 65536) timings_.append_to(result["refresh_work"], bytes + 1024 <= 65536);
+            if (bytes + 512 <= 65536) timings_.append_to(result["refresh_work"], 65536 - bytes);
             return true;
         } catch (const std::exception&) {
             // The ordinary full path owns recovery and the exact refusal. A

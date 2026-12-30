@@ -256,10 +256,20 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
     }
 
     action_button(tr("Back"), diagnostic_history_first ? 35 : 32);
+    const auto graph_label = tr("Code graph");
     const auto settings_label = tr("Project settings");
     const float settings_width = ImGui::CalcTextSize(settings_label).x + 2 * ImGui::GetStyle().FramePadding.x;
+    const bool inline_graph = ImGui::GetItemRectSize().x + settings_width + ImGui::CalcTextSize(graph_label).x +
+        2 * (ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemSpacing.x) + 12 <= width;
+    const bool graph_available = view.connected() && presentation.graph_available() &&
+        !root.empty() && diagnostic_root == root && view.graph;
+    if (inline_graph) {
+        ImGui::SameLine();
+        action_button(graph_label, graph_open, 0, graph_available);
+    }
     ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4, width - settings_width));
     action_button(settings_label, project_settings);
+    if (!inline_graph) action_button(graph_label, graph_open, 0, graph_available);
     const bool searchable = presentation.searchable();
     const bool refreshing = state == ProjectState::verified_sources;
     const auto state_label = refreshing ? std::string(state_text(state)) : overview.title;
@@ -269,6 +279,8 @@ void render_project_diagnostics(const ViewState& view, const Json& project, cons
     if (width >= 360 && ImGui::CalcTextSize(name.c_str()).x * 1.55f + state_width + 24 < width)
         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8, width - state_width));
     text(state_label, tint, 54);
+    if (searchable && partial_coverage && !refreshing)
+        text(tr("The code graph requires full source coverage."), muted, 138);
     const auto metadata = [&] {
         ImGui::PushFont(nullptr, 12);
         if (!root.empty()) text(root, muted, 58);

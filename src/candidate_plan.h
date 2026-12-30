@@ -93,11 +93,31 @@ private:
         struct Cursor { Iterator it, end; };
         alignas(std::max_align_t) std::byte buffer[1024];
         std::pmr::monotonic_buffer_resource arena(buffer, sizeof buffer);
-        std::pmr::vector<Cursor> heap(&arena);
-        heap.reserve(count);
-        const auto later = [](const Cursor& a, const Cursor& b) { return *a.it > *b.it; };
+        std::pmr::vector<Cursor> cursors(&arena);
+        cursors.reserve(count);
         for (std::size_t i = 0; i < count; ++i)
-            heap.push_back({lists_[i]->begin(), lists_[i]->end()});
+            cursors.push_back({lists_[i]->begin(), lists_[i]->end()});
+        // An intersection needs every list. Visit the shortest once and
+        // advance each remaining cursor only for a possible match. No
+        // later row can match once any required list has been exhausted.
+        if (!probe && required_ == count) {
+            for (int row : *lists_.front()) {
+                bool found = true;
+                for (std::size_t i = 1; i < count; ++i) {
+                    auto& cursor = cursors[i];
+                    while (cursor.it != cursor.end && *cursor.it < row) ++cursor.it;
+                    if (cursor.it == cursor.end) return;
+                    if (*cursor.it != row) {
+                        found = false;
+                        break;
+                    }
+                }
+                if (found) result.insert(row);
+            }
+            return;
+        }
+        auto& heap = cursors;
+        const auto later = [](const Cursor& a, const Cursor& b) { return *a.it > *b.it; };
         std::make_heap(heap.begin(), heap.end(), later);
         while (!heap.empty()) {
             const int row = *heap.front().it;

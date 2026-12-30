@@ -17,6 +17,7 @@ class ProjectFileClassifications {
 public:
     struct Entry {
         FileMetadata file;
+        std::uint64_t hash;
         bool text;
         std::uint16_t relative_bytes;
     };
@@ -164,6 +165,7 @@ class TextSelection {
     struct Pending {
         Read input;
         std::string bytes, content_hash;
+        std::uint64_t hash = 0;
         bool text = false;
     };
     static constexpr std::size_t batch_bytes = ProjectFiles::text_batch_bytes;
@@ -518,6 +520,7 @@ public:
         if (pending.empty()) return;
         const SourceReadBatch batch(root);
         inventory.classification_reads += pending.size();
+        inventory.classification_bytes += bytes;
         // A few large sources can fill the byte budget before the count
         // threshold. Divide that work within the same two-reader ceiling.
         const auto grain = read_known_text && bytes >= batch_bytes / 2 ? 1u : 24u;
@@ -534,7 +537,12 @@ public:
                 throw_source_changed_during_verification("classify-project-file");
             }
             item.text = text_bytes(item.bytes);
-            if (deliver && item.text) item.content_hash = fnv1a64(item.bytes);
+            if (item.text && (deliver || !input.known_text)) {
+                Fnv1a64Hasher hash;
+                hash.update(item.bytes);
+                item.hash = hash.value();
+                if (deliver) item.content_hash = hash.digest();
+            }
         }, workers);
         for (const auto& item : pending) {
             const auto& [path, metadata, known_text] = item.input;
@@ -543,7 +551,7 @@ public:
             if (!known_text || !item.text) {
                 if (formats.size() >= 65536) formats.clear();
                 formats.insert_or_assign((root / path).generic_string(),
-                    Entry{metadata, item.text, static_cast<std::uint16_t>(path.size())});
+                    Entry{metadata, item.hash, item.text, static_cast<std::uint16_t>(path.size())});
             }
             if (deliver && item.text && inventory.sources.paths.size() < file_limit)
                 selected.push_back({path, metadata, item.bytes, item.content_hash});
@@ -706,7 +714,9 @@ bool automatic_project_event_relevant(const fs::path& root, const std::string& r
 ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, const TextVisitor& visit,
                                 const std::function<void()>& checkpoint, Scan mode,
                                 [[maybe_unused]] const VerifiedSnapshot* name_hints,
-                                const std::function<void()>& progress, ProjectFileClassifications* classifications) {
+                                const std::function<void()>& progress, ProjectFileClassifications* classifications,
+                                HashHints* hashes) {
+    if (hashes) hashes->clear();
     if (profile.source_fact_roots != std::vector<std::string>{"."} ||
         !profile.document_include_prefixes.empty() || !profile.document_exclude_prefixes.empty())
         throw CliError("conflicting-project-selection", "configuration", "Automatic selection requires the project root and its exclusion rules.",
@@ -723,8 +733,8 @@ ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, co
     // Reentrant callbacks and concurrent observations can always use the
     // normal thread-local path. A private map has exactly one writer.
     const ProjectFileClassifications::Lease lease(classifications, root);
-    TextSelection selection(root, inventory, visit, mode, file_limit,
-                            lease.held ? lease.held->entries : local_formats);
+    auto& formats = lease.held ? lease.held->entries : local_formats;
+    TextSelection selection(root, inventory, visit, mode, file_limit, formats);
     bool verified = false;
 #ifdef __APPLE__
     if (mode != Scan::full && !checkpoint) {
@@ -754,6 +764,20 @@ ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, co
     for (const auto& path : sources.paths)
         if (is_document(path)) inventory.documents.push_back(path);
     if (!inventory.exclusions.current(root)) throw_source_changed_during_verification("read-project-exclusions");
+    if (hashes && !sources.capped_file_count) {
+        // A cold reader learned these hints during classification. Rebuild
+        // their order from the live selection, never from cached membership.
+        // Missing entries (including eviction) cannot supply a partial proof.
+        hashes->reserve(sources.paths.size());
+        for (const auto& path : sources.paths) {
+            const auto hint = formats.find((root / path).generic_string());
+            if (hint == formats.end() || !hint->second.text) {
+                hashes->clear();
+                break;
+            }
+            hashes->push_back(hint->second.hash);
+        }
+    }
     return inventory;
 }
 } // namespace shin::context

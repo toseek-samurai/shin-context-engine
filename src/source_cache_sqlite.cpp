@@ -158,7 +158,7 @@ SourceCacheCopy copy_source_cache(const SourceCache& cache, sqlite3* destination
 }
 
 std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock::time_point deadline,
-                              const IncrementalSources::Hash* digest) {
+                              const IncrementalSources::Hash* digest, SourceCache::Update* update) {
     const auto check = [&](bool ok) {
         if (SteadyClock::now() >= deadline) source_discovery_timeout("cache serialization");
         if (!ok) throw CliError("source-cache-size", "source-discovery",
@@ -208,7 +208,7 @@ std::string save_source_cache(sqlite3* db, const SourceCache& cache, SteadyClock
         }
         check(position == size && source_sql_step(source.get(), "cache serialization") == SQLITE_DONE &&
               source_sql_step(count.get(), "cache serialization") == SQLITE_DONE);
-    });
+    }, update);
     return seal;
 }
 }

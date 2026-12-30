@@ -1903,7 +1903,7 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     for (const auto& rows : rows_by_file) total_rows += rows.size();
     result.rows = std::move(document_facts);
     result.rows.reserve(total_rows);
-    result.sources.reserve(sources_by_file.size());
+    result.sources = std::move(sources_by_file);
     for (std::size_t index = 0; index < rows_by_file.size(); ++index) {
         if (scan_status[index] == 1) {
             ++result.scanned_file_count;
@@ -1914,8 +1914,8 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
         // The graph only needs the flattened rows and relation inputs.
         auto rows = std::move(rows_by_file[index]);
         result.rows.insert(result.rows.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
-        result.sources.push_back(std::move(sources_by_file[index]));
     }
+    decltype(rows_by_file){}.swap(rows_by_file);
     const auto source_rows = std::span(result.rows).subspan(prefix);
     if (std::find(profile.source_fact_extractors.begin(), profile.source_fact_extractors.end(), "retool") !=
         profile.source_fact_extractors.end()) {
@@ -1935,7 +1935,7 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
         bind_script_modules(paths.paths, indexed_paths, configurations, relations_by_file, partial);
         bind_cpp_calls(paths.paths, indexed_paths, relations_by_file);
     }
-    result.relations = resolve_source_relations(relations_by_file, indexed_paths, document_links);
+    result.relations = resolve_source_relations(std::move(relations_by_file), indexed_paths, document_links);
     return result;
 }
 

@@ -350,7 +350,7 @@ Json LocalRefreshWorker::execute(const Json& payload, const std::function<bool()
         if (dropped) work["idle_checkpoint_dropped"] = dropped;
         if (!hit && timings.open) {
             const auto bytes = result.dump(2).size();
-            if (bytes + 224 <= 65536) timings.append_to(work, bytes + 1024 <= 65536);
+            if (bytes + 224 <= 65536) timings.append_to(work, 65536 - bytes);
         }
     }
     return result;
@@ -555,16 +555,16 @@ LocalResidentFrame LocalResidentWorker::run(const std::string& frame, Clock::tim
         if (allow_selection_ && payload.is_object() && payload.value("refresh_selection", Json()) == true) {
             payload.erase("refresh_selection");
             selection = true;
-            const auto take_digest = [&](const char* key) {
-                auto value = local_rpc::string_field(payload, key, 64);
-                if (value.size() != 64 || value.find_first_not_of("0123456789abcdef") != std::string::npos)
+            const auto take_digest = [&](const char* key, bool edits = false) {
+                auto value = local_rpc::string_field(payload, key, edits ? LocalEditIndex::max_proof_bytes : 64);
+                if ((!edits && value.size() != 64) || !LocalEditIndex::valid_proof(value))
                     throw Error("service-request-invalid", "Invalid private selection digest.");
                 payload.erase(key);
                 return value;
             };
             if (payload.contains("selection_inventory")) {
                 selection_inventory = take_digest("selection_inventory");
-                if (payload.contains("selection_edits")) selection_edits = take_digest("selection_edits");
+                if (payload.contains("selection_edits")) selection_edits = take_digest("selection_edits", true);
                 if (!selection_edits.empty() && payload.value("defer_edit", Json()) == true) {
                     payload.erase("defer_edit");
                     defer_edit = true;
@@ -632,11 +632,13 @@ LocalResidentFrame LocalResidentWorker::run(const std::string& frame, Clock::tim
         response["ok"] = response.at("result").at("ok");
     } catch (const Error& error) {
         if (selection && error.code == "selection-deferred") return notice("selection-deferred");
+        if (selection && error.code == "selection-interrupted") return notice("selection-interrupted");
         if (selection && error.code == "selection-publication-busy")
             return notice("selection-busy");
         if (selection && error.code == "project-updating") return pending();
         response = local_rpc::failure(id, error.code, error.what(), error.diagnostic);
         reusable = error.code == "source-snapshot-mismatch" || error.code == "service-method-denied" ||
+            error.code == "partial-file-path-required" ||
             error.code.starts_with("session-") || error.code == "invalid-session-identity" ||
             error.code == "source-read-invalid-range" || error.code == "source-read-range-budget" ||
             error.code == "source-read-file-budget" || error.code == "inspect-page-budget";

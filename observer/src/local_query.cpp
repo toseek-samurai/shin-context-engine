@@ -13,6 +13,7 @@
 #include "source_relations.h"
 #include "local_context_delivery.h"
 #include "local_edit_index.h"
+#include "local_graph_map.h"
 #include "local_read_pair.h"
 #include <atomic>
 #include <mutex>
@@ -124,6 +125,7 @@ struct ReadWindow {
     std::optional<std::uint64_t> epoch;
     std::string_view selection_inventory;
     const std::function<void()>& edit_progress;
+    bool complete_proof = false;
 };
 
 void collect_paths(const Json& value, const SourceBindings& sources, std::set<std::string>& selected) {
@@ -349,6 +351,14 @@ struct LocalQuerySession::Impl {
         return true;
     }
 
+    // Only a fresh attempt can use a later notification epoch. The caller
+    // must discard the entire selection, including provisional text.
+    void check_interruption(const ReadWindow& read) const {
+        if (read.selected_only && read.complete_proof && read.epoch &&
+            changes->healthy() && changes->sequence() != *read.epoch)
+            throw Error("selection-interrupted", "Notification arrived during source selection.");
+    }
+
     bool guard(ReadWindow* read = nullptr, VerificationTiming* timing = nullptr,
                bool defer_on_edit = false, LocalChanges::FlushTiming* wait = nullptr,
                Json* intervals = nullptr, bool shared_opening = false) {
@@ -364,8 +374,10 @@ struct LocalQuerySession::Impl {
             // A delayed event can force a full walk before the edit lookup.
             // Share its single scheduling checkpoint with the edit audit.
             // A yield unwinds this request. Closing fences never yield.
-            if (!confirm_delivery(read, wait, read->edit_progress))
+            if (!confirm_delivery(read, wait, read->edit_progress)) {
+                check_interruption(*read);
                 throw Error("project-updating", "Cannot establish a stable source selection.");
+            }
             if (!read->epoch) read->epoch = changes->sequence();
         }
         verify_authority();
@@ -379,6 +391,7 @@ struct LocalQuerySession::Impl {
         const auto expected = read && read->epoch ? *read->epoch : epoch;
         if (!confirmed || (!partial && changes->sequence() != expected)) {
             if (defer_on_edit) return false;
+            if (read) check_interruption(*read);
             throw Error("project-updating", "Source observation changed; background preparation is in progress.");
         }
         if (timing) timing->mark("notifications");
@@ -495,7 +508,8 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         throw Error("selection-publication-busy", "The publication lock is busy. No selection was attempted.");
     // The published epoch is never advanced. Fence a single selection with
     // a fresh watch token while keeping all authority and artifact checks.
-    ReadWindow window{selected_only, {}, selection_inventory, edit_progress};
+    ReadWindow window{selected_only, {}, selection_inventory, edit_progress,
+                      selection_edits.starts_with(LocalEditIndex::content_tag)};
     // A status probe occupies the same worker as a search. On macOS a
     // synchronous event drain can outlast the whole admission queue. Use
     // the same bounded drain and verified inventory fallback at both fences.
@@ -681,6 +695,11 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         }
         if (state.partial && (!omitted.empty() || (!request.source_range.is_array() && !verified_file(request.path)))) {
             source = Json{{"complete", false}, {"records", Json::array()}};
+        } else if (request.command == "inspect" && request.path.empty() && graph_map_request(request.inspect_analysis)) {
+            if (!request.diagnostic || !state.discovery || state.partial || selected_only)
+                throw Error("project-updating", "Project map requires a current qualified generation.");
+            source = project_graph_map(state.sources, *core::reader_source_graph(state.options),
+                                       state.snapshot->id(), request.inspect_analysis);
         } else if (request.command == "inspect" && request.path.empty()) {
             if (!state.discovery)
                 throw Error("service-method-denied", "Contract lookup requires a qualified source reader.");
@@ -733,7 +752,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
             state.edits.verify(state.options, observation, *edit,
                 state.inventory_checkpoint(observation.epoch, edit_progress), state.classifications.get());
         }
-        catch (const core::CliError&) { return nullptr; }
+        catch (const core::CliError&) { state.check_interruption(window); return nullptr; }
         catch (const fs::filesystem_error&) { return nullptr; }
     }
     const auto content_hash = [&](const std::string& path) -> const std::string& {

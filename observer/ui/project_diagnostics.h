@@ -215,6 +215,7 @@ struct ProjectPresentation {
     bool status_updating = false;
 
     bool searchable() const { return state == ProjectState::current || state == ProjectState::standby || state == ProjectState::verified_sources; }
+    bool graph_available() const { return !partial && (state == ProjectState::current || state == ProjectState::standby); }
     bool advisory() const { return search_warning || documentation_warnings != 0; }
     bool notice() const { return state != ProjectState::blocked && (partial || advisory()); }
 };

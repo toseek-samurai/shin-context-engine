@@ -137,6 +137,7 @@ class Fnv1a64Hasher {
 public:
     Fnv1a64Hasher();
     void update(std::string_view bytes) noexcept;
+    std::uint64_t value() const noexcept { return value_; }
     std::string digest() const;
 private:
     std::uint64_t value_;

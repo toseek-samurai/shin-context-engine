@@ -31,7 +31,13 @@ public:
     }
     // Publish only after the producer returns successfully and has supplied
     // the exact announced size. The writer is valid only inside the callback.
-    void save_image(std::size_t size, const WriteImage& produce) const;
+    // Only a same-kit incremental producer opts in. A clone is a write
+    // optimization, never an input to the producer or a verification result.
+    struct Update {
+        std::size_t image_bytes = 0;
+        std::size_t retained_bytes = 0;
+    };
+    void save_image(std::size_t size, const WriteImage& produce, Update* update = nullptr) const;
     void save(std::string_view bytes) const {
         save_image(bytes.size(), [&](const Write& write) { write(bytes); });
     }

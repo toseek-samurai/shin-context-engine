@@ -6,6 +6,7 @@
 #include "shin/observer/local_rpc.h"
 #include "context_internal.h"
 #include "generated_snapshot.h"
+#include "snapshot_verification.h"
 #include "generated_io.h"
 #include "../src/mcp_session_tools.h"
 #include "source_discovery.h"
@@ -168,6 +169,22 @@ void retained_fact_ranges(const fs::path& base) {
     const std::string terms = "dictionary";
     write(generated / "facts.jsonl", facts);
     write(generated / "terms.lex", terms);
+    core::VerifiedSnapshot captured;
+    captured.out_root = base;
+    captured.captured_facts = facts;
+    captured.captured_terms = terms;
+    const auto terms_path = (core::kGeneratedDir / "terms.lex").generic_string();
+    const auto facts_path = (core::kGeneratedDir / "facts.jsonl").generic_string();
+    captured.fingerprints[terms_path] = core::fingerprint_file(base / terms_path);
+    captured.fingerprints[facts_path] = core::fingerprint_file(base / facts_path);
+    captured.captured_facts.front() = '!';
+    input.load_segments(base, facts.size(), terms.size(), digest(facts), digest(terms), &captured);
+    check(input.previous_terms().bytes.empty(), "corrupt captured facts survived the independent seal");
+    captured.captured_facts = facts;
+    write(base / terms_path, std::string(terms.size(), 'x'));
+    input.load_segments(base, facts.size(), terms.size(), digest(facts), digest(terms), &captured);
+    check(input.previous_terms().bytes.empty(), "a changed dictionary was hidden by a retained snapshot");
+    write(base / terms_path, terms);
     input.load_segments(base, facts.size(), terms.size(), digest(facts), digest(terms));
     core::SourceFactPathResult paths;
     paths.paths = {"a", "b", "d", "e", "f"};
@@ -367,6 +384,9 @@ void edit_observations(const fs::path& base, const fs::path& profiles) {
     const auto one = select();
     check(one && LocalEditIndex::token(one->snapshot), "repeated events lost the one edited definition");
     journal.verify(options, observation, *one);
+    ++observation.epoch;
+    const auto later = select();
+    check(later && later->snapshot != one->snapshot, "journal-only token survived a new epoch");
     const auto reject_changed_tree = [&] {
         try { journal.verify(options, observation, *one); }
         catch (const Error& e) { return e.code == "project-updating"; }
@@ -406,10 +426,83 @@ void edit_observations(const fs::path& base, const fs::path& profiles) {
     journal.verify(options, observation, *scoped);
     journal.note("folder", true);
     check(!select(), "directory uncertainty did not invalidate the journal");
+    // A small edit set must not force named requests through the journal.
+    // The same proof still needs every edit hint for an unscoped request.
+    const auto combined = LocalEditIndex::content_proof(core::observe_worktree(options), both);
+    check(LocalEditIndex::valid_proof(combined) && combined.size() == LocalEditIndex::max_proof_bytes &&
+          !LocalEditIndex::valid_proof(combined.substr(0, combined.size() - 1)) &&
+          !LocalEditIndex::valid_proof(combined + ":") &&
+          !LocalEditIndex::valid_proof(std::string(LocalEditIndex::content_tag) + both + ":") &&
+          !LocalEditIndex::valid_proof(std::string(LocalEditIndex::content_tag) + both + ":" + std::string(64, 'X')),
+          "invalid combined proof framing");
+    observation.edits = combined;
+    const auto named = select();
+    check(named && named->scoped, "small delta forced a named file through an uncertain journal");
+    journal.verify(options, observation, *named);
+    auto followup = request;
+    followup.command = "read";
+    followup.path = file;
+    followup.snapshot = named->snapshot;
+    ++observation.epoch;
+    const auto repeated = journal.select(followup, config, bindings, observation);
+    check(repeated && repeated->snapshot == named->snapshot, "late event retired an identical complete proof");
+    journal.verify(options, observation, *repeated);
+    const auto retired = [&](LocalEditIndex::Observation next) {
+        try { (void)journal.select(followup, config, bindings, next); }
+        catch (const Error& e) { return e.code == "source-snapshot-mismatch"; }
+        return false;
+    };
+    auto different = combined;
+    auto& first_digit = different.at(LocalEditIndex::content_tag.size());
+    first_digit = first_digit == 'a' ? 'b' : 'a';
+    check(retired({"replacement", now, combined, observation.epoch}), "follow-up escaped its base");
+    check(retired({"base", inventory, combined, observation.epoch}), "follow-up escaped its inventory");
+    check(retired({"base", now, different, observation.epoch}), "follow-up escaped its fingerprint proof");
+    check(!journal.select(followup, config, bindings, {"base", now, both, observation.epoch}),
+          "an uncertain journal replaced a full proof");
+    request.query = "Where is ownerName defined?";
+    check(!select(), "named-file proof vouched for an unscoped edit set");
+    request.query = "Where is ownerName defined in tasks.ts?";
+    observation.edits = both;
     LocalEditIndex overflow;
     overflow.note(file, false); overflow.note(other, false);
     for (int i = 0; i < 40; ++i) overflow.note("item" + std::to_string(i), false);
     check(!overflow.select(request, config, bindings, observation), "overflow retained a partial journal");
+
+    // A separate proof can establish exactly one previously indexed file
+    // even when the journal cannot describe the changes. It cannot prove
+    // uniqueness across the tree or lend its token to a second file.
+    for (int i = 0; i < 40; ++i) write(root / ("new" + std::to_string(i) + ".ts"), fresh);
+    auto audited = core::observe_worktree(options);
+    const auto all = LocalEditIndex::content_proof(audited);
+    const auto meta = digest(core::worktree_metadata_payload(audited));
+    check(all.starts_with(LocalEditIndex::content_tag), "missing broad inventory proof");
+    observation = {"base", meta, all, 10};
+    auto exact = overflow.select(request, config, bindings, observation);
+    check(exact && exact->path == file, "explicit path was tied to the journal limit");
+    auto classifications = core::take_project_classifications(root);
+    overflow.verify(options, observation, *exact, {}, classifications.get());
+    request.query = "Where is ownerName defined?";
+    check(!overflow.select(request, config, bindings, observation), "broad changes proved a global definition");
+    request.query = "Where is ownerName defined in new4.ts?";
+    check(!overflow.select(request, config, bindings, observation), "new path gained rights from the observation");
+    const auto refused = [&](const auto& candidate) {
+        try { overflow.verify(options, observation, candidate, {}, classifications.get()); }
+        catch (const Error& error) { return error.code == "project-updating"; }
+        return false;
+    };
+    auto wrong = *exact;
+    wrong.hash = core::fnv1a64(old);
+    check(refused(wrong), "cached fingerprint replaced a fresh selected hash");
+    audited.source_facts.at(other).content_hash = core::fnv1a64(old);
+    const auto incorrect = LocalEditIndex::content_proof(audited);
+    observation.edits = incorrect;
+    check(refused(*exact), "mismatched sibling content passed the broad observation");
+    audited.source_fact_capped_files = 1;
+    check(LocalEditIndex::content_proof(audited).empty(), "capped input supplied a proof");
+    observation.edits = all;
+    fs::remove(root / "new2.ts");
+    check(refused(*exact), "a silent removal survived full membership verification");
 }
 
 void checked_journal() {
@@ -532,10 +625,16 @@ void candidate_reads(const fs::path& base, const fs::path& profiles) {
     const auto receipt = StateStore(workspace / "qualification", false).load();
     check(receipt && receipt->contains("source_image_seal"), "missing candidate fixture seal");
     const auto lock = core::lock_index_for_read(options.out_root);
+    auto captured = core::load_refresh_snapshot(options.out_root, 256U << 20, 256U << 20, {}, true);
+    check(!captured.captured_facts.empty() && !captured.captured_terms.empty(),
+          "writer did not capture both segments from the verified load");
+    const auto lex = captured.captured_terms;
     core::SourceDiscoveryIndex::seed_update(options, workspace / "observer/source-cache",
-        receipt->at("snapshot_id"), receipt->at("source_image_seal"));
+        receipt->at("snapshot_id"), receipt->at("source_image_seal"), &captured);
     auto& prior = *options.incremental_sources;
     check(prior.seed && prior.previous.contains(path), "missing sealed extraction");
+    check(captured.captured_facts.empty() && captured.captured_terms.empty() && prior.previous_terms().bytes == lex,
+          "writer reopened the old publication or lost the captured dictionary");
     core::CandidateReads reads(digest);
     core::DoctorSourceAudit audit;
     auto observe = [&] {
@@ -1075,8 +1174,28 @@ void delayed_first_selection(const fs::path& base, const fs::path& profiles) {
             ++resumed_checks;
             return Json{{"request_id", "edit-test"}, {"yield", false}};
         });
-    resume.set_value();
-    blocker.flush();
+    // Drain the original, already accounted for write inside the admission
+    // walk. There is no second write. The old attempt must yield no evidence
+    // and the next one must verify the same observation from scratch.
+    auto scoped = query;
+    scoped["query"] = "Where is quotaLimit defined in quota.cpp?";
+    scoped["selection_edits"] = LocalEditIndex::content_proof(core::observe_worktree(options));
+    scoped["check_edit_waiters"] = true;
+    unsigned drains = 0;
+    const auto interrupted_frame = reader.execute(scoped.dump(), std::chrono::steady_clock::now() - 1s,
+        [&](const Json&, auto) {
+            ++drains;
+            resume.set_value();
+            blocker.flush();
+            return Json{{"request_id", "edit-test"}, {"yield", false}};
+        });
+    check(drains == 1 && interrupted_frame.reusable && parse_json(interrupted_frame.payload) ==
+          Json{{"kind", "selection-interrupted"}, {"request_id", "edit-test"}, {"reusable", true}},
+          "a late notification retired the ticket or delivered provisional evidence");
+    scoped.erase("check_edit_waiters");
+    const auto retry = parse_json(reader.execute(scoped.dump(), std::chrono::steady_clock::now()).payload);
+    check(retry.at("response").at("result").at("source_context").get<std::string>().find("return 82;") != std::string::npos,
+          "a new admission did not independently verify the scoped edit");
     check(early.at("kind") == "selection-busy" && !early.contains("response"),
           "delayed notification spent the only selection attempt before admission");
     check(admission_checks == 1 && waiting.reusable && parse_json(waiting.payload) ==
@@ -2481,6 +2600,29 @@ void idle_and_scope_isolation(LocalRefreshWorker& worker, const LocalProjectRequ
     }
     check(measured <= timings.at("metadata_reconciliation_ms").get<double>() + 0.001,
           "idle timing counted an overlapping phase twice");
+    double parts = 0;
+    for (const auto* phase : {"metadata_selection_ms", "metadata_stamps_ms", "metadata_links_ms", "metadata_outputs_ms"}) {
+        const auto ms = timings.at(phase).get<double>();
+        check(ms >= 0, "negative metadata subphase");
+        parts += ms;
+    }
+    check(parts <= timings.at("metadata_verify_ms").get<double>() + 0.001,
+          "checkpoint subphases exceed the enclosing verification");
+    check(timings.at("metadata_files").is_number_unsigned() &&
+          timings.at("metadata_classification_reads").is_number_unsigned() &&
+          timings.at("metadata_classification_bytes").is_number_unsigned(),
+          "idle scan counts are missing");
+    check(timings.contains("metadata_user_ms") == timings.contains("metadata_system_ms"),
+          "incomplete worker CPU interval");
+    if (timings.contains("metadata_user_ms"))
+        check(timings.at("metadata_user_ms") >= 0 && timings.at("metadata_system_ms") >= 0, "negative worker CPU time");
+    LocalRefreshSession::CheckpointTimings compact;
+    compact.verify = 1.0;
+    compact.checks.emplace();
+    compact.cpu = RefreshCpu{0.25, 0.5};
+    Json constrained = Json::object();
+    compact.append_to(constrained, 1024);
+    check(constrained == Json{{"metadata_verify_ms", 1.0}}, "bounded diagnostics displaced the outer timing");
     check(before.at("refresh_work").at("source_content_reverified") == false &&
         before.at("refresh_work").at("generated_content_reverified") == false, "idle path reverified corpus content");
     check(before.at("observation").at("content_reverified") == false && !before.at("rebuilt").get<bool>(), "idle path claimed a full audit");
@@ -2495,6 +2637,8 @@ void idle_and_scope_isolation(LocalRefreshWorker& worker, const LocalProjectRequ
           "a retry reused the failing project's old checkpoint");
     const auto& retry_work = fresh.at("refresh_work");
     check(retry_work.contains("metadata_open_ms") && !retry_work.contains("metadata_verify_ms") &&
+          !retry_work.contains("metadata_files") && !retry_work.contains("metadata_selection_ms") &&
+          !retry_work.contains("metadata_user_ms") &&
           !retry_work.contains("metadata_close_ms") && !retry_work.contains("metadata_reconciliation_ms"),
           "forced requalification did not record just its own opening wait");
     check(hit(current(worker, second)), "a retry withdrew a sibling checkpoint");
@@ -2962,6 +3106,31 @@ int main(int argc, char** argv) {
             descriptor_pressure(fixture.path, profiles);
             return 0;
         }
+        const auto handoff = [&] {
+            stage = "verified handoff";
+            verified_handoff(fixture.path, profiles);
+            stage = "manifest drift after receipt loss";
+            recover_manifest_drift(fixture.path, profiles);
+            stage = "local link drift";
+            derived_output_rebuild_boundaries();
+            recover_local_link_drift(fixture.path, profiles);
+#ifndef _WIN32
+            stage = "component links";
+            component_links(fixture.path);
+#endif
+            stage = "monitor root replacement";
+            monitor_root_replacement(fixture.path, profiles);
+            stage = "resident settings replacement";
+            resident_settings_replacement(fixture.path, profiles);
+        };
+        const std::string_view mode = argc == 3 ? argv[2] : "";
+        if (mode == "--handoff") {
+            handoff();
+            stage = "canonical authority";
+            canonical_authority(fixture.path, profiles);
+            return 0;
+        }
+        if (argc == 3 && mode != "--worker" && mode != "--image-digest") return 2;
         stage = "image digest";
         image_digest_is_fenced(fixture.path);
 #ifdef __APPLE__
@@ -2970,26 +3139,12 @@ int main(int argc, char** argv) {
 #endif
         stage = "image directory events";
         image_digest_directory_events(fixture.path);
-        if (argc == 3 && std::string_view(argv[2]) == "--image-digest") return 0;
+        if (mode == "--image-digest") return 0;
         stage = "project setup";
         const auto first = project(fixture.path, profiles, "first", 17), second = project(fixture.path, profiles, "second", 99);
         stage = "qualification progress";
         qualification_progress(first);
-        stage = "verified handoff";
-        verified_handoff(fixture.path, profiles);
-        stage = "manifest drift after receipt loss";
-        recover_manifest_drift(fixture.path, profiles);
-        stage = "local link drift";
-        derived_output_rebuild_boundaries();
-        recover_local_link_drift(fixture.path, profiles);
-#ifndef _WIN32
-        stage = "component links";
-        component_links(fixture.path);
-#endif
-        stage = "monitor root replacement";
-        monitor_root_replacement(fixture.path, profiles);
-        stage = "resident settings replacement";
-        resident_settings_replacement(fixture.path, profiles);
+        if (mode != "--worker") handoff();
         stage = "persistent process";
         persistent_process_and_suspend_boundary(first, fixture.path);
         LocalRefreshWorker worker;
@@ -3011,8 +3166,10 @@ int main(int argc, char** argv) {
         superseded_bootstrap_stops_before_regeneration(fixture.path, profiles);
         stage = "authority and output";
         authority_and_output_changes(worker, first);
-        stage = "canonical authority";
-        canonical_authority(fixture.path, profiles);
+        if (mode != "--worker") {
+            stage = "canonical authority";
+            canonical_authority(fixture.path, profiles);
+        }
         stage = "monitor and cancellation";
         lost_monitor_and_cancellation(worker, first);
         stage = "descriptor pressure";

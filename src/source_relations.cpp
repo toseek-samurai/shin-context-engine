@@ -167,11 +167,12 @@ bool jsx_usage_site(const GraphLink& link) noexcept {
            !path.ends_with(".test.jsx") && !path.ends_with(".spec.jsx");
 }
 
-std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationInputs>& inputs,
+std::vector<LinkRow> resolve_source_relations(std::vector<SourceRelationInputs> inputs,
                                              const std::set<std::string>& indexed_paths,
                                              std::span<const LinkRow> documents) {
-    // Inputs are immutable through the join. No consumer may pick one
-    // declaration from an ambiguous key, so retain just that distinction.
+    // Bindings and namespaces stay pinned through the join. Consume direct
+    // edges and references as their last readers finish. An ambiguous key
+    // still cannot nominate a declaration.
     using Key = std::pair<std::string_view, std::string_view>;
     std::map<Key, const SourceBinding*> bindings;
     CSharpTypes csharp_types;
@@ -194,7 +195,9 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                 csharp_receiver_members.insert(reference.target_symbol);
         }
     }
-    links.reserve(input_count);
+    // The generation merges its document prefix after relation deduplication.
+    // Leave room to prepend it without allocating a second large edge array.
+    links.reserve(input_count + std::min(documents.size(), kMaxRelationInputs - input_count));
     // Repeated imports can share a verified target from the immutable
     // indexed set. A collision or a new spelling requires a fresh check.
     std::array<std::string_view, 2048> targets{};
@@ -207,7 +210,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
         slot = *found;
         return true;
     };
-    for (const SourceRelationInputs& input : inputs) {
+    for (auto& input : inputs) {
         for (const SourceBinding& binding : input.bindings) {
             if (binding.scope == "csharp-type") {
                 require_relation_budget(++input_count);
@@ -234,7 +237,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                     namespaces.emplace(binding.declaration_path, input.namespaces.front());
             }
         }
-        for (LinkRow link : input.direct) {
+        for (LinkRow& link : input.direct) {
             require_relation_fields(link);
             if (!source_relation_kind(link.kind) || !indexed_paths.contains(link.path)) {
                 throw std::logic_error("Invalid structural source relation adapter output.");
@@ -243,8 +246,13 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             if (link.status != "resolved") link.resolved_path.clear();
             links.push_back(std::move(link));
         }
+        std::vector<LinkRow>().swap(input.direct);
     }
-    for (const SourceRelationInputs& input : inputs) {
+    // These sets borrow names from references. Drop them before releasing
+    // any reference storage. The remaining lookup keys borrow bindings only.
+    imported_symbols.clear();
+    csharp_receiver_members.clear();
+    for (auto& input : inputs) {
         std::map<std::string_view, const CSharpType*> receiver_types;
         for (const SourceReference& reference : input.references) {
             if (!indexed_paths.contains(reference.path)) continue;
@@ -325,6 +333,8 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
                 }
             }
         }
+        receiver_types.clear();
+        std::vector<SourceReference>().swap(input.references);
         for (const SourceImportCandidates& import : input.imports) {
             if (!indexed_paths.contains(import.path)) continue;
             std::set<std::string> matched;
@@ -335,6 +345,7 @@ std::vector<LinkRow> resolve_source_relations(const std::vector<SourceRelationIn
             links.push_back({import.path, "source-import", import.target, import.target, status,
                              matched.size() == 1 ? *matched.begin() : "", import.line});
         }
+        std::vector<SourceImportCandidates>().swap(input.imports);
     }
     append_local_calls(inputs, input_count, documents, indexed_paths, links);
     for (const LinkRow& link : links) require_relation_fields(link);

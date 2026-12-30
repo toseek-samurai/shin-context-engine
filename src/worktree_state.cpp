@@ -211,10 +211,15 @@ struct Selection {
 Selection select_worktree(const RuntimeOptions& options, const char* operation, ProjectFiles::Scan mode,
                           const ProjectFiles::TextVisitor& visit = {},
                           const std::function<void()>& checkpoint = {}, const VerifiedSnapshot* name_hints = nullptr,
-                          const std::function<void()>& progress = {}, ProjectFileClassifications* classifications = nullptr) {
+                          const std::function<void()>& progress = {}, ProjectFileClassifications* classifications = nullptr,
+                          MetadataScanStats* stats = nullptr, ProjectFiles::HashHints* hashes = nullptr) {
     if (options.profile.automatic_project_files) {
         auto project = ProjectFiles::scan(options.profile, options.root, visit, checkpoint, mode, name_hints,
-                                          progress, classifications);
+                                          progress, classifications, hashes);
+        if (stats) {
+            stats->reads = project.classification_reads;
+            stats->read_bytes = project.classification_bytes;
+        }
         return {std::move(project.documents), std::move(project.sources), std::move(project.exclusions)};
     }
     auto documents = observe_source(operation, [&] { return enumerate_source_paths(options.profile, options.root); });
@@ -571,9 +576,12 @@ private:
 WorktreeMetadataObservation observe_metadata(const RuntimeOptions& options, ProjectFiles::Scan mode,
                                               const std::function<void()>& checkpoint,
                                               const std::function<void()>& progress = {},
-                                              ProjectFileClassifications* classifications = nullptr) {
+                                              ProjectFileClassifications* classifications = nullptr,
+                                              MetadataScanStats* stats = nullptr, ProjectFiles::HashHints* hashes = nullptr) {
+    const auto start = stats ? SteadyClock::now() : SteadyClock::time_point{};
     auto selection = select_worktree(options, "enumerate-source-entry", mode, {}, checkpoint, nullptr,
-                                     progress, classifications);
+                                     progress, classifications, stats, hashes);
+    const auto selected = stats ? SteadyClock::now() : SteadyClock::time_point{};
     std::optional<InteractiveStamps> interactive;
     if (mode == ProjectFiles::Scan::verification && options.profile.automatic_project_files &&
         selection.facts.paths.size() >= 2048 && worker_count_for_items(2) > 1)
@@ -603,19 +611,29 @@ WorktreeMetadataObservation observe_metadata(const RuntimeOptions& options, Proj
         });
     if (options.profile.automatic_project_files && !selection.exclusions.current(options.root))
         throw_source_changed_during_verification("verify-project-exclusions");
+    if (stats) {
+        stats->selection_ms = std::chrono::duration<double, std::milli>(selected - start).count();
+        stats->files = selection.facts.paths.size();
+        stats->stamps_ms = elapsed_ms_since(selected);
+    }
     return {std::move(payload), std::move(selection.facts.paths)};
 }
 } // namespace
 
 WorktreeMetadataObservation observe_worktree_metadata(const RuntimeOptions& options,
-                                                       const std::function<void()>& checkpoint) {
-    return observe_metadata(options, checkpoint ? ProjectFiles::Scan::full : ProjectFiles::Scan::reconciliation,
-                            checkpoint);
+                                                       const std::function<void()>& checkpoint,
+                                                       MetadataScanStats* stats) {
+    MetadataScanStats completed;
+    auto result = observe_metadata(options, checkpoint ? ProjectFiles::Scan::full : ProjectFiles::Scan::reconciliation,
+                                   checkpoint, {}, nullptr, stats ? &completed : nullptr);
+    if (stats) *stats = completed;
+    return result;
 }
 
 WorktreeMetadataObservation observe_interactive_worktree_metadata(
-        const RuntimeOptions& options, const std::function<void()>& progress, ProjectFileClassifications* classifications) {
-    return observe_metadata(options, ProjectFiles::Scan::verification, {}, progress, classifications);
+        const RuntimeOptions& options, const std::function<void()>& progress, ProjectFileClassifications* classifications,
+        std::vector<std::uint64_t>* hashes) {
+    return observe_metadata(options, ProjectFiles::Scan::verification, {}, progress, classifications, nullptr, hashes);
 }
 
 void hash_worktree_identity(Fnv1a64Hasher& hash, const RuntimeOptions& options, const WorktreeInventory& inventory) {

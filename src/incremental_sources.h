@@ -8,6 +8,7 @@ namespace shin::context {
 // generation) and one scratch output. The independent validation pass may
 // reuse the former, never anything the candidate has just computed.
 struct SourceCacheSeed;
+struct VerifiedSnapshot;
 struct FactPublicationPlan;
 class IncrementalSources {
     friend struct FactPublicationPlan;
@@ -55,7 +56,8 @@ public:
     TermSeal seal_terms(const std::string& terms) const;
     void seal_segments(const std::string& facts, TermSeal terms);
     void load_segments(const fs::path& root, std::size_t fact_bytes, std::size_t term_bytes,
-                       const std::string& fact_hash, const std::string& term_hash);
+                       const std::string& fact_hash, const std::string& term_hash,
+                       VerifiedSnapshot* captured = nullptr);
     // Under the old publication lock, replace verified heap buffers with
     // identical, private copy-on-write files where the volume supports it.
     std::size_t share_segments(const fs::path& root, const fs::path& staging);

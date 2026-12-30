@@ -7114,6 +7114,51 @@ void context_checks(const fs::path& parent) {
            use.at("text") == "import types.Needed;\n", "incoming ranges exclude unrelated declarations in the same file");
 }
 
+void incremental_cache_checks(const fs::path& parent) {
+    Fixture fixture(parent);
+    const auto directory = fs::absolute(fixture.base / "pages");
+    SourceCache slot(directory, "acc1234500010002");
+    const std::string original(1024 * 1024 + 4096, 'a');
+    auto edited = original;
+    for (const auto offset : {0, 4095, 65535, 65536, 1024 * 1024 + 4095}) edited[offset] = 'z';
+    slot.save(original);
+    SourceCache::Update stats;
+    const auto publish = [&](std::string_view bytes) {
+        slot.save_image(bytes.size(), [&](const auto& write) { write(bytes); }, &stats);
+        expect(stats.image_bytes == bytes.size() && stats.retained_bytes <= stats.image_bytes &&
+               slot.load() == bytes, "incremental image differs from full bytes");
+    };
+    rejected([&] { slot.save_image(edited.size(), [&](const auto& write) {
+        write(std::string_view(edited).substr(0, 65536));
+    }, &stats); });
+    expect(slot.load() == original && !stats.image_bytes, "short update replaced the previous cache");
+#ifndef _WIN32
+    std::ifstream prior(directory / "acc1234500010002.sqlite", std::ios::binary);
+#endif
+    publish(edited);
+#ifndef _WIN32
+    std::string retained_image(original.size(), '\0');
+    expect(prior.read(retained_image.data(), static_cast<std::streamsize>(retained_image.size())) &&
+           retained_image == original, "publication modified bytes visible to an existing reader");
+    prior.close();
+#endif
+    expect(!stats.retained_bytes || stats.retained_bytes == edited.size() - 4 * 4096,
+           "retained page count includes a modified page");
+    const auto retained = stats.retained_bytes;
+    publish(edited);
+    if (retained) expect(stats.retained_bytes == edited.size(), "identical cache was rewritten");
+    slot.save_image(original.size(), [&](const auto& write) {
+        write(std::string_view(original).substr(0, 3));
+        write(std::string_view(original).substr(3, 65536));
+        write(std::string_view(original).substr(65539));
+    }, &stats);
+    expect(slot.load() == original, "unaligned producer changed page contents");
+    publish(original + "longer");
+    expect(!stats.retained_bytes, "resized image kept pages");
+    publish("short");
+    expect(!stats.retained_bytes, "small replacement retained old bytes");
+}
+
 void streamed_cache_checks(const fs::path& parent) {
     Fixture f(parent);
     SourceCache slot(fs::absolute(f.base / "streamed"), "acc1234500010001");
@@ -7164,8 +7209,17 @@ void streamed_cache_checks(const fs::path& parent) {
         if (++calls == 2) throw CliError("seal-interrupted", "test", "Interrupted digest", 1, false, "Retry.");
         return fnv1a64(b);
     };
+    const auto interrupted = fail_second;
     rejected([&] { save_source_cache(raw, slot, deadline, &fail_second); }, "seal-interrupted");
     expect(slot.load() == expected, "partial cache replaced the last complete image");
+    auto altered = expected;
+    altered[8192] ^= 1;
+    slot.save(altered);
+    SourceCache::Update update;
+    rejected([&] { save_source_cache(raw, slot, deadline, &interrupted, &update); }, "seal-interrupted");
+    expect(!update.image_bytes && slot.load() == altered, "cancelled update committed a partial clone");
+    expect(save_source_cache(raw, slot, deadline, &hash, &update) == want && slot.load() == expected,
+           "incremental publish trusted previous bytes or changed the seal");
     expect(save_source_cache(raw, slot, deadline, nullptr).empty() && slot.load() == expected,
            "recovery or unsealed image differs from SQLite serialization");
 }
@@ -7643,6 +7697,39 @@ void published_cache_transfer_checks(const fs::path& parent) {
         expect(!fs::exists(refused_cache), "changed closure persisted a source cache");
     }
 }
+
+void index_checks(const fs::path& parent) {
+    automatic_freshness_checks(parent);
+    automatic_source_checks(parent);
+    structure_source_checks(parent);
+    operation_checks(parent);
+    java_mapping_markers();
+    http_wrapper_checks();
+    literal_method_checks();
+    receiver_boundary_checks(parent);
+    java_local_budget_checks(parent);
+    graph_storage_checks(parent);
+    mixed_impact(parent);
+    script_resolution_checks(parent);
+    script_partial_checks(parent);
+    script_usage_checks(parent);
+    script_receiver_checks(parent);
+    script_dispatch_checks(parent);
+    script_reuse_checks(parent);
+    generation_local_imports();
+    module_impact(parent);
+    jsx_controls(parent);
+    source_language_relation_checks(parent);
+    resident_checks(parent);
+    snapshot_checks(parent);
+    asserted_example_checks(parent);
+    context_checks(parent);
+    streamed_cache_checks(parent);
+    incremental_cache_checks(parent);
+    disk_checks(parent);
+    prepared_cache_checks(parent);
+    published_cache_transfer_checks(parent);
+}
 }  // namespace
 }  // namespace shin::context
 
@@ -7656,7 +7743,11 @@ int main(int argc, char** argv) {
             shin::context::large_automatic_source_checks(argv[1]);
             return 0;
         }
-        if (argc != 2) return 2;
+        if (argc == 3 && std::string_view(argv[2]) == "--index") {
+            shin::context::index_checks(argv[1]);
+            return 0;
+        }
+        if (argc != 2 && !(argc == 3 && std::string_view(argv[2]) == "--search")) return 2;
         shin::context::check(argv[1]);
         shin::context::compound_identifier_checks(argv[1]);
         shin::context::natural_language_checks(argv[1]);
@@ -7719,35 +7810,7 @@ int main(int argc, char** argv) {
         shin::context::statement_search_checks(argv[1]);
         shin::context::implementation_detail_checks(argv[1]);
         shin::context::web_source_checks(argv[1]);
-        shin::context::automatic_freshness_checks(argv[1]);
-        shin::context::automatic_source_checks(argv[1]);
-        shin::context::structure_source_checks(argv[1]);
-        shin::context::operation_checks(argv[1]);
-        shin::context::java_mapping_markers();
-        shin::context::http_wrapper_checks();
-        shin::context::literal_method_checks();
-        shin::context::receiver_boundary_checks(argv[1]);
-        shin::context::java_local_budget_checks(argv[1]);
-        shin::context::graph_storage_checks(argv[1]);
-        shin::context::mixed_impact(argv[1]);
-        shin::context::script_resolution_checks(argv[1]);
-        shin::context::script_partial_checks(argv[1]);
-        shin::context::script_usage_checks(argv[1]);
-        shin::context::script_receiver_checks(argv[1]);
-        shin::context::script_dispatch_checks(argv[1]);
-        shin::context::script_reuse_checks(argv[1]);
-        shin::context::generation_local_imports();
-        shin::context::module_impact(argv[1]);
-        shin::context::jsx_controls(argv[1]);
-        shin::context::source_language_relation_checks(argv[1]);
-        shin::context::resident_checks(argv[1]);
-        shin::context::snapshot_checks(argv[1]);
-        shin::context::asserted_example_checks(argv[1]);
-        shin::context::context_checks(argv[1]);
-        shin::context::streamed_cache_checks(argv[1]);
-        shin::context::disk_checks(argv[1]);
-        shin::context::prepared_cache_checks(argv[1]);
-        shin::context::published_cache_transfer_checks(argv[1]);
+        if (argc == 2) shin::context::index_checks(argv[1]);
         std::cout << "source discovery: source binding, selection, limits and text passed\n";
         return 0;
     } catch (const std::exception& error) {

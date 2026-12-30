@@ -31,5 +31,5 @@ SourceCacheCopy copy_source_cache(const SourceCache& cache, sqlite3* destination
 // Stream a private, idle connection's main image into the atomic cache slot.
 // An incremental publisher also needs the seal of exactly the bytes written.
 std::string save_source_cache(sqlite3* db, const SourceCache& cache, std::chrono::steady_clock::time_point deadline,
-                              const IncrementalSources::Hash* digest);
+                              const IncrementalSources::Hash* digest, SourceCache::Update* update = nullptr);
 }

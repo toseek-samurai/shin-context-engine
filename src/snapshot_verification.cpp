@@ -305,7 +305,8 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
                                  std::uintmax_t maximum_file_bytes,
                                  const std::function<void(std::string_view)>& consume,
                                  unsigned readers,
-                                 const std::function<void()>& independent_audit = {}) {
+                                 const std::function<void()>& independent_audit = {},
+                                 bool capture_segments = false) {
     if (shin::generated_io::publication_in_progress(out_root)) {
         throw CliError(
             "publication-incomplete", "index",
@@ -496,10 +497,23 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
         verify_snapshot_filesystem(out_root, expected_files);
         if (consume) consume(manifest_content);
     }
+    // Segment retention uses the existing writer budget. An unrequested or
+    // oversized load stays streaming, including every ordinary reader.
+    const auto facts = (kGeneratedDir / "facts.jsonl").generic_string();
+    const auto terms = (kGeneratedDir / "terms.lex").generic_string();
+    constexpr std::uintmax_t capture_limit = 256ULL * 1024 * 1024;
+    capture_segments = capture_segments && snapshot.files.contains(facts) && snapshot.files.contains(terms) &&
+        snapshot.files.at(facts).bytes <= capture_limit &&
+        snapshot.files.at(terms).bytes <= capture_limit - snapshot.files.at(facts).bytes;
     const auto verify_file = [&](const SnapshotFile& file) {
         const fs::path full_path = out_root / file.path;
         require_regular_snapshot_file(full_path, "Generated snapshot file");
-        auto actual = stream_snapshot_file(full_path, file.bytes, consume);
+        auto* buffer = !capture_segments ? nullptr : file.path == facts ? &snapshot.captured_facts :
+            file.path == terms ? &snapshot.captured_terms : nullptr;
+        if (buffer) buffer->reserve(static_cast<std::size_t>(file.bytes));
+        auto actual = buffer ? stream_snapshot_file(full_path, file.bytes,
+                                 [buffer](std::string_view bytes) { buffer->append(bytes); }) :
+                               stream_snapshot_file(full_path, file.bytes, consume);
         if (actual.content_hash != file.content_hash)
             throw_index_error("snapshot-integrity-failed",
                               "Generated snapshot file does not match its manifest: " + file.path, false);
@@ -553,10 +567,10 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
 
 VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root, std::uintmax_t maximum_payload_bytes,
                                        std::uintmax_t maximum_file_bytes,
-                                       const std::function<void()>& independent_audit) {
+                                        const std::function<void()>& independent_audit, bool capture_segments) {
     static_assert(kRefreshSnapshotReaders <= kMaxVerificationReaders);
     return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, {}, kRefreshSnapshotReaders,
-                           independent_audit);
+                           independent_audit, capture_segments);
 }
 
 Json verified_snapshot_description(const VerifiedSnapshot& snapshot) {

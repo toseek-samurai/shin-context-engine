@@ -17,6 +17,8 @@ CASES = (
     'test_unchanged_policy_event_retains_one_query_and_snapshot',
     'test_unchanged_sources_during_automatic_refresh',
     'test_edited_definition_is_partial_and_cannot_survive_a_policy_change',
+    'test_scoped_definition_does_not_spend_its_budget_on_a_sibling',
+    'test_scoped_definition_survives_large_edits_and_membership_changes',
     'test_refresh_batch_checks_existing_sources_before_edited_files',
     'test_verified_reads_progress_while_earlier_requests_need_the_new_generation',
     'test_inflight_query_retains_deadline_when_publication_retires_its_reader',

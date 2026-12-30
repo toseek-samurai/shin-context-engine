@@ -8,12 +8,12 @@
 
 ## Current preview
 
-[Download preview dev.178](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.178)
-or read the [release notes](releases/v2.0.5-dev.178.md).
-The packages use Core **2.0.5-dev.60** and Observer, CLI and MCP **2.0.5-dev.178**.
-The desktop packages also include Monitor **2.0.5-dev.178**.
+[Download preview dev.179](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.179)
+or read the [release notes](releases/v2.0.5-dev.179.md).
+The packages use Core **2.0.5-dev.61** and Observer, CLI and MCP **2.0.5-dev.179**.
+The desktop packages also include Monitor **2.0.5-dev.179**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
-their [platform publication checks](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52604849164).
+their [platform publication checks](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52761460301).
 Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
 CI run, attempt and SHA-256 values.
@@ -21,12 +21,17 @@ Core and Observer are versioned independently. `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
-### Next preview in source
+### Changes in dev.179
 
-The [dev.179 candidate](releases/v2.0.5-dev.179.md) adds a desktop code graph
-and guided tours. During a large refactor, agents can name an indexed file
-to [find an edited definition](native-client-setup.md#queries-during-preparation-and-refresh)
-while the rest of the project is still indexing.
+- [Explore the code graph](#code-graph) on macOS and Windows. Move from a folder
+  to a file and inspect the line behind a link. [See the three views](images/README.md#code-graph).
+- [Find an edited definition](native-client-setup.md#queries-during-preparation-and-refresh)
+  during a large refactor. Include the exact project-relative path to a previously
+  indexed file. Late file notifications can trigger a fresh check within the
+  original request deadline.
+- [Inspect refresh costs](cli.md#automatic-refresh-and-reader-preparation).
+  Diagnostics distinguish time spent verifying metadata from time spent
+  checking source text and report how much of the search cache was reused.
 
 ### Changes in dev.178
 
@@ -98,8 +103,8 @@ remain readable in more cases. See the [dev.170 notes](releases/v2.0.5-dev.170.m
 
 ### After upgrading
 
-[Reconnect Shin once](native-client-setup.md#after-an-upgrade) in running MCP
-clients to load the updated adapter. A new kit rebuilds indexes in the
+If a client reports `mcp-protocol-changed`, [reconnect Shin once](native-client-setup.md#after-an-upgrade)
+and repeat the request. A new kit rebuilds indexes in the
 background and keeps registered projects, exclusions, history and agent access.
 The installer records a point-in-time count of pending projects. Open
 **Projects** or run `shin-ce service-status --text` to check current progress.
@@ -180,18 +185,25 @@ Monitor has two main tabs, **Overview** and **Projects**. The footer opens **Jou
 agent access and settings. The journal leads to call details, response timing
 and agent token history.
 
-In a development build that includes **Code graph**, select **Projects → project → Code graph**.
+### Code graph
+
+In Monitor on macOS or Windows, open **Projects**, select a project and
+choose **Code graph**. [View the screenshots](images/README.md#code-graph).
+
 The project map opens in a separate resizable window. Drag to pan, scroll
 over a folder to zoom in and use **Fit** to reset the view. Pause briefly
 at high zoom to preview the next level inside the folder. Double-click
 to fly into it. **Back** returns to the previous position and scale.
+
 The map shows directed pairs on this page separately from links to other
 pages. Select a group with off-page links and choose **Show related group**
 to start a page at its first connected neighbor outside the current view.
 **Back** returns to the original group.
+
 The graph requires full source coverage. A partially available project
 can still answer searches over verified files. If Monitor briefly loses
 contact, it hides the graph and rechecks the view when the same snapshot returns.
+
 Open a file to explore its incoming and outgoing relationships.
 **Search** takes a symbol, a file name or a question. Select a neighboring
 file to see the source line. **Next site** cycles through its other links.
@@ -205,6 +217,8 @@ advances to the next stop and **Esc** returns to your map. You can also
 use the buttons along the top. System reduced motion settings replace
 flights with direct cuts. Project names, paths and counts are visible
 during a tour. The tour does not open source text.
+
+### Platform windows
 
 The macOS Sand panel fits its contents within the available screen space.
 Its standard size is up to 520 × 680 points, or 400 × 560 in compact view.
@@ -229,6 +243,7 @@ dashboard does not imply that every platform has the same setup and update tools
 | --- | --- | --- | --- | --- |
 | Core, local Observer, CLI and MCP | Yes | Yes | Yes | Yes |
 | Multilingual desktop Monitor with the Sand theme | Overview, Projects, Journal, Settings, About | Overview, Projects, Journal, Settings, About | No native desktop host | Overview, Projects, Journal, Settings, About |
+| [Code graph and guided tour](#code-graph) | Yes | From dev.179 | No | Yes |
 | Multilingual TUI with line charts (`shin-ce stats`) | Yes | Yes | Yes | Not implemented |
 | Add a project from Monitor | Yes | Yes | Use CLI | Yes |
 | Automatic MCP client configuration | Reviewed CLI / Monitor setup | Reviewed CLI / Monitor setup | Reviewed CLI setup | Reviewed CLI / Monitor setup |

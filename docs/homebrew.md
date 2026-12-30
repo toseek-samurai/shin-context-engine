@@ -18,10 +18,12 @@ to check the installed kit.
 | [Read up to four numbered fragments in one MCP call](cli.md#read-numbered-fragments) | dev.167 |
 | [Search during checkpoint and resume](cli.md#save-and-resume-a-task) | dev.169 |
 | [Inspect exports, a symbol or a change](cli.md#inspect-exports-a-symbol-or-a-change) | dev.171 |
+| [Explore the code graph and start a guided tour](images/README.md#code-graph) | dev.179 |
 
 For [edited definitions during refresh](native-client-setup.md#queries-during-preparation-and-refresh)
 and [cross-project contract comparisons](native-client-setup.md#compare-contracts-across-projects)
-on macOS, look for dev.178 or later in `brew info`. If the tap still offers
+on macOS, look for dev.178 or later in `brew info`. For **Code graph**,
+check that the installed kit is dev.179 or later. If the tap still offers
 an earlier version, keep your installation and run [the upgrade](#upgrade)
 once the new formula is available.
 

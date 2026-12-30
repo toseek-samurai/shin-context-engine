@@ -1,15 +1,57 @@
 # UI screenshots
 
-[macOS](#macos-monitor) · [Windows](#windows-monitor) · [Settings and updates](#settings-and-updates) ·
+[Code graph](#code-graph) · [macOS](#macos-monitor) · [Windows](#windows-monitor) · [Settings and updates](#settings-and-updates) ·
 [Terminal](#terminal-views) · [Reproduce the captures](#reproduce-the-captures)
 
-The Overview, project list and project analytics screenshots show the
-[dev.167 desktop layout](../releases/v2.0.5-dev.167.md). The other desktop screenshots
+The code graph and project analytics screenshots show
+[dev.179](../releases/v2.0.5-dev.179.md). Overview and the project list show
+[dev.167](../releases/v2.0.5-dev.167.md). The other desktop screenshots
 show the [dev.164 preview](../releases/v2.0.5-dev.164.md). The terminal views
 were captured from the [dev.171 source](../releases/v2.0.5-dev.171.md).
 For current downloads, see
 [the latest preview](../README.md#current-preview). All projects, paths, requests, measurements
 and update offers are synthetic.
+
+## Code graph
+
+Open **Projects**, select a project with full coverage and choose **Code graph**.
+The graph opens in its own resizable window on macOS and Windows.
+
+### Project map
+
+Select a group to see how it connects to other parts of the project.
+Here, `checkout` has 94 outgoing links to `catalog` and 9 incoming links
+from `ui`. Zoom into a folder to preview its contents. Double-click to
+enter it and use **Back** to restore the previous view.
+
+[![Storefront project map with checkout selected and a list of connected groups](monitor-code-map.png)](monitor-code-map.png)
+
+### File relationships
+
+Open `checkout.ts` to see callers on the left and outgoing references on the
+right. The selected link shows the call to `totalFor` on line 24. Use
+**Next site** to inspect the second link to `pricing.ts` or **Focus here**
+to explore that file. The graph shows static references. Runtime behavior
+still needs verification.
+
+[![Incoming calls and a callback to checkout.ts, with a source preview for the outgoing call to pricing.ts](monitor-code-graph.png)](monitor-code-graph.png)
+
+### Guided tour
+
+Choose **Start tour** to present the map and one folder level. This Windows
+capture shows the tour paused inside `checkout`. Press **Space** to continue,
+**Right** to advance or **Esc** to return to the map. Names and counts
+stay visible during the tour. Source previews stay closed.
+
+[![Windows tour paused on the cart group inside checkout, with discounts and review connected](monitor-windows-code-tour.png)](monitor-windows-code-tour.png)
+
+| View | macOS | Windows |
+| --- | --- | --- |
+| Project map | [EN](monitor-code-map.png) · [RU](monitor-code-map-ru.png) | [EN](monitor-windows-code-map.png) |
+| File relationships | [EN](monitor-code-graph.png) · [RU](monitor-code-graph-ru.png) | [EN](monitor-windows-code-graph.png) |
+| Guided tour | [EN](monitor-code-tour.png) · [RU](monitor-code-tour-ru.png) | [EN](monitor-windows-code-tour.png) |
+
+[Graph controls and availability](../README.md#code-graph) · [Scope and limits](../architecture.md#monitor-code-graph)
 
 ## macOS Monitor
 
@@ -47,6 +89,9 @@ duration and outcome. The journal shows up to 48 events.
 
 The notification-area icon opens a quick panel. Choose **Open Monitor** for
 the resizable desktop window. These images show its content at 100% scaling.
+The Windows project card was captured without a live service connection,
+so **Code graph** appears disabled in that image. The [graph views](#code-graph)
+use a separate sample project.
 See [Windows setup and navigation](../windows-desktop.md#windows-quick-status-and-desktop-monitor).
 
 <p align="center">
@@ -114,8 +159,9 @@ with sample data and leave live projects, client history and installations alone
 
 Build the [macOS Observer with Monitor and testing enabled](../local-kit.md#build-the-package).
 The ImGui/Metal scenarios live in [layout_test.inc](../../observer/tray/layout_test.inc).
-Metal must be available. Each panel is 520 logical points wide, rendered at 2×,
-and fits its content up to 680 points in height.
+Metal must be available. The panel is 520 logical points wide and fits its
+content up to 680 points in height. The graph window is 1140 × 740 points.
+Both render at 2×.
 
 ```sh
 out="$(mktemp -d)"
@@ -130,6 +176,9 @@ done
 | `monitor-overview.png` | `overview-520x680-fit.png` |
 | `monitor-projects.png` | `project-states-520x680-fit.png` |
 | `monitor-project.png` | `project-analytics-520x680-fit.png` |
+| `monitor-code-map.png` | `code-map-1140x740-fit.png` |
+| `monitor-code-graph.png` | `code-graph-1140x740-fit.png` |
+| `monitor-code-tour.png` | `code-tour-1140x740-fit.png` |
 | `monitor-project-settings.png` | `project-settings-520x680-fit.png` |
 | `monitor-search-warning.png` | `search-warning-520x680-fit.png` |
 | `monitor-sessions.png` | `sessions-520x680-fit.png` |
@@ -151,13 +200,19 @@ for the separate MSI checks.
 .\shin-tray.exe --render-test C:\path\to\disposable-captures
 ```
 
-Replace `LANG` with `en` or `ru` in the render output names.
+The dev.179 captures used `--render-headless-test` from the portable ZIP.
+This runs the same Direct3D rendering scenarios without shell integration.
+Replace `LANG` with `en` or `ru` for the panel images. The independent graph
+fixture emits one English image per view.
 
 | Image | Render output |
 | --- | --- |
 | `monitor-windows-overview.png` | `monitor-overview-LANG.png` |
 | `monitor-windows-projects.png` | `monitor-projects-LANG.png` |
 | `monitor-windows-project.png` | `monitor-project-analytics-LANG.png` |
+| `monitor-windows-code-map.png` | `code-map.png` |
+| `monitor-windows-code-graph.png` | `code-graph.png` |
+| `monitor-windows-code-tour.png` | `code-tour.png` |
 | `monitor-windows-settings.png` | `monitor-settings-LANG.png` |
 | `monitor-windows-about.png` | `monitor-about-LANG.png` |
 | `monitor-windows-update.png` | `monitor-update-LANG.png` |

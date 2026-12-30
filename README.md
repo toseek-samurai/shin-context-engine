@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.178)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52604849164)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.179)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52761460301)
 
 **Local code and documentation context for coding agents.**
 
@@ -14,33 +14,26 @@ Two can run at once while two wait.
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-**[Download preview 2.0.5-dev.178](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.178)** ·
-[Release notes](docs/releases/v2.0.5-dev.178.md) · [Documentation](docs/README.md) ·
+**[Download preview 2.0.5-dev.179](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.179)** ·
+[Release notes](docs/releases/v2.0.5-dev.179.md) · [Documentation](docs/README.md) ·
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
-  <a href="docs/images/monitor-overview.png"><img src="docs/images/monitor-overview.png" width="371" align="top" alt="Shin Monitor on macOS showing service status, memory, requests and mean search time over the last hour"></a> &ensp;
-  <a href="docs/images/monitor-project.png"><img src="docs/images/monitor-project.png" width="373" align="top" alt="Project analytics showing the last 24 search times, errors and which agents have access"></a>
+  <a href="docs/images/monitor-code-map.png"><img src="docs/images/monitor-code-map.png" width="900" alt="Shin project map with checkout selected and arrows to connected folders such as catalog, orders and payments"></a>
 </p>
 
-macOS Monitor in dev.167 with sample data ·
-[Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
+Storefront sample project · [File relationships](docs/images/README.md#file-relationships) ·
+[Guided tour](docs/images/README.md#guided-tour) ·
 [Full screenshot gallery](docs/images/README.md)
 
-### Next preview in source
+### What's new in dev.179
 
-The [dev.179 candidate](docs/releases/v2.0.5-dev.179.md) adds an interactive
-code graph to Monitor on macOS and Windows. Explore connections between
-folders, follow a call to its source line or start a guided tour.
-
-### What's new in dev.178
-
-- **Find a definition after a save.** Ask “Where is calculateTotal defined?”
-  while Shin updates the index. It can [verify the edited declaration](docs/native-client-setup.md#queries-during-preparation-and-refresh)
-  and return it before the full index is ready.
-- **Follow a contract across projects.** [Compare a client and a service](docs/native-client-setup.md#compare-contracts-across-projects)
-  to find matching HTTP routes, Spring Kafka topics or JMS destinations.
-  Shin can also match SQL references to definitions and Retool queries to resources.
+- **Explore a project in Monitor.** On macOS and Windows, open **Projects**,
+  select a project and choose **Code graph**. Zoom into a folder or select
+  a file to follow calls and imports. **Start tour** walks through the map.
+- **Find a definition during a refactor.** Ask “Where is calculateTotal
+  defined in src/cart.ts?” Shin can [verify the edited file](docs/native-client-setup.md#queries-during-preparation-and-refresh)
+  while it indexes additions and removals elsewhere in the project.
 
 > [!IMPORTANT]
 > **Before upgrading to dev.171 or later**, review your project exclusions. Shin
@@ -52,7 +45,7 @@ folders, follow a call to its source line or start a guided tour.
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.179/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 
@@ -85,6 +78,7 @@ during installation. [Homebrew tap trust](docs/homebrew.md#tap-trust).
 
 The first source build can take several minutes. The tap updates automatically
 after Apple Silicon and Intel checks pass, so it can lag native downloads.
+**Code graph** requires dev.179 or later.
 Use [`brew upgrade`](docs/homebrew.md#upgrade) to update an installed copy.
 [Homebrew setup and lifecycle](docs/homebrew.md) ·
 [Switch to Monitor updates on Apple Silicon](docs/homebrew.md#switch-to-updates-from-monitor).
@@ -131,8 +125,8 @@ agent access and history. Indexes live in the private data home.
 Keep sensitive files outside the selected tree or exclude them with a
 root `.shinignore`. Keep credentials out of checkpoints and execution reports.
 
-After upgrading, [reconnect Shin once](docs/native-client-setup.md#after-an-upgrade)
-in running MCP clients to load the updated adapter.
+If a running MCP client reports `mcp-protocol-changed` after an upgrade,
+[reconnect Shin once](docs/native-client-setup.md#after-an-upgrade) and repeat the query.
 
 During a refresh, **Verified files** means Shin can return partial results.
 An agent can read a verified edit with the temporary snapshot for that file.
@@ -154,7 +148,8 @@ messages in the original language. You can chat with your agent in any language.
 
 [Trace a call between two functions](docs/cli.md#follow-a-path-between-two-functions)
 or [inspect exports, a symbol or a change](docs/cli.md#inspect-exports-a-symbol-or-a-change)
-when planning a refactor.
+when planning a refactor. You can also [compare contracts across projects](docs/native-client-setup.md#compare-contracts-across-projects)
+to match HTTP routes, messaging destinations and SQL references.
 
 If a result lists a SOURCE number without its text, your agent can
 [read up to four fragments by number](docs/cli.md#read-numbered-fragments)
@@ -168,11 +163,21 @@ Monitor has a multilingual interface in the dark **Sand** theme. On macOS,
 open it from the menu bar. Windows offers a quick panel in the notification
 area and a full desktop window.
 
+<p align="center">
+  <a href="docs/images/monitor-overview.png"><img src="docs/images/monitor-overview.png" width="371" align="top" alt="Shin Monitor on macOS showing service status, memory, requests and mean search time over the last hour"></a> &ensp;
+  <a href="docs/images/monitor-project.png"><img src="docs/images/monitor-project.png" width="373" align="top" alt="Project analytics showing the last 24 search times, errors and which agents have access"></a>
+</p>
+
+macOS Monitor with sample data · [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal)
+
 - **Overview** shows service status and charts for memory, requests and
   search time. Select a period to inspect the last hour, day or week.
 - **Projects** shows the folder count in the tab. An amber dot flags a notice
   or a problem. Select a folder to see readiness, search history and agent access. Open
   **Project settings** to manage exclusions, inspect storage or disconnect the folder.
+- **Code graph** opens a separate window for projects with full coverage.
+  [Follow a link to its source line](docs/images/README.md#file-relationships)
+  or present the project with **Start tour**.
 - **Journal** lists up to 48 recent calls and client events. Select a row to
   inspect its session and outcome. [What is recorded](docs/cli.md#sessions-and-optional-recovery-notes).
 - **Settings** groups language, compact view, startup, storage and history recording. On

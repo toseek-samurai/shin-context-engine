@@ -340,6 +340,7 @@ the journal is under **Activity → Journal**.
 | In Monitor | In the CLI or TUI |
 | --- | --- |
 | Projects · Readiness and partial coverage | `shin-ce status --text` |
+| Projects · [Code graph](images/README.md#code-graph) | Use [`shin-ce inspect`](#inspect-evidence) for file relationships. The interactive map and tour run in desktop Monitor. |
 | Overview · Service health, recent RAM and request counts | `shin-ce service-status --text` |
 | Journal / Response time details: detailed request telemetry and retained history summaries | TUI Activity / Response time with recent/history and traffic filters; `shin-ce service-status` JSON |
 | Journal / Shin requests: recorded calls and session details | TUI Activity / Journal; `shin-ce service-status` JSON |
@@ -444,7 +445,9 @@ start from the first page.
 ### Inspect exports, a symbol or a change
 
 The `surface`, `context` and `impact` views require dev.171 or later.
-The `contracts` view is available on all platforms in dev.178.
+The `contracts` view is available on all platforms from dev.178.
+For an interactive map on macOS or Windows, open the
+[code graph in Monitor](README.md#code-graph). The map is a desktop feature.
 Check which views the connected `shin_inspect` advertises. Start with a query and
 reuse its project and snapshot. The CLI accepts the native snapshot ID.
 Multi-project MCP uses the corresponding `mcp_snapshot`.

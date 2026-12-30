@@ -22,16 +22,16 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-The [dev.178 release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.178)
-includes the [Apple Silicon kit](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-local-2.0.5-dev.178-macos-arm64.zip),
-[its SHA-256 checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/shin-local-2.0.5-dev.178-macos-arm64.zip.sha256)
-and the independent Updater. You can [inspect the installer](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/install.sh)
+The [dev.179 release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.179)
+includes the [Apple Silicon kit](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.179/shin-local-2.0.5-dev.179-macos-arm64.zip),
+[its SHA-256 checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.179/shin-local-2.0.5-dev.179-macos-arm64.zip.sha256)
+and the independent Updater. You can [inspect the installer](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.179/install.sh)
 before running it. Public downloads require no GitHub account.
 
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.178/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.179/install.sh | sh
 ```
 
 If you downloaded the script separately, run `sh install.sh`.
@@ -149,6 +149,11 @@ language and compact view under **Appearance**. Select a row under **System sett
 to manage login startup, storage or history recording. **About Shin** shows
 component versions, installation ownership and [updates](#release-offers-in-monitor).
 Use the back arrow to return to the project you were viewing.
+
+For a project with full coverage, choose **Code graph** on its project
+page. The [project map](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/images/README.md#project-map) opens in a separate
+window. Closing it leaves the menu bar Monitor running. See
+[graph navigation and tour controls](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/README.md#code-graph).
 Agent setup keeps custom paths under **Advanced agent settings**.
 
 **Ready** means Shin can accept queries. It loads an idle reader into memory
@@ -639,7 +644,7 @@ first-launch check on a clean machine; an ad-hoc signature alone does not
 establish that experience.
 
 Exact-archive qualification checks upgrades from three pinned macOS kits.
-For dev.178, `previous_release_test.py` used dev.175 for automatic enrollment,
+For dev.179, `previous_release_test.py` used dev.175 for automatic enrollment,
 exclusions, MCP handoff and recovery, and dev.89 for external profiles.
 The [release guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/releasing.md#check-the-previous-macos-kit)
 explains how to select the previous published kit.

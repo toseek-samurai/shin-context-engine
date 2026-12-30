@@ -122,9 +122,12 @@ shin-ce mcp-config --client rider --root /path/to/project --text
 
 ## After an upgrade
 
-When upgrading from dev.175 to dev.178, reconnect Shin once in each running
-MCP client to load the new adapter. If you see `mcp-protocol-changed`,
+When upgrading from dev.175 to dev.178 or later, reconnect Shin once in each
+running MCP client to load the new adapter. If you see `mcp-protocol-changed`,
 reconnect and repeat the query. Your enrolled folders and agent grants carry over.
+
+The [desktop code graph](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/README.md#code-graph) in dev.179 needs no additional
+MCP configuration. Open it from a project in Monitor once indexing finishes.
 
 1. **Check indexing.** Shin rebuilds indexes in the background. The installer
    records how many projects were pending when it finished. Open **Projects**

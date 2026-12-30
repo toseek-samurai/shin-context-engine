@@ -27,6 +27,12 @@ macOS Monitor in dev.167 with sample data ·
 [Windows](docs/images/README.md#windows-monitor) · [Terminal](#also-in-your-terminal) ·
 [Full screenshot gallery](docs/images/README.md)
 
+### Next preview in source
+
+The [dev.179 candidate](docs/releases/v2.0.5-dev.179.md) adds an interactive
+code graph to Monitor on macOS and Windows. Explore connections between
+folders, follow a call to its source line or start a guided tour.
+
 ### What's new in dev.178
 
 - **Find a definition after a save.** Ask “Where is calculateTotal defined?”

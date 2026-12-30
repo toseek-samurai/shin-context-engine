@@ -21,6 +21,13 @@ Core and Observer are versioned independently. `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
+### Next preview in source
+
+The [dev.179 candidate](releases/v2.0.5-dev.179.md) adds a desktop code graph
+and guided tours. During a large refactor, agents can name an indexed file
+to [find an edited definition](native-client-setup.md#queries-during-preparation-and-refresh)
+while the rest of the project is still indexing.
+
 ### Changes in dev.178
 
 - [Find a definition during a refresh](native-client-setup.md#queries-during-preparation-and-refresh).

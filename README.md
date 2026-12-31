@@ -26,6 +26,12 @@ Storefront sample project · [File relationships](docs/images/README.md#file-rel
 [Guided tour](docs/images/README.md#guided-tour) ·
 [Full screenshot gallery](docs/images/README.md)
 
+### Next preview in source
+
+The [dev.180 candidate](docs/releases/v2.0.5-dev.180.md) helps agents find
+the test behind a behavior, trace requests across projects and read from
+ready projects while other readers warm up.
+
 ### What's new in dev.179
 
 - **Explore a project in Monitor.** On macOS and Windows, open **Projects**,

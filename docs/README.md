@@ -21,6 +21,12 @@ Core and Observer are versioned independently. `shin-context --version` reports
 the generator, and `shin-ce --version` reports both component versions.
 There is no stable public release yet.
 
+### Next preview in source
+
+The [dev.180 candidate](releases/v2.0.5-dev.180.md) improves test and
+implementation excerpts, cross-project contract comparisons, concurrent
+MCP requests and navigation to nested links in Monitor.
+
 ### Changes in dev.179
 
 - [Explore the code graph](#code-graph) on macOS and Windows. Move from a folder

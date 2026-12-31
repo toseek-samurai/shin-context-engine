@@ -11,6 +11,7 @@ class ScannedSourceDirectory {
 public:
     explicit ScannedSourceDirectory(const Json& manifest);
     const Json* find(std::string_view path) const;
+    bool contains(std::string_view path) const { return find(path) != nullptr; }
 private:
     std::vector<const Json*> rows_;
 };

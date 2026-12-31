@@ -133,6 +133,75 @@ struct TypedMembers {
         if (name != "." && name != "..") out.declaration(node, node, name, role);
     }
 
+    // A wrapper may pass a topic object rather than a broker name. Only
+    // transport the identity of an explicitly imported member. A literal
+    // topic with identical spelling belongs to a different key space.
+    std::string topic_symbol(TSNode node, const Names& fields, const Names& parameters,
+                             const std::set<Text>& shadowed) const {
+        if (node_type(node) != "field_access" || node_type(field(node, "object")) != "identifier") return {};
+        const auto owner = identifier(field(node, "object"), out.content);
+        const auto member = identifier(field(node, "field"), out.content);
+        const auto found = imports.find(owner);
+        if (found == imports.end() || found->second.empty() || fields.contains(owner) || parameters.contains(owner) ||
+            shadowed.contains(owner) || member.empty() ||
+            member.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != Text::npos)
+            return {};
+        auto symbol = found->second + "." + std::string(member);
+        if (symbol.size() > 240) return {};
+        return symbol;
+    }
+
+    // A constructor of a direct Spring ContainerProperties subclass
+    // identifies the topic at super(...) and the listener at a separate
+    // call. Never join statements from different constructors or branches.
+    bool container_listener(TSNode ctor, const Names& fields) const {
+        const auto body = field(ctor, "body");
+        const auto init = list_item(body, 0);
+        if (node_type(init) != "explicit_constructor_invocation" || node_type(field(init, "constructor")) != "super" ||
+            list_arity(field(init, "arguments")) != 1) return false;
+        const auto topic = list_item(field(init, "arguments"), 0);
+        TSNode listener{};
+        bool uncertain = false;
+        walk(body, [&](TSNode n) {
+            if (node_type(n) != "method_invocation" || identifier(field(n, "name"), out.content) != "setMessageListener")
+                return true;
+            const auto receiver = field(n, "object");
+            const auto args = field(n, "arguments");
+            const auto argument = node_type(list_item(args, 0));
+            if (!ts_node_is_null(listener) || (!ts_node_is_null(receiver) && node_type(receiver) != "this") ||
+                node_type(parent(n)) != "expression_statement" || !ts_node_eq(parent(parent(n)), body) ||
+                list_arity(args) != 1 || (argument != "identifier" && argument != "object_creation_expression"))
+                uncertain = true;
+            listener = n;
+            return true;
+        });
+        if (uncertain || ts_node_is_null(listener)) return false;
+        const auto before = out.facts.declarations.size();
+        if (node_type(topic) == "string_literal") {
+            destination(topic, "kafka-container");
+        } else {
+            auto node = topic;
+            const auto unwrap = [&](Text method) {
+                if (node_type(node) != "method_invocation" || identifier(field(node, "name"), out.content) != method ||
+                    list_arity(field(node, "arguments")) != 0) return false;
+                node = field(node, "object");
+                return true;
+            };
+            unwrap("toString");
+            if (!unwrap("name")) return false;
+            Names parameters;
+            for (auto p = child(field(ctor, "parameters"), 0); !ts_node_is_null(p); p = ts_node_next_named_sibling(p))
+                parameters.emplace(identifier(field(p, "name"), out.content), "");
+            const auto symbol = topic_symbol(node, fields, parameters, {});
+            if (symbol.empty()) return false;
+            out.declaration(topic, node, symbol, "java-topic-consumer");
+        }
+        if (out.facts.declarations.size() == before) return false;
+        // The registration span extends from the topic to the listener.
+        out.facts.declarations.back().end_line = line_of(field(listener, "name"));
+        return true;
+    }
+
     // convertAndSend(message, postProcessor) uses the default destination.
     // Do not turn an arbitrary message string into a cross-project key.
     bool named_jms_send(TSNode args, int count, const Names& receivers, const Names& fields,
@@ -308,6 +377,11 @@ struct TypedMembers {
                     const auto destination_arg = list_item(args, 0);
                     if (member == "send" && target == "org.springframework.kafka.core.KafkaTemplate")
                         destination(destination_arg, "kafka-producer");
+                    if ((member == "send" || member == "sendRequest" || member == "sendReq") &&
+                        (target.ends_with("Template") || target.ends_with("Producer") || target.ends_with("Sender"))) {
+                        const auto symbol = topic_symbol(destination_arg, fields, receivers, shadowed);
+                        if (!symbol.empty()) out.declaration(destination_arg, destination_arg, symbol, "java-topic-producer");
+                    }
                     if (member == "convertAndSend" && target == "org.springframework.jms.core.JmsTemplate" &&
                         named_jms_send(args, count, receivers, fields, shadowed))
                         destination(destination_arg, "jms-producer");
@@ -331,8 +405,11 @@ struct TypedMembers {
     // An absent or explicitly empty prefix contributes no bytes. An
     // unknown prefix must prevent a match against the method path alone.
     std::optional<Text> mapping(TSNode owner, Text annotation) const {
+        // An absent class prefix is valid. An absent verb annotation must
+        // never manufacture a handler at the class path.
+        const auto absent = annotation == "RequestMapping" ? std::optional<Text>{Text{}} : std::nullopt;
         const auto modifiers = child(owner, 0);
-        if (node_type(modifiers) != "modifiers") return Text{};
+        if (node_type(modifiers) != "modifiers") return absent;
         for (auto a = child(modifiers, 0); !ts_node_is_null(a); a = ts_node_next_named_sibling(a)) {
             const auto name = node_text(field(a, "name"), out.content);
             if (simple(name) != annotation) continue;
@@ -342,20 +419,28 @@ struct TypedMembers {
             const auto args = field(a, "arguments");
             const auto count = ts_node_is_null(args) ? 0 : list_arity(args);
             if (count == 0) return Text{};
-            if (count != 1) return std::nullopt;
-            auto arg = list_item(args, 0);
-            if (node_type(arg) == "element_value_pair") {
-                const auto key = node_text(field(arg, "key"), out.content);
-                if (key != "value" && key != "path") return std::nullopt;
-                arg = field(arg, "value");
+            if (count < 0 || count > (contracts ? 6 : 1)) return std::nullopt;
+            TSNode arg{};
+            for (int i = 0; i < count; ++i) {
+                auto item = list_item(args, static_cast<unsigned>(i));
+                if (node_type(item) == "element_value_pair") {
+                    const auto key = node_text(field(item, "key"), out.content);
+                    if (contracts && (key == "produces" || key == "consumes" || key == "params" ||
+                                      key == "headers" || key == "name")) continue;
+                    if (key != "value" && key != "path") return std::nullopt;
+                    item = field(item, "value");
+                } else if (count != 1) return std::nullopt;
+                if (!ts_node_is_null(arg)) return std::nullopt;
+                arg = item;
             }
+            if (ts_node_is_null(arg)) return Text{};
             if (node_type(arg) != "string_literal") return std::nullopt;
             const auto literal = node_text(arg, out.content);
             if (literal.size() < 2 || literal.starts_with("\"\"\"") ||
                 literal.find_first_of("\\$") != Text::npos) return std::nullopt;
             return literal.substr(1, literal.size() - 2);
         }
-        return Text{};
+        return absent;
     }
 
     void type(TSNode node) const {
@@ -453,7 +538,19 @@ struct TypedMembers {
                              "member:property:" + std::string(name));
         }
         const auto base = java ? mapping(node, "RequestMapping") : Text{};
+        const bool container = java && contracts &&
+            qualified(identifier(child(field(node, "superclass"), 0), out.content)) ==
+                "org.springframework.kafka.listener.ContainerProperties";
+        const auto overrides_listener = [&] {
+            for (auto d = child(body, 0); !ts_node_is_null(d); d = ts_node_next_named_sibling(d))
+                if (node_type(d) == "method_declaration" && identifier(field(d, "name"), out.content) == "setMessageListener")
+                    return true;
+            return false;
+        };
+        const bool custom_listener = container && overrides_listener();
         for (auto d = child(body, 0); !ts_node_is_null(d) && !out.exhausted(); d = ts_node_next_named_sibling(d)) {
+            if (container && node_type(d) == "constructor_declaration" && (custom_listener || !container_listener(d, fields)))
+                out.facts.unverified_kafka_listener = true;
             if (node_type(d) != "method_declaration") continue;
             const auto decl = declarations.find(ts_node_start_byte(d));
             if (decl == declarations.end()) continue;
@@ -463,7 +560,7 @@ struct TypedMembers {
             for (const auto& [tag, verb] : {std::pair{"GetMapping", "GET"}, {"PostMapping", "POST"},
                     {"PutMapping", "PUT"}, {"PatchMapping", "PATCH"}, {"DeleteMapping", "DELETE"}}) {
                 const auto part = mapping(d, tag);
-                if (part && part->starts_with('/'))
+                if (part && (part->starts_with('/') || (contracts && part->empty() && !base->empty())))
                     route(out, field(d, "name"), verb, std::string(*base) + std::string(*part), "http-handler");
             }
         }
@@ -517,6 +614,13 @@ void inspect_member_links(const Observations& out, TSNode root, bool contracts) 
         register_type(members.imports, simple(imp.target), imp.target);
     for (auto n = child(root, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n)) {
         auto kind = node_type(n);
+        // Java top-level types shadow simple annotation names in the entire
+        // compilation unit, even when declared after the annotated class.
+        if (java && (kind == "annotation_type_declaration" || kind == "class_declaration" ||
+                     kind == "interface_declaration" || kind == "record_declaration" || kind == "enum_declaration")) {
+            const auto name = identifier(field(n, "name"), out.content);
+            if (name.ends_with("Mapping")) register_type(members.imports, name, "");
+        }
         if (!java && kind == "file_scoped_namespace_declaration")
             members.ns = node_text(field(n, "name"), out.content);
         if (!java && kind == "using_directive" && ts_node_named_child_count(n) > 1) {

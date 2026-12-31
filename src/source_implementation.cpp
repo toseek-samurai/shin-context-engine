@@ -300,6 +300,174 @@ struct DecisionEvidence {
 
 } // namespace
 
+// The leading window may end just after a second named method starts.
+// Words only nominate a pair. Require a complete syntax tree and an exact,
+// non-overlapping invocation within the visible declaration.
+std::optional<Json> named_invocation(const SourcePassageQuery& words, std::string_view question,
+        const Json& bodies, const Json& lead, const std::string& text, DecisionBudget& budget,
+        JavaInvocations::Binding binding) {
+    const auto& path = lead.at("path").get_ref<const std::string&>();
+    if (!path.ends_with(".java") || question.size() > 512 || text.size() > budget.bytes ||
+        !budget.probes || lead.at("state") != "complete" || !source_implementation_candidate(path)) return {};
+    const auto stem = std::string_view(path).substr(path.rfind('/') + 1);
+    const auto type = stem.substr(0, stem.size() - 5);
+    if (type.empty() || !mentions_identifier(question, type)) return {};
+    const auto& shown = lead.at("text").get_ref<const std::string&>();
+    static const re2::RE2 identifier(R"(\b([a-z]\w{1,78}[A-Z_]\w{0,78})\b)");
+    re2::StringPiece rest(question), word;
+    std::string_view callee;
+    while (re2::RE2::FindAndConsume(&rest, identifier, &word)) {
+        if (mentions_identifier(shown, word)) continue;
+        if (!callee.empty() && callee != word) return {};
+        callee = word;
+    }
+    if (callee.empty()) return {};
+    --budget.probes;
+    budget.bytes -= text.size();
+    if (!mentions_identifier(text, callee)) return {};
+    const int first = lead.at("start_line"), last = lead.at("end_line");
+    const auto site = JavaInvocations::find(binding, text, type, first, last, callee);
+    if (!site || site->first <= last || site->last - site->first >= static_cast<int>(detail_lines) ||
+        !mentions_identifier(question, site->method) || !mentions_identifier(shown, site->method)) return {};
+    const auto offsets = source_line_offsets(text);
+    const Excerpts file{words, bodies, text, offsets, lead, false, false};
+    return file.excerpt(site->method, site->first, site->last);
+}
+
+static bool named_python_script(std::string_view path, std::string_view question) {
+    const auto name = path.substr(path.rfind('/') + 1);
+    const auto stem = name.substr(0, name.size() - 3);
+    return stem.size() >= 4 && mentions_identifier(question, stem);
+}
+
+const std::string* python_operation_file(std::span<const std::string> seeds, std::string_view question,
+                                        std::string_view target) {
+    if (question.size() > 512) return nullptr;
+    const std::string* named = nullptr;
+    for (const auto& path : seeds) {
+        if (!path.ends_with(".py") || (!target.empty() && path != target) ||
+            !named_python_script(path, question)) continue;
+        if (named) return nullptr;
+        named = &path;
+    }
+    if (named) return named;
+    if (seeds.empty() || !seeds.front().ends_with(".py") || (!target.empty() && target != seeds.front()))
+        return nullptr;
+    return &seeds.front();
+}
+
+std::vector<Json> python_operation_details(const SourcePassageQuery& words, std::string_view question,
+        const Json& bodies, const Json& lead, const std::string& text, DecisionBudget& budget, std::size_t slots,
+        PythonStepCache::Binding binding) {
+    const auto& path = lead.at("path").get_ref<const std::string&>();
+    if (!slots || !budget.probes || text.size() > budget.bytes || question.size() > 512 ||
+        !path.ends_with(".py") || !source_implementation_candidate(path) || lead.at("state") != "complete" ||
+        !(mentions_identifier(question, "and") || mentions_identifier(question, "or") ||
+          mentions_identifier(question, "before") || mentions_identifier(question, "then"))) return {};
+    --budget.probes;
+    budget.bytes -= text.size();
+    const auto scopes = PythonStepCache::match(binding, text, budget.records,
+        [&](auto code) { return words.word_bits(code); });
+    if (scopes.empty()) return {};
+    const bool script = named_python_script(path, question);
+    const auto first = lead.at("start_line").get<std::size_t>(), last = lead.at("end_line").get<std::size_t>();
+    const auto& module = scopes.front();
+    const PythonScope* owner = nullptr;
+    for (const auto& fn : scopes) {
+        if (fn.name.empty()) continue;
+        const bool named = mentions_identifier(question, fn.name);
+        if (!script && !named) continue;
+        const bool visible = fn.first <= last && first <= fn.last;
+        const bool called = named && std::any_of(module.steps.begin(), module.steps.end(), [&](const auto& step) {
+            return first <= step.first && step.last <= last &&
+                std::find(step.direct_calls.begin(), step.direct_calls.end(), fn.name) != step.direct_calls.end();
+        });
+        if (!visible && !called) continue;
+        if (owner) return {};
+        owner = &fn;
+    }
+    if (!owner && !script) return {};
+    if (!owner) owner = &module;
+    else if (std::count_if(scopes.begin(), scopes.end(), [&](const auto& fn) {
+        return fn.name == owner->name;
+    }) != 1) return {};
+
+    const auto offsets = source_line_offsets(text);
+    const Excerpts file{words, bodies, text, offsets, lead, false, false};
+    struct Group { std::size_t first, last; std::uint64_t terms; std::string_view symbol; };
+    std::vector<Group> groups;
+    std::vector<std::uint64_t> shown;
+    std::uint64_t covered = 0;
+    const auto observe = [&](const PythonStep& step, std::string_view symbol) {
+        const Window span{offsets.at(step.first - 1), file.stop(step.last)};
+        if (file.occupied(span)) {
+            if (first <= step.first && step.last <= last) {
+                shown.push_back(step.terms);
+                covered |= step.terms;
+            }
+            return;
+        }
+        if (span.end - span.begin > detail_bytes || step.last - step.first >= detail_lines) return;
+        if (!groups.empty() && groups.back().symbol == symbol && step.first <= groups.back().last + 1 &&
+            step.last - groups.back().first < detail_lines &&
+            span.end - offsets[groups.back().first - 1] <= detail_bytes) {
+            groups.back().last = step.last;
+            groups.back().terms |= step.terms;
+        } else groups.push_back({step.first, step.last, step.terms, symbol});
+    };
+    for (const auto& step : owner->steps) observe(step, owner->name);
+    // Several module statements may call the same helper. Locate a distinct
+    // requested operation in one interval between calls. It is module evidence
+    // only, never part of the helper or proof of a data dependency.
+    if (owner != &module && mentions_identifier(question, owner->name)) {
+        const PythonStep* best = nullptr;
+        int strength = 1;
+        bool after_call = false;
+        const auto subject = words.word_bits(owner->name);
+        for (const auto& step : module.steps) {
+            const auto count = std::count(step.direct_calls.begin(), step.direct_calls.end(), owner->name);
+            if (count) {
+                after_call = count == 1 && step.first > owner->last;
+                continue;
+            }
+            if (!after_call) continue;
+            // Reusing the helper's name as an argument cannot distinguish
+            // two otherwise identical output operations.
+            const int score = std::popcount(step.terms & ~subject);
+            if (score == strength) best = nullptr;
+            if (score > strength) { strength = score; best = &step; }
+        }
+        if (best) observe(*best, {});
+    }
+    // Select new evidence, not every use of a repeated identifier. Never
+    // infer a graph edge or combine noncontiguous bytes into a single range.
+    std::vector<Json> result;
+    while (result.size() < slots) {
+        const Group* best = nullptr;
+        int score = 0;
+        for (const auto& group : groups) {
+            if (std::popcount(group.terms) < 2) continue;
+            const bool combined = std::popcount(group.terms) >= 3 && std::none_of(shown.begin(), shown.end(),
+                [&](auto prior) { return (group.terms & ~prior) == 0; });
+            const int gain = 2 * std::popcount(group.terms & ~covered) + combined;
+            if (gain > score) { best = &group; score = gain; }
+        }
+        if (!best) break;
+        covered |= best->terms;
+        shown.push_back(best->terms);
+        auto part = file.excerpt(best->symbol, best->first, best->last);
+        if (!part) continue;
+        if (best->symbol.empty()) part->erase("target_symbol");
+        result.push_back(std::move(*part));
+    }
+    if (!result.empty() && owner != &module && result.size() < slots &&
+        mentions_identifier(question, owner->name) && owner->header_end < owner->last) {
+        if (auto header = file.excerpt(owner->name, owner->first, owner->header_end))
+            result.push_back(std::move(*header));
+    }
+    return result;
+}
+
 std::optional<DecisionSite> DecisionSite::select(const SourcePreference& preference, std::string_view question,
         const Json& bodies, std::span<const RelatedLink> relations, std::size_t selected) {
     if (!selected || question.size() > 512 || !preference.passages || !preference.owner_index) return {};
@@ -720,6 +888,108 @@ std::optional<std::vector<SourceTerminology::Declaration>> branch_owners(
     return owners;
 }
 } // namespace
+
+namespace {
+// A matching key in an excerpt is just a reason to inspect its owner.
+// Recheck the spelling and surrounding code in the complete declaration.
+const re2::RE2& quoted_field() {
+    static const re2::RE2 key(R"rx([\[{][ \t]*["']([a-zA-Z_$][\w$.-]{2,95})["'][ \t]*[,\]])rx");
+    return key;
+}
+
+std::optional<Window> missing_field(const SourcePassageQuery& words, const Json& bodies,
+                                    const std::string& path, const DecisionSpan& owner) {
+    const auto span = owner.span;
+    const auto code = source_code_only(span);
+    std::uint64_t shown = 0, missing = 0;
+    std::size_t anchor = span.npos, assignment = span.npos;
+    Window target{};
+    for (std::size_t begin = 0, stop; begin < span.size(); begin = stop) {
+        const auto end = span.find('\n', begin);
+        stop = end == span.npos ? span.size() : end + 1;
+        const auto line = span.substr(begin, stop - begin);
+        if (line.size() > detail_bytes || line.find_first_of("[{") == line.npos) continue;
+        const auto masked = std::string_view(code).substr(begin, line.size());
+        const bool visible = std::any_of(bodies.begin(), bodies.end(), [&](const auto& row) {
+            return row.at("path") == path && row.at("byte_start") <= owner.base + begin &&
+                   row.at("byte_end") >= owner.base + stop;
+        });
+        const auto write = requested_field_write(words, 0, line, masked);
+        if (write) {
+            const auto op = begin + masked.rfind('=');
+            if (visible) {
+                shown |= write;
+                anchor = op;
+            } else {
+                if (missing) return {}; // competing writes
+                missing = write;
+                assignment = op;
+                target = {begin, stop};
+            }
+        }
+        // A literal map initializer can anchor a field already in view.
+        // Only an actual assignment can supply the missing statement.
+        if (!visible || masked.find('{') == masked.npos) continue;
+        std::string_view rest = line, label;
+        while (re2::RE2::FindAndConsume(&rest, quoted_field(), &label)) {
+            const auto pos = line.find_last_of("[{", static_cast<std::size_t>(label.data() - line.data()));
+            if (pos == line.npos || masked[pos] != '{') continue;
+            const auto terms = words.word_bits(label);
+            if (std::popcount(terms) < 2) continue;
+            shown |= terms;
+            anchor = begin + pos;
+        }
+    }
+    if (!shown || std::popcount(missing & ~shown) < 2 ||
+        !same_field_owner(span, path, anchor, assignment)) return {};
+    return target;
+}
+} // namespace
+
+// Use a spare related slot only. A declaration without glossary behavior
+// flags can still contain a write, so consult the bounded syntax records.
+std::optional<Json> complementary_field_write(const RuntimeOptions& options, const SourcePreference& preference,
+        const Json& bodies, std::span<const DecisionSource> files, DecisionBudget& budget) {
+    if (!preference.passages) return {};
+    const auto& words = *preference.passages;
+    std::optional<Json> result;
+    DeclarationCursor cursor;
+    for (std::size_t file = 0; file < files.size(); ++file) {
+        const auto& [path, text] = files[file];
+        if (!source_program_path(path) || !source_implementation_candidate(path)) continue;
+        int first = std::numeric_limits<int>::max(), last = 0;
+        for (const auto& row : bodies) {
+            if (row.at("path") != path) continue;
+            first = std::min(first, row.at("start_line").get<int>());
+            std::string_view part = row.at("text").get_ref<const std::string&>(), label;
+            while (re2::RE2::FindAndConsume(&part, quoted_field(), &label)) {
+                if (std::popcount(words.word_bits(label)) < 2) continue;
+                last = std::max(last, row.at("end_line").get<int>());
+                break;
+            }
+        }
+        if (first > last) continue;
+        if (!budget.records || !budget.probes) return {};
+        const auto facts = probe_fact_lines(options, path, first, last, budget.records);
+        if (!facts.complete) return {};
+        budget.records -= facts.facts.size();
+        for (const auto& fact : facts.facts) {
+            if (!verified_function(fact)) continue;
+            if (!budget.probes || !budget.bytes) return {};
+            --budget.probes;
+            const SourceTerminology::Declaration decl{fact.symbol_name, fact.span_hash, fact.start_line, fact.end_line};
+            const auto span = cursor.read(file, text, decl, budget.bytes);
+            if (!span) return {};
+            const DecisionSpan owner{cursor.at, fact.start_line, fact.symbol_name, *span};
+            const auto target = missing_field(words, bodies, path, owner);
+            if (!target) continue;
+            if (result) return {}; // competing functions
+            result = decision_excerpt(owner, path, bodies, target->begin, target->end);
+            if (result) (*result)["range_origin"] = "operation-window";
+        }
+    }
+    return result;
+}
 
 // Name postings nominate declarations, never a result. A branch must
 // explain additional terms inside a complete, verified function body.

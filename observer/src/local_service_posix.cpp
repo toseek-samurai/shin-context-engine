@@ -399,24 +399,32 @@ int local_resident_worker() {
         throw Error("service-worker-failed", "Cannot activate the resident deadline.");
     ::alarm(60);
     std::unique_ptr<LocalResidentWorker> resident;
+    // A timed-out write may already have sent a prefix, or even the whole
+    // frame. Never append an error response to an indeterminate stream.
+    bool interrupted = false;
+    const auto transmit = [&](const std::string& bytes, Clock::time_point deadline) {
+        if (interrupted) throw Error("service-disconnected", "Resident output was interrupted.");
+        interrupted = true;
+        write_frame(STDOUT_FILENO, bytes, deadline);
+        interrupted = false;
+    };
     try {
         require_peer(STDIN_FILENO);
         const auto payload = parse_json(read_frame(STDIN_FILENO, request_limit, Clock::now() + std::chrono::seconds(2)));
-        resident = std::make_unique<LocalResidentWorker>(payload, [](Clock::time_point handoff) {
-            write_frame(STDOUT_FILENO, "{\"kind\":\"preloaded\"}\n", std::min(handoff, Clock::now() + std::chrono::seconds(2)));
+        resident = std::make_unique<LocalResidentWorker>(payload, [&](Clock::time_point handoff) {
+            transmit("{\"kind\":\"preloaded\"}\n", std::min(handoff, Clock::now() + std::chrono::seconds(2)));
             return parse_json(read_frame(STDIN_FILENO, request_limit, handoff));
         });
-        write_frame(STDOUT_FILENO, resident->ready().dump() + '\n',
-            Clock::now() + std::chrono::seconds(2));
+        transmit(resident->ready().dump() + '\n', Clock::now() + std::chrono::seconds(2));
     } catch (const std::exception& error) {
+        if (interrupted) return 1;
         const auto* observer = dynamic_cast<const Error*>(&error);
         const auto* core = dynamic_cast<const shin::context::CliError*>(&error);
         const auto code = observer ? observer->code : core ? core->code() : "resident-preparation-failed";
         const auto diagnostic = observer ? observer->diagnostic : core ? core->diagnostic() : Json();
         auto frame = error_json(Error(code, "Project reader preparation requires attention.", diagnostic));
         frame["kind"] = "preparation-failed";
-        write_frame(STDOUT_FILENO, frame.dump() + '\n',
-            Clock::now() + std::chrono::seconds(2));
+        transmit(frame.dump() + '\n', Clock::now() + std::chrono::seconds(2));
         return 1;
     }
     ::alarm(0);
@@ -428,7 +436,7 @@ int local_resident_worker() {
         if (available == 0) {
             const auto notice = resident->idle_notification();
             if (!notice) continue;
-            write_frame(STDOUT_FILENO, notice->dump() + '\n', Clock::now() + std::chrono::seconds(2));
+            transmit(notice->dump() + '\n', Clock::now() + std::chrono::seconds(2));
             if (notice->at("kind") == "invalidated") return 0;
             continue;
         }
@@ -436,15 +444,16 @@ int local_resident_worker() {
         const auto started = Clock::now();
         bool reusable = false;
         const auto send = [&](const std::string& payload) {
-            write_frame(STDOUT_FILENO, payload + '\n', Clock::now() + std::chrono::seconds(2));
+            transmit(payload + '\n', Clock::now() + std::chrono::seconds(2));
         };
         try {
             const auto frame = read_frame(STDIN_FILENO, request_limit, Clock::now() + std::chrono::seconds(2));
-            reusable = resident->dispatch(frame, started, [](const Json& checkpoint, Clock::time_point until) {
-                write_frame(STDOUT_FILENO, checkpoint.dump() + '\n', until);
+            reusable = resident->dispatch(frame, started, [&](const Json& checkpoint, Clock::time_point until) {
+                transmit(checkpoint.dump() + '\n', until);
                 return parse_json(read_frame(STDIN_FILENO, request_limit, until));
             }, send);
         } catch (const Error& error) {
+            if (interrupted || error.code == "service-disconnected" || error.code == "service-timeout") return 1;
             send(LocalResidentFrame::reply(failure("", error.code, error.what()), false, started).payload);
         }
         ::alarm(0);

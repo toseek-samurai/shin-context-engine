@@ -3,10 +3,12 @@
 #include "context_types.h"
 #include "source_relations.h"
 #include "source_terminology.h"
+#include "source_syntax.h"
 #include <optional>
 
 namespace shin::context {
 struct SourcePreference;
+class SourceActions;
 struct BranchProbes;
 class SourcePassageQuery;
 enum class QuestionIntent;
@@ -53,10 +55,30 @@ struct DecisionBudget {
     unsigned probes = 8;
 };
 
+// A test name and a distant assertion can use two existing view slots.
+// Only the verified test file and the current publication are inspected.
+ImplementationDetails test_evidence(const RuntimeOptions& options, const SourcePassageQuery& words,
+        std::string_view query, const Json& row, const std::string& text, DecisionBudget& budget);
+
 struct DecisionSource {
     const std::string& path;
     const std::string& text;
 };
+
+std::optional<Json> named_invocation(const SourcePassageQuery& words, std::string_view question,
+    const Json& bodies, const Json& lead, const std::string& text, DecisionBudget& budget,
+    JavaInvocations::Binding file = {});
+
+const std::string* python_operation_file(std::span<const std::string> seeds, std::string_view question,
+                                        std::string_view target);
+std::vector<Json> python_operation_details(const SourcePassageQuery& words, std::string_view question,
+    const Json& bodies, const Json& lead, const std::string& text, DecisionBudget& budget, std::size_t slots,
+    PythonStepCache::Binding file = {});
+
+std::uint64_t requested_field_write(const SourcePassageQuery& words, std::uint64_t subject,
+                                    std::string_view line, std::string_view code);
+std::optional<Json> complementary_field_write(const RuntimeOptions& options, const SourcePreference& preference,
+        const Json& bodies, std::span<const DecisionSource> files, DecisionBudget& budget);
 
 std::optional<Json> nearby_check(const RuntimeOptions& options, const SourcePassageQuery& query,
                                  const Json& bodies, const std::string& text, DecisionBudget& budget);
@@ -105,6 +127,7 @@ struct HandlerDecision {
 // cannot supply a symbol binding or establish a relationship.
 struct OperationWindows {
     const SourcePassageQuery* words;
+    const SourceActions* actions = nullptr;
     std::size_t remaining = 64 * 1024;
     std::vector<std::string> labels{};
     ImplementationDetails find(const std::string& path, std::string_view masked,

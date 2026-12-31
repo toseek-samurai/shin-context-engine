@@ -1,12 +1,64 @@
 #pragma once
 #include "shin/observer/local_project.h"
 #include <chrono>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 
 namespace shin::observer {
+
+// Admission metadata only. No text, native snapshot resolution or permission
+// survives here. The adapter owns the lock and the original query deadline.
+class McpReadWindows {
+    using Time = std::chrono::steady_clock::time_point;
+    struct Receipt {
+        std::string parent, scope, snapshot;
+        std::vector<std::string> paths;
+        Time until;
+    };
+    std::deque<Receipt> recent;
+
+    static std::string scope(const Json& args) {
+        return digest(Json::array({args.value("project", Json()), args.value("session_id", Json())}).dump());
+    }
+public:
+    void remember(const Json& args, const std::string& parent, const std::string& snapshot,
+                  const Json& locators, Time until) {
+        if (parent.empty() || snapshot.empty() || !locators.is_array() || locators.empty()) return;
+        Receipt entry{parent, scope(args), snapshot, {}, until};
+        for (const auto& row : locators) entry.paths.push_back(row.at("path").get<std::string>());
+        if (recent.size() == 8) recent.pop_front();
+        recent.push_back(std::move(entry));
+    }
+
+    Time deadline(const Json& args, Time ordinary) const {
+        if (!args.is_object() || !args.contains("parent_request_id")) return ordinary;
+        for (const auto& entry : recent) {
+            if (entry.until <= ordinary || args.at("parent_request_id") != entry.parent ||
+                scope(args) != entry.scope) continue;
+            if (args.contains("snapshot") && args.at("snapshot") != entry.snapshot) return ordinary;
+            if (args.contains("source_numbers")) {
+                // select() will also require the latest unambiguous session
+                // binding to still name this exact parent at dispatch.
+                const auto& numbers = args.at("source_numbers");
+                if (!args.contains("session_id") || args.contains("path") || args.contains("range") ||
+                    !numbers.is_array() || numbers.empty() || numbers.size() > 4) return ordinary;
+                std::set<std::size_t> seen;
+                for (const auto& number : numbers)
+                    if (!number.is_number_integer() || number < 1 || number > entry.paths.size() ||
+                        !seen.insert(number.get<std::size_t>()).second) return ordinary;
+                return entry.until;
+            }
+            // An implicit path binding may change while another query runs.
+            if (!args.contains("snapshot") || !args.contains("path")) return ordinary;
+            for (const auto& path : entry.paths)
+                if (args.at("path") == path) return entry.until;
+        }
+        return ordinary;
+    }
+};
 
 // Volatile adapter convenience, never authority. Native reads still validate the
 // pinned snapshot, route and selected source. No identity is persisted here.

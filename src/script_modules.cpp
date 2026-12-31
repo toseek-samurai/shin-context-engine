@@ -1,4 +1,5 @@
 #include "script_modules.h"
+#include "source_read.h"
 
 namespace shin::context {
 namespace {
@@ -445,7 +446,7 @@ struct Dispatch {
 };
 } // namespace
 
-std::vector<std::string> relative_script_modules(const std::map<std::string, const Json*>& files,
+std::vector<std::string> relative_script_modules(const ScannedSourceDirectory& files,
                                                  const std::string& path, const std::string& module) {
     Matches hits;
     const auto dir = fs::path(path).parent_path().generic_string();

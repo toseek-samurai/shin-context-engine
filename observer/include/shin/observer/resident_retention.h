@@ -1,12 +1,30 @@
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <utility>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <vector>
 
 namespace shin::observer {
+// A project list walk may warm every standby reader. Prefer an unused
+// or expired reader to one that recently served context. A successful
+// status probe cannot renew the context window or reorder active projects.
+// This is a ranking, never a pin: real demand may replace even the last
+// recent reader. Busy readers and pending requests are filtered by Service.
+struct ResidentActivity {
+    using Time = std::chrono::steady_clock::time_point;
+    Time last_used = std::chrono::steady_clock::now();
+    std::optional<Time> last_context;
+
+    auto retention_key(Time cutoff) const {
+        const bool recent = last_context && *last_context > cutoff;
+        return std::pair{recent, recent ? *last_context : last_used};
+    }
+};
+
 // Idle retention target, not a cap on active queries or preparation peaks.
 inline constexpr std::uint64_t kResidentRetentionBytes = 768ULL * 1024 * 1024;
 struct ResidentRetentionSample {

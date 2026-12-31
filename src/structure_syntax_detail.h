@@ -133,13 +133,15 @@ inline void route(const Observations& out, TSNode node, std::string_view verb, s
 
 void inspect_python(const Observations& out, TSNode node);
 void inspect_python_links(const Observations& out, TSNode root);
-void inspect_script_links(const Observations& out, TSNode root);
+void inspect_script_links(const Observations& out, TSNode root, bool contracts);
 void inspect_member_links(const Observations& out, TSNode root, bool contracts);
 void inspect_cpp_calls(const Observations& out, TSNode root, bool c_file, bool header);
 void inspect_kotlin(const Observations& out, TSNode node);
 void inspect_gradle(const Observations& out, TSNode node, std::string_view path);
 void inspect_gradle_catalog(const Observations& out, TSNode node);
-void inspect_sql(const Observations& out, TSNode node);
+bool sql_contract_projection(TSNode root, std::string_view source, std::string& projected,
+                             std::size_t& visited, std::size_t limit);
+void inspect_sql(const Observations& out, TSNode node, bool contracts);
 void inspect_dockerfile(const Observations& out, TSNode node);
 void inspect_docker_links(const Observations& out, TSNode root);
 void inspect_shell(const Observations& out, TSNode node);

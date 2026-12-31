@@ -1,4 +1,5 @@
 #include "source_relations.h"
+#include <iomanip>
 #include <pugixml/pugixml.hpp>
 #include <re2/re2.h>
 
@@ -70,12 +71,78 @@ void maven(const std::string& path, const std::string& text,
     }
 }
 
+// Local, literal CMake target membership only. Read a complete simple
+// command before emitting anything. Stop at unknown quoting or nesting
+// rather than treating the middle of a multiline value as a declaration.
+void cmake_headers(const fs::path& dir, std::string_view text, SourceRelationInputs& links) {
+    if (text.find("#[[") != text.npos || text.find("#[=") != text.npos) return;
+    static const re2::RE2 command(R"cm((?:\s|#[^\n]*\n)*([a-zA-Z0-9_]+)\s*\(((?:[^()#"'\[\]\\]|"[^"\\\n]*")*)\))cm");
+    std::vector<NativeDirective> rules;
+    int nesting = 0;
+    while (!text.empty()) {
+        std::string op, args;
+        if (!re2::RE2::Consume(&text, command, &op, &args)) break;
+        for (auto& ch : op) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (op == "if" || op == "while" || op == "foreach" || op == "function" || op == "macro" || op == "block") {
+            ++nesting;
+            continue;
+        }
+        if (op == "endif" || op == "endwhile" || op == "endforeach" || op == "endfunction" ||
+            op == "endmacro" || op == "endblock") {
+            if (!nesting) break;
+            --nesting;
+            continue;
+        }
+        if (nesting) continue;
+        const bool dirs = op == "target_include_directories";
+        if (!dirs && op != "add_library" && op != "add_executable" && op != "target_sources") continue;
+        // The command grammar accepts only balanced, unescaped quotes.
+        // Consume each literal as one field, including embedded spaces.
+        std::istringstream fields(args);
+        std::string target;
+        if (!(fields >> std::quoted(target)) || !atom(target)) continue;
+        bool usable = !dirs && op != "target_sources";
+        bool unknown_root = false;
+        for (std::string word; fields >> std::quoted(word);) {
+            if (word == "PRIVATE" || word == "PUBLIC" || word == "INTERFACE") {
+                usable = word != "INTERFACE";
+                continue;
+            }
+            if (!usable || word == "SYSTEM" || word == "BEFORE" || word == "AFTER") continue;
+            if (word.empty()) continue;
+            if (word.size() > 512 || word.starts_with('/') ||
+                word.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./- ") != word.npos) {
+                unknown_root = dirs;
+                continue;
+            }
+            if (!dirs && !source_program_path(word)) continue;
+            auto path = (dir / word).lexically_normal().generic_string();
+            if (path == ".." || path.starts_with("../")) {
+                unknown_root = dirs;
+                continue;
+            }
+            if (dirs) {
+                if (path == ".") path.clear();
+                if (!path.empty() && !path.ends_with('/')) path += '/';
+            }
+            if (rules.size() == 512) return;
+            rules.push_back({dirs ? NativeDirective::include_dir : NativeDirective::source, target, std::move(path)});
+        }
+        if (unknown_root) {
+            if (rules.size() == 512) return;
+            rules.push_back({NativeDirective::unknown_include_dir, target, {}});
+        }
+    }
+    links.native = std::move(rules);
+}
+
 void cmake(const std::string& path, const std::string& text,
            const SourceMembership& files, SourceRelationInputs& links) {
     static const re2::RE2 decl(R"(^\s*add_(library|executable)\s*\(\s*([a-zA-Z0-9_.-]+)(?:\s|\)))");
     static const re2::RE2 subdir(R"(^\s*add_subdirectory\s*\(\s*([a-zA-Z0-9_./-]+)\s*\)\s*(?:#.*)?$)");
     static const re2::RE2 deps(R"(^\s*target_link_libraries\s*\(\s*([a-zA-Z0-9_.-]+)\s+([a-zA-Z0-9_. \t-]+)\)\s*(?:#.*)?$)");
     auto dir = fs::path(path).parent_path();
+    cmake_headers(dir, text, links);
     auto root = dir;
     while (!root.empty() && files.contains((root.parent_path() / "CMakeLists.txt").generic_string()))
         root = root.parent_path();

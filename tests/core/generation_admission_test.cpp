@@ -6,6 +6,7 @@
 #include "profile_policy.h"
 #include "snapshot_verification.h"
 #include "generated_io.h"
+#include "generated_snapshot.h"
 
 #include <chrono>
 #ifdef __APPLE__
@@ -713,6 +714,62 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
     refuses([&] { load_refresh_snapshot(root, bytes, size - 1); });
     const auto owner = std::this_thread::get_id();
     const auto allowance = worker_count_for_items(kRefreshSnapshotReaders);
+    {
+        // The streaming reader may lend the owner to discovery, but must
+        // never lend out unverified output bytes or skip the closing fence.
+        auto route = options;
+        route.out_root = fs::canonical(root);
+        const auto lock = lock_index_for_read(route.out_root);
+        VerifiedSnapshot loaded;
+        unsigned audits = 0;
+        std::unique_ptr<AuditedWorktree> inputs;
+        const ReaderSourceAudit scan = [&](const auto& id, const auto& manifest, const auto& names) {
+            ++audits;
+            expect(std::this_thread::get_id() == owner && worker_count_for_items(8) == 2,
+                   "resident audit moved off its owner or exceeded its reader budget");
+            expect(id == ordered.snapshot_id && manifest == ordered.manifest_content() &&
+                   names == ordered.source_facts, "resident audit used a different manifest");
+            inputs = std::make_unique<AuditedWorktree>();
+            inputs->inventory = observe_worktree(route, &inputs->audit, {}, &names);
+        };
+        refuses([&] { GeneratedSnapshot::load_for_qualification(options, {bytes - 1, size}, loaded, scan); });
+        refuses([&] { GeneratedSnapshot::load_for_qualification(options, {bytes, size - 1}, loaded, scan); });
+        {
+            const ScopedWorkerLimit reduced(2);
+            GeneratedSnapshot::load_for_qualification(options, {bytes, size}, loaded, scan);
+        }
+        expect(!audits, "resident audit ran without budget or spare readers");
+        const auto reader = GeneratedSnapshot::load_for_qualification(options, {bytes, size}, loaded, scan);
+        expect(audits == (allowance == kRefreshSnapshotReaders ? 1u : 0u) &&
+               reader->id() == ordered.snapshot_id && loaded.manifest_content() == ordered.manifest_content() &&
+               loaded.fingerprints.size() == ordered.fingerprints.size(), "wrong resident verification result");
+        for (const auto& [path, value] : ordered.fingerprints) {
+            const auto& actual = loaded.fingerprints.at(path);
+            expect(value.metadata == actual.metadata && value.content_hash == actual.content_hash &&
+                   reader->file(route.out_root / path) == files.at(path), "ordered resident artifact mismatch");
+        }
+        if (audits) {
+            const auto certificate = generation_fingerprint(route);
+            expect(bool(GenerationAdmission::reuse(route, certificate, &loaded, {}, true,
+                        std::make_unique<AuditedWorktree>(*inputs))), "fresh resident observation refused");
+            const auto file = options.root / "src/value.js";
+            const auto original = read_file(file);
+            const auto mtime = fs::last_write_time(file);
+            auto edited = original;
+            edited[0] = 'X';
+            write(file, edited);
+            fs::last_write_time(file, mtime);
+            refuses([&] { GenerationAdmission::reuse(route, certificate, &loaded, {}, true, std::move(inputs)); });
+            write(file, original);
+            bool cancelled = false;
+            try {
+                GeneratedSnapshot::load_for_qualification(options, {bytes, size}, loaded,
+                    [](const auto&, const auto&, const auto&) { throw std::logic_error("cancel"); });
+            } catch (const std::logic_error&) { cancelled = true; }
+            expect(cancelled && worker_count_for_items(kRefreshSnapshotReaders) == allowance,
+                   "resident cancellation lost the caller's reader budget");
+        }
+    }
     unsigned calls = 0;
     const auto audit = [&] {
         ++calls;

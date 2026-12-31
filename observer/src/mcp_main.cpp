@@ -27,6 +27,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 namespace {
 using namespace shin::observer;
@@ -39,7 +40,7 @@ void stop(int) { stop_requested = 1; }
 class Stdio final : public mcp::TransportBase {
 public:
     using Input = std::function<bool(mcp::JsonRpcMessage)>;
-    using Ready = std::function<bool()>;
+    using Ready = std::function<bool(Clock::time_point&)>;
     Stdio() { channel_ = std::make_unique<mcp::MessageChannel>(8); }
     ~Stdio() override {
         try { Close(); }
@@ -52,6 +53,7 @@ public:
     }
     void Close() override {
         running = false;
+        input_.wake();
         channel_->Close();
         if (reader.joinable()) reader.join();
         SetDisconnected();
@@ -61,6 +63,7 @@ public:
         if (after_write) after_write(message, written);
     }
     bool rejected(const mcp::JsonRpcMessage& message) { return write_message(message); }
+    void wake() noexcept { input_.wake(); }
     bool dispatch(mcp::JsonRpcMessage message) { return channel_->Send(std::move(message)); }
     std::function<void(const mcp::JsonRpcMessage&, bool)> after_write;
 private:
@@ -77,8 +80,10 @@ private:
     void read_loop(const Input& input, const Ready& ready) {
         std::string pending;
         try {
-            while (running && ready()) {
-                const auto bytes = local_stdin_read();
+            while (running) {
+                auto deadline = Clock::time_point::max();
+                if (!ready(deadline)) break;
+                const auto bytes = input_.read(deadline);
                 if (!bytes) continue;
                 if (bytes->empty()) break;
                 pending += *bytes;
@@ -90,7 +95,7 @@ private:
                     pending.erase(0, end + 1);
                     if (line.empty()) continue;
                     (void)parse_json(line);
-                    if (!ready() || !input(mcp::DeserializeMessage(line))) { running = false; break; }
+                    if (!ready(deadline) || !input(mcp::DeserializeMessage(line))) { running = false; break; }
                 }
                 if (pending.size() > 65536) throw Error("mcp-frame-too-large", "MCP input limit exceeded.");
             }
@@ -102,6 +107,7 @@ private:
         channel_->Close();
         SetDisconnected();
     }
+    LocalStdin input_;
     std::atomic<bool> running{false};
     std::thread reader;
     std::mutex output_mutex;
@@ -109,7 +115,8 @@ private:
 
 class Admission {
 public:
-    Admission(Stdio& input, McpActivityTracker& telemetry) : transport(input), activity(telemetry) {}
+    Admission(Stdio& input, McpActivityTracker& telemetry, bool scoped)
+        : transport(input), activity(telemetry), multi_project(scoped) {}
 
     // Only the stdio reader touches the waiting queue. SDK response workers
     // release active slots after their terminal frame has been written.
@@ -137,7 +144,11 @@ public:
         if (!request) return transport.dispatch(std::move(message));
         const auto id = request->id;
         const auto text_id = key(id);
+        const auto received = Clock::now();
         const auto work = classify(*request);
+        const auto ordinary = received + std::chrono::milliseconds(500);
+        auto deadline = work == Work::query ? received + std::chrono::milliseconds(kQueryQueueMs) : ordinary;
+        auto project = project_hint(*request, work);
         auto call = activity.begin(message);
         std::optional<Refusal> reason;
         bool defer = false;
@@ -146,25 +157,29 @@ public:
             if (active.contains(text_id) || std::any_of(waiting.begin(), waiting.end(),
                     [&](const auto& entry) { return key(entry.id) == text_id; })) reason = Refusal::duplicate;
             else if (active.size() + waiting.size() >= 8) reason = Refusal::total_capacity;
-            else if (work != Work::control && (!waiting.empty() || source_active() >= 2)) {
-                if (waiting.size() >= 2) reason = Refusal::source_capacity;
-                else defer = true;
-            } else {
-                active.emplace(text_id, ActiveCall{id, work});
+            else if (work != Work::control && source_active() + waiting.size() >= kSourceCalls)
+                reason = Refusal::source_capacity;
+            else {
+                if (work == Work::read && request->params) {
+                    const auto* args = request->params->Find("arguments");
+                    if (args && args->IsObject()) deadline = reads.deadline(parse_json(args->Dump()), deadline);
+                    if (deadline == ordinary) project.clear();
+                }
+                defer = work != Work::control && (!waiting.empty() || !can_dispatch(project));
+                if (!defer) activate(id, work, std::move(project), received, received);
             }
         }
         if (reason) return refuse(id, std::move(call), *reason);
-        else if (defer) waiting.push_back({id, std::move(message), std::move(call), work, Clock::now()});
+        else if (defer) waiting.push_back({id, std::move(message), std::move(call), work, std::move(project), received, deadline});
         else return dispatch(std::move(message), std::move(call));
         return true;
     }
-    bool drain() {
+    bool drain(Clock::time_point& deadline) {
         // A short-lived read behind a query must still expire on time. Only
         // the head may start work, even if a worker finishes during this scan.
         for (auto it = waiting.begin(); it != waiting.end();) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - it->queued).count();
-            const bool query = it->work == Work::query;
-            if (elapsed >= (query ? kQueryQueueMs : 500)) {
+            const auto now = Clock::now();
+            if (now >= it->deadline) {
                 const bool written = refuse(it->id, std::move(it->call), Refusal::source_timeout);
                 it = waiting.erase(it);
                 if (!written) return false;
@@ -172,13 +187,15 @@ public:
             }
             {
                 const std::lock_guard lock(mutex);
-                if (it != waiting.begin() || source_active() >= 2) {
+                if (it != waiting.begin() || !can_dispatch(it->project)) {
+                    // Arm under the same mutex used to release a ticket.
+                    // A completion before this point is visible to can_dispatch.
+                    wake_on_release = true;
+                    deadline = std::min(deadline, it->deadline);
                     ++it;
                     continue;
                 }
-                ActiveCall next{it->id, it->work};
-                if (query) next.readiness_ms -= static_cast<int>(elapsed);
-                active.emplace(key(it->id), std::move(next));
+                activate(it->id, it->work, std::move(it->project), it->queued, now);
             }
             auto ready = std::move(*it);
             it = waiting.erase(it);
@@ -190,6 +207,21 @@ public:
         const std::lock_guard lock(mutex);
         return active.at(key(id)).readiness_ms;
     }
+    Json timing(const mcp::RequestId& id, Clock::time_point handler) {
+        const std::lock_guard lock(mutex);
+        const auto& call = active.at(key(id));
+        return {{"queue", elapsed(call.received, call.dispatched)},
+                {"dispatch", elapsed(call.dispatched, handler)}};
+    }
+    static double elapsed(Clock::time_point start, Clock::time_point end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    }
+    void remember_query(const mcp::RequestId& id, const Json& args, const std::string& parent,
+                        const std::string& snapshot, const Json& locators) {
+        const std::lock_guard lock(mutex);
+        const auto until = active.at(key(id)).received + std::chrono::milliseconds(kQueryQueueMs);
+        if (until > Clock::now()) reads.remember(args, parent, snapshot, locators, until);
+    }
     void disconnected() {
         for (auto& item : waiting) activity.rejected(std::move(item.call), "mcp-adapter-disconnected", false);
         waiting.clear();
@@ -198,16 +230,28 @@ public:
         std::optional<mcp::RequestId> id;
         if (const auto* result = mcp::AsResponse(message)) id = result->id;
         else if (const auto* error = mcp::AsError(message)) id = error->id;
-        if (id) { const std::lock_guard lock(mutex); active.erase(key(*id)); }
+        if (!id) return;
+        bool notify = false;
+        {
+            const std::lock_guard lock(mutex);
+            auto it = active.find(key(*id));
+            if (it == active.end() || it->second.id != *id) return;
+            notify = it->second.work != Work::control && std::exchange(wake_on_release, false);
+            active.erase(it);
+        }
+        if (notify) transport.wake();
     }
 private:
     // The queue shares the query's readiness budget. The service must still
     // receive at least the minimum legal wait, even for the last FIFO entry.
     static constexpr int kQueryQueueMs = local_rpc::kMaxQueryReadinessMs - local_rpc::kMinQueryReadinessMs;
-    enum class Work { control, source, query };
+    static constexpr std::size_t kExecutionSlots = 2, kSourceCalls = kExecutionSlots + 2;
+    enum class Work { control, source, query, read };
     struct ActiveCall {
         mcp::RequestId id;
         Work work;
+        std::string project;
+        Clock::time_point received, dispatched;
         int readiness_ms = local_rpc::kMaxQueryReadinessMs;
     };
     enum class Refusal { duplicate, total_capacity, source_capacity, source_timeout, cancelled };
@@ -216,7 +260,8 @@ private:
         mcp::JsonRpcMessage message;
         std::optional<McpActivityTracker::Call> call;
         Work work;
-        Clock::time_point queued;
+        std::string project;
+        Clock::time_point queued, deadline;
     };
     static std::string key(const mcp::RequestId& id) {
         if (const auto* number = std::get_if<std::int64_t>(&id)) return std::to_string(*number);
@@ -229,10 +274,48 @@ private:
         if (!name || !name->IsString()) return Work::source;
         const auto method = name->GetString();
         if (method == "shin_status" || method == "shin_projects" || method == "shin_help") return Work::control;
+        if (method == "shin_read") return Work::read;
         return method == "shin_query" ? Work::query : Work::source;
     }
-    std::ptrdiff_t source_active() const {
-        return std::count_if(active.begin(), active.end(), [](const auto& row) { return row.second.work != Work::control; });
+    // The opaque spelling is only a scheduling hint. The handler always
+    // resolves the current grant and checks the binding before and after RPC.
+    std::string project_hint(const mcp::JsonRpcRequest& request, Work work) const {
+        if (!multi_project || (work != Work::query && work != Work::read)) return {};
+        const auto* args = request.params->Find("arguments");
+        const auto* value = args && args->IsObject() ? args->Find("project") : nullptr;
+        if (!value || !value->IsString()) return {};
+        const auto& project = value->GetString();
+        if (project.size() != 65 || project.front() != 'p' ||
+            project.find_first_not_of("0123456789abcdef", 1) != std::string::npos) return {};
+        return project;
+    }
+    std::size_t source_active() const {
+        return static_cast<std::size_t>(std::count_if(active.begin(), active.end(),
+            [](const auto& row) { return row.second.work != Work::control; }));
+    }
+    bool can_dispatch(const std::string& project) const {
+        if (source_active() < kExecutionSlots) return true;
+        // Only the service knows which roots are warming and which can
+        // execute. Hand it the waiting tickets of independent projects.
+        // Keep same-root work, session changes and comparisons local.
+        if (project.empty()) return false;
+        std::array<std::string_view, kSourceCalls> roots{project};
+        std::size_t count = 1;
+        for (const auto& [id, other] : active) {
+            if (other.work == Work::control) continue;
+            if (other.project.empty() || count == roots.size()) return false;
+            for (std::size_t i = 0; i < count; ++i)
+                if (roots[i] == other.project) return false;
+            roots[count++] = other.project;
+        }
+        return true;
+    }
+    void activate(const mcp::RequestId& id, Work work, std::string project, Clock::time_point received,
+                  Clock::time_point dispatched) {
+        ActiveCall call{id, work, std::move(project), received, dispatched};
+        if (work == Work::query)
+            call.readiness_ms -= static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(dispatched - received).count());
+        active.emplace(key(id), std::move(call));
     }
     bool dispatch(mcp::JsonRpcMessage message, std::optional<McpActivityTracker::Call> call) {
         activity.activate(message, std::move(call));
@@ -268,8 +351,11 @@ private:
     }
     Stdio& transport;
     McpActivityTracker& activity;
+    const bool multi_project;
     std::mutex mutex;
+    bool wake_on_release = false;
     std::map<std::string, ActiveCall> active;
+    McpReadWindows reads;
     std::deque<WaitingCall> waiting;
 };
 
@@ -280,6 +366,41 @@ std::string argument(const Json& args, const char* field, std::size_t limit) {
     if (text.empty() || text.size() > limit || text.find('\0') != std::string::npos)
         throw Error("invalid-arguments", "Tool argument is empty or exceeds its bound.");
     return text;
+}
+
+struct ComparisonTarget {
+    std::string project, snapshot;
+    LocalProjectRequest request;
+
+    static ComparisonTarget select(const LocalMcpScope& scopes, const LocalProjectRequest& local,
+                                   const Json& spec, bool lookup) {
+        auto handle = argument(spec, "project", 65);
+        auto snapshot = argument(spec, "snapshot", 128);
+        auto request = scopes.select(handle);
+        request.command = "inspect";
+        request.snapshot = scopes.native_snapshot(handle, snapshot);
+        if (!lookup) request.path = argument(spec, "path", 4096);
+        request.inspect_analysis = local.inspect_analysis;
+        request.session_id = local.session_id;
+        request.model_id = local.model_id;
+        request.task_id = local.task_id;
+        request.diagnostic = local.diagnostic;
+        return {std::move(handle), std::move(snapshot), std::move(request)};
+    }
+    Json binding() const {
+        Json result{{"project", project}, {"snapshot", snapshot}};
+        if (!request.path.empty()) result["path"] = request.path;
+        return result;
+    }
+};
+
+void check_comparison_binding(const Json& reply, const LocalProjectRequest& expected) {
+    if (!reply.value("ok", false))
+        throw Error(reply.at("error").value("code", "source-inspection-unavailable"), "Inspection failed.");
+    const auto& inventory = reply.at("source_inventory");
+    if (reply.at("root") != expected.root.string() || reply.at("snapshot_id") != expected.snapshot ||
+        inventory.at("path") != expected.path || inventory.at("snapshot_id") != expected.snapshot)
+        throw Error("mcp-response-scope-mismatch", "Comparison does not match the requested files.");
 }
 
 // Both responses must be independently admitted. Never treat endpoint
@@ -320,6 +441,106 @@ Json compare_http_records(const Json& left, const Json& right, const std::string
             matches.back()["wrapper_hint"] = a.at("wrapper") == true ? "local" : "peer";
     }
     return report;
+}
+
+// Keep the verified local page useful when a second service admission is
+// temporarily unavailable. Never recover a denied, stale or cancelled read.
+void inspect_comparison(Json& local, const LocalProjectRequest& request, ComparisonTarget& peer,
+                        const std::optional<ComparisonTarget>& openapi, bool contracts,
+                        const auto& inspect, const auto& verify) {
+    check_comparison_binding(local, request);
+    bool keys_skipped = false;
+    if (contracts) {
+        const auto& page = contract_page(local, "contracts");
+        const auto& sites = page.at("items");
+        if (openapi && std::none_of(sites.begin(), sites.end(), [](const auto& site) {
+                return site.at("protocol") == "http" &&
+                    (site.at("role") == "client" || site.at("role") == "handler");
+            }))
+            throw Error("invalid-arguments", "A separate OpenAPI file requires an HTTP client or handler in the local page.");
+        auto lookup = shin::context::contract_lookup_request(sites, keys_skipped);
+        if (peer.request.path.empty()) peer.request.inspect_analysis = std::move(lookup);
+        else if (!lookup.at("keys").empty() && !keys_skipped) {
+            // Preserve ordinary first-page comparison if all requested
+            // names cannot fit the bounded filter.
+            peer.request.inspect_analysis["keys"] = std::move(lookup.at("keys"));
+        } else keys_skipped = false;
+    }
+    const char* side = "peer";
+    Json other, spec;
+    try {
+        other = inspect(peer.request);
+        verify();
+        check_comparison_binding(other, peer.request);
+        if (openapi) {
+            contract_page(other, peer.request.path.empty() ? "contract-lookup" : "contracts");
+            side = "openapi";
+            auto operation = openapi->request;
+            if (peer.request.inspect_analysis.contains("keys") && !peer.request.inspect_analysis.at("keys").empty())
+                operation.inspect_analysis["keys"] = peer.request.inspect_analysis.at("keys");
+            spec = inspect(operation);
+            verify();
+            check_comparison_binding(spec, openapi->request);
+        }
+    } catch (const Error& error) {
+        verify();
+        if (!contracts || (error.code != "project-updating" && error.code != "service-busy" &&
+                           error.code != "refresh-timeout" && error.code != "service-unavailable")) throw;
+        // A peer wait can outlive the local generation. Re-read the exact
+        // local snapshot under the current grants before releasing any text.
+        auto fresh = inspect(request);
+        verify();
+        check_comparison_binding(fresh, request);
+        contract_page(fresh, "contracts");
+        fresh["mcp_project"] = local.at("mcp_project");
+        fresh["mcp_snapshot"] = local.at("mcp_snapshot");
+        auto report = peer.binding();
+        if (openapi) report["openapi"] = openapi->binding();
+        report.update({{"status", "unavailable"}, {"unavailable_side", side}, {"reason", error.code},
+            {"exhaustive", false}, {"runtime_verified", false}, {"truncated", true},
+            {"matches", Json::array()}, {"observed_pairs", nullptr},
+            {"guidance", "Only the local file was rechecked. Keep its evidence. Compare again with current snapshots at a later checkpoint. Missing links are unknown."}});
+        fresh["contract_comparison"] = std::move(report);
+        local = std::move(fresh);
+        return;
+    }
+    const auto match_started = request.diagnostic ? Clock::now() : Clock::time_point{};
+    if (contracts)
+        local["contract_comparison"] = compare_contracts(local, other, peer.project, peer.snapshot,
+            peer.request.path, keys_skipped, openapi ? &contract_page(spec, "contracts") : nullptr,
+            openapi ? openapi->binding() : Json(nullptr));
+    else
+        local["http_comparison"] = compare_http_records(local, other, peer.project, peer.snapshot, peer.request.path);
+    if (contracts && request.diagnostic) {
+        // RPC durations include the service's queue and reader. Copy only
+        // measured durations, never a peer's inventory or service identity.
+        auto& times = local["contract_comparison"]["phase_ms"];
+        times["matching"] = std::chrono::duration<double, std::milli>(Clock::now() - match_started).count();
+        const auto measure = [&](const Json& reply, const char* side_name) {
+            auto& leg = times[side_name];
+            if (reply.contains("transport_duration_ms") && reply.at("transport_duration_ms").is_number())
+                leg["rpc"] = reply.at("transport_duration_ms");
+            if (reply.contains("phase_ms")) {
+                const auto& phases = reply.at("phase_ms");
+                for (const auto* key : {"admission", "retrieval", "final_verification"})
+                    if (phases.contains(key) && phases.at(key).is_number()) leg[key] = phases.at(key);
+            }
+            if (reply.contains("notification_wait_ms")) {
+                const auto& waits = reply.at("notification_wait_ms");
+                for (const auto* stage : {"admission", "final"}) {
+                    if (!waits.contains(stage)) continue;
+                    const auto& sample = waits.at(stage);
+                    for (const auto* key : {"total", "inventory", "bounded_wait"})
+                        if (sample.contains(key) && sample.at(key).is_number())
+                            leg["notifications"][stage][key] = sample.at(key);
+                }
+            }
+        };
+        measure(local, "local");
+        measure(other, "peer");
+        if (openapi) measure(spec, "openapi");
+    }
+    verify();
 }
 
 std::optional<mcp::ProgressToken> progress_token(const mcp::JsonRpcRequest& request) {
@@ -408,7 +629,7 @@ int run(int argc, char** argv, char** environment) {
     LocalMcpActivity journal(base.home / "mcp-history", LocalMcpActivity::Mode::writer);
     McpActivityTracker activity(journal);
     auto transport = std::make_shared<Stdio>();
-    Admission admission(*transport, activity);
+    Admission admission(*transport, activity, scopes != nullptr);
     transport->after_write = [&](const auto& message, bool written) {
         activity.finish(message, written);
         admission.finish(message);
@@ -441,8 +662,8 @@ int run(int argc, char** argv, char** environment) {
         "Optional task_key and intent label a caller-known task and purpose; omit unavailable labels. They do not assert host compaction or task success. "
         "shin_resume checks saved notes against current code. Notes never grant authority or prove task success. No call quotas. "
         "A status with state=preparing is pending, not a failed project. Submit the useful shin_query once: "
-        "query_available=true permits that query even while local_ready=false; project_state=qualified with reader_state=warming means only its in-memory reader is warming. "
-        "it waits automatically for readiness, up to 20 seconds, and supports cancellation and client progress tokens. "
+        "query_available=true permits that query even while local_ready=false. A qualified reader can be warming or on standby until the query starts. "
+        "The query waits automatically for readiness, up to 20 seconds, and supports cancellation and client progress tokens. "
         "Do not poll status or sleep manually. If the query exhausts that wait or reports a blocker, use its recovery guidance. " + retrieval_guidance;
     options.server_instructions = options.server_instructions.value() + std::string(mcp_session_guidance());
     options.on_transport_close = [&] { disconnected = true; };
@@ -497,8 +718,11 @@ int run(int argc, char** argv, char** environment) {
             if (scopes) {
                 properties["compare_contracts"] = properties.at("compare_http");
                 properties["compare_contracts"]["required"] = Json::array({"project", "snapshot"});
+                auto& api = properties["compare_contracts"]["properties"]["openapi"];
+                api = properties.at("compare_http");
+                api["description"] = "Optional OpenAPI YAML file. Select its project, explicit snapshot and path. Reuse one snapshot per project.";
                 properties["compare_contracts"]["description"] =
-                    "Compare this file against another allowed project at its explicit snapshot. Omit its path for bounded discovery of static HTTP, Kafka, JMS, SQL or Retool sites. Omit view, compare_http, symbol and cursor. Check hints, gaps and truncation. No runtime routing is inferred.";
+                    "Compare static HTTP, Kafka, JMS, SQL or Retool sites with one allowed peer. Omit peer path for bounded discovery. Optional openapi selects a separate YAML contract. Read status, http_routes, flows, hints and gaps. Flow match_numbers index matches from 1. Unavailable comparisons give local evidence only. Omit view, compare_http, symbol and cursor.";
             }
         }
         if (method == "read") {
@@ -550,6 +774,7 @@ int run(int argc, char** argv, char** environment) {
         tool.destructive = method == "checkpoint"; // May replace notes at an explicitly reviewed revision.
         tool.open_world_hint = false;
         server->RegisterTool("shin_" + method, tool, [&, method = std::string_view(command), project_operation](const auto& context) {
+            const auto handler_started = Clock::now();
             Json result;
             bool diagnostic = false;
             try {
@@ -660,32 +885,47 @@ int run(int argc, char** argv, char** environment) {
                         request.snapshot = binding.snapshot;
                         if (request.parent_request_id.empty()) request.parent_request_id = binding.parent;
                     }
-                    std::optional<LocalProjectRequest> peer;
-                    std::string peer_handle, peer_snapshot;
+                    std::optional<ComparisonTarget> peer, openapi;
                     const bool contracts = args.contains("compare_contracts");
                     if (contracts || args.contains("compare_http")) {
                         const auto& spec = args.at(contracts ? "compare_contracts" : "compare_http");
                         const bool lookup = contracts && !spec.contains("path");
-                        if (!scopes || !spec.is_object() || spec.size() != (lookup ? 2u : 3u) || !args.contains("snapshot") ||
-                            (contracts && args.contains("compare_http")) ||
+                        const bool via = contracts && spec.contains("openapi");
+                        if (!scopes || !spec.is_object() || spec.size() != (lookup ? 2u : 3u) + via ||
+                            !args.contains("snapshot") || (contracts && args.contains("compare_http")) ||
                             args.contains("cursor") || args.contains("symbol") || !request.inspect_analysis.is_null())
-                            throw Error("invalid-arguments", "Compare two explicit project snapshots without a cursor or symbol.");
-                        peer_handle = argument(spec, "project", 65);
-                        if (peer_handle == selected) throw Error("invalid-arguments", "Select a distinct project for comparison.");
-                        peer = scopes->select(peer_handle);
-                        peer_snapshot = argument(spec, "snapshot", 128);
-                        peer->snapshot = scopes->native_snapshot(peer_handle, peer_snapshot);
-                        peer->command = "inspect";
-                        if (contracts) peer->inspect_analysis = request.inspect_analysis = Json{{"view", "contracts"}};
-                        if (!lookup) peer->path = argument(spec, "path", 4096);
-                        peer->session_id = request.session_id;
-                        peer->model_id = request.model_id;
-                        peer->task_id = request.task_id;
-                        peer->diagnostic = request.diagnostic;
+                            throw Error("invalid-arguments", "Compare explicit project snapshots without a cursor or symbol.");
+                        if (contracts) request.inspect_analysis = Json{{"view", "contracts"}};
+                        peer = ComparisonTarget::select(*scopes, request, spec, lookup);
+                        if (peer->project == selected)
+                            throw Error("invalid-arguments", "Select a distinct project for comparison.");
+                        if (via) {
+                            const auto& file = spec.at("openapi");
+                            if (!file.is_object() || file.size() != 3)
+                                throw Error("invalid-arguments", "OpenAPI requires a project, snapshot and YAML path.");
+                            openapi = ComparisonTarget::select(*scopes, request, file, false);
+                            const auto& name = openapi->request.path;
+                            if ((!name.ends_with(".yaml") && !name.ends_with(".yml")) ||
+                                (openapi->project == selected && openapi->request.snapshot != request.snapshot) ||
+                                (openapi->project == peer->project && openapi->snapshot != peer->snapshot))
+                                throw Error("invalid-arguments", "Use a YAML file and a single snapshot per project.");
+                        }
+                        // Only the local leg supplies keys. An ordinary file
+                        // inspection must still page through every site in order.
+                        if (contracts) request.inspect_analysis["distinct_first"] = true;
                     }
+                    double rechecks_ms = 0;
                     const auto verify = [&] {
-                        if (peer) scopes->verify(peer_handle);
-                        if (scopes) { if (method != "projects") scopes->verify(selected); return; }
+                        const auto check_started = diagnostic && contracts ? Clock::now() : Clock::time_point{};
+                        if (scopes) {
+                            if (openapi && openapi->project != selected && openapi->project != peer->project)
+                                scopes->verify_comparison({openapi->project, peer->project, selected});
+                            else if (peer) scopes->verify_comparison({peer->project, selected});
+                            else if (method != "projects") scopes->verify(selected);
+                            if (diagnostic && contracts)
+                                rechecks_ms += std::chrono::duration<double, std::milli>(Clock::now() - check_started).count();
+                            return;
+                        }
                         if (directory_identity(base.root) != root_identity || directory_identity(base.home, true) != home_identity ||
                             directory_identity(workspace, true) != workspace_identity)
                             throw Error("binding-identity-changed", "MCP project binding changed; restart after review.");
@@ -715,13 +955,16 @@ int run(int argc, char** argv, char** environment) {
                         const bool retrying = error.code == "refresh-timeout" && timeout_query_available(error.diagnostic);
                         if (!retrying && error.code != "project-updating") throw;
                         const auto reason = error.diagnostic.value("reason", "");
-                        if (reason != "reader-preparing" && reason != "waiting-for-qualification") throw;
+                        const bool standby = reason == "reader-standby";
+                        if (!standby && reason != "reader-preparing" && reason != "waiting-for-qualification") throw;
                         result = {{"schema_version", "shin.mcp-readiness.v1"}, {"ok", true}, {"command", "status"},
                             {"state", "preparing"}, {"local_ready", false}, {"retrieval_ready", false}, {"answer_complete", false},
                             {"project_state", error.diagnostic.value("context_qualified", false) ? "qualified" : "refreshing"},
-                            {"reader_state", error.diagnostic.value("context_qualified", false) ? "warming" : "waiting-for-qualification"},
+                            {"reader_state", standby ? "standby" : error.diagnostic.value("context_qualified", false) ? "warming" : "waiting-for-qualification"},
                             {"query_available", true}, {"next_action", "shin_query"},
-                            {"message", error.diagnostic.value("context_qualified", false) ?
+                            {"message", standby ?
+                                "Project context is qualified. Submit the useful shin_query to start its reader on demand. Do not poll status." :
+                                error.diagnostic.value("context_qualified", false) ?
                                 "Project context is qualified. Its in-memory reader is warming. Submit the useful shin_query; it waits automatically. No project repair is indicated." :
                                 "Project context is being refreshed. Submit the useful shin_query; it waits automatically for qualification and its reader."},
                             {"root", request.root.string()}, {"recovery", local_mcp_recovery(error.code, error.diagnostic, method)}};
@@ -735,6 +978,7 @@ int run(int argc, char** argv, char** environment) {
                                 "excerpts, including a matching edited definition, or wait for the new snapshot.";
                         }
                     }
+                    const auto bridge_end = Clock::now();
                     verify();
                     if (scopes && method != "projects") {
                         if (result.value("ok", false) && result.value("root", Json()) != request.root.string())
@@ -743,30 +987,14 @@ int run(int argc, char** argv, char** environment) {
                         if (result.value("ok", false) && result.contains("snapshot_id") && result.at("snapshot_id").is_string())
                             result["mcp_snapshot"] = scopes->snapshot(selected, result.at("snapshot_id").get<std::string>());
                     }
-                    if (peer && result.value("ok", false)) {
-                        const auto bound = [](const Json& reply, const LocalProjectRequest& expected) {
-                            const auto& inventory = reply.at("source_inventory");
-                            if (reply.at("root") != expected.root.string() || reply.at("snapshot_id") != expected.snapshot ||
-                                inventory.at("path") != expected.path || inventory.at("snapshot_id") != expected.snapshot)
-                                throw Error("mcp-response-scope-mismatch", "Comparison does not match the requested files.");
-                        };
-                        bound(result, request);
-                        bool keys_skipped = false;
-                        if (contracts && peer->path.empty())
-                            peer->inspect_analysis = shin::context::contract_lookup_request(
-                                contract_page(result, "contracts").at("items"), keys_skipped);
-                        const auto other = bridge.request(*peer, cancelled);
-                        verify();
-                        if (!other.value("ok", false))
-                            throw Error(other.at("error").value("code", "source-inspection-unavailable"),
-                                        "Peer inspection failed. Verify readiness and query both projects again.");
-                        bound(other, *peer);
-                        if (contracts)
-                            result["contract_comparison"] = compare_contracts(result, other, peer_handle, peer_snapshot,
-                                                                               peer->path, keys_skipped);
-                        else
-                            result["http_comparison"] = compare_http_records(result, other, peer_handle, peer_snapshot, peer->path);
-                        verify();
+                    if (peer && result.value("ok", false))
+                        inspect_comparison(result, request, *peer, openapi, contracts,
+                            [&](const auto& target) { return bridge.request(target, cancelled); }, verify);
+                    if (diagnostic && contracts && result.contains("contract_comparison") &&
+                        result.at("contract_comparison").contains("phase_ms")) {
+                        auto& times = result["contract_comparison"]["phase_ms"];
+                        times["grant_rechecks"] = rechecks_ms;
+                        times["handler"] = std::chrono::duration<double, std::milli>(Clock::now() - handler_started).count();
                     }
                     if (cancelled()) throw Error("service-request-cancelled", "Local request was cancelled.");
                     if (args.contains("source_numbers") && result.value("ok", false)) {
@@ -774,13 +1002,22 @@ int run(int argc, char** argv, char** environment) {
                             throw Error("mcp-query-binding-required", "The source selection could not be verified.");
                         result["source_numbers"] = args.at("source_numbers");
                     }
-                    if (query_binding && result.value("ok", false) && result.contains("snapshot_id") && result.at("snapshot_id").is_string()) {
+                    if (method == "query" && result.value("ok", false) && result.contains("snapshot_id") && result.at("snapshot_id").is_string()) {
                         const auto parent = result.value("request_trace", Json::object()).value("request_id", std::string{});
                         auto locators = McpFollowups::locators(result);
-                        if (!parent.empty() && !locators.empty() && result.contains("context_result") &&
+                        admission.remember_query(context.GetRequest().id, args, parent,
+                            result.at(scopes ? "mcp_snapshot" : "snapshot_id").get_ref<const std::string&>(), locators);
+                        if (query_binding && !parent.empty() && !locators.empty() && result.contains("context_result") &&
                             result.at("context_result").contains("omitted_sources"))
                             result["context_result"]["read_omitted"] = "Use shin_read with up to four source_numbers, this session_id and request_trace.request_id as parent_request_id.";
-                        query_binding->complete({result.at("snapshot_id").get<std::string>(), parent, std::move(locators)});
+                        if (query_binding) query_binding->complete({result.at("snapshot_id").get<std::string>(), parent, std::move(locators)});
+                    }
+                    if (diagnostic) {
+                        auto times = admission.timing(context.GetRequest().id, handler_started);
+                        times["prepare"] = Admission::elapsed(handler_started, started);
+                        times["bridge"] = Admission::elapsed(started, bridge_end);
+                        times["complete"] = Admission::elapsed(bridge_end, Clock::now());
+                        result["adapter_phase_ms"] = std::move(times);
                     }
                 }
             } catch (const Error& error) {
@@ -815,7 +1052,7 @@ int run(int argc, char** argv, char** environment) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     transport->begin([&](auto message) { return admission.receive(std::move(message)); },
-                     [&] { return admission.drain(); });
+                     [&](auto& deadline) { return admission.drain(deadline); });
     while (!disconnected && !stop_requested) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     disconnected = true;
     transport->Close();

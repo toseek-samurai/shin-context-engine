@@ -135,7 +135,7 @@ static Json sample(const Config& config, const std::string& root_identity, bool 
             findings = std::move(transfer->read.sources->audit);
             inventory = std::move(transfer->read.sources->inventory);
         } else if (!opening.started) {
-            inventory = audit ? core::observe_worktree(options, &findings, current->membership, &*snapshot,
+            inventory = audit ? core::observe_worktree(options, &findings, current->membership, &snapshot->source_facts,
                                                        opening.candidate_reads.get(), current->source_event) :
                                 core::observe_worktree(options);
         }

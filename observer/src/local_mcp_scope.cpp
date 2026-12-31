@@ -215,13 +215,15 @@ Json local_mcp_recovery(const std::string& code, const Json& diagnostic, std::st
     if (code == "project-updating" && !bounded_admission_diagnostic(diagnostic).is_null() &&
         diagnostic.contains("context_qualified")) {
         const auto qualified = diagnostic.at("context_qualified").get<bool>();
+        const bool capacity = diagnostic.at("reason") == "reader-capacity";
         return with_diagnostic({{"kind", "transient"}, {"responsible_party", "requester"},
             {"project_state", qualified ? "qualified" : "refreshing"},
-            {"reader_state", qualified ? "warming" : "waiting-for-qualification"},
+            {"reader_state", capacity ? "standby" : qualified ? "warming" : "waiting-for-qualification"},
             {"retry_after_ms", 5000}, {"max_attempts_per_checkpoint", 1}, {"next_tool", "shin_query"},
             {"same_project_required", true}, {"fresh_snapshot_required", true},
             {"next_action", "continue-work-then-query-once-at-checkpoint"},
-            {"message", std::string(qualified ? "The index is qualified. Its reader is warming." :
+            {"message", std::string(capacity ? "The index is qualified. The wait for a free reader slot expired." :
+                qualified ? "The index is qualified. Its reader is warming." :
                 "Background qualification has not finished.") +
                 " Execution did not start. Continue with authorized direct sources and try one fresh query at a later checkpoint. Do not poll or re-enroll."}},
             diagnostic);
@@ -349,6 +351,10 @@ void LocalMcpScope::refresh_locked() const {
 LocalMcpScope::Entry LocalMcpScope::entry(const std::string& project) const {
     const std::lock_guard lock(mutex_);
     refresh_locked();
+    return entry_locked(project);
+}
+
+const LocalMcpScope::Entry& LocalMcpScope::entry_locked(std::string_view project) const {
     const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& value) { return value.handle == project; });
     if (found == entries_.end()) throw Error("mcp-project-denied", "Project is outside this MCP connection's allowed set.");
     return *found;
@@ -367,6 +373,14 @@ void LocalMcpScope::verify(const Entry& value) const {
 }
 
 void LocalMcpScope::verify(const std::string& project) const { verify(entry(project)); }
+void LocalMcpScope::verify_comparison(std::initializer_list<std::string_view> projects) const {
+    // One settings revision per boundary. The next boundary always reads
+    // the allowlist again. Identity and lifecycle remain per project.
+    const std::lock_guard lock(mutex_);
+    refresh_locked();
+    for (const auto handle : projects) verify(entry_locked(handle));
+}
+
 LocalProjectRequest LocalMcpScope::select(const std::string& project) const {
     const auto& value = entry(project);
     verify(value);
@@ -392,10 +406,14 @@ Json LocalMcpScope::catalog() const {
     return result;
 }
 
-std::string LocalMcpScope::snapshot(const std::string& project, const std::string& native) const {
-    (void)entry(project);
+static void validate_native_snapshot(const std::string& native) {
     if (native.empty() || native.size() > 32 || native.find('/') != std::string::npos)
         throw Error("mcp-snapshot-invalid", "Native snapshot identity is invalid.");
+}
+
+std::string LocalMcpScope::snapshot(const std::string& project, const std::string& native) const {
+    (void)entry(project);
+    validate_native_snapshot(native);
     return project + "/" + native;
 }
 std::string LocalMcpScope::native_snapshot(const std::string& project, const std::string& scoped) const {
@@ -404,7 +422,7 @@ std::string LocalMcpScope::native_snapshot(const std::string& project, const std
     if (!scoped.starts_with(prefix))
         throw Error("mcp-snapshot-scope-mismatch", "Use this project's returned mcp_snapshot for follow-up reads.");
     const auto native = scoped.substr(prefix.size());
-    (void)snapshot(project, native); // Validate the bounded native component.
+    validate_native_snapshot(native);
     return native;
 }
 } // namespace shin::observer

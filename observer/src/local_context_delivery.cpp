@@ -192,4 +192,10 @@ void LocalContextDelivery::summarize(double measured_retrieval_ms) const {
         summary["notice"] = "Inspect the returned evidence and omissions. Report a reproducible search miss to Shin with the original query and expected location.";
     }
 }
+
+bool LocalContextDelivery::shows_leading_source() const {
+    if (receipt_.is_null()) return false;
+    const auto& shown = receipt_.at("shown");
+    return std::find(shown.begin(), shown.end(), 1) != shown.end();
+}
 } // namespace shin::observer

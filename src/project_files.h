@@ -1,6 +1,7 @@
 #pragma once
 
 #include "context_types.h"
+#include "snapshot_audit.h"
 #include <span>
 
 namespace shin::context {
@@ -31,7 +32,6 @@ struct ProjectFileCounts {
 };
 
 class ProjectExclusions;
-struct VerifiedSnapshot;
 class ProjectFileClassifications;
 
 // Hand the preparing thread's bounded text/binary hints to one reader.
@@ -74,7 +74,7 @@ struct ProjectFiles {
     enum class Scan { full, reconciliation, verification, fingerprint };
     static ProjectFiles scan(const Profile& profile, const fs::path& root, const TextVisitor& visit = {},
                              const std::function<void()>& checkpoint = {}, Scan mode = Scan::reconciliation,
-                             const VerifiedSnapshot* name_hints = nullptr,
+                             const SnapshotSourceNames* name_hints = nullptr,
                              const std::function<void()>& progress = {},
                              ProjectFileClassifications* classifications = nullptr,
                              HashHints* hashes = nullptr);

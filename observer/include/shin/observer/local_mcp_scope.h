@@ -1,5 +1,6 @@
 #pragma once
 #include "local_registry.h"
+#include <initializer_list>
 #include <string_view>
 #include <mutex>
 
@@ -19,6 +20,7 @@ public:
     Json catalog() const;
     LocalProjectRequest select(const std::string& project) const;
     void verify(const std::string& project) const;
+    void verify_comparison(std::initializer_list<std::string_view> projects) const;
     std::string snapshot(const std::string& project, const std::string& native) const;
     std::string native_snapshot(const std::string& project, const std::string& scoped) const;
 private:
@@ -29,6 +31,7 @@ private:
         LocalProjectLifecycle lifecycle;
     };
     Entry entry(const std::string& project) const;
+    const Entry& entry_locked(std::string_view project) const;
     void verify(const Entry& value) const;
     void refresh_locked() const;
     fs::path home_;

@@ -16,6 +16,7 @@
 #include "source_passage.h"
 #include "source_postings.h"
 #include "source_evidence.h"
+#include "source_glossary.h"
 #include "source_vocabulary.h"
 #include "source_terminology.h"
 #include "source_relations.h"
@@ -129,9 +130,10 @@ void write_row(const Statement& statement, const char* stage) {
 void set_search_cache(sqlite3* db, std::size_t rows, std::size_t extra_bytes = 0) {
     constexpr std::size_t page = 4096;
     constexpr std::size_t per_page = page / sizeof(std::uint16_t);
+    constexpr auto syntax_bytes = kPropertySiteBytes + SourceContextCache::budget;
     static_assert(kRows * sizeof(std::uint16_t) + SourcePostings::budget + kRouteCacheBytes +
-                  kPropertySiteBytes < kSearchCacheKiB * 1024);
-    const auto reserved = (rows + per_page - 1) / per_page * (page / 1024) + (extra_bytes + kPropertySiteBytes) / 1024;
+                  syntax_bytes < kSearchCacheKiB * 1024);
+    const auto reserved = (rows + per_page - 1) / per_page * (page / 1024) + (extra_bytes + syntax_bytes) / 1024;
     execute(db, ("PRAGMA main.cache_size=-" + std::to_string(kSearchCacheKiB - reserved)).c_str());
 }
 
@@ -1427,22 +1429,98 @@ bool program_match(const std::string& path) {
 
 constexpr std::size_t code_slots = 2;
 
-bool prose_saturated(const Json& ranked) {
+bool prose_saturated(const Json& ranked, bool separate) {
     std::size_t other = 0;
     for (const auto& row : ranked)
-        if (!source_documentation_path(row.at("path").get_ref<const std::string&>()) && ++other == code_slots)
+        if ((separate ? program_match(row.at("path").get_ref<const std::string&>()) :
+             !source_documentation_path(row.at("path").get_ref<const std::string&>())) && ++other == code_slots)
             return false;
     return true;
 }
 
-void balance_code_matches(Json& ranked, std::vector<Json>& extra) {
-    if (extra.empty() || ranked.size() != kSourceCandidates || !prose_saturated(ranked)) return;
-    const auto doc = [](const Json& r) { return source_documentation_path(r.at("path").get_ref<const std::string&>()); };
-    auto cursor = std::stable_partition(ranked.begin(), ranked.end(), [&](const Json& r) { return !doc(r); });
+void balance_code_matches(Json& ranked, std::vector<Json>& extra, bool separate) {
+    if (extra.empty() || ranked.size() != kSourceCandidates || !prose_saturated(ranked, separate)) return;
+    const auto program = [&](const Json& r) {
+        const auto& path = r.at("path").get_ref<const std::string&>();
+        return separate ? program_match(path) : !source_documentation_path(path);
+    };
+    auto cursor = std::stable_partition(ranked.begin(), ranked.end(), program);
     for (auto& row : extra) {
         std::move_backward(cursor, ranked.end() - 1, ranked.end());
         *cursor++ = std::move(row);
     }
+}
+
+// A secondary constraint can be swamped by frequent application names.
+// Match it independently in the same indexed directory as a selected
+// implementation. This nominates a passage, never a verified call edge.
+void include_size_guard(sqlite3* db, const std::string& table, Statement& projection,
+                        const auto& locate, Json& ranked) {
+    if (ranked.empty()) return;
+    std::set<std::string> owners, folders;
+    for (const auto& row : ranked) {
+        const auto& path = row.at("path").get_ref<const std::string&>();
+        if (!program_match(path)) continue;
+        owners.insert(path);
+        const auto slash = path.rfind('/');
+        if (slash != path.npos) folders.insert(path.substr(0, slash));
+    }
+    if (folders.empty()) return;
+    auto matches = operation_shortlist(db, table,
+        R"fts("limit" AND ("size" OR "length" OR "byte" OR "buffer"))fts");
+    Json choice;
+    std::string operand;
+    std::size_t opened = 0;
+    int rc;
+    while ((rc = source_sql_step(matches.get(), "size constraint")) == SQLITE_ROW) {
+        const auto id = sqlite3_column_int64(matches.get(), 0);
+        Json row = locate(id);
+        const auto& path = row.at("path").get_ref<const std::string&>();
+        if (!program_match(path) || path.rfind('/') == path.npos ||
+            !folders.contains(path.substr(0, path.rfind('/')))) continue;
+        // Inspect from the start of the file so a partition inside a block
+        // comment cannot impersonate a guard.
+        if (row.at("byte_start") != 0) continue;
+        if (++opened > kGuardProbes) return;
+        const auto body = projected_row(projection, id);
+        require(body.has_value(), "source-discovery-row-binding");
+        const auto observed = size_guard_operand(fragment_text(*body, row));
+        if (observed.empty()) continue;
+        operand = observed;
+        if (owners.contains(path) || !choice.is_null()) return;
+        row["bm25"] = sqlite3_column_double(matches.get(), 1);
+        choice = std::move(row);
+    }
+    require(rc == SQLITE_DONE, "source-discovery-sql");
+    if (choice.is_null()) return;
+    // Directory proximity alone is not evidence. A selected implementation
+    // in that directory must also spell a member access on this owner.
+    const auto& path = choice.at("path").get_ref<const std::string&>();
+    const auto folder = path.substr(0, path.rfind('/') + 1);
+    const auto stem = path.substr(folder.size(), path.rfind('.') - folder.size());
+    if (stem.size() < 3 || stem.size() > 80 || stem.find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != stem.npos) return;
+    auto uses = operation_shortlist(db, table, "\"" + stem + "\"");
+    bool supported = false;
+    while ((rc = source_sql_step(uses.get(), "size constraint owner")) == SQLITE_ROW) {
+        const auto id = sqlite3_column_int64(uses.get(), 0);
+        const Json row = locate(id);
+        const auto& other = row.at("path").get_ref<const std::string&>();
+        if (!owners.contains(other) || other.substr(0, other.rfind('/') + 1) != folder) continue;
+        if (++opened > kGuardProbes) return;
+        const auto body = projected_row(projection, id);
+        require(body.has_value(), "source-discovery-row-binding");
+        const auto code = source_code_only(fragment_text(*body, row));
+        if (mentions_identifier(code, stem + "." + operand)) {
+            supported = true;
+            break;
+        }
+    }
+    require(rc == SQLITE_DONE || rc == SQLITE_ROW, "source-discovery-sql");
+    if (!supported) return;
+    const auto at = std::min<std::size_t>(ranked.size(), 1 + code_slots);
+    ranked.insert(ranked.begin() + static_cast<Json::difference_type>(at), std::move(choice));
+    if (ranked.size() > kSourceCandidates) ranked.erase(ranked.end() - 1);
 }
 
 Json rank_source_fragments(sqlite3* db, const std::string& table, const std::string& expression,
@@ -1459,21 +1537,39 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
     const bool broaden = passages && passages->concepts().active();
     const bool constrained = passages && passages->has_constraint();
     const bool short_description = !broaden && preference.terminology.has_value();
+    const bool probe_fields = passages && !broaden && !short_description && !constrained &&
+                              !preference.actions.field_expression().empty();
     const auto reserved = constrained ? kReferenceWindow + (passages->has_operation() ? kOperationProbes : 0) :
-                          short_description ? kReferenceWindow : 0;
+                          short_description ? kReferenceWindow : probe_fields ? kOperationProbes : 0;
     std::optional<DocumentedBoundary> boundary;
     InspectedPassages inspected_rows, guard_rows;
     std::vector<std::pair<sqlite3_int64, Json>> prose;
     std::vector<PassageHit> hits;
+    SourceActions::Scores best_actions{};
+    std::array<Json, 2> action_rows;
+    Json family_match;
+    bool ambiguous_family = false;
+    const auto consider_actions = [&](const Json& candidate, std::string_view text) {
+        const auto& path = candidate.at("path").get_ref<const std::string&>();
+        if (!program_match(path)) return;
+        const auto scores = preference.actions.passage(*passages, path, text);
+        for (std::size_t i = 0; i < scores.size(); ++i)
+            if (scores[i] > best_actions[i]) {
+                best_actions[i] = scores[i];
+                action_rows[i] = candidate;
+            }
+    };
     // An ambiguous or unconfirmed property query resumes ordinary search.
     // Charge each projected body, even if it appears in both shortlists.
     static_assert(kFileWindow + kSupplementReserve < kPassageWindow);
     require(prior_projections <= kFileWindow, "source-discovery-passage-budget");
+    const bool guard_slot = preference.size_guard && passages && ranked.empty() && !operation;
+    if (guard_slot) prior_projections += kGuardProbes;
     const auto available = kPassageWindow - prior_projections;
     const auto window = passages || preference.condition ? available : kOperationWindow;
     // Access bodies by row ID so sorting FTS hits never buffers source text.
     // Reuse verified lexical projections if the two shortlists overlap.
-    auto projection = operation || passages || preference.condition
+    auto projection = operation || passages || preference.condition || preference.test_terms
         ? prepare(db, ("SELECT body FROM " + table + " WHERE rowid=?").c_str())
         : Statement(nullptr, sqlite3_finalize);
     std::map<std::string, std::size_t> per_path;
@@ -1485,6 +1581,16 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
     const auto shortlist = preference.prefers_files() ? kSourceCandidates * 4 : kSourceCandidates;
     std::vector<Json> deferred;
     std::vector<Json> extra_code;
+    // A second hit in the same owner can still be essential. Hold it as
+    // the fallback when no independent implementation fits this window.
+    std::optional<Json> same_owner;
+    const auto admit_code = [&](const Json& row, std::size_t occurrence) {
+        if (!preference.separate_owners || occurrence == 1) extra_code.push_back(row);
+        else if (!same_owner) same_owner = row;
+    };
+    std::map<std::string, int> test_scores;
+    const auto generic = preference.test_terms ?
+        preference.test_terms->word_bits("check verify cover exercise tests spec integration regression unit e2e browser playwright") : 0;
     bool balance = preference.balance_code && ranked.empty();
     std::size_t inspected = 0;
     std::size_t condition_rows = 0;
@@ -1554,6 +1660,15 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
                     &preference.branches, candidate.at("byte_start").get<std::size_t>());
             }
             if (check_passage) {
+                // The package name can match imports in many files. Only
+                // consider an actual member call in this same projection.
+                if (!ambiguous_family && !preference.family_verb.empty() && program_match(path) &&
+                    family_call_site(text, preference.family, preference.family_verb)) {
+                    if (family_match.is_null()) family_match = candidate;
+                    else ambiguous_family = true;
+                }
+                // Reuse these projections for both clauses.
+                if (preference.actions.active()) consider_actions(candidate, text);
                 if (broaden) inspected_rows.emplace(id,
                     InspectedPassage{path, std::string(text), candidate.at("byte_start").get<std::size_t>()});
                 if (constrained && descriptions.inspected.size() < kDescriptionWindow && test_source_path(path)) {
@@ -1577,29 +1692,54 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
         }
         if (!selecting_paths) {
             if (balance && extra_code.size() < code_slots && inspected <= static_cast<std::size_t>(prefix) &&
-                program_match(path) && ++per_path[path] <= 2) extra_code.push_back(std::move(candidate));
+                program_match(path)) {
+                const auto occurrence = ++per_path[path];
+                if (occurrence <= 2) admit_code(candidate, occurrence);
+            }
             if (!operation && !passages && !preference.condition && extra_code.size() == code_slots) break;
             continue;
         }
         const auto occurrence = ++per_path[path];
         if (occurrence > 2) continue;
+        if (preference.test_terms && occurrence == 1 && test_scores.size() < kSourceCandidates * 4) {
+            if (const auto role = preference.file_priority(path)) {
+                const auto body = projected_row(projection, id);
+                require(body.has_value(), "source-discovery-row-binding");
+                const auto file = std::string_view(path).substr(path.rfind('/') + 1);
+                const auto title = preference.test_terms->word_bits(file.substr(0, file.rfind('.'))) & ~generic;
+                const auto hit = preference.test_terms->word_bits(fragment_text(*body, candidate)) & ~generic;
+                // A test path by itself is not evidence about the question.
+                if (title || std::popcount(hit) >= 3)
+                    test_scores.emplace(path, role * 2 + (std::popcount(title) >= 2));
+            }
+        }
         if (distinct_paths_first && occurrence == 2) {
-            if (balance && extra_code.size() < code_slots && program_match(path)) extra_code.push_back(candidate);
+            if (balance && extra_code.size() < code_slots && program_match(path))
+                admit_code(candidate, occurrence);
             deferred.push_back(std::move(candidate));
         }
         else ranked.push_back(std::move(candidate));
-        if (balance && ranked.size() == shortlist) balance = prose_saturated(ranked);
+        if (balance && ranked.size() == shortlist) balance = prose_saturated(ranked, preference.separate_owners);
         if (!operation && !passages && !preference.condition && ranked.size() == shortlist &&
             (!balance || extra_code.size() == code_slots)) break;
     }
-    if (balance) balance_code_matches(ranked, extra_code);
+    if (balance) {
+        if (same_owner && extra_code.size() < code_slots) extra_code.push_back(std::move(*same_owner));
+        balance_code_matches(ranked, extra_code, preference.separate_owners);
+    }
     for (auto& candidate : deferred) {
         if (ranked.size() >= kSourceCandidates) break;
         ranked.push_back(std::move(candidate));
     }
     if (preference.prefers_files()) {
-        std::stable_partition(ranked.begin(), ranked.end(), [&](const Json& row) {
-            return preference.prefers_path(row.at("path").get_ref<const std::string&>());
+        const auto priority = [&](const Json& row) {
+            const auto& path = row.at("path").get_ref<const std::string&>();
+            if (!preference.test_terms) return preference.file_priority(path);
+            const auto it = test_scores.find(path);
+            return it == test_scores.end() ? 0 : it->second;
+        };
+        std::stable_sort(ranked.begin(), ranked.end(), [&](const Json& a, const Json& b) {
+            return priority(a) > priority(b);
         });
         if (ranked.size() > kSourceCandidates) ranked.erase(ranked.begin() + kSourceCandidates, ranked.end());
     }
@@ -1696,6 +1836,68 @@ Json rank_source_fragments(sqlite3* db, const std::string& table, const std::str
         if (preference.collect_guard)
             preference.guard = inspected_guard(*passages, inspected_rows, guard_rows, locate, ranked, preference.branches);
     }
+    if (probe_fields) {
+        auto fields = operation_shortlist(db, table, preference.actions.field_expression());
+        for (std::size_t opened = 0; opened < reserved;) {
+            const auto rc = source_sql_step(fields.get(), "field operations");
+            if (rc == SQLITE_DONE) break;
+            require(rc == SQLITE_ROW, "source-discovery-sql");
+            const auto id = sqlite3_column_int64(fields.get(), 0);
+            Json row = locate(id);
+            if (!program_match(row.at("path").get_ref<const std::string&>())) continue;
+            const auto body = projected_row(projection, id);
+            require(body.has_value(), "source-discovery-row-binding");
+            ++opened;
+            row["bm25"] = sqlite3_column_double(fields.get(), 1);
+            consider_actions(row, fragment_text(*body, row));
+        }
+    }
+    if (best_actions[0] || best_actions[1]) {
+        // Give each supported operation one owner. A second match in
+        // that file is handled by the bounded verified window pass.
+        for (std::size_t i = 0; i < action_rows.size(); ++i) {
+            if (!best_actions[i]) continue;
+            auto& row = action_rows[i];
+            const auto similar = [&](const Json& item) { return item.at("path") == row.at("path"); };
+            if (i && best_actions[0] && similar(ranked.front())) continue;
+            // Preserve an independent second span when the lexical
+            // shortlist contains fewer than eight distinct files.
+            const auto overlap = [&](const Json& item) {
+                return similar(item) && item.at("byte_start") < row.at("byte_end") &&
+                       row.at("byte_start") < item.at("byte_end");
+            };
+            const auto prior = ranked.size();
+            ranked.erase(std::remove_if(ranked.begin(), ranked.end(), overlap), ranked.end());
+            if (ranked.size() == prior) {
+                const auto old = std::find_if(ranked.begin(), ranked.end(), similar);
+                if (old != ranked.end()) ranked.erase(old);
+            }
+            const bool keep_first = i && !ranked.empty() && (best_actions[0] || preference.actions.selects());
+            ranked.insert(ranked.begin() + keep_first, std::move(row));
+            if (ranked.size() > kSourceCandidates) ranked.erase(ranked.end() - 1);
+        }
+    }
+    if (!ambiguous_family && !family_match.is_null()) {
+        // Keep the selected owners. Prefer the invocation over another
+        // excerpt from the very same file, ahead of incidental prose.
+        auto site = ranked.end();
+        for (auto it = ranked.begin(); it != ranked.end(); ++it) {
+            if (it->at("path") != family_match.at("path")) continue;
+            if (site == ranked.end()) site = it;
+            if (it->at("byte_start") == family_match.at("byte_start")) {
+                site = it;
+                break;
+            }
+        }
+        if (site != ranked.end()) {
+            *site = std::move(family_match);
+            const auto prose_slot = std::find_if(ranked.begin(), site, [](const Json& row) {
+                return !program_match(row.at("path").get_ref<const std::string&>());
+            });
+            std::rotate(prose_slot, site, site + 1);
+        }
+    }
+    if (guard_slot) include_size_guard(db, table, projection, locate, ranked);
     if (operation_fragments.empty()) return ranked;
     // Keep the lexical file shortlist. Give each file's matching operation
     // the first opportunity to fit in the source-response budget.
@@ -1725,6 +1927,24 @@ void validate_queries(const std::vector<std::string>& queries) {
 struct FileRefinementWork {
     std::size_t bytes = 0, chunks = 0, projected = 0;
     std::map<std::string, FileMetadata> observed;
+    bool allow_changed_tail = false;
+    std::set<std::string> changed;
+
+    // Only the verified-source route during refresh may lose an incidental
+    // match. Keep the first hit, explicit paths and all full reads strict.
+    // A completed read of different bytes says nothing about other files.
+    // Permission failures, unsafe paths and races still stop the selection.
+    std::optional<std::string> read(BoundSourceReader& files, const std::string& path,
+                                    const std::string& hash, std::size_t limit, std::size_t position) {
+        if (!changed.empty() && changed.contains(path)) return {};
+        try {
+            return files.read(path, hash, limit);
+        } catch (const CliError& error) {
+            if (!allow_changed_tail || !position || error.code() != "source-read-hash-mismatch") throw;
+            changed.insert(path);
+            return {};
+        }
+    }
 };
 
 // A key is the stable address in this reader's immutable source inventory.
@@ -1944,8 +2164,26 @@ SourceQuery prepare_source_query(sqlite3* db, const std::string& query) {
         ? std::make_optional(std::move(tokens)) : std::nullopt;
     auto operation = distinct_paths_first && !workspace_configuration && !incoming && intent != QuestionIntent::literal
         ? source_operation_query(distinct) : std::nullopt;
-    const auto focus = workspace_configuration || operation ? SourceFocus::lexical :
+    auto focus = workspace_configuration ? SourceFocus::lexical :
         source_query_focus(query, terms, incoming.has_value());
+    if (test_focus(focus)) {
+        operation.reset();
+        // File kind is handled separately. Do not let common words in
+        // fixture paths displace evidence about the subject of the test.
+        const auto role = [](const std::string& term) {
+            return term == "test" || term == "tests" || term == "specs" || term == "regression" ||
+                   term == "unit" || term == "integration" ||
+                   term == "cover" || term == "covers" || term == "verify" || term == "verifies" ||
+                   term == "exercise" || term == "exercises" || term == "during";
+        };
+        if (std::count_if(terms.begin(), terms.end(), std::not_fn(role)) >= 2) std::erase_if(terms, role);
+        // Retain general action words in short names such as "error
+        // handling". A long list of subjects has more discriminating terms.
+        const auto general = [](const std::string& term) {
+            return term == "handling" || term == "checking" || term == "processing" || term == "verifying";
+        };
+        if (std::count_if(terms.begin(), terms.end(), std::not_fn(general)) >= 5) std::erase_if(terms, general);
+    } else if (operation) focus = SourceFocus::lexical;
     return {std::move(terms), distinct_paths_first, std::move(incoming), workspace_configuration,
             std::move(operation), focus, intent};
 }
@@ -2058,6 +2296,7 @@ struct SourceDiscoveryIndex::Impl {
     std::vector<RouteSize> routed_sizes;
     std::unique_ptr<WriterRows> writer_rows;
     std::unique_ptr<PropertySites> property_sites;
+    SourceContextCache context_cache;
     const RouteSize& route_info(const std::string& path) const {
         const auto size = std::lower_bound(routed_sizes.begin(), routed_sizes.end(), path,
             [](const RouteSize& entry, const std::string& name) { return *entry.path < name; });
@@ -2072,6 +2311,7 @@ struct SourceDiscoveryIndex::Impl {
     std::size_t successful_queries = 0;
     double preparation_ms = 0, read_scan_ms = 0, chunking_ms = 0, sql_index_ms = 0, persist_ms = 0;
     double freshness_ms = 0, terminology_ms = 0, routing_ms = 0;
+    double restore_image_ms = 0, restore_integrity_ms = 0, restore_records_ms = 0;
     AdmissionTimings freshness_checks;
     AdmissionTimings transfer_checks;
     double transfer_ms = 0, transfer_snapshot_ms = 0;
@@ -2209,6 +2449,19 @@ void verify_cache_integrity(sqlite3* raw, const Json& schema) {
 }
 }
 
+bool source_cache_at_least(const RuntimeOptions& options, const fs::path& directory, std::uintmax_t minimum) {
+    try {
+        const auto key = fnv1a64(source_cache_identity(options).dump()).substr(8);
+        SourceCache cache(directory, key, SourceCache::Open::existing);
+        bool large = false;
+        return cache.read_image([&](std::size_t size, const auto&) { large = size >= minimum; }) && large;
+    } catch (const CliError&) {
+        return false;
+    } catch (const fs::filesystem_error&) {
+        return false;
+    }
+}
+
 std::shared_ptr<PreloadedSourceCache> preload_source_cache(
     const RuntimeOptions& options, const fs::path& directory,
     std::string (*digest)(const std::string&), SteadyClock::time_point deadline) {
@@ -2236,6 +2489,7 @@ std::shared_ptr<PreloadedSourceCache> preload_source_cache(
 
 bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& binding, const Json& schema,
                                          const std::map<std::string, std::string>& admitted_sources, const Opening& opening) {
+    const auto restore_started = SteadyClock::now();
     Database loaded(nullptr, sqlite3_close);
     auto* early = opening.preloaded;
     if (early && early->database && opening.admission && !opening.committed_seal.empty() &&
@@ -2260,7 +2514,13 @@ bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& b
     }
     auto* raw = loaded.get();
     try {
-        if (!warmed) verify_cache_integrity(raw, schema);
+        restore_image_ms = elapsed_ms_since(restore_started);
+        if (!warmed) {
+            const auto checking = SteadyClock::now();
+            verify_cache_integrity(raw, schema);
+            restore_integrity_ms = elapsed_ms_since(checking);
+        }
+        const auto validating = SteadyClock::now();
         auto header = prepare(raw, "SELECT payload FROM cache_meta WHERE id=0");
         require(source_sql_step(header.get(), "cache header") == SQLITE_ROW, "source-cache-binding");
         const auto saved = Json::parse(column_text(header.get(), 0));
@@ -2319,6 +2579,7 @@ bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& b
         chunks = restored;
         partitioned = ranged;
         row_ids = std::move(order);
+        restore_records_ms = elapsed_ms_since(validating);
     } catch (const CliError& error) {
         // Rebuilding under an expired deadline cannot recover a timed-out read.
         if (error.code() == "source-discovery-timeout") throw;
@@ -2636,7 +2897,9 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         auto path = path_for(id);
         if (!seen.insert(path).second) return;
         if (preference.balance_code && selected.size() == kFileWindow &&
-            std::count_if(selected.begin(), selected.end(), source_documentation_path) >
+            std::count_if(selected.begin(), selected.end(), [&](const auto& item) {
+                return preference.separate_owners ? !program_match(item) : source_documentation_path(item);
+            }) >
                 static_cast<int>(kFileWindow - code_slots))
             route_shortlist = 2 * kFileWindow;
         if (selected.size() == route_shortlist) more_files = true;
@@ -2665,14 +2928,16 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         if (preference.balance_code) {
             const auto end = selected.begin() + kFileWindow;
             auto slot = std::stable_partition(selected.begin(), end,
-                [](const auto& path) { return !source_documentation_path(path); });
+                [&](const auto& path) { return preference.separate_owners ? program_match(path) : !source_documentation_path(path); });
             for (auto it = end; it != selected.end() && slot < selected.begin() + code_slots; ++it) {
                 if (!program_match(*it)) continue;
                 std::move_backward(slot, end - 1, end);
                 *slot++ = std::move(*it);
             }
         } else {
-            std::stable_partition(selected.begin(), selected.end(), [&](const auto& path) { return preference.prefers_path(path); });
+            std::stable_sort(selected.begin(), selected.end(), [&](const auto& a, const auto& b) {
+                return preference.file_priority(a) > preference.file_priority(b);
+            });
         }
         selected.resize(kFileWindow);
         more_files = true;
@@ -2795,11 +3060,19 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         const auto bytes = file.bytes;
         if (bytes > kSourceBytes - work.bytes) { work_limited = true; return {}; }
         const auto before = source_file_metadata(options.root / path, "read-source-metadata");
-        auto content = routed_files.read(path, sources.at(path), source_file_budget(options));
+        auto loaded = work.read(routed_files, path, sources.at(path),
+            std::min(source_file_budget(options), kSourceBytes - work.bytes), verified_files);
         const auto [observation, inserted] = work.observed.emplace(path, before);
         if ((!inserted && observation->second != before) ||
             source_file_metadata(options.root / path, "verify-source-metadata") != before)
             throw_source_changed_during_verification("verify-source-metadata");
+        if (!loaded) {
+            // An omitted file still consumes its original slot and actual
+            // byte cost. Never insert its text in the temporary FTS table.
+            work.bytes += before.byte_count;
+            return {};
+        }
+        auto& content = *loaded;
         require(content.size() == bytes, "source-cache-source-mismatch");
         work.bytes += bytes;
         const auto pieces = route_partitions->partition(*file.path, content, writers);
@@ -2825,7 +3098,7 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
             write_row(fragment, "fragment indexing");
         }
         ++verified_files;
-        return content;
+        return loaded;
     };
     const auto locate = [&](auto id) {
         require(id > 0 && static_cast<std::size_t>(id) <= ranges.size(), "source-discovery-row-binding");
@@ -2858,14 +3131,21 @@ Json SourceDiscoveryIndex::Impl::refine_file_routes(sqlite3* raw, const std::str
         (std::any_of(selected.begin(), selected.begin() + pivot, description_path) ||
          (preference.graph && !preference.passages->caller_expression().empty()));
     while (!work_limited && verified_files < selected.size()) {
-        if (!verify_next()) break;
-        if (!read_descriptions || verified_files != pivot) continue;
+        if (!verify_next()) {
+            if (work_limited) break;
+            // Only the suffix is mutable. Earlier fragment locators borrow
+            // the paths before this position.
+            selected.erase(selected.begin() + verified_files);
+            continue;
+        }
+        if (!read_descriptions || verified_files != pivot || !work.changed.empty()) continue;
         refine_reference_route(raw, fragment_expression, preference, ranges, sources,
                                path_for, descriptions, selected, more_files);
     }
     coverage = {{"policy", "file-vocabulary-then-verified-fragments-v1"}, {"file_window", kFileWindow},
                 {"verified_files", verified_files}, {"more_matching_files", more_files},
-                {"query_work_limited", work_limited}, {"matching_files_complete", !more_files && !work_limited}};
+                {"query_work_limited", work_limited},
+                {"matching_files_complete", !more_files && !work_limited && work.changed.empty()}};
     const auto match = configuration_files ? fragment_expression + " OR \"workspace\" OR \"package\" OR \"build\"" : fragment_expression;
     if (configuration_files) coverage["workspace_configuration_files"] = std::min(verified_files, configuration_files);
     auto ranked = rank_source_fragments(raw, "route_fragments", match, distinct_paths_first, locate,
@@ -3163,6 +3443,8 @@ Json SourceDiscoveryIndex::Impl::preparation_metrics() const {
             {"cache_status", persisted_cache && cache_status == "disabled" ? "persisted" : cache_status},
             {"index_builds", cache_status == "restored" || incremental ? 0 : 1},
             {"cache_preloaded", cache_preloaded},
+            {"restore_image_ms", restore_image_ms}, {"restore_integrity_ms", restore_integrity_ms},
+            {"restore_records_ms", restore_records_ms},
             {"cache_update_bytes", cache_update.image_bytes}, {"cache_retained_bytes", cache_update.retained_bytes},
             {"incremental", incremental}, {"reused_files", reused_files}, {"reused_chunks", reused_chunks},
             {"reused_extractions", options.incremental_sources ? options.incremental_sources->reused() : 0},
@@ -3216,8 +3498,13 @@ std::vector<std::string> SourceDiscoveryIndex::Impl::contract_paths(const Json& 
     std::set<std::string> names;
     std::map<std::string, std::size_t> suffixes;
     for (const auto& key : keys) {
-        const auto& name = key.at("name").get_ref<const std::string&>();
-        if (!names.insert(name).second) continue;
+        std::string_view name = key.at("name").get_ref<const std::string&>();
+        // An explicit Java import and its use can be far apart. Nominate
+        // with Owner.MEMBER, then require the complete imported identity
+        // when checking both syntax trees. No literal/symbol aliasing.
+        if (key.at("protocol") == "java-topic")
+            name.remove_prefix(name.rfind('.', name.rfind('.') - 1) + 1);
+        if (!names.emplace(name).second) continue;
         // FTS is only a shortlist. Pass literal tokens, never query syntax
         // or a path supplied by the other project.
         std::string clause;
@@ -3318,7 +3605,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         if (materialize && *scope == SourceContextScope::with_relations) {
             if (const auto request = call_path_request(query)) {
                 context = collect_source_context(options, snapshot_id, Json::array(), sources, std::nullopt,
-                    query, *scope, &current_graph(), QuestionIntent::lookup, nullptr, &*request);
+                    query, *scope, &current_graph(), QuestionIntent::lookup, nullptr, &*request, &context_cache);
                 exact_path_ms = elapsed_ms_since(query_started);
                 if (context.at("call_path").at("status") == "observed") {
                     results.push_back({{"query", query}, {"candidates", Json::array()}, {"query_ms", exact_path_ms},
@@ -3351,7 +3638,9 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         }
         std::array<SourcePostings::Term, SourcePostings::max_terms> lookup;
         std::size_t lookup_size = 0;
-        bool eligible = first.size() <= lookup.size();
+        // Exact postings cannot represent a prefix. Only the bounded
+        // descriptive route can use it. Exact symbol and path reads never do.
+        bool eligible = first.size() <= lookup.size() && preference.family.empty();
         std::string expression;
         bool route_documentation = false;
         for (const auto& [stem, term] : first) {
@@ -3369,6 +3658,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
                 if (c == '"') expression += c;
             }
             expression += '"';
+            if (!preference.family.empty() && term == preference.family) expression += '*';
         }
         // File routing has a sorted vocabulary rather than source word order.
         // Apply phrase evidence only to actual source fragments.
@@ -3379,7 +3669,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         }
         if (distinct_paths_first) {
             const auto identifiers = source_query_compound_identifiers(query);
-            if (identifiers.size() > 1) {
+            if (identifiers.size() > 1 || (test_focus(focus) && !identifiers.empty())) {
                 preference.passages = nullptr;
                 eligible = false;
                 for (const auto& identifier : identifiers) fragment_expression += " OR \"" + identifier + "\"";
@@ -3400,6 +3690,10 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         std::string selected_path;
         if (scope == SourceContextScope::selected) {
             auto constraint = source_query_file_constraint(query);
+            work.allow_changed_tail = constraint.empty() && !incoming && !workspace_configuration &&
+                query.size() <= 128 && std::all_of(query.begin(), query.end(), [](unsigned char c) {
+                    return is_ascii_alnum(c) || c == '_' || c == '$';
+                });
             if (sources.contains(constraint)) selected_path = std::move(constraint);
         }
         if (file_routing && !expression.empty()) {
@@ -3444,7 +3738,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
             refine_call_examples(*plan, current_graph, query, candidates, source_file_budget(options), ranked);
         // Refine the leading file during its existing bound read, before
         // rank numbers, relation selection or the delivery budget are fixed.
-        for (std::size_t i = 0; i < ranked.size(); ++i) {
+        for (std::size_t i = 0; i < ranked.size();) {
             const auto& path = ranked[i].at("path").get_ref<const std::string&>();
             MemberQuestion member;
             if (i == 0 && ranked[i].at("range_origin") != "call-site-window" &&
@@ -3454,7 +3748,14 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
             const bool style = i == 0 && scope != SourceContextScope::selected &&
                 preference.focus == SourceFocus::styles && path.ends_with(".css");
             if (style || !member.owner.empty() || (!file_routing && (at_snapshot || cache_status == "restored"))) {
-                auto content = candidates.read(path, ranked[i].at("source_content_hash"), source_file_budget(options));
+                const auto& expected = ranked[i].at("source_content_hash").get_ref<const std::string&>();
+                require(sources.contains(path) && sources.at(path) == expected, "source-cache-source-mismatch");
+                auto loaded = work.read(candidates, path, expected, source_file_budget(options), i);
+                if (!loaded) {
+                    ranked.erase(ranked.begin() + i);
+                    continue;
+                }
+                const auto& content = *loaded;
                 if (style) refine_style_window(query, path, content, ranked[i]);
                 if (!member.owner.empty()) {
                     std::optional<SourcePassageQuery> literal;
@@ -3478,6 +3779,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
                 }
             }
             ranked[i]["rank"] = i + 1;
+            ++i;
         }
         results.push_back({{"query", query}, {"candidates", std::move(ranked)}, {"query_ms", elapsed_ms_since(query_started)},
                            {"distinct_paths_first", distinct_paths_first},
@@ -3488,8 +3790,9 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
     if (materialize && plan) {
         plan->prepare_context(raw, queries.front(), terminology);
         context = collect_source_context(options, snapshot_id, results[0].at("candidates"), sources,
-                                         plan->input.incoming_terms, queries.front(), *scope, graph.get(),
-                                         plan->context_intent, &plan->preference);
+                                         plan->input.incoming_terms, queries.front(),
+                                         work.changed.empty() ? *scope : SourceContextScope::selected_with_omissions,
+                                         graph.get(), plan->context_intent, &plan->preference, nullptr, &context_cache);
         if (!path_diagnostic.is_null()) context["call_path"] = std::move(path_diagnostic);
         if (*scope == SourceContextScope::with_relations && results[0].contains("file_coverage")) {
             context["file_coverage"] = results[0].at("file_coverage");
@@ -3548,6 +3851,7 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
     if (materialize) {
         result["schema_version"] = "shin.source-context.v1";
         result["context"] = std::move(context);
+        if (!work.changed.empty()) result["changed_candidates_omitted"] = work.changed.size();
         result["collection_ms"] = collection_ms;
     }
     require(result.dump().size() <= (materialize ? 128 : 512) * 1024, "source-discovery-output-limit");

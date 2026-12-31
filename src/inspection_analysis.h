@@ -10,6 +10,7 @@ void inspection_option(Json& analysis, std::string_view option, std::string_view
 // Internal second leg of a comparison. The public inspection grammar never
 // accepts caller-provided lookup keys or an unscoped file search.
 Json contract_lookup_request(const Json& items, bool& truncated);
+bool valid_contract_keys(const Json& keys);
 bool valid_contract_lookup(const Json& analysis);
 bool matching_contract_sites(const Json& a, const Json& b);
 bool contract_source_path(std::string_view path, const Json& keys);

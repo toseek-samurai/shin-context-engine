@@ -1,6 +1,7 @@
 #pragma once
 
 #include "context_types.h"
+#include "snapshot_audit.h"
 
 namespace shin::context {
 
@@ -27,7 +28,7 @@ struct VerifiedSnapshot {
     std::string generator_version;
     Json row_counts = Json::object();
     std::map<std::string, std::string> sources;
-    std::map<std::string, std::string> source_facts;
+    SnapshotSourceNames source_facts;
     std::map<std::string, SnapshotFile> files;
     // Byte observations from this load, reusable only with matching metadata
     // and the same output root; callers still fence content before completion.
@@ -48,7 +49,8 @@ VerifiedSnapshot load_verified_snapshot(
     const fs::path& out_root,
     std::uintmax_t maximum_payload_bytes = std::numeric_limits<std::uintmax_t>::max(),
     std::uintmax_t maximum_file_bytes = std::numeric_limits<std::uintmax_t>::max(),
-    const std::function<void(std::string_view)>& consume = {});
+    const std::function<void(std::string_view)>& consume = {},
+    const ReaderSourceAudit& audit = {});
 // Callers must reserve these reader slots. Ordered byte consumers always
 // use load_verified_snapshot.
 inline constexpr unsigned kRefreshSnapshotReaders = 4;

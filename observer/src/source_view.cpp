@@ -289,6 +289,17 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         std::array<bool, 12> witness{};
         if (!incoming && native.contains("results") && native.at("results").size() == 1) {
             const auto question = native.at("results").front().value("query", "");
+            // Promote at most one otherwise displaced site. Preserve the
+            // first result, verified operations and incoming-call ordering.
+            for (std::size_t i = 0; i < bodies.size(); ++i) {
+                const auto& site = bodies[i];
+                if (site.at("role") == "selected" && site.at("state") == "complete" &&
+                    shin::context::named_owner_excerpt(question, site.at("path").get_ref<const std::string&>(),
+                                                        site.at("text").get_ref<const std::string&>())) {
+                    witness[i] = true;
+                    break;
+                }
+            }
             for (const auto& target : bodies) {
                 if (target.value("role", "") != "related" || !target.contains("source_line") ||
                     !target.contains("source_path")) continue;
@@ -309,7 +320,8 @@ SourceViewProjection project_source_view(const Json& result, std::size_t maximum
         const auto rank = [&](std::size_t i) {
             const auto& body = bodies[i];
             const auto origin = body.value("range_origin", "");
-            if (!incoming && (origin == "operation-window" || body.value("guarded_operation", false))) return 0;
+            if (!incoming && (origin == "operation-window" || origin == "test-declaration-window" ||
+                              origin == "test-assertion-window" || body.value("guarded_operation", false))) return 0;
             if (body.value("role", "") == "related") {
                 if (incoming)
                     return origin == "declared-reference-site" ? 0 : 5;

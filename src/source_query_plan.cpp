@@ -378,6 +378,11 @@ SourceQueryPlan::SourceQueryPlan(const RuntimeOptions& options, sqlite3* raw, co
                                  bool allow_graph, bool has_jsx)
     : input(std::move(parsed)), preference{input.focus, {}}, context_intent(input.intent) {
     auto& [terms, distinct_paths_first, incoming_terms, workspace_configuration, operation, focus, intent] = input;
+    if (test_focus(focus)) {
+        passage_query.emplace(raw, query, false, false);
+        preference.test_terms = &*passage_query;
+        return;
+    }
     const bool eligible = allow_graph && !workspace_configuration && !operation && !preference.prefers_files();
     const ScopedQuestion question(query);
     const auto clause = question.file.empty() ? std::string_view(query) : std::string_view(question.clause);
@@ -439,16 +444,27 @@ SourceQueryPlan::SourceQueryPlan(const RuntimeOptions& options, sqlite3* raw, co
                 incoming_terms = terms;
         }
     }
+    // In prose a mixed-case word may modify a common noun. Only relax
+    // the unbound hint, never an explicit name or a resolved declaration.
+    const bool modifier = [&] {
+        if (subject.empty() || intent != QuestionIntent::implementation || !eligible ||
+            !preference.declarations.empty() || !is_ascii_upper(subject.front()) ||
+            clause.find('`') != clause.npos || subject.find_first_of("_$") != subject.npos) return false;
+        static const re2::RE2 category(
+            R"((?i)^\s+(?:files?|formats?|languages?|scripts?|code|types?|extensions?|plugins?|modules?|objects?|clients?|requests?|responses?|payloads?|documents?|expressions?|values?|fields?)\b)");
+        return re2::RE2::PartialMatch(clause.substr(subject.data() - clause.data() + subject.size()), category);
+    }();
+    const bool descriptive = intent == QuestionIntent::implementation && (subject.empty() || modifier);
     if (!operation && !workspace_configuration && !preference.prefers_files() && preference.declarations.empty() &&
         (intent == QuestionIntent::implementation || intent == QuestionIntent::definition ||
          (intent == QuestionIntent::literal && distinct_paths_first)) && terms.size() >= 2) {
         const bool constraint = intent == QuestionIntent::literal && source_question_constraint(query);
-        passage_query.emplace(raw, query, intent == QuestionIntent::implementation && subject.empty(), constraint);
+        passage_query.emplace(raw, query, descriptive, constraint);
         if (passage_query->active() || passage_query->concepts().active() || passage_query->has_constraint() ||
             passage_query->has_operation())
             preference.passages = &*passage_query;
     }
-    if (allow_graph && intent == QuestionIntent::implementation && subject.empty())
+    if (allow_graph && descriptive)
         preference.owner_index = &terminology;
     if (allow_graph && preference.passages && preference.passages->concepts().active()) {
         preference.terminology = terminology.select(*preference.passages);
@@ -468,7 +484,31 @@ SourceQueryPlan::SourceQueryPlan(const RuntimeOptions& options, sqlite3* raw, co
             R"((?i)\b(docs?|documentation|documented|guides?|examples?|samples?|tutorials?|tests?|specs?|mocks?|fixtures?|changelog|release notes|without|excluding|except|never|not|avoid|cannot)\b|n't)");
         preference.balance_code = !re2::RE2::PartialMatch(query, other_focus);
     }
-    if (eligible && !subject.empty() && intent == QuestionIntent::implementation &&
+    if (preference.balance_code && preference.passages && descriptive && !incoming_terms && !request)
+        preference.actions.prepare(*preference.passages, clause);
+    if (preference.balance_code && intent == QuestionIntent::implementation && !request &&
+        !incoming_terms && !preference.actions.active() && distinct_paths_first && passage_query &&
+        clause.find_first_of("/\\_`#\"'") == clause.npos && clause.find("::") == clause.npos) {
+        preference.separate_owners = passage_query->multi_operation(clause);
+        // One compound can qualify a client or stand for an unresolved
+        // subject in a question spanning multiple operations.
+        static const re2::RE2 family(
+            R"(\b([A-Z][A-Za-z0-9]*[a-z][A-Z][a-z][A-Za-z0-9]*)\s+(?i:calls?|clients?|requests?|connections?|drivers?|adapters?|libraries|library|transports?|operations?|(execute|send|handle|run|receive|build))\b)");
+        auto rest = clause;
+        std::string_view word, verb;
+        if (re2::RE2::FindAndConsume(&rest, family, &word, &verb) && word.size() >= 5 && word.size() <= 64 &&
+            !re2::RE2::PartialMatch(rest, family) && (word.data() == clause.data() || word.data()[-1] != '.') &&
+            (verb.empty() || (preference.separate_owners && word == subject))) {
+            preference.family = to_lower(std::string(word));
+            preference.family_verb = to_lower(std::string(verb));
+        }
+        if (preference.separate_owners) {
+            static const re2::RE2 bounded(
+                R"((?i)\b(?:size|length|body|buffer|payload|bytes?|messages?|responses?|requests?)\s+(?:size\s+)?limits?\b)");
+            preference.size_guard = re2::RE2::PartialMatch(clause, bounded);
+        }
+    }
+    if (eligible && !subject.empty() && !modifier && intent == QuestionIntent::implementation &&
         preference.target_file.empty() && preference.declarations.empty() && !incoming_terms)
         preference.unbound_name = subject;
 }
@@ -512,7 +552,8 @@ void SourceQueryPlan::prepare_context(sqlite3* raw, const std::string& query, co
         if (description.seeks_guard()) passage_query.emplace(std::move(description));
     }
     if (context_intent == QuestionIntent::implementation && passage_query && preference.declarations.empty() &&
-        preference.target_file.empty() && passage_query->multi_operation(query))
+        preference.target_file.empty() &&
+        (passage_query->multi_operation(query) || preference.actions.active()))
         preference.operations = &*passage_query;
     // A named definition bypasses lexical ranking. Its implementation
     // still needs the original operands when choosing a second excerpt.

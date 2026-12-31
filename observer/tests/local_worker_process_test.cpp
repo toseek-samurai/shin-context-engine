@@ -12,6 +12,10 @@
 #include <limits>
 #include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <poll.h>
+#include <sys/socket.h>
+#endif
 #ifdef __linux__
 #include <time.h>
 #endif
@@ -145,6 +149,20 @@ void resident_frame_checks() {
     metric["reader_wait_ms"] = {{"path", 0.5}};
     check(!test::valid_resident_metric(timed), "unknown reader timing accepted");
     metric.erase("reader_wait_ms");
+    const Json cpu{{"source", 0.125}, {"documents", 1.0}};
+    auto measured = parse_json(LocalResidentFrame::reply(rpc, true, Clock::now(),
+        Json{{"thread_cpu_ms", cpu}}).payload);
+    check(test::valid_resident_metric(measured) && measured.at("metric").at("thread_cpu_ms") == cpu &&
+          !measured.at("metric").contains("reader_wait_ms"), "CPU time was lost or charged as wait");
+    for (const auto& invalid : {Json{{"query", 1}}, Json{{"source", "private"}},
+                                Json{{"documents", -1}}, Json{{"source", 60001}}, Json::object()}) {
+        measured["metric"]["thread_cpu_ms"] = invalid;
+        check(!test::valid_resident_metric(measured), "invalid worker CPU measurement accepted");
+        const auto filtered = parse_json(LocalResidentFrame::reply(rpc, true, Clock::now(),
+            Json{{"thread_cpu_ms", invalid}}).payload);
+        check(test::valid_resident_metric(filtered) && !filtered.at("metric").contains("thread_cpu_ms"),
+              "invalid CPU value exported by worker");
+    }
     metric["query"] = "private";
     check(!test::valid_resident_metric(timed), "unknown top-level metric accepted");
     auto& text = rpc.at("result").at("text").get_ref<std::string&>();
@@ -183,6 +201,49 @@ Json query(const LocalProjectRequest& request) {
         {"path", ""}, {"record", ""}, {"snapshot", ""}});
     return result;
 }
+#ifdef __APPLE__
+void delayed_consumer(const fs::path& executable, LocalProjectRequest request) {
+    using namespace std::chrono_literals;
+    request.root = request.root.parent_path() / "delayed-consumer";
+    ensure_private_directory(request.root);
+    std::string lines;
+    for (int i = 0; i < 180; ++i)
+        lines += "article " + std::to_string(i) + " contains an independent observation for the next shipment.\n";
+    write(request.root / "ledger.txt", lines);
+    check(local_project(request).at("local_ready") == true, "delayed consumer fixture");
+    const auto narrow = executable.parent_path() / "narrow-worker.exe";
+    fs::copy_file(executable, narrow);
+    for (bool limited : {false, true}) {
+        LocalWorkerProcess worker(limited ? narrow : executable, LocalWorkerRole::resident);
+        worker.send(preparation(request), deadline());
+        const auto ready = worker.receive(deadline());
+        auto read = query(request);
+        read.update({{"command", "read"}, {"query", ""}, {"path", "ledger.txt"},
+                     {"snapshot", ready.at("preparation").at("snapshot_id")}});
+        worker.send(read, deadline());
+        // Leave the first bytes in the socket beyond the writer's deadline.
+        pollfd input{static_cast<int>(worker.readiness().native), POLLIN, 0};
+        check(::poll(&input, 1, 5000) == 1 && (input.revents & POLLIN), "missing first reply bytes");
+        std::this_thread::sleep_for(2250ms);
+        if (limited) {
+            const auto until = deadline(4);
+            for (;;) {
+                const auto result = worker.poll();
+                check(!result.frame, "a failed write appended a second frame to a partial reply");
+                if (result.ended) break;
+                check(Clock::now() < until, "interrupted stream remained open");
+                std::this_thread::sleep_for(5ms);
+            }
+        } else {
+            const auto result = worker.receive(deadline());
+            check(result.at("response").at("ok") && result.at("response").at("request_id") == "fixture" &&
+                  result.dump().size() > 8192, "delayed coordinator lost a bounded resident response");
+            worker.send(query(request), deadline());
+            check(worker.receive(deadline()).at("response").at("ok"), "delayed response corrupted the next call");
+        }
+    }
+}
+#endif
 Json refresh(const LocalProjectRequest& request, const fs::path& executable,
              const std::function<void(const Json&)>& progress = {}) {
     LocalWorkerProcess child(executable, LocalWorkerRole::refresh);
@@ -287,6 +348,9 @@ void scenario() {
         write(project->root / "quota.cpp", project == &first ? "int quotaLimit() { return 17; }\n" : "int quotaLimit() { return 99; }\n");
         project->command = "init"; check(local_project(*project).at("local_ready") == true, "init failed");
     }
+#ifdef __APPLE__
+    delayed_consumer(executable, first);
+#endif
     {
         LocalRefreshPool pool;
         auto a = first, b = second;
@@ -453,6 +517,13 @@ void scenario() {
         start["preload"] = true;
         const Json commit{{"kind", "published"}, {"snapshot", result.at("observation").at("snapshot_id")},
                           {"live_qualification", result.at("live_qualification")}};
+        for (const auto* flag : {"parallel_audit", "parallel_cache"}) for (auto invalid : {preparation(first), start}) {
+            invalid[flag] = true;
+            bool refused = false;
+            try { LocalResidentWorker worker(invalid); }
+            catch (const Error& error) { refused = error.code == "resident-frame-invalid"; }
+            check(refused, "worker allowed an unbound helper or combined it with publication preload");
+        }
         for (const bool warm : {false, true}) for (const bool valid : {false, true}) {
             LocalWorkerProcess handoff(executable, LocalWorkerRole::resident);
             handoff.send(start, deadline());
@@ -578,6 +649,11 @@ int main(int argc, char** argv) {
             const bool persistent = role == "_refresh-worker" || role == "_resident-worker";
             check(persistent ? policy && std::string_view(policy) == "1" : !policy,
                   "worker allocator policy crossed a role boundary");
+            if (fs::path(argv[0]).filename() == "narrow-worker.exe") {
+                constexpr int capacity = 4096;
+                check(::setsockopt(STDOUT_FILENO, SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)) == 0,
+                      "cannot force a short write in the fixture");
+            }
         }
 #endif
         if (argc == 2 && fs::path(argv[0]).filename() == "progress-fixture.exe") return progress_timeout_worker();

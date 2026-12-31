@@ -104,12 +104,12 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load(RuntimeOptions 
 }
 
 std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_for_qualification(
-    RuntimeOptions options, SnapshotLoadLimits limits, VerifiedSnapshot& observation) {
-    return load_impl(std::move(options), limits, nullptr, &observation);
+    RuntimeOptions options, SnapshotLoadLimits limits, VerifiedSnapshot& observation, const ReaderSourceAudit& audit) {
+    return load_impl(std::move(options), limits, nullptr, &observation, audit);
 }
 
 std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOptions options, SnapshotLoadLimits limits,
-    const VerifiedSnapshot* observation, VerifiedSnapshot* admission) {
+    const VerifiedSnapshot* observation, VerifiedSnapshot* admission, const ReaderSourceAudit& audit) {
     if (options.force_source_scan || options.generated_snapshot || limits.maximum_file_bytes == 0 ||
         limits.maximum_payload_bytes == 0 || limits.maximum_file_bytes > limits.maximum_payload_bytes ||
         limits.maximum_payload_bytes > 1024ULL * 1024ULL * 1024ULL)
@@ -122,7 +122,7 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     const auto append = [&](std::string_view bytes) { backing->append(bytes); };
     std::optional<VerifiedSnapshot> loaded;
     if (!observation) {
-        loaded = load_verified_snapshot(options.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes, append);
+        loaded = load_verified_snapshot(options.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes, append, audit);
         observation = &*loaded;
     } else {
         if (observation->out_root != options.out_root)

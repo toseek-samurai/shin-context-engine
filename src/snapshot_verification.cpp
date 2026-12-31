@@ -306,7 +306,8 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
                                  const std::function<void(std::string_view)>& consume,
                                  unsigned readers,
                                  const std::function<void()>& independent_audit = {},
-                                 bool capture_segments = false) {
+                                 bool capture_segments = false,
+                                 const ReaderSourceAudit& audit = {}) {
     if (shin::generated_io::publication_in_progress(out_root)) {
         throw CliError(
             "publication-incomplete", "index",
@@ -543,8 +544,20 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
         for (std::size_t i = 0; i < order.size(); ++i)
             snapshot.fingerprints.emplace(order[i]->path, std::move(verified[i]));
     } else {
-        for (const auto& [path, file] : snapshot.files)
-            snapshot.fingerprints.emplace(path, verify_file(file));
+        const auto stream = [&] {
+            for (const auto& [path, file] : snapshot.files)
+                snapshot.fingerprints.emplace(path, verify_file(file));
+        };
+        // An ordered consumer has one writer. After the manifest, layout
+        // and budget gates, the owner can independently audit live files.
+        // It sees no artifact bytes or provisional fingerprints.
+        if (consume && audit && payload_bytes - manifest_bytes >= kConcurrentSnapshotBytes &&
+            worker_count_for_items(kRefreshSnapshotReaders) == kRefreshSnapshotReaders) {
+            auto artifacts = std::async(stream);
+            const ScopedWorkerLimit limit(2);
+            audit(snapshot.snapshot_id, manifest_content, snapshot.source_facts);
+            artifacts.get();
+        } else stream();
     }
     verify_snapshot_filesystem(out_root, expected_files);
     if (concurrent) {
@@ -561,8 +574,9 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
 VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
                                         std::uintmax_t maximum_payload_bytes,
                                         std::uintmax_t maximum_file_bytes,
-                                        const std::function<void(std::string_view)>& consume) {
-    return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, consume, 1);
+                                        const std::function<void(std::string_view)>& consume,
+                                        const ReaderSourceAudit& audit) {
+    return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, consume, 1, {}, false, audit);
 }
 
 VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root, std::uintmax_t maximum_payload_bytes,

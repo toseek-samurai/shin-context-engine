@@ -54,7 +54,19 @@ struct Map {
     std::vector<Cluster> groups;
     std::vector<Flow> flows;
     std::size_t files = 0, links = 0, pairs = 0, offset = 0, total = 0;
-    std::size_t outside = 0;
+    std::size_t outside = 0, same_file = 0;
+    std::size_t portal = 0, branch_offset = 0;
+    std::string branch{};
+    std::size_t initial_group() const {
+        if (!flows.empty()) {
+            // Even when the largest directory is isolated, highlight a real
+            // connection on arrival. Preserve an explicit choice on Back.
+            return flows.front().from;
+        }
+        if (!branch.empty()) return portal;
+        for (std::size_t i = 0; i < groups.size(); ++i) if (groups[i].outside()) return i;
+        return 0;
+    }
 };
 enum class Operation { search, inspect, preview, map };
 struct Request {
@@ -97,6 +109,13 @@ inline Map decode_map(const Json& inventory, const Request& job, const Pin& pin)
     map.files = data.at("files").get<std::size_t>();
     map.links = data.at("links").get<std::size_t>();
     map.pairs = data.at("pairs").get<std::size_t>();
+    // This explanatory counter is optional. Absence must never imply
+    // that every link is local or hide an otherwise verified page.
+    if (data.contains("same_file")) {
+        require(data.at("same_file").is_number_unsigned());
+        map.same_file = data.at("same_file").get<std::size_t>();
+    }
+    require(map.same_file <= map.links && map.pairs <= map.links - map.same_file);
     map.offset = job.offset;
     map.total = data.at("total").get<std::size_t>();
     require(map.offset <= map.total && data.at("items").size() <= map.total - map.offset &&
@@ -113,6 +132,22 @@ inline Map decode_map(const Json& inventory, const Request& job, const Pin& pin)
         files -= n;
         links -= internal;
         map.groups.push_back({path, n, internal, !folder.empty()});
+        if (row.contains("branch_offset")) {
+            require(row.contains("branch") && row.at("branch_offset").is_number_unsigned());
+            map.branch_offset = row.at("branch_offset").get<std::size_t>();
+            require(map.branch_offset < n - 1 && map.branch_offset <= 1000000);
+        }
+        if (row.contains("branch")) {
+            require(map.branch.empty() && !folder.empty() && internal && n >= 2 && !map.pairs && map.links > map.same_file &&
+                    row.at("branch").is_number_unsigned());
+            const auto cut = row.at("branch").get<std::size_t>();
+            require(cut >= folder.size() && cut <= 1024 && cut < file.size() && file[cut] == '/' &&
+                    cut + 1 < file.size() && file.find("//") == file.npos && file.find("/../") == file.npos &&
+                    file.find("/./") == file.npos && file.find('\\') == file.npos &&
+                    !file.starts_with("../") && !file.starts_with("./"));
+            map.portal = map.groups.size() - 1;
+            map.branch = file.substr(0, cut);
+        }
         if (row.contains("outside")) {
             const auto& other = row.at("outside");
             require(other.is_array() && other.size() == 3 &&

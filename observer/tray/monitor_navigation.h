@@ -16,7 +16,7 @@ enum MonitorAction : int {
     remove_shin = 184, check_updates = 110, last_update_result = 111, review_update = 86,
     graph_open = 190, graph_back, graph_find, graph_results, graph_more, graph_focus, graph_next_site,
     graph_forward, graph_previous, graph_home, graph_match, graph_node, graph_related, graph_more_groups, graph_enter,
-    graph_zoom_in, graph_zoom_out, graph_tour, graph_pause, graph_skip, graph_exit, graph_fit
+    graph_zoom_in, graph_zoom_out, graph_tour, graph_pause, graph_skip, graph_exit, graph_reveal, graph_fit
 };
 enum class ProjectPage { overview, settings, exclusions, disconnect };
 ProjectPage project_view = ProjectPage::overview;

@@ -101,7 +101,6 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
             }
         }
     }
-    std::set<std::string> headers;
     for (const auto& entry : syntax.relations) {
         if (entry.domain != SyntaxRelationDomain::native_header ||
             entry.name.find_first_of(":\\\r\n") != std::string::npos || entry.name.starts_with('/')) continue;
@@ -117,10 +116,9 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
             if (base.empty()) break;
             base = base.parent_path();
         }
-        if (choices.size() != 1) continue;
-        const auto& header = *choices.begin();
-        relations.direct.push_back({path, "source-include", entry.name, entry.name, "", header, entry.line});
-        if (header.ends_with(".h")) headers.insert(header);
+        if (choices.size() > 1) continue;
+        relations.native.push_back({NativeDirective::header, entry.name,
+                                    choices.empty() ? std::string{} : *choices.begin(), entry.line});
     }
     // The per-file cache stores binding slots, independent of the syntax
     // pass's interleaving of declarations, implements clauses and calls.
@@ -137,13 +135,14 @@ void apply_structure_relations(const SyntaxFacts& syntax, const std::string& pat
                 break;
             case SyntaxRelationDomain::native_header: continue;
             case SyntaxRelationDomain::native_function:
-                if (!syntax.complete || headers.size() > 16) continue;
-                for (const auto& header : headers) {
-                    const auto abi = "member:c-api:" + header;
-                    if (entry.definition)
-                        relations.bindings.push_back({abi, entry.name, path, "", entry.line, entry.end_line, "syntax-declaration"});
-                    else relations.references.push_back({abi, path, entry.name, entry.line, "source-call"});
-                }
+                if (syntax.complete)
+                    relations.native.push_back({entry.definition ? NativeDirective::declaration : NativeDirective::call,
+                                                entry.name, {}, entry.line, entry.end_line});
+                continue;
+            case SyntaxRelationDomain::unreal_module:
+                if (syntax.complete)
+                    relations.native.push_back({entry.definition ? NativeDirective::module : NativeDirective::dependency,
+                                                entry.name, {}, entry.line});
                 continue;
             case SyntaxRelationDomain::typed_member:
                 scope = entry.qualifier;

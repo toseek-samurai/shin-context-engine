@@ -113,6 +113,7 @@ read/inspect following a query, also pass its `request_trace.request_id` as
 A status with `query_available=true` and `next_action=shin_query` permits one useful
 query while `local_ready=false`. `project_state=qualified` with
 `reader_state=warming` means its in-memory reader is starting.
+With `reader_state=standby`, the useful query starts that reader on demand.
 `project_state=refreshing` with `reader_state=waiting-for-qualification` means
 background qualification is pending. Submit the useful query once. The
 20-second readiness budget includes time queued in the adapter. Search and

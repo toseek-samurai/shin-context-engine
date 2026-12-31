@@ -40,7 +40,15 @@ inline bool valid_resident_metric(const Json& frame) {
                                    "notifications", "inventory", "source_check"};
     const bool waits = metric.contains("reader_wait_ms");
     if (waits && !timings(metric.at("reader_wait_ms"), wait_keys)) return false;
-    return metric.size() == 5u + static_cast<unsigned>(phases) + static_cast<unsigned>(waits);
+    constexpr std::array cpu_keys{"source", "documents"};
+    const bool cpu = metric.contains("thread_cpu_ms");
+    if (cpu) {
+        const auto& values = metric.at("thread_cpu_ms");
+        if (!timings(values, cpu_keys) ||
+            std::any_of(values.begin(), values.end(), [](const Json& ms) { return ms > 60000; })) return false;
+    }
+    return metric.size() == 5u + static_cast<unsigned>(phases) + static_cast<unsigned>(waits) +
+        static_cast<unsigned>(cpu);
 }
 
 } // namespace shin::observer::test

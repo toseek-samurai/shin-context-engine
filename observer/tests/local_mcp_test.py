@@ -321,8 +321,27 @@ class McpTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(state))
         workspace = self.home / 'projects' / hashlib.sha256(str(self.root).encode()).hexdigest()
         child = self.adapter()
+        # Hold all five useful slots. A status probe must leave their PIDs
+        # intact. A subsequent useful query is allowed to reuse a slot.
+        for root in others:
+            self.assertTrue(self.raw('query', query='readLimit', root=root)['ok'])
+        before = self.raw('service-status')['result']
+        standby = self.tool(child, 'shin_status', {}, timeout=2)
+        self.assertTrue(standby['ok'] and standby['query_available'], standby)
+        self.assertFalse(standby['local_ready'] or standby['retrieval_ready'])
+        self.assertEqual(standby['reader_state'], 'standby')
+        self.assertEqual(standby['project_state'], 'qualified')
+        self.assertEqual(standby['recovery']['diagnostic']['reason'], 'reader-standby')
+        self.assertNotIn('snapshot_id', standby)
+        self.assertNotIn('source_context', standby)
+        self.assertEqual(standby['next_action'], 'shin_query')
+        after = self.raw('service-status')['result']
+        self.assertEqual({r['pid'] for r in before['resident_projects']}, {r['pid'] for r in after['resident_projects']})
+        self.assertEqual(before['resident_evictions'], after['resident_evictions'])
         with (workspace / 'index/docs/kb/.shin-context.lock').open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            request_id = self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {'query': 'readLimit'}})
+            self.wait_service_state(lambda s: s['waiting_requests'] == 1)
             status = self.tool(child, 'shin_status', {}, timeout=2)
             self.assertTrue(status['ok'], status)
             self.assertEqual(status['state'], 'preparing')
@@ -334,8 +353,6 @@ class McpTests(unittest.TestCase):
             self.assertEqual(status['next_action'], 'shin_query')
             self.assertNotIn('error', status)
             self.assertNotIn('snapshot_id', status)
-            request_id = self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {'query': 'readLimit'}})
-            self.wait_service_state(lambda s: s['waiting_requests'] == 1)
         response = self.response(child, request_id, timeout=20)['result']
         self.assertFalse(response['isError'], response)
         result = json.loads(response['content'][0]['text'])
@@ -395,6 +412,10 @@ class McpTests(unittest.TestCase):
             self.assertEqual(result['error']['code'], 'project-updating')
             self.assertEqual(result['error']['diagnostic']['wait_limit_ms'], 20000)
             self.assertFalse(result['error']['diagnostic']['execution_started'])
+            waits = result['error']['diagnostic']['admission_wait_ms']
+            self.assertEqual(result['recovery']['diagnostic']['admission_wait_ms'], waits)
+            self.assertGreater(sum(waits.values()), 0)
+            self.assertNotIn('source_check', waits)
             self.assertNotIn('snapshot_id', result)
             self.assertNotIn('source_context', result)
             request_id = self.send(child, 'tools/call', {'name':'shin_query','arguments':{'query':'readLimit'}})
@@ -405,12 +426,14 @@ class McpTests(unittest.TestCase):
             self.wait_service_state(lambda s: s['waiting_requests'] == 0)
 
     def adapter(self, root=None, roots=None, executable=MCP, config=None, client='command-code',
-                protocol_version='2025-11-25', probe_discovery=False):
+                protocol_version='2025-11-25', probe_discovery=False, close_stderr=False):
         argv = [str(executable), '--home', str(self.home)]
         if config:
             argv += ['--client-config',str(config),'--client-format',client]
         for selected in roots or [root or self.root]:
             argv += ['--root', str(selected)]
+        if close_stderr:
+            argv = ['/bin/sh', '-c', 'exec 2>&-; exec "$@"', 'launcher', *argv]
         child = subprocess.Popen(argv,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**os.environ, 'PATH': '', 'LC_ALL': 'C'})
@@ -439,6 +462,11 @@ class McpTests(unittest.TestCase):
         child.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         child.stdin.flush()
         return child
+
+    def test_closed_stderr_keeps_stdio_notifications_private(self):
+        child = self.adapter(close_stderr=True)
+        self.assertIn('result', self.rpc(child, 'ping', {}))
+        self.finish_adapter(child)
 
     def test_discovery_probe_falls_back_to_version_negotiated_initialize(self):
         for version in ('2024-11-05', '2025-11-25'):
@@ -1945,6 +1973,7 @@ class McpTests(unittest.TestCase):
             'project': second['project'], 'query': 'readLimit'}})
         # A control call completes after the reader has enqueued the query.
         self.assertIn('result', self.rpc(child, 'ping', {}, timeout=2))
+        self.assertEqual(select.select([listener], [], [], 0.1)[0], [])
         self.live_config(config, [self.root])
         for request, connection in held:
             self.notify_cancel(child, request)
@@ -2155,14 +2184,24 @@ class McpTests(unittest.TestCase):
     def test_contract_lookup_rechecks_both_grants_before_reply(self):
         self.check_contract_grants(lookup=True)
 
-    def check_contract_grants(self, lookup):
+    def test_contract_comparison_rechecks_explicit_schema_grant_before_reply(self):
+        self.check_contract_grants(lookup=False, via=True)
+
+    def check_contract_grants(self, lookup, via=False):
         peer = self.base / 'peer'
         peer.mkdir()
         (peer / 'README.md').write_text('# Peer\n')
         self.init(root=peer)
+        roots = [self.root, peer]
+        if via:
+            schema = self.base / 'schema'
+            schema.mkdir()
+            (schema / 'README.md').write_text('# Contract\n')
+            self.init(root=schema)
+            roots.append(schema)
         listener = self.delayed_service()
         config = self.base / 'agent.json'
-        self.live_config(config, [self.root, peer])
+        self.live_config(config, roots)
         child = self.adapter(config=config)
         handle = {r['root']: r['project'] for r in self.tool(child, 'shin_projects', {})['projects']}
         token = 'fnv1a64:0123456789abcdef'
@@ -2174,18 +2213,21 @@ class McpTests(unittest.TestCase):
         target = selection(peer)
         if lookup:
             target.pop('path')
+        if via:
+            target['openapi'] = dict(selection(schema), path='routes.yaml')
         request_id = self.send(child, 'tools/call', {'name': 'shin_inspect', 'arguments':
                                dict(selection(self.root), compare_contracts=target)})
-        key = dict(protocol='kafka', role='producer', name='alerts')
-        for root in (self.root, peer):
+        key = (dict(protocol='http', role='client', method='GET', name='/alerts') if via else
+               dict(protocol='kafka', role='producer', name='alerts'))
+        for root in roots:
             connection, request = self.accept_service_request(listener)
             self.assertEqual(request['command'], 'inspect')
             self.assertEqual(request['root'], str(root))
-            if root == peer:
+            if root == roots[-1]:
                 if lookup:
                     self.assertEqual(request['path'], '')
                     self.assertEqual(request['analysis'], {'view': 'contract-lookup', 'keys': [key]})
-                self.live_config(config, [peer])
+                self.live_config(config, [self.root, peer] if via else [peer])
             reply = {k: request[k] for k in ('schema_version', 'request_id', 'observer_version', 'core_version')}
             reply.update(ok=True, result={'ok': True, 'root': str(root), 'snapshot_id': token,
                 'source_inventory': {'path': request['path'], 'snapshot_id': token, 'live_source_verified': True,
@@ -2197,6 +2239,525 @@ class McpTests(unittest.TestCase):
         result = self.response(child, request_id)['result']
         self.assertEqual(json.loads(result['content'][0]['text'])['error']['code'], 'mcp-project-denied')
         self.assertNotIn('withheld-peer-data', json.dumps(result))
+
+    def test_managed_http_methods_before_paging_and_annotation_shadowing(self):
+        api, spec = self.base / 'api', self.base / 'schema'
+        api.mkdir()
+        spec.mkdir()
+        self.roots.extend((api, spec))
+        # Different verbs on the same path must not displace the last
+        # matching site. Exercise both directions and independent OpenAPI.
+        (self.root / 'requests.ts').write_text(
+            ''.join(f"function save{i}(){{return fetch('/items', {{method:'POST'}});}}\n" for i in range(16))
+            + "function list(){return fetch('/items');}\n")
+        (self.root / 'single.ts').write_text("fetch('/items');\n")
+        (api / 'Many.java').write_text('class Many {\n' + ''.join(
+            f' @PostMapping("/items") void save{i}() {{}}\n' for i in range(16)) +
+            ' @GetMapping("/items") void list() {}\n}\n')
+        (api / 'One.java').write_text('class One { @GetMapping("/items") void list() {} }\n')
+        (spec / 'openapi.yaml').write_text('openapi: 3.0.1\npaths:\n  /items:\n    get:\n      operationId: items\n')
+        local = '@interface GetMapping {}\n'
+        api_type = '@RequestMapping("/items") class Store { @GetMapping void list() {} }\n'
+        for name, text in [('Before', local + api_type), ('After', api_type + local),
+                           ('Full', local + api_type.replace('@GetMapping', '@org.springframework.web.bind.annotation.GetMapping'))]:
+            (api / (name + '.java')).write_text('import org.springframework.web.bind.annotation.RequestMapping;\n' + text)
+        for root in self.roots:
+            self.init(root=root)
+        self.start()
+        child = self.adapter(roots=self.roots)
+        refs = {}
+        for row in self.tool(child, 'shin_projects', {})['projects']:
+            result = self.tool(child, 'shin_query', {'project': row['project'], 'query': 'items'})
+            refs[Path(row['root'])] = dict(project=row['project'], snapshot=result['mcp_snapshot'])
+
+        def compare(root, source, other, filename):
+            target = dict(refs[other], path=filename, openapi=dict(refs[spec], path='openapi.yaml'))
+            result = self.tool(child, 'shin_inspect', dict(refs[root], path=source, compare_contracts=target))
+            self.assertTrue(result['ok'], result)
+            return result['contract_comparison']
+
+        for root, source, peer, path, line in [(self.root, 'single.ts', api, 'Many.java', 18),
+                                               (api, 'One.java', self.root, 'requests.ts', 17),
+                                               (self.root, 'single.ts', api, 'Full.java', 3)]:
+            report = compare(root, source, peer, path)
+            self.assertEqual((report['observed_pairs'], report['peer_remaining']), (1, 0), report)
+            self.assertEqual(report['http_routes'][0]['status'], 'static-candidate')
+            self.assertEqual(report['matches'][0]['peer_line'], line)
+        for filename in ('Before.java', 'After.java'):
+            report = compare(self.root, 'single.ts', api, filename)
+            self.assertEqual(report['matches'], [])
+            self.assertEqual(report['http_routes'][0]['steps'][2]['state'], 'not-observed')
+        self.finish_adapter(child)
+
+    def test_managed_http_route_evidence_and_ambiguity(self):
+        api, spec, competing = (self.base / name for name in ('api', 'schema', 'competing'))
+        route = '/shipping/parcels'
+        schema = 'openapi: 3.0.1\npaths:\n  /shipping/parcels:\n    get:\n      operationId: parcels\n'
+        handler = ('@RequestMapping("/shipping") class ParcelApi {\n'
+                   '    @GetMapping("/parcels") String list() { return ""; }\n}\n')
+        # A matching operation may appear after both the ordinary YAML
+        # observation cap and an unrelated first page of HTTP operations.
+        large = ('openapi: 3.1.0\ncomponents:\n  schemas:\n' +
+                 ''.join(f'    Box{i}: {{type: object}}\n' for i in range(600)) +
+                 'paths:\n' + ''.join(f'  /other{i}:\n    get: {{}}\n' for i in range(20)) +
+                 '  /shipping/parcels:\n    get: {}\n    post: {}\n')
+        sources = {
+            self.root: {'client.ts': 'export const parcels = () => fetch("/shipping/parcels");\n',
+                        'bulk.ts': 'fetch("/shipping/bulk");\n',
+                        'different.ts': 'fetch("/shipping/export");\n',
+                        'crowded.ts': 'fetch("/shipping/parcels");\n' * 6 + 'fetch("/shipping/next");\n',
+                        'hint.ts': 'request("/shipping/parcels");\n'},
+            api: {'ParcelApi.java': handler, 'openapi.yaml': schema,
+                  'Export.java': 'class Export { @PostMapping("/shipping/export") void create() {} }\n',
+                  'Next.java': 'class Next { @GetMapping("/shipping/next") void list() {} }\n',
+                  'Post.java': 'class Post { @PostMapping("/shipping/parcels") void create() {} }\n'},
+            spec: {'external.yaml': schema, 'wrong.yaml': schema.replace('get:', 'post:'), 'large.yaml': large},
+            competing: {'ParcelApi.java': handler, 'Elsewhere.java': handler.replace('ParcelApi', 'Elsewhere'),
+                        'openapi.yaml': schema,
+                        'Several.java': 'class Several {\n' + ''.join(
+                            f' @GetMapping("/shipping/bulk") void read{i}() {{}}\n' for i in range(7)) + '}\n'}
+        }
+        for root, files in sources.items():
+            if root != self.root:
+                root.mkdir()
+                self.roots.append(root)
+            for filename, text in files.items():
+                (root / filename).write_text(text)
+            self.init(root=root)
+        self.start()
+        child = self.adapter(roots=self.roots)
+        catalog = self.tool(child, 'shin_projects', {})['projects']
+        refs = {}
+        for row in catalog:
+            result = self.tool(child, 'shin_query', {'project': row['project'], 'query': 'shipping parcels'})
+            refs[Path(row['root'])] = {'project': row['project'], 'snapshot': result['mcp_snapshot']}
+
+        def compare(root, path, target, expected=route):
+            args = dict(refs[root], path=path, compare_contracts=target)
+            result = self.tool(child, 'shin_inspect', args)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['mcp_snapshot'], refs[root]['snapshot'])
+            report = result['contract_comparison']
+            self.assertFalse(report['runtime_verified'] or report['exhaustive'])
+            self.assertEqual(report['status'], 'compared')
+            self.assertEqual(len(report['http_routes']), 1, report)
+            trace = report['http_routes'][0]
+            self.assertEqual(trace['name'], expected)
+            self.assertEqual([step['role'] for step in trace['steps']], ['client', 'operation', 'handler'])
+            return report, trace
+
+        report, trace = compare(self.root, 'client.ts', refs[api])
+        self.assertEqual(trace['status'], 'static-candidate', report)
+        self.assertEqual(trace['method'], 'GET')
+        self.assertEqual([(s['side'], s['line']) for s in trace['steps']],
+                         [('local', 1), ('peer', 4), ('peer', 2)])
+        self.assertEqual([s['path'] for s in trace['steps'][1:]], ['openapi.yaml', 'ParcelApi.java'])
+        self.assertTrue(all(m['direction'] == 'local-to-peer' for m in report['matches']))
+        self.assertNotIn('Post.java', json.dumps(report))
+        mismatch, trace = compare(self.root, 'different.ts', refs[api], '/shipping/export')
+        self.assertFalse(mismatch['matches'])
+        self.assertEqual(trace['status'], 'method-conflict')
+        self.assertEqual(trace['steps'][2]['state'], 'different-method')
+        crowded = self.tool(child, 'shin_inspect', dict(refs[self.root], path='crowded.ts',
+                                                        compare_contracts=refs[api]))['contract_comparison']
+        self.assertTrue(crowded['truncated'])
+        self.assertEqual(len(crowded['matches']), 6)
+        self.assertEqual(crowded['http_routes'][1]['steps'][2]['state'], 'not-shown')
+        self.assertNotIn('Next.java', json.dumps(crowded))
+        named = dict(refs[api], path='ParcelApi.java')
+        operation = dict(refs[spec], path='external.yaml')
+        separate, trace = compare(self.root, 'client.ts', dict(named, openapi=operation))
+        self.assertEqual(trace['status'], 'static-candidate')
+        self.assertEqual(trace['steps'][1]['side'], 'openapi')
+        self.assertEqual({k: separate['openapi'][k] for k in operation}, operation)
+        late = dict(operation, path='large.yaml')
+        ordinary = self.tool(child, 'shin_inspect', dict(late, view='contracts'))['source_inventory']['analysis']
+        self.assertEqual((len(ordinary['items']), ordinary['remaining']), (16, 6))
+        after, trace = compare(self.root, 'client.ts', dict(named, openapi=late))
+        self.assertEqual((trace['status'], trace['steps'][1]['line']), ('static-candidate', 646))
+        self.assertEqual(after['openapi']['remaining'], 0)
+        _, trace = compare(self.root, 'hint.ts', dict(named, openapi=late))
+        self.assertEqual(trace['steps'][1]['methods'], ['GET', 'POST'])
+        self.assertEqual(trace['status'], 'ambiguous')
+        _, trace = compare(self.root, 'client.ts', dict(named, openapi=dict(refs[api], path='openapi.yaml')))
+        self.assertEqual(trace['status'], 'static-candidate')
+        reverse, trace = compare(api, 'ParcelApi.java', dict(refs[self.root], path='client.ts', openapi=operation))
+        self.assertEqual([s['side'] for s in trace['steps']], ['peer', 'openapi', 'local'])
+        self.assertEqual(reverse['matches'][0]['direction'], 'peer-to-local')
+        _, trace = compare(self.root, 'client.ts', named)
+        self.assertEqual(trace['steps'][1]['state'], 'not-observed')
+        self.assertEqual(trace['status'], 'incomplete')
+        _, trace = compare(self.root, 'client.ts', dict(named, openapi=dict(operation, path='wrong.yaml')))
+        self.assertEqual(trace['steps'][1]['state'], 'different-method')
+        self.assertEqual(trace['status'], 'method-conflict')
+        _, trace = compare(self.root, 'hint.ts', dict(named, openapi=dict(operation, path='wrong.yaml')))
+        self.assertEqual(trace['status'], 'method-conflict')
+        mismatch, trace = compare(self.root, 'client.ts', dict(refs[api], path='Post.java', openapi=operation))
+        self.assertEqual(mismatch['matches'], [])
+        self.assertEqual(trace['steps'][2]['state'], 'different-method')
+        self.assertNotEqual(trace['status'], 'static-candidate')
+        _, trace = compare(self.root, 'client.ts', refs[competing])
+        self.assertEqual(trace['status'], 'ambiguous')
+        self.assertEqual(trace['steps'][2], {'role': 'handler', 'state': 'ambiguous', 'sites': 2})
+        many, trace = compare(self.root, 'bulk.ts', refs[competing], '/shipping/bulk')
+        self.assertEqual((len(many['matches']), many['observed_pairs'], many['truncated']), (6, 7, True))
+        self.assertEqual(trace['steps'][2], {'role': 'handler', 'state': 'ambiguous', 'sites': 7})
+        _, trace = compare(self.root, 'hint.ts', refs[api])
+        self.assertNotEqual(trace['status'], 'static-candidate')
+        for bad in ({}, dict(operation, snapshot=refs[api]['snapshot']), dict(operation, extra=True),
+                    dict(operation, project='p'+'0'*64), dict(operation, path='../external.yaml')):
+            result = self.tool(child, 'shin_inspect', dict(refs[self.root], path='client.ts',
+                                                           compare_contracts=dict(named, openapi=bad)))
+            self.assertFalse(result['ok'])
+            self.assertNotIn('source_inventory', result)
+            self.assertNotIn('contract_comparison', result)
+
+        # Hold only the peer. The other source slot stays available to a
+        # third project. After publication, the old peer token must fail.
+        workspace = self.home / 'projects' / hashlib.sha256(str(api).encode()).hexdigest()
+        args = dict(refs[self.root], path='client.ts', compare_contracts=refs[api])
+        with (workspace / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (api / 'ParcelApi.java').write_text(handler.replace('/parcels', '/archived'))
+            self.wait_service_state(lambda s: all(p['root'] != str(api) for p in s['qualified_projects']))
+            request_id = self.send(child, 'tools/call', {'name': 'shin_inspect', 'arguments': args})
+            self.wait_service_state(lambda s: s['waiting_requests'] == 1)
+            live = self.tool(child, 'shin_inspect', dict(operation, view='contracts'))
+            self.assertEqual(live['mcp_snapshot'], operation['snapshot'])
+            result = json.loads(self.response(child, request_id)['result']['content'][0]['text'])
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['contract_comparison']['status'], 'unavailable')
+            self.assertEqual(result['contract_comparison']['matches'], [])
+            self.assertNotIn('ParcelApi.java', json.dumps(result))
+            self.assertEqual(result['mcp_snapshot'], args['snapshot'])
+            self.assertEqual(result['source_inventory']['analysis']['items'][0]['role'], 'client')
+        self.wait_service_state(lambda s: any(p['root'] == str(api) for p in s['qualified_projects']), timeout=12)
+        stale = self.tool(child, 'shin_inspect', args)
+        self.assertEqual(stale['error']['code'], 'source-snapshot-mismatch')
+        self.assertNotIn('source_inventory', stale)
+        new = self.tool(child, 'shin_query', {'project': refs[api]['project'], 'query': 'archived'})
+        self.assertNotEqual(new['mcp_snapshot'], refs[api]['snapshot'])
+        _, trace = compare(self.root, 'client.ts', dict(refs[api], snapshot=new['mcp_snapshot']))
+        self.assertNotEqual(trace['status'], 'static-candidate')
+
+    def test_contract_peer_wait_keeps_only_rechecked_local_evidence(self):
+        peer = self.base / 'api'
+        peer.mkdir()
+        (peer / 'README.md').write_text('# Service\n')
+        self.init(root=peer)
+        listener = self.delayed_service()
+        config = self.base / 'agent.json'
+        self.live_config(config, [self.root, peer])
+        child = self.adapter(config=config)
+        handle = {r['root']: r['project'] for r in self.tool(child, 'shin_projects', {})['projects']}
+        token = 'fnv1a64:0123456789abcdef'
+        local = {'project': handle[str(self.root)], 'snapshot': handle[str(self.root)] + '/' + token, 'path': 'client.ts'}
+        target = {'project': handle[str(peer)], 'snapshot': handle[str(peer)] + '/' + token}
+        def respond(root, error=None, revoke=False):
+            connection, request = self.accept_service_request(listener)
+            self.assertEqual(request['root'], str(root))
+            self.assertEqual(request['snapshot'], token)
+            reply = {k: request[k] for k in ('schema_version', 'request_id', 'observer_version', 'core_version')}
+            if error:
+                reply.update(ok=False, error={'code': error, 'message': 'private-peer-information'})
+            else:
+                item = dict(protocol='kafka', role='producer', name='shipping', line=3) if outcome == 'broker' else \
+                    dict(protocol='http', role='client', name='/shipping', method='GET', line=3)
+                reply.update(ok=True, result={'ok': True, 'root': str(root), 'snapshot_id': token,
+                    'source_inventory': {'path': request['path'], 'snapshot_id': token, 'live_source_verified': True,
+                        'analysis': {'view': 'contracts', 'offset': 0, 'remaining': 0, 'items': [item], 'gaps': []}}})
+            if revoke:
+                self.live_config(config, [self.root])
+            connection.sendall((json.dumps(reply)+'\n').encode())
+            connection.close()
+
+        for outcome in ('broker', 'pending', 'changed', 'stale-peer', 'denied'):
+            local['path'] = 'Send.java' if outcome == 'broker' else 'client.ts'
+            request_id = self.send(child, 'tools/call', {'name':'shin_inspect',
+                'arguments':dict(local, compare_contracts=target)})
+            respond(self.root)
+            respond(peer, 'source-snapshot-mismatch' if outcome == 'stale-peer' else 'project-updating',
+                    revoke=outcome == 'denied')
+            if outcome in ('pending', 'broker', 'changed'):
+                respond(self.root, 'source-snapshot-mismatch' if outcome == 'changed' else None)
+            reply = json.loads(self.response(child, request_id)['result']['content'][0]['text'])
+            if outcome in ('pending', 'broker'):
+                self.assertTrue(reply['ok'], reply)
+                self.assertEqual(reply['mcp_snapshot'], local['snapshot'])
+                self.assertEqual(reply['source_inventory']['analysis']['items'][0]['line'], 3)
+                self.assertEqual(reply['source_inventory']['analysis']['items'][0]['protocol'],
+                                 'kafka' if outcome == 'broker' else 'http')
+                report = reply['contract_comparison']
+                self.assertEqual(report['status'], 'unavailable')
+                self.assertEqual(report['unavailable_side'], 'peer')
+                self.assertEqual(report['reason'], 'project-updating')
+                self.assertEqual(report['matches'], [])
+                self.assertIsNone(report['observed_pairs'])
+                self.assertNotIn('flows', report)
+                self.assertNotIn('http_routes', report)
+                self.assertTrue(report['truncated'])
+                self.assertNotIn('private-peer-information', json.dumps(reply))
+            else:
+                self.assertEqual(reply['error']['code'], 'mcp-project-denied' if outcome == 'denied'
+                                 else 'source-snapshot-mismatch')
+                self.assertNotIn('source_inventory', reply)
+                self.assertNotIn('contract_comparison', reply)
+
+    def test_managed_java_topic_identity_and_listener_registration(self):
+        peer = self.base / 'inbound'
+        peer.mkdir()
+        producer = '''import depot.shared.Channels;
+import broker.MessageTemplate;
+class Send {
+    private final MessageTemplate<String> sender;
+    void dispatch(String body) {
+        sender.sendRequest(Channels.ITEMS, body);
+        sender.sendRequest(Channels.scoped(body), body);
+    }
+    void shadowed(Other Channels) { sender.sendRequest(Channels.WRONG, "x"); }
+}'''
+        consumer = '''import depot.shared.Channels;
+import org.springframework.kafka.listener.ContainerProperties;
+class Receive extends ContainerProperties {
+    Receive(Handler input) {
+        super(Channels.ITEMS.name().toString());
+        Listener listener = new Listener(input);
+        setMessageListener(listener);
+    }
+}'''
+        invalid = {
+            'Different.java': consumer.replace('depot.shared.', 'other.shared.'),
+            'Pretend.java': consumer.replace('org.springframework.kafka.listener.', 'other.'),
+            'Dynamic.java': consumer.replace('ITEMS.name()', 'ITEMS.forRegion(env).name()'),
+            'Bound.java': consumer.replace('Handler input', 'Other Channels, Handler input'),
+            'NoListener.java': consumer.replace('setMessageListener(listener);', ''),
+            'Conditional.java': consumer.replace('setMessageListener', 'if (flag) setMessageListener'),
+            'Twice.java': consumer.replace('setMessageListener(listener);', 'setMessageListener(listener); setMessageListener(input);'),
+            'Override.java': consumer.replace('    Receive(Handler', '    void setMessageListener(Listener l) {}\n    Receive(Handler'),
+            'Foreign.java': consumer.replace('setMessageListener(listener)', 'other.setMessageListener(listener)'),
+            'Ambiguous.java': consumer.replace('import depot.shared.Channels;', 'import depot.shared.Channels; import other.Channels;'),
+            'Literal.java': consumer.replace('Channels.ITEMS.name().toString()', '"depot.shared.Channels.ITEMS"'),
+        }
+        (self.root / 'Send.java').write_text(producer)
+        # The import and reference need not share an index partition.
+        (peer / 'Receive.java').write_text(consumer.replace('class Receive', '// section\n' * 600 + 'class Receive'))
+        for name, source in invalid.items():
+            (peer / name).write_text(source)
+        self.init()
+        self.init(root=peer)
+        self.roots.append(peer)
+        self.start()
+        client = self.adapter(roots=self.roots)
+        refs = {}
+        for row in self.tool(client, 'shin_projects', {})['projects']:
+            q = self.tool(client, 'shin_query', dict(project=row['project'], query='Channels ITEMS'))
+            refs[Path(row['root'])] = dict(project=row['project'], snapshot=q['mcp_snapshot'])
+        left, right = dict(refs[self.root], path='Send.java'), dict(refs[peer], path='Receive.java')
+        for a, b, outgoing in [(left, right, True), (right, left, False)]:
+            for automatic in (False, True):
+                target = {k: v for k, v in b.items() if not automatic or k != 'path'}
+                result = self.tool(client, 'shin_inspect', dict(a, compare_contracts=target, diagnostic=True))
+                self.assertTrue(result['ok'], result)
+                c = result['contract_comparison']
+                self.assertEqual(c['observed_pairs'], 1, c)
+                times = c['phase_ms']
+                for key in ('matching', 'grant_rechecks', 'handler'):
+                    self.assertGreaterEqual(times[key], 0)
+                for side in ('local', 'peer'):
+                    self.assertGreater(times[side]['rpc'], 0)
+                    self.assertGreaterEqual(times[side]['retrieval'], 0)
+                    self.assertNotIn('root', times[side])
+                self.assertFalse(c['runtime_verified'] or c['exhaustive'])
+                self.assertEqual(c['flows'][0]['status'], 'hint')
+                pair, = c['matches']
+                self.assertEqual((pair['basis'], pair['name'], pair['hint']),
+                                 ('java-topic-symbol', 'depot.shared.Channels.ITEMS', True))
+                self.assertEqual(pair['direction'], 'local-to-peer' if outgoing else 'peer-to-local')
+                self.assertEqual((pair['local_line'], pair['peer_line']), (6, 605) if outgoing else (605, 6))
+                self.assertEqual(pair['peer_listener_line' if outgoing else 'local_listener_line'], 607)
+                if automatic:
+                    self.assertEqual(pair['peer_path'], b['path'])
+                self.assertEqual(len(result['source_inventory']['analysis']['items']), 1)
+        for name in invalid:
+            r = self.tool(client, 'shin_inspect', dict(left, compare_contracts=dict(right, path=name)))
+            self.assertNotIn('phase_ms', r['contract_comparison'])
+            self.assertEqual(r['contract_comparison']['matches'], [], name)
+        literal = self.tool(client, 'shin_inspect', dict(refs[peer], path='Literal.java', view='contracts'))
+        endpoint, = literal['source_inventory']['analysis']['items']
+        self.assertEqual((endpoint['protocol'], endpoint['line'], endpoint['listener_line']), ('kafka', 5, 7))
+        ambiguous = self.tool(client, 'shin_inspect', dict(refs[peer], path='Twice.java', view='contracts'))
+        self.assertIn('unverified-kafka-listener', ambiguous['source_inventory']['analysis']['gaps'])
+
+    def test_managed_contract_flows_and_site_limits(self):
+        peer = self.base / 'endpoints'
+        peer.mkdir()
+        sender = '''import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.jms.core.JmsTemplate;
+class Publish {
+    void relay(KafkaTemplate<String, String> bus, JmsTemplate jobs) {
+        bus.send("parcel.ready", "first");
+        bus.send("parcel.ready", "second");
+        jobs.convertAndSend("parcel.ready", "task");
+    }
+}'''
+
+        def listeners(count):
+            return ('import org.springframework.kafka.annotation.KafkaListener;\n'
+                    'import org.springframework.jms.annotation.JmsListener;\nclass Listeners {\n' +
+                    ''.join(f' @KafkaListener(topics="parcel.ready", groupId="same") void listen{i}() {{}}\n'
+                            for i in range(count)) +
+                    ' @JmsListener(destination="parcel.ready") void run() {}\n}\n')
+
+        local_files = {
+            'Publish.java': sender,
+            'lookup.sql': 'SELECT * FROM depot.parcels;\n' * 4 + 'SELECT * FROM labels;\n',
+            'apps/Depot/queries.rsx': '<SqlQueryUnified id="lookup" resourceName="depot-db" />\n'
+                                      '<SqlQueryUnified id="list" resourceName="depot-db" />\n'
+                                      '<SqlQueryUnified id="dyn" resourceName={chosen.value} />\n',
+            'workflows/Ship/Notify.yml': 'id: Notify\nresourceName: depot-db\nblockData:\n  uuid: notify\n',
+            'apps/Depot/bulk.rsx': ''.join(
+                f'<SqlQueryUnified id="save{i}" resourceName="other-db" />\n' for i in range(40)) +
+                '<SqlQueryUnified id="tail" resourceName="depot-db" />\n',
+            'apps/Depot/mixed.rsx': ''.join(
+                f'<RESTQuery id="a{i}" type="GET" query="/parcel/item{i}" resourceName="depot-db" />\n'
+                for i in range(7)),
+            'foreign.sql': 'CREATE TABLE depot.queue (id bigint GENERATED BY DEFAULT AS IDENTITY,\n'
+                           'parcel int, CONSTRAINT load_fk FOREIGN KEY (parcel) REFERENCES depot.parcels(id));\n',
+            'many.sql': ''.join(f'SELECT * FROM depot.box{i};\n' for i in range(9)),
+        }
+        peer_files = {
+            'Few.java': listeners(2), 'Many.java': listeners(7), 'Overflow.java': listeners(20),
+            'Wrong.java': listeners(0).replace('parcel.ready', 'parcel.other'),
+            'Endpoints.java': 'class Endpoints {\n' + ''.join(
+                f' @GetMapping("/parcel/item{i}") void item{i}() {{}}\n' for i in range(7)) + '}\n',
+            'schema.sql': 'CREATE TABLE depot.parcels (id int);\nCREATE TABLE labels (id int);\n'
+                          'CREATE TABLE other.parcels (id int);\nCREATE TABLE depot."Parcels" (id int);\n',
+            'migration.sql': 'CREATE VIEW depot.parcels AS SELECT 1 AS id;\n',
+            'resources/Primary/resource.json': '{\n  "uuid": "depot-db"\n}',
+            'resources/Replica/resource.json': '{"uuid":"depot-db"}',
+            'resources/Invalid/resource.json': '{"uuid":"depot-db","uuid":"other"}',
+            'boxes.sql': ''.join(f'CREATE TABLE depot.box{i} (id int);\n' for i in range(9)),
+        }
+        for root, files in [(self.root, local_files), (peer, peer_files)]:
+            for name, source in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            self.init(root=root)
+        self.roots.append(peer)
+        self.start()
+        child = self.adapter(roots=self.roots)
+        refs = {}
+        for row in self.tool(child, 'shin_projects', {})['projects']:
+            reply = self.tool(child, 'shin_query', {'project': row['project'], 'query': 'parcel'})
+            refs[Path(row['root'])] = dict(project=row['project'], snapshot=reply['mcp_snapshot'])
+
+        def compare(path, target=None, reverse=False):
+            a, b = dict(refs[self.root], path=path), dict(refs[peer])
+            if target:
+                b['path'] = target
+            if reverse:
+                a, b = b, a
+            result = self.tool(child, 'shin_inspect', dict(a, compare_contracts=b))
+            self.assertTrue(result['ok'], result)
+            report = result['contract_comparison']
+            self.assertEqual(result['mcp_snapshot'], a['snapshot'])
+            self.assertEqual({key: report[key] for key in b}, b)
+            self.assertFalse(report['exhaustive'] or report['runtime_verified'])
+            self.assertLessEqual(len(report['matches']), 6)
+            for flow in report.get('flows', []):
+                start, end = flow['steps']
+                self.assertNotEqual(start['side'], end['side'])
+                for number in flow['match_numbers']:
+                    self.assertGreaterEqual(number, 1)
+                    pair = report['matches'][number - 1]
+                    self.assertEqual((pair['protocol'], pair['name']), (flow['protocol'], flow['name']))
+                    self.assertEqual(pair['direction'], start['side'] + '-to-' + end['side'])
+                    for step in (start, end):
+                        self.assertEqual(pair[step['side'] + '_role'], step['role'])
+            return report
+
+        for name, line in [('Many.java', 11), ('Overflow.java', 24)]:
+            report = compare('Publish.java', name)
+            self.assertEqual([p['peer_line'] for p in report['matches'] if p['protocol'] == 'jms'], [line])
+            self.assertTrue(report['truncated'])
+            self.assertEqual(len(report['matches']), 6)
+            kafka, jms = report['flows']
+            self.assertEqual(kafka['protocol'], 'kafka')
+            self.assertEqual([s['sites'] for s in kafka['steps']], [2, min(15, line - 4)])
+            self.assertEqual(kafka['status'], 'incomplete')
+            self.assertEqual(len(kafka['match_numbers']), 5)
+            self.assertEqual({p['local_line'] for p in report['matches'] if p['protocol'] == 'kafka'}, {5, 6})
+            self.assertEqual(len({p['peer_line'] for p in report['matches'] if p['protocol'] == 'kafka'}), 5)
+            self.assertEqual(jms['protocol'], 'jms')
+            self.assertEqual(report['peer_remaining'], 5 if line == 24 else 0)
+        plain = dict(refs[peer], path='Overflow.java', view='contracts')
+        first = self.tool(child, 'shin_inspect', plain)['source_inventory']['analysis']
+        last = self.tool(child, 'shin_inspect', dict(plain, cursor=first['next_cursor']))['source_inventory']['analysis']
+        self.assertEqual([r['line'] for r in first['items'] + last['items']], list(range(4, 25)))
+
+        for reverse in (False, True):
+            report = compare('Publish.java', 'Few.java', reverse)
+            self.assertEqual(report['observed_pairs'], 5)
+            topic, queue = report['flows']
+            self.assertEqual([s['sites'] for s in topic['steps']], [2, 2])
+            self.assertEqual([s['role'] for s in queue['steps']], ['producer', 'consumer'])
+            self.assertEqual([topic['status'], queue['status']], ['static-candidate'] * 2)
+            self.assertEqual(len(topic['match_numbers']), 4)
+            self.assertEqual(len(queue['match_numbers']), 1)
+        absent = compare('Publish.java', 'Wrong.java')
+        self.assertEqual(absent['matches'], [])
+        self.assertTrue(all(f['status'] == 'incomplete' and f['steps'][1]['state'] == 'not-observed'
+                            for f in absent['flows']))
+
+        schema = compare('lookup.sql', 'schema.sql')
+        table, unqualified = schema['flows']
+        self.assertEqual([s['sites'] for s in table['steps']], [4, 1])
+        self.assertEqual((table['name'], table['status']), ('depot.parcels', 'static-candidate'))
+        self.assertEqual(unqualified['status'], 'hint')
+        self.assertEqual(schema['matches'][unqualified['match_numbers'][0] - 1]['basis'], 'unqualified-name')
+        multiple = compare('lookup.sql')
+        self.assertEqual(multiple['observed_pairs'], 9)
+        self.assertEqual(multiple['flows'][0]['status'], 'ambiguous')
+        self.assertEqual(multiple['flows'][0]['steps'][1]['sites'], 2)
+        self.assertEqual({p['peer_path'] for p in multiple['matches']}, {'schema.sql', 'migration.sql'})
+        reference = compare('foreign.sql', 'schema.sql')
+        self.assertEqual([(p['local_line'], p['peer_line']) for p in reference['matches']], [(2, 1)])
+        self.assertEqual(reference['flows'][0]['name'], 'depot.parcels')
+
+        app, resource = 'apps/Depot/queries.rsx', 'resources/Primary/resource.json'
+        uses = compare(app, resource, True)
+        self.assertEqual([s['sites'] for s in uses['flows'][0]['steps']], [2, 1])
+        self.assertEqual(uses['flows'][0]['status'], 'static-candidate')
+        self.assertTrue(all(p['local_scope'] == 'file' for p in uses['matches']))
+        uses = compare(app)
+        self.assertEqual(uses['flows'][0]['status'], 'ambiguous')
+        self.assertEqual(uses['flows'][0]['steps'][1]['sites'], 2)
+        self.assertNotIn('Invalid/resource.json', json.dumps(uses))
+        invalid = compare(app, 'resources/Invalid/resource.json')
+        self.assertEqual(invalid['peer_gaps'], ['unverified-resource-id'])
+        self.assertEqual(invalid['flows'][0]['status'], 'incomplete')
+        workflow = compare('workflows/Ship/Notify.yml', resource)
+        self.assertEqual(workflow['flows'][0]['status'], 'static-candidate')
+        self.assertEqual(workflow['matches'][0]['local_line'], 2)
+        self.assertEqual(workflow['matches'][0]['peer_scope'], 'file')
+        for reverse in (False, True):
+            late = compare('apps/Depot/bulk.rsx', resource, reverse)
+            self.assertEqual([p['peer_line' if reverse else 'local_line'] for p in late['matches']], [41])
+            self.assertEqual(late['flows'][0]['name'], 'depot-db')
+            self.assertEqual(late['flows'][0]['status'], 'static-candidate' if reverse else 'incomplete')
+        self.assertEqual(compare('apps/Depot/bulk.rsx')['flows'][0]['status'], 'ambiguous')
+        mixed = compare('apps/Depot/mixed.rsx')
+        self.assertEqual(mixed['flows'][0]['status'], 'ambiguous')
+        self.assertTrue(mixed['http_routes_truncated'] and mixed['truncated'])
+        self.assertEqual({m['protocol'] for m in mixed['matches']}, {'http', 'retool'})
+        self.assertEqual(len(mixed['http_routes']) + len(mixed['flows']), 6)
+        self.assertLessEqual(sum(len(json.dumps(mixed[k], separators=(',', ':')).encode())
+                                 for k in ('http_routes', 'flows')), 6144)
+        boxes = compare('many.sql')
+        self.assertTrue(boxes['keys_skipped'] and boxes['flows_truncated'] and boxes['truncated'])
+        self.assertEqual(len(boxes['flows']), 6)
+        self.assertNotIn('depot.box8', json.dumps(boxes))
 
     def test_managed_contract_pages_and_scoped_pairs(self):
         other = self.base / 'remote'
@@ -2286,12 +2847,16 @@ class Receive {
                 ('jms', 'jobs.ready', 7 if reverse else 8, 8 if reverse else 7)], report)
             self.assertTrue(all(p['peer_role' if reverse else 'local_role'] == 'producer'
                                 for p in report['matches']))
+            self.assertTrue(all(p['direction'] == ('peer-to-local' if reverse else 'local-to-peer')
+                                for p in report['matches']))
         sql = compare('report.sql', 'tables.sql')
         self.assertEqual([(p['basis'], p['name']) for p in sql['matches']], [('schema-and-object', 'store.orders')])
+        self.assertEqual(sql['matches'][0]['direction'], 'local-to-peer')
         rsx = 'apps/Shop/api.rsx'
         resource = compare(rsx, 'resources/Demo/resource.json')
         self.assertEqual([p['name'] for p in resource['matches']], ['id-one'])
         self.assertEqual(resource['matches'][0]['peer_scope'], 'file')
+        self.assertEqual(resource['matches'][0]['direction'], 'local-to-peer')
         self.assertEqual([p['local_method'] for p in compare(rsx, 'Receive.java')['matches']], ['GET'])
         routes = compare(rsx, 'Routes.cs')['matches']
         self.assertEqual([(p['peer_method'], p['hint']) for p in routes], [('POST', True)])
@@ -2785,6 +3350,56 @@ fetch("/local");''')
             self.fail('automatic membership revision did not publish: ' + str(ready))
         self.assertIsNone(client.poll())
         self.assertNotEqual(ready['snapshot_id'], partial['snapshot_id'])
+
+    def test_managed_refresh_preserves_definition_across_four_outstanding_queries(self):
+        preview = self.root / 'preview.js'
+        preview.write_text('export const label = "harborRate in yesterday\'s preview";\n')
+        for index in range(4):
+            root = self.root if not index else self.base / f'harbor-{index}'
+            if index:
+                root.mkdir()
+                self.roots.append(root)
+            (root / 'rate.js').write_text(f'export function harborRate() {{ return {8300 + index}; }}\n')
+            self.init(root=root)
+        self.start()
+        client = self.adapter(roots=self.roots)
+        catalog = self.tool(client, 'shin_projects', {})['projects']
+        handles = {row['root']: row['project'] for row in catalog}
+        active = handles[str(self.root)]
+        args = {'project': active, 'query': 'harborRate'}
+        initial = self.tool(client, 'shin_query', args)
+        self.assertIn('yesterday', initial['source_context'])
+        with (self.workspace() / 'index/docs/kb/.shin-context-writer.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            preview.write_text('export const label = "harborRate in tomorrow\'s preview";\n')
+            self.wait_service_state(lambda s: any(p.get('verified_source_selection')
+                for p in s['telemetry']['project_states']))
+            requests = [self.send(client, 'tools/call', {'name': 'shin_query',
+                'arguments': {**args, 'project': handles[str(root)]}}) for root in self.roots]
+            for index in reversed(range(len(requests))):
+                reply = self.response(client, requests[index], timeout=10)
+                result = json.loads(reply['result']['content'][0]['text'])
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['mcp_project'], handles[str(self.roots[index])])
+                text = result['source_context']
+                self.assertIn(f'return {8300 + index};', text)
+                self.assertEqual(text.count('return 830'), 1)
+                if index:
+                    self.assertTrue(result['local_ready'])
+                    continue
+                self.assertEqual(result['snapshot_id'], initial['snapshot_id'])
+                self.assertEqual(result['source_coverage']['changed_candidates_omitted'], 1)
+                self.assertEqual(result['context_result']['evidence'], 'partial')
+                self.assertIn('omitted', result['context_result']['notice'])
+                self.assertNotIn('preview.js', json.dumps(result))
+                self.assertNotIn('yesterday', text)
+                self.assertNotIn('tomorrow', text)
+                read = self.tool(client, 'shin_read', {'project': active, 'path': 'rate.js',
+                    'snapshot': result['mcp_snapshot'], 'parent_request_id': result['request_trace']['request_id']})
+                self.assertIn('return 8300;', read['source_context'])
+        self.wait_service_state(lambda state: any(p['root'] == str(self.root) and
+            p['snapshot_id'] != initial['snapshot_id'] for p in state['qualified_projects']), timeout=12)
+        self.assertIn('tomorrow', self.tool(client, 'shin_query', args)['source_context'])
 
     def test_managed_refresh_keeps_scoped_reads_and_literals(self):
         secret = 'sk-' + 'F3s7' * 16
@@ -3486,6 +4101,180 @@ fetch("/local");''')
             self.notify_cancel(child, request_id)
             self.assertEqual(connection.recv(1), b'')
             self.response(child, request_id, timeout=2)
+
+    def test_snapshot_read_shares_parent_wait_without_extra_capacity(self):
+        service_process = self.start()
+        child = self.adapter()
+        identity = {'session_id': 'queue-test'}
+        question = {'name': 'shin_query', 'arguments': {'query': 'readLimit', **identity}}
+        query = self.tool(child, 'shin_query', question['arguments'])
+        args = {**identity, 'snapshot': query['snapshot_id'], 'path': 'limits.js',
+                'parent_request_id': query['request_trace']['request_id'],
+                'range': {'start_line': 1, 'end_line': 1}}
+        def read(**changes):
+            return self.send(child, 'tools/call', {'name': 'shin_read', 'arguments': {**args, **changes}})
+
+        service_process.send_signal(signal.SIGSTOP)
+        try:
+            held = [self.send(child, 'tools/call', question) for _ in range(2)]
+            cancelled = read()
+            queued = read()
+            self.assertIn('capacity', self.response(child, read(), timeout=2)['error']['message'])
+            self.notify_cancel(child, cancelled)
+            self.assertEqual(self.response(child, cancelled, timeout=2)['error']['code'], -32800)
+            # An unrelated read behind a valid follow-up must still expire.
+            other = read(session_id='another-session')
+            started = time.monotonic()
+            self.assertIn('capacity', self.response(child, other, timeout=2)['error']['message'])
+            self.assertGreaterEqual(time.monotonic() - started, 0.4)
+            self.assertIn('result', self.rpc(child, 'ping', {}, timeout=2))
+            self.assertNotIn(queued, child.responses)
+        finally:
+            service_process.send_signal(signal.SIGCONT)
+        for request_id in held:
+            self.assertFalse(self.response(child, request_id)['result'].get('isError', False))
+        reply = json.loads(self.response(child, queued)['result']['content'][0]['text'])
+        self.assertTrue(reply['read_complete'])
+        self.assertEqual(reply['snapshot_id'], query['snapshot_id'])
+        self.assertIn('return 7', reply['source_context'])
+
+    def test_independent_admission_respects_real_execution_contention(self):
+        for i in range(2):
+            other = self.base / f'active-{i}'
+            other.mkdir()
+            (other / 'limits.js').write_text(f'export function readLimit() {{ return {8+i}; }}\n')
+            self.init(root=other)
+            self.roots.append(other)
+        self.start()
+        child = self.adapter(roots=self.roots)
+        handles = {Path(row['root']): row['project'] for row in self.tool(child, 'shin_projects', {})['projects']}
+        def args(root):
+            return {'project': handles[root], 'query': 'readLimit'}
+        # These workers have already started execution. A third project
+        # cannot borrow a worker or convert contention into a readiness wait.
+        pids = [self.hold_reader(root) for root in self.roots[:2]]
+        try:
+            held = [self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': args(root)})
+                    for root in self.roots[:2]]
+            self.wait_service_state(lambda s: s['query_workers'] == 2)
+            reply = self.tool(child, 'shin_query', args(self.roots[2]), timeout=3)
+            error = reply['error']
+            self.assertEqual(error['code'], 'service-busy')
+            self.assertEqual(error['diagnostic']['reason'], 'execution-capacity')
+            self.assertFalse(error['diagnostic']['execution_started'])
+            self.assertEqual(error['diagnostic']['execution_wait_limit_ms'], 500)
+            self.assertIn('result', self.rpc(child, 'ping', {}, timeout=2))
+        finally:
+            for pid in pids:
+                os.kill(pid, signal.SIGCONT)
+        for ticket in held:
+            self.assertFalse(self.response(child, ticket)['result'].get('isError', False))
+        self.assertTrue(self.tool(child, 'shin_query', args(self.roots[2]))['ok'])
+
+    def test_four_scoped_queries_share_the_same_source_bound_and_cancel_independently(self):
+        for i in range(4):
+            root = self.base / f'catalog-{i}'
+            root.mkdir()
+            (root / 'limits.js').write_text(f'export const limit = {i};\n')
+            self.init(root=root)
+            self.roots.append(root)
+        config = self.base / 'agent.json'
+        self.live_config(config, self.roots)
+        listener = self.delayed_service()
+        child = self.adapter(config=config)
+        projects = self.tool(child, 'shin_projects', {})['projects']
+        held = [self.pending_query(child, listener, project=p['project']) for p in projects[:4]]
+        extra = {'name': 'shin_query', 'arguments': {'project': projects[4]['project'], 'query': 'readLimit'}}
+        self.assertIn('capacity', self.rpc(child, 'tools/call', extra, timeout=2)['error']['message'])
+        self.assertTrue(self.tool(child, 'shin_help', {}, timeout=2)['ok'])
+        self.assertEqual(select.select([listener], [], [], .1)[0], [])
+        cancelled, peer = held.pop()
+        self.notify_cancel(child, str(cancelled))
+        self.assertIn('result', self.rpc(child, 'ping', {}, timeout=2))
+        self.assertEqual(select.select([peer], [], [], .1)[0], [])
+        self.notify_cancel(child, cancelled)
+        self.assertEqual(peer.recv(1), b'')
+        self.assertTrue(self.response(child, cancelled, timeout=2)['result']['isError'])
+        retry = self.send(child, 'tools/call', extra)
+        connection, request = self.accept_service_request(listener)
+        self.assertEqual(request['root'], projects[4]['root'])
+        self.live_config(config, [Path(p['root']) for p in projects[:4]])
+        reply = {k:request[k] for k in ('schema_version', 'request_id', 'observer_version', 'core_version')}
+        reply.update({'ok': True, 'result': {'ok': True, 'root': request['root'],
+            'snapshot_id': 'fnv1a64:0123456789abcdef', 'source_context': 'withdrawn body'}})
+        connection.sendall((json.dumps(reply) + '\n').encode())
+        res = self.response(child, retry, timeout=2)['result']
+        self.assertEqual(json.loads(res['content'][0]['text'])['error']['code'], 'mcp-project-denied')
+        self.assertNotIn('withdrawn body', json.dumps(res))
+        for ticket, peer in held:
+            self.notify_cancel(child, ticket)
+            self.assertEqual(peer.recv(1), b'')
+            self.assertTrue(self.response(child, ticket, timeout=2)['result']['isError'])
+
+    def test_cold_reader_waits_leave_independent_query_and_followup_runnable(self):
+        from contextlib import ExitStack
+
+        # Pick readers by their actual state. Both warming readers stay
+        # behind real publication locks until the hot read has returned.
+        for index in range(1, 7):
+            root = self.base / f'books-{index}'
+            root.mkdir()
+            (root / 'limits.js').write_text(f'export function readLimit() {{ return {index + 7}; }}\n')
+            self.init(root=root)
+            self.roots.append(root)
+        self.start(ready=False)
+        state = self.wait_service_state(lambda s: len(s['qualified_projects']) == len(self.roots) and
+            len(s['resident_projects']) == s['max_resident_projects'] and
+            all(row['ready'] for row in s['resident_projects']), timeout=15)
+        resident = {Path(row['root']) for row in state['resident_projects']}
+        cold = [root for root in self.roots if root not in resident]
+        self.assertEqual(len(cold), 2)
+        child = self.adapter(roots=self.roots)
+        catalog = self.tool(child, 'shin_projects', {})['projects']
+        handles = {Path(row['root']): row['project'] for row in catalog}
+
+        def ask(root):
+            return self.send(child, 'tools/call', {'name': 'shin_query', 'arguments': {
+                'project': handles[root], 'query': 'readLimit', 'diagnostic': True}})
+
+        def answer(ticket, root):
+            reply = self.response(child, ticket, timeout=3)
+            value = json.loads(reply['result']['content'][0]['text'])
+            self.assertTrue(value['ok'], value.get('error'))
+            self.assertEqual(value['mcp_project'], handles[root])
+            self.assertIn(f'return {self.roots.index(root) + 7};', value['source_context'])
+            return value
+
+        with ExitStack() as locks:
+            for root in cold:
+                workspace = self.home / 'projects' / hashlib.sha256(str(root).encode()).hexdigest()
+                lock = locks.enter_context((workspace / 'index/docs/kb/.shin-context.lock').open('rb'))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            held = [ask(root) for root in cold]
+            state = self.wait_service_state(lambda s: s['waiting_requests'] == 2 and s['query_workers'] == 0)
+            self.assertEqual(state['max_query_workers'], 2)
+            hot = [Path(row['root']) for row in state['resident_projects'] if row['ready']][:2]
+            self.assertEqual(len(hot), 2)
+            tickets = [ask(root) for root in hot]
+            for root, ticket in zip(hot, tickets):
+                query = answer(ticket, root)
+                times = query['adapter_phase_ms']
+                self.assertEqual(set(times), {'queue', 'dispatch', 'prepare', 'bridge', 'complete'})
+                self.assertTrue(all(t >= 0 for t in times.values()))
+                self.assertEqual(times['queue'], 0)
+                self.assertGreaterEqual(times['bridge'], query['transport_duration_ms'])
+                follow = self.send(child, 'tools/call', {'name': 'shin_read', 'arguments': {
+                    'project': handles[root], 'snapshot': query['mcp_snapshot'], 'path': 'limits.js',
+                    'parent_request_id': query['request_trace']['request_id']}})
+                read = answer(follow, root)
+                self.assertNotIn('adapter_phase_ms', read)
+                self.assertEqual(read['mcp_snapshot'], query['mcp_snapshot'])
+            self.assertFalse(set(held).intersection(child.responses))
+            self.notify_cancel(child, held[0])
+            self.assertTrue(self.response(child, held[0], timeout=2)['result']['isError'])
+            self.wait_service_state(lambda s: s['waiting_requests'] == 1)
+        answer(held[1], cold[1])
+        self.assertTrue(self.tool(child, 'shin_help', {})['ok'])
 
     def test_source_admission_cancel_and_timeout_never_reach_service(self):
         listener = self.delayed_service()

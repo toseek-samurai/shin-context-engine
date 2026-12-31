@@ -3,6 +3,7 @@
 #include "shin/observer_protocol.h"
 #include "local_refresh_stages.h"
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -132,15 +133,34 @@ inline nlohmann::json bounded_admission_diagnostic(const nlohmann::json& input) 
     if (selecting && input.at("verified_source_selection") != true) return nullptr;
     if ((active || selecting) && (!input.contains("reason") || input.at("reason") != "waiting-for-qualification"))
         return nullptr;
-    const auto fields = input.size() - selecting - (active ? 2 : 0);
+    const bool waited = input.contains("admission_wait_ms");
+    const auto fields = input.size() - selecting - (active ? 2 : 0) - waited;
     if (!input.is_object() || (fields != 9 && fields != 10) || input.value("schema_version",J()) != "shin.local-service-admission.v1" ||
         input.value("execution_started",J()) != false) return nullptr;
     const auto reason = input.value("reason",J());
-    const bool preparing = reason == "reader-preparing" || reason == "waiting-for-qualification";
+    const bool capacity = reason == "reader-capacity";
+    if (capacity && (!waited || !input.at("admission_wait_ms").contains("capacity"))) return nullptr;
+    const bool qualified = capacity || reason == "reader-preparing" || reason == "reader-standby";
+    const bool preparing = qualified || reason == "waiting-for-qualification";
+    if (waited) {
+        // Only an admitted waiter can time out. Never forward arbitrary
+        // worker phases or client-supplied labels as queue diagnostics.
+        if (reason == "reader-standby" || reason == "waiting-capacity" || reason == "connection-capacity" ||
+            (preparing && fields != 10)) return nullptr;
+        const auto& waits = input.at("admission_wait_ms");
+        if (!waits.is_object() || waits.empty() || waits.size() > 5) return nullptr;
+        for (const auto& [key, value] : waits.items()) {
+            if (key != "qualification" && key != "publication" && key != "reader" &&
+                key != "project" && key != "capacity") return nullptr;
+            if (!value.is_number()) return nullptr;
+            const double ms = value.get<double>();
+            if (!std::isfinite(ms) || ms <= 0 || ms > 60000) return nullptr;
+        }
+    }
     if (fields == 10 && (!preparing || !input.contains("context_qualified") ||
         !input.at("context_qualified").is_boolean() ||
-        input.at("context_qualified") != (reason == "reader-preparing"))) return nullptr;
-    if (reason == "waiting-for-qualification" && fields != 10) return nullptr;
+        input.at("context_qualified") != qualified)) return nullptr;
+    if ((reason == "reader-standby" || reason == "waiting-for-qualification") && fields != 10) return nullptr;
     if (!preparing && reason != "project-executing" &&
         reason != "execution-capacity" && reason != "waiting-capacity" && reason != "connection-capacity") return nullptr;
     const auto count = [&](const char* key, unsigned maximum) {

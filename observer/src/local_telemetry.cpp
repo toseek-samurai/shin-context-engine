@@ -406,6 +406,10 @@ void LocalTelemetry::request_result(const fs::path& root, const std::string& met
     };
     row["service_duration_ms"] = bounded_ms(metadata.value("service_duration_ms", Json()));
     row["wait_ms"] = bounded_ms(metadata.value("wait_ms", Json()));
+    if (method == "query" && measured && metadata.contains("thread_cpu_ms")) {
+        auto cpu = query_thread_cpu(metadata.at("thread_cpu_ms"));
+        if (!cpu.empty()) row["thread_cpu_ms"] = std::move(cpu);
+    }
     if (auto waits = wait_events(metadata.value("wait_events_ms", Json())); !waits.empty())
         row["wait_events_ms"] = std::move(waits);
     const auto retries = metadata.value("admission_retries", Json());

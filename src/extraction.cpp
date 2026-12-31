@@ -1930,6 +1930,8 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
     std::set<std::string> partial;
     for (const auto& row : source_rows)
         if (row.record_type.ends_with("-syntax-incomplete")) partial.insert(row.path);
+    // The resolved header set participates in the incremental binding key.
+    bind_native_headers(paths.paths, indexed_paths, relations_by_file);
     if (reuse) reuse->bind(paths.paths, indexed_paths, configurations, relations_by_file, partial);
     else {
         bind_script_modules(paths.paths, indexed_paths, configurations, relations_by_file, partial);

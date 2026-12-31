@@ -1,4 +1,5 @@
 #include "structure_syntax_detail.h"
+#include <re2/re2.h>
 
 namespace shin::context::structure {
 namespace {
@@ -35,16 +36,61 @@ bool local_cte(TSNode node, std::string_view name, std::string_view content) {
     return false;
 }
 
+// The grammar rejects the name before FOREIGN KEY and BY DEFAULT in
+// identity columns. Recognize only those complete clauses at their AST
+// positions. A comment, expression or different recovery shape must fail.
+bool project_table_clause(TSNode error, std::string_view source, std::string& projected) {
+    const auto owner = parent(error);
+    if (node_type(parent(owner)) != "column_definitions" ||
+        node_type(parent(parent(owner))) != "create_table") return false;
+    const auto next = ts_node_next_named_sibling(error);
+    const auto start = ts_node_start_byte(error);
+    auto end = ts_node_end_byte(error);
+    if (node_type(owner) == "constraints" && node_type(next) == "constraint" &&
+        node_type(child(next, 0)) == "keyword_key" && node_type(child(error, 1)) == "identifier") {
+        static const re2::RE2 prefix(R"((?i)(constraint[ \t\r\n]+[a-z_][a-z0-9_$]*[ \t\r\n]+)foreign)");
+        re2::StringPiece name;
+        if (!re2::RE2::FullMatch(source.substr(start, end - start), prefix, &name)) return false;
+        end = start + static_cast<uint32_t>(name.size());
+    } else if (node_type(owner) == "column_definition" && node_type(next) == "keyword_as") {
+        const auto identity = ts_node_next_named_sibling(next);
+        if (node_type(identity) != "field") return false;
+        end = ts_node_end_byte(identity);
+        static const re2::RE2 clause(R"((?i)generated[ \t\r\n]+by[ \t\r\n]+default[ \t\r\n]+as[ \t\r\n]+identity)");
+        if (!re2::RE2::FullMatch(source.substr(start, end - start), clause)) return false;
+    } else return false;
+    if (projected.empty()) projected.assign(source);
+    for (auto i = start; i < end; ++i)
+        if (projected[i] != '\n' && projected[i] != '\r') projected[i] = ' ';
+    return true;
+}
+
 }  // namespace
 
-void inspect_sql(const Observations& out, TSNode node) {
+bool sql_contract_projection(TSNode root, std::string_view source, std::string& projected,
+                             std::size_t& visited, std::size_t limit) {
+    TreeCursor cursor(root);
+    for (;;) {
+        if (++visited > limit) return false;
+        const auto node = ts_tree_cursor_current_node(cursor.get());
+        if (ts_node_is_missing(node) || (ts_node_is_error(node) && !project_table_clause(node, source, projected)))
+            return false;
+        if (ts_node_has_error(node) && ts_tree_cursor_goto_first_child(cursor.get())) continue;
+        while (!ts_tree_cursor_goto_next_sibling(cursor.get()))
+            if (!ts_tree_cursor_goto_parent(cursor.get())) return !projected.empty();
+    }
+}
+
+void inspect_sql(const Observations& out, TSNode node, bool contracts) {
     if (node_type(node) != "object_reference") return;
     const auto owner = parent(node);
     const auto type = node_type(owner);
     const bool table = type == "create_table" || type == "create_table_as";
     const bool view = type == "create_view" || type == "create_materialized_view";
     const bool definition = (table || view) && ts_node_eq(immediate_child(owner, "object_reference"), node);
-    const bool reference = type == "relation" || type == "insert" ||
+    const bool foreign_key = contracts && (type == "constraint" || type == "column_definition") &&
+        node_type(ts_node_prev_named_sibling(node)) == "keyword_references";
+    const bool reference = foreign_key || type == "relation" || type == "insert" ||
         (type == "from" && node_type(immediate_child(parent(owner), "delete")) == "delete");
     if (!definition && !reference) return;
     // An object reference in a column expression or a routine invocation

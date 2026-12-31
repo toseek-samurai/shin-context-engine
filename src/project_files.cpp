@@ -5,7 +5,6 @@
 #include "project_ignore.h"
 #ifdef __APPLE__
 #include "project_leaf_macos.h"
-#include "snapshot_verification.h"
 #include <fcntl.h>
 #include <future>
 #include <sys/stat.h>
@@ -278,10 +277,10 @@ public:
         if (pending.size() == text_batch_files || bytes >= batch_bytes) flush();
     }
 #ifdef __APPLE__
-    // Keep the same scratch budget as 48 separate 16-entry listings.
-    // Small siblings can leave space for a wider directory in their batch.
-    static constexpr std::size_t batch_limit = 48;
-    static constexpr std::size_t listing_budget = batch_limit * 16;
+    // Limit the amount of work behind one slow directory. Small siblings
+    // can still leave space for a wider directory in the same batch.
+    static constexpr std::size_t batch_limit = 16;
+    static constexpr std::size_t listing_budget = batch_limit * 48;
     static constexpr std::size_t named_limit = 64;
     struct PendingDirectory {
         std::string path;
@@ -298,7 +297,7 @@ public:
 
         // Only the owner may update the classification cache. Borrow its
         // current keys until both readers finish, including on early exit.
-        bool probe(const Classifications& known, const VerifiedSnapshot* hints, const fs::path& root,
+        bool probe(const Classifications& known, const SnapshotSourceNames* hints, const fs::path& root,
                    const PendingDirectory& pending, dev_t device, std::vector<apfs::Entry>& entries) {
             const auto& path = pending.path;
             directory = path.empty() ? root : root / path;
@@ -312,7 +311,7 @@ public:
                 // Only use the keys. Neither a digest nor absence from the
                 // manifest can establish the type or existence of an entry.
                 const auto prefix = path.empty() ? std::string{} : path + '/';
-                const auto& names = hints->source_facts;
+                const auto& names = *hints;
                 complete = named_children(names, names.lower_bound(prefix), prefix, entries);
             } else {
                 const auto prefix = directory.native() + '/';
@@ -376,16 +375,16 @@ public:
     // Overlap small, named lookups only for directories already admitted
     // by the current walk. The owner handles all rules and closing checks.
     template<class Consume>
-    bool walk_directories(dev_t device, const Classifications& known, const VerifiedSnapshot* hints,
+    bool walk_directories(dev_t device, const Classifications& known, const SnapshotSourceNames* hints,
                           ProjectFiles::Scan mode, Consume consume) const {
         // Concurrent scans share just one optional helper per process.
         static std::mutex helper;
         std::unique_lock slot(helper, std::defer_lock);
         const bool assist = mode == ProjectFiles::Scan::verification &&
-            (hints ? hints->source_facts.size() : known.size()) >= parallel_inventory_files &&
+            (hints ? hints->size() : known.size()) >= parallel_inventory_files &&
             worker_count_for_items(2) > 1 && slot.try_lock();
         std::vector<PendingDirectory> directories(1);
-        // Keep at most 96 small listings across both batches. The owner can
+        // Keep at most 32 small listings across both batches. The owner can
         // close a completed batch while the helper probes the next one.
         std::vector<Probe> ready, pending;
         std::vector<apfs::Entry> ready_entries, pending_entries;
@@ -393,8 +392,9 @@ public:
         DirectoryListing local;
         while (!directories.empty() || !ready.empty()) {
             // Leave some lookups to the owner alongside its rule checks.
-            // Narrow trees and serial scans take one directory at a time.
-            const auto count = assist && directories.size() >= 12
+            // Four pending siblings give the owner one inspection and
+            // the helper three. Narrower trees stay serial.
+            const auto count = assist && directories.size() >= 4
                 ? std::min(batch_limit, directories.size() * 3 / 4) : 0;
             const auto local_count = std::min(directories.size() - count,
                                                std::max<std::size_t>(1, count / 2));
@@ -438,13 +438,13 @@ public:
     // Only an exact, independently confirmed tree can take this path.
     // Otherwise discard the provisional selection and use normal discovery.
     bool reconcile(dev_t device, ProjectExclusions& rules, std::size_t limit, ProjectFiles::Scan mode,
-                   const VerifiedSnapshot* hints, const std::function<void()>& progress) {
+                   const SnapshotSourceNames* hints, const std::function<void()>& progress) {
         const auto prefix_key = root.native() + '/';
         const auto& known = formats;
         const auto first = known.lower_bound(prefix_key);
         if (first != known.end() && first->first.starts_with(prefix_key)) hints = nullptr;
         else if (!hints || !visit || mode != ProjectFiles::Scan::verification ||
-                 hints->source_facts.size() < parallel_inventory_files || hints->source_facts.size() > 65536) return false;
+                 hints->size() < parallel_inventory_files || hints->size() > 65536) return false;
         // A failed directory proof restarts from the root. Never expose a
         // provisional file to the visitor, or retain any source bytes here.
         std::vector<Read> reads;
@@ -713,7 +713,7 @@ bool automatic_project_event_relevant(const fs::path& root, const std::string& r
 
 ProjectFiles ProjectFiles::scan(const Profile& profile, const fs::path& root, const TextVisitor& visit,
                                 const std::function<void()>& checkpoint, Scan mode,
-                                [[maybe_unused]] const VerifiedSnapshot* name_hints,
+                                [[maybe_unused]] const SnapshotSourceNames* name_hints,
                                 const std::function<void()>& progress, ProjectFileClassifications* classifications,
                                 HashHints* hashes) {
     if (hashes) hashes->clear();

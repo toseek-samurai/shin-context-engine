@@ -1,6 +1,7 @@
 #pragma once
 
 #include "context_types.h"
+#include "snapshot_audit.h"
 #include <memory_resource>
 #include <utility>
 
@@ -102,7 +103,6 @@ private:
     std::pmr::vector<Row> rows_;
 };
 
-struct VerifiedSnapshot;
 class ProjectFileClassifications;
 // A cold audit can borrow names for directory lookups. It must still
 // discover the live selection and read the content of every selected file.
@@ -110,7 +110,7 @@ class ProjectFileClassifications;
 // collected. It cannot certify the inventory or replace a closing check.
 WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit = nullptr,
                                    const std::function<bool()>& unchanged_source_membership = {},
-                                   const VerifiedSnapshot* name_hints = nullptr,
+                                   const SnapshotSourceNames* name_hints = nullptr,
                                    CandidateReads* candidate = nullptr,
                                    const std::function<bool()>& source_event = {});
 void require_worktree_stable(const RuntimeOptions& options, const WorktreeInventory& inventory);

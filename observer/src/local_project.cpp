@@ -33,6 +33,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <thread>
 #include <regex>
 #include <uv.h>
@@ -827,13 +828,37 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
     refresh_progress(progress, "qualification-cache");
     options.generation_admission.reset();
     if (reader_snapshot) reader_snapshot->reset();
-    if (live) { live->verified.clear(); live->reused = false; live->committed_cache_seal.clear(); }
+    if (live) {
+        live->verified.clear();
+        live->reused = false;
+        live->committed_cache_seal.clear();
+        live->parallel_audit_used = false;
+        live->cold_cache.reset();
+        live->cache_overlap_ms = 0;
+        live->source_audit_ms = 0;
+    }
     const auto membership = current ? current->membership :
         (reader_snapshot || ((candidate || fresh_generation) && options.incremental_sources)) ?
             source_membership_observation(options) : std::function<bool()>{};
     std::optional<Json> saved;
     std::optional<core::VerifiedSnapshot> observed;
     std::shared_ptr<const core::GeneratedSnapshot> materialized;
+    // A live reader owns the publication lock throughout this call. Early
+    // source work stays private until the complete artifact stream, route
+    // and receipt have passed the same gates as a sequential opening.
+    const bool cold = live && reader_snapshot && !current && !candidate && options.profile.automatic_project_files;
+    using CacheProbe = std::pair<std::shared_ptr<core::PreloadedSourceCache>, double>;
+    std::optional<core::ScopedWorkerLimit> verification_limit;
+    std::future<CacheProbe> cache_probe;
+    std::unique_ptr<core::AuditedWorktree> reader_sources;
+    std::exception_ptr audit_failure;
+    const auto read_sources = [&](const core::SnapshotSourceNames& names) {
+        const auto started = core::SteadyClock::now();
+        auto result = std::make_unique<core::AuditedWorktree>();
+        result->inventory = core::observe_worktree(options, &result->audit, membership, &names);
+        live->source_audit_ms = core::elapsed_ms_since(started);
+        reader_sources = std::move(result);
+    };
     const auto observe_snapshot = [&] {
         m.measure("qualification_snapshot_ms", [&] {
             if (current) {
@@ -845,8 +870,21 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                 route.out_root = options.out_root;
                 route.profile_dir = options.profile_dir;
                 route.profile = options.profile;
+                core::ReaderSourceAudit audit;
+                if (cold && !cache_probe.valid() && live->allow_parallel_audit && membership && saved &&
+                    local_refresh_descriptor_headroom(kRefreshActiveDescriptorReserve)) {
+                    audit = [&](const auto& id, const auto& manifest, const auto& names) {
+                        // A changed publication takes the ordinary recovery path.
+                        // Artifact errors take precedence over source errors.
+                        try {
+                            if (saved->at("snapshot_id") != id || saved->at("manifest_sha256") != digest(manifest)) return;
+                            read_sources(names);
+                            live->parallel_audit_used = true;
+                        } catch (...) { audit_failure = std::current_exception(); }
+                    };
+                }
                 materialized = core::GeneratedSnapshot::load_for_qualification(std::move(route),
-                    {config.max_snapshot_bytes, config.max_file_bytes}, observed.emplace());
+                    {config.max_snapshot_bytes, config.max_file_bytes}, observed.emplace(), audit);
             } else {
                 observed = core::load_verified_snapshot(config.out_dir, config.max_snapshot_bytes, config.max_file_bytes);
             }
@@ -874,6 +912,31 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
         invalid = true;
     }
     if (saved && saved->at("key") == key) {
+        // Use the one helper offered by an idle service. Only a private,
+        // read-only image can be prepared speculatively. A failed probe
+        // leaves the ordinary verified restore and recovery path intact.
+        const auto readers = cold && live->allow_cache_overlap ?
+            core::worker_count_for_items(core::kMaxVerificationReaders) : 1u;
+        if (readers > 1 && saved->contains("source_image_seal") &&
+            saved->at("snapshot_id") == binding.at("prepared_snapshot") &&
+            local_refresh_descriptor_headroom(kRefreshActiveDescriptorReserve) &&
+            core::source_cache_at_least(options, config.state_dir / "source-cache", core::kConcurrentSnapshotBytes)) {
+            try {
+                cache_probe = std::async(std::launch::async, [route = options, dir = config.state_dir / "source-cache"] {
+                    const auto start = core::SteadyClock::now();
+                    try {
+                        auto image = core::preload_source_cache(route, dir, digest, start + std::chrono::seconds(20));
+                        return CacheProbe{std::move(image), core::elapsed_ms_since(start)};
+                    } catch (const core::CliError&) {
+                    } catch (const fs::filesystem_error&) {
+                    } catch (const Error&) {}
+                    return CacheProbe{};
+                });
+                // Reserve the helper from the existing verification budget,
+                // including a caller's tighter limit on a busy machine.
+                verification_limit.emplace(readers - 1);
+            } catch (const std::system_error&) {}
+        }
         // Only a private qualification for this exact kit, route and byte-level
         // generation can replace regeneration. Safety remains a live check.
         if (!observed) observe_snapshot();
@@ -888,9 +951,11 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                     return std::move(*current->pending_reader).confirm(options, snapshot,
                         saved->at("generation_fingerprint"));
                 }
+                if (audit_failure) std::rethrow_exception(audit_failure);
+                if (cold && !reader_sources) read_sources(snapshot.source_facts);
                 return core::GenerationAdmission::reuse(options, saved->at("generation_fingerprint"),
                     &snapshot, membership, options.profile.automatic_project_files,
-                    current ? std::move(current->sources) : nullptr);
+                    current ? std::move(current->sources) : std::move(reader_sources));
             });
           // A normal reader can race a save just like the startup reader.
           // Its committed receipt still names this manifest but no longer
@@ -956,7 +1021,16 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                     {"validation_passed", saved->at("quality_warning").is_null()}, {"worktree_current", true}}}};
                 result.update(notices);
                 if (live) { live->verified = std::move(identity); live->reused = same; }
-                if (same && live->await_publication)
+                if (cache_probe.valid()) {
+                    refresh_progress(progress, "reader-cache-join");
+                    auto [image, elapsed] = cache_probe.get();
+                    verification_limit.reset();
+                    if (image) {
+                        live->cold_cache = std::move(image);
+                        live->cache_overlap_ms = elapsed;
+                    }
+                }
+                if (live && (live->cold_cache || (same && live->await_publication)))
                     live->committed_cache_seal = saved->value("source_image_seal", "");
                 if (reader_snapshot) *reader_snapshot = std::move(materialized);
                 return result;
@@ -2296,7 +2370,7 @@ static Json local_project_impl(const LocalProjectRequest& input) {
             refresh_stage(request, "preload-sources");
             reader_input.sources = std::make_unique<core::AuditedWorktree>();
             reader_input.sources->inventory = core::observe_worktree(options,
-                &reader_input.sources->audit, reader_input.membership, &*reader_input.snapshot);
+                &reader_input.sources->audit, reader_input.membership, &reader_input.snapshot->source_facts);
             if (!core::worktree_observation_complete(reader_input.sources->inventory))
                 throw Error("project-updating", "Incomplete reader preload.");
             refresh_stage(request, "preload-generation");
@@ -2426,9 +2500,11 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                 directory_identity(config.state_dir, true) != config.binding.at("state_identity").get<std::string>())
                 throw Error("binding-changed", "Private authority or route changed.");
         };
+        if (!preloaded && request.live_qualification)
+            early_cache = std::move(request.live_qualification->cold_cache);
         const LocalReaderQualification qualification{std::move(reader_snapshot),
             options.generation_admission, !request.prepare_session_only, request.maintenance_progress,
-            early_cache.get(), preloaded ? request.live_qualification->committed_cache_seal : std::string_view{}};
+            early_cache.get(), early_cache ? request.live_qualification->committed_cache_seal : std::string_view{}};
         *request.query_session = std::make_shared<LocalQuerySession>(config, workspace, config.state_dir / "source-cache",
             result, authority, nullptr, qualification);
     }

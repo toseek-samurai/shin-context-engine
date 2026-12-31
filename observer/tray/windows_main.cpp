@@ -868,7 +868,7 @@ ViewState synthetic_view() {
 #include "graph_fixture_test.h"
 void graph_render_test(const fs::path& output) {
     const auto* primary = ImGui::GetCurrentContext();
-    for (const auto* scenario : {"code-map", "code-graph", "code-tour"}) {
+    for (const auto* scenario : {"code-map", "code-nested", "code-graph", "code-tour"}) {
         graph_render_fixture(scenario);
         show_graph_window();
         if (!graph_panel || graph_panel == panel || !graph_graphics.context || graph_graphics.context == primary)

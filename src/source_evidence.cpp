@@ -65,6 +65,38 @@ static std::string mask_prose(std::string_view text, bool classify) {
 std::string source_code_only(std::string_view text) { return mask_prose(text, false); }
 std::string behavior_code(std::string_view text) { return mask_prose(text, true); }
 
+// A presentation signal only. Require both a distinctive owner in the
+// question and a second exact identifier at a call or declarative ID.
+bool named_owner_excerpt(std::string_view question, std::string_view path, std::string_view text) {
+    const auto slash = path.rfind('/');
+    const auto file = path.substr(slash == path.npos ? 0 : slash + 1);
+    const auto stem = file.substr(0, file.rfind('.'));
+    const auto directory = slash == path.npos ? std::string_view{} : path.substr(0, slash);
+    const auto folder = directory.substr(directory.rfind('/') + 1);
+    const auto named = [&](std::string_view word) {
+        return word.size() >= 4 && word.size() <= 128 &&
+            word.find_first_of("_ABCDEFGHIJKLMNOPQRSTUVWXYZ", 1) != word.npos &&
+            word.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$") == word.npos &&
+            mentions_identifier(question, word);
+    };
+    const bool rsx = file.ends_with(".rsx");
+    if (!named(stem) && !(rsx && named(folder))) return false;
+    if (rsx) {
+        if (text.find("<!--") != text.npos || text.find("-->") != text.npos) return false;
+        static const re2::RE2 attribute(R"rx((?m)^[ \t]*id[ \t]*=[ \t]*"([A-Za-z_$][A-Za-z0-9_$]{2,127})")rx");
+        re2::StringPiece input(text), id;
+        while (re2::RE2::FindAndConsume(&input, attribute, &id))
+            if (id != folder && id != stem && mentions_identifier(question, id)) return true;
+        return false;
+    }
+    static const re2::RE2 call(R"(\b([a-zA-Z_$][a-zA-Z0-9_$]{3,127})[ \t]*\()");
+    const auto code = source_code_only(text);
+    re2::StringPiece input(code), name;
+    while (re2::RE2::FindAndConsume(&input, call, &name))
+        if (name != stem && mentions_identifier(question, name)) return true;
+    return false;
+}
+
 namespace {
 // A test may capture an output through a callback instead of returning it.
 // Follow only a single write to the asserted local, in the first statement

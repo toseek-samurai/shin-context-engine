@@ -2,6 +2,7 @@
 
 #include "source_vocabulary.h"
 #include "source_evidence.h"
+#include "source_actions.h"
 #include <functional>
 #include <optional>
 #include <string>
@@ -12,7 +13,9 @@ namespace shin::context {
 struct SourceGraph;
 class SourcePassageQuery;
 class SourceTerminology;
-enum class SourceFocus { lexical, styles, documentation, components, named };
+enum class SourceFocus { lexical, styles, documentation, components, named, tests, unit_tests, integration_tests, end_to_end_tests };
+bool test_focus(SourceFocus focus);
+int test_path_priority(SourceFocus focus, const std::string& path);
 enum class UsageKind { jsx, shared_jsx, call, function_value, definition, callee, dependency, python_start, native_start };
 enum class QuestionIntent { literal, lookup, definition, callers, callees, callback, implementation, direct_callers, imports, condition };
 struct DeclarationTarget {
@@ -59,23 +62,31 @@ struct SourcePreference {
     std::vector<std::string> anchors{};
     std::string target_file{};
     const SourcePassageQuery* passages = nullptr;
+    const SourcePassageQuery* test_terms = nullptr;
     // Empty during selected-only refresh reads. Loading stays lazy.
     std::function<const SourceGraph&()> graph{};
     std::optional<SourceVocabulary::Target> terminology{};
     const SourceTerminology* owner_index = nullptr;
     const SourcePassageQuery* operations = nullptr;
+    SourceActions actions{};
     CallAmbiguity call_ambiguity{};
     // Only full source requests can spend a related slot on a condition.
     bool collect_guard = false;
     // A full lexical window of prose can otherwise hide every code site.
     bool balance_code = false;
+    // Explicit operation questions can refer to a family of identifiers.
+    // This is lexical evidence only, never a symbol or dependency binding.
+    std::string family{}, family_verb{};
+    bool separate_owners = false;
+    bool size_guard = false;
     // A condition can inspect the lexical window without changing file
     // selection, term expansion or the order of ordinary passages.
     const SourcePassageQuery* condition = nullptr;
     std::optional<GuardHint> guard{};
     BranchProbes branches{};
     std::string unbound_name{};
-    bool prefers_files() const { return focus == SourceFocus::styles || focus == SourceFocus::documentation; }
+    bool prefers_files() const { return focus == SourceFocus::styles || focus == SourceFocus::documentation || test_focus(focus); }
+    int file_priority(const std::string& path) const;
     bool prefers_path(std::string_view path) const;
 };
 SourceFocus source_query_focus(std::string_view query, const std::vector<std::string>& terms, bool incoming);

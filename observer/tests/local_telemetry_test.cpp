@@ -383,6 +383,7 @@ int telemetry_scenario() {
         report["wait_events_ms"] = {{"reader", 37.1251}, {"source_index", 0.037}, {"project", -1},
                                     {"capacity", 60001}, {"publication", "DO-NOT-EXPORT"},
                                     {"source_check", 0.0001}, {"DO-NOT-EXPORT", 25}};
+        report["thread_cpu_ms"] = {{"source", 4.2574}, {"documents", -1}, {"query", "DO-NOT-EXPORT"}};
         report["reader_state"] = "cold";
         report["purpose"] = "diagnostic";
         report["phase_ms"] = {{"source", 12.0}, {"documents", -1}, {"admission", "DO-NOT-EXPORT"},
@@ -420,6 +421,7 @@ int telemetry_scenario() {
         telemetry.request_result("/project/one", "query", report);
         const auto first = telemetry.snapshot().at("request_metrics").at("recent").back();
         if (first.at("wait_events_ms") != Json{{"reader",37.125},{"source_index",0.037}}) return 100;
+        if (first.at("thread_cpu_ms") != Json{{"source",4.257}}) return 101;
         if (first.at("service_duration_ms") != 80.0 || first.at("reader_state") != "cold" ||
             first.at("purpose") != "diagnostic" || first.at("phase_ms").at("source") != 12.0 ||
             !first.at("phase_ms").at("documents").is_null() || !first.at("phase_ms").at("admission").is_null() ||

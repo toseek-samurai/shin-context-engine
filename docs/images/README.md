@@ -38,7 +38,7 @@ still needs verification.
 
 ### Guided tour
 
-Choose **Start tour** to present the map and one folder level. This Windows
+Choose **Start tour** to present the map and a selected folder. This Windows
 capture shows the tour paused inside `checkout`. Press **Space** to continue,
 **Right** to advance or **Esc** to return to the map. Names and counts
 stay visible during the tour. Source previews stay closed.

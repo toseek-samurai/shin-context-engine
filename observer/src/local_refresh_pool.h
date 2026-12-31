@@ -65,6 +65,7 @@ public:
     };
     bool available(const RefreshIntent& intent, bool readers_busy);
     bool primary_idle() const { return !slots_[0].run; }
+    bool idle() const { return primary_idle() && !slots_[1].run; }
     bool both_active() const { return slots_[0].run && slots_[1].run; }
     bool retains(std::uint64_t generation) const {
         return slots_[0].worker && slots_[0].generation == generation;

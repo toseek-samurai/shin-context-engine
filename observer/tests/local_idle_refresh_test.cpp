@@ -1246,6 +1246,60 @@ void delayed_first_selection(const fs::path& base, const fs::path& profiles) {
     check(send().at("kind") == "selection-pending", "a resumed audit trusted the old edited bytes");
 }
 
+void delayed_reader_open(const fs::path& base, const fs::path& profiles, const std::string& boundary, bool edit) {
+    using namespace std::chrono_literals;
+    auto request = project(base, profiles, boundary + (edit ? "-edit" : "-idle"), 73);
+    ensure_private_directory(request.root / "node_modules", true);
+    const auto source = request.root / "quota.cpp";
+    const auto stamp = fs::last_write_time(source);
+    std::promise<void> entered, resume;
+    const auto released = resume.get_future().share();
+    std::atomic<bool> armed{false};
+    LocalChanges blocker({request.root}, [&](const auto&, bool) {
+        if (armed.exchange(false)) { entered.set_value(); released.wait(); }
+        return false;
+    });
+    blocker.flush();
+    auto attempt = std::async(std::launch::async, [&] {
+        std::shared_ptr<LocalQuerySession> reader;
+        request.command = "status";
+        request.query_session = &reader;
+        bool paused = false;
+        request.maintenance_progress = [&](const std::string& stage) {
+            if (stage != boundary || paused) return;
+            armed.store(true);
+            write(request.root / "node_modules/ignored.js", "ignored");
+            paused = entered.get_future().wait_for(3s) == std::future_status::ready;
+            if (edit) {
+                write(source, "int quotaLimit() { return 74; }\n");
+                fs::last_write_time(source, stamp);
+            }
+        };
+        try {
+            (void)local_project(request);
+        } catch (const Error& error) {
+            if (paused && edit && !reader && error.code == "project-updating") return;
+            throw;
+        }
+        check(paused && !edit && reader && reader->observed_unchanged(),
+              "delayed startup failed to distinguish an ignored event from an edit");
+        request.maintenance_progress = {};
+        request.query_session = nullptr;
+        request.command = "query";
+        request.query = "quotaLimit";
+        request.diagnostic = true;
+        const auto answer = reader->execute(request);
+        check(answer.at("source_context").get<std::string>().find("return 73;") != std::string::npos &&
+              answer.at("notification_wait_ms").at("admission").at("inventory") > 0 &&
+              answer.at("notification_wait_ms").at("final").at("inventory") > 0,
+              "the first query borrowed startup verification");
+    });
+    const auto completed = attempt.wait_for(6s);
+    resume.set_value();
+    attempt.get();
+    check(completed == std::future_status::ready, "reader startup waited for a delayed callback");
+}
+
 void delayed_reader_events(const fs::path& base, const fs::path& profiles) {
     using namespace std::chrono_literals;
     using Mode = LocalQuerySession::ReadMode;
@@ -2809,6 +2863,68 @@ void session_generation_fences(const fs::path& base, const fs::path& profiles) {
     refused(core::observe_worktree(options));
 }
 
+void cold_image_admission(const fs::path& base, const fs::path& profiles) {
+    namespace core = shin::context;
+    LocalProjectRequest request;
+    request.root = base / "large-reader";
+    request.home = base / "large-reader-home";
+    request.profile_dir = profiles;
+    request.profile_dir_explicit = true;
+    ensure_private_directory(request.root, true);
+    ensure_private_directory(request.home, true);
+    std::string records;
+    for (int i = 0; i < 540; ++i)
+        records += "route" + std::to_string(i % 31) + " article" + std::to_string(i % 73) +
+                   " collection" + std::to_string(i % 49) + " alpha beta keep lines tidy.\n";
+    for (int i = 0; i < 160; ++i)
+        write(request.root / ("unit-" + std::to_string(i) + ".txt"), records);
+    request.command = "init";
+    check(local_project(request).at("local_ready") == true, "cold reader fixture was not published");
+    const auto directory = request.home / "projects" / digest(request.root.string()) / "observer/source-cache";
+    fs::path image;
+    for (const auto& item : fs::directory_iterator(directory))
+        if (item.path().extension() == ".sqlite") image = item.path();
+    check(!image.empty() && fs::file_size(image) >= core::kConcurrentSnapshotBytes, "small cold image fixture");
+    request.command = "status";
+    std::shared_ptr<LocalQuerySession> reader;
+    LocalLiveQualification live;
+    request.query_session = &reader;
+    request.live_qualification = &live;
+    live.allow_cache_overlap = true;
+    const auto enough = core::worker_count_for_items(2) > 1 &&
+                        local_refresh_descriptor_headroom(kRefreshActiveDescriptorReserve);
+    check(local_project(request).at("ok") && reader, "cold reader failed to open");
+    const auto ready = reader->description();
+    check(!live.reused && live.source_audit_ms > 0 &&
+          (!enough || (live.cache_overlap_ms > 0 && ready.value("source_cache_preloaded", false))),
+          "cold preparation missed the image or trusted a prior live verdict");
+    if (!enough) return;
+    reader.reset();
+    {
+        core::ScopedWorkerLimit serial(1);
+        check(local_project(request).at("ok") && reader && live.cache_overlap_ms == 0 &&
+              !reader->description().value("source_cache_preloaded", false) &&
+              reader->description().at("snapshot_id") == ready.at("snapshot_id"),
+              "single-worker opening started a helper or returned a different generation");
+        reader.reset();
+    }
+    // After the helper has joined, replace bytes before the reader reopens
+    // the published slot. The earlier integrity result cannot authorize it.
+    bool changed = false;
+    request.maintenance_progress = [&](const std::string& stage) {
+        if (stage != "reader-source-cache") return;
+        auto bytes = core::read_file(image);
+        bytes.back() ^= 1;
+        write(image, bytes);
+        changed = true;
+    };
+    bool denied = false;
+    try { (void)local_project(request); }
+    catch (const core::CliError& error) { denied = error.code() == "source-cache-file-changed"; }
+    catch (const Error& error) { denied = error.code == "source-cache-file-changed"; }
+    check(changed && denied && !reader, "a replaced cache entered a cold reader");
+}
+
 void compact_metadata_and_reader_audit(const fs::path& base, const fs::path& profiles) {
     namespace core = shin::context;
     const auto request = project(base, profiles, "shared-source-observation", 37);
@@ -3074,6 +3190,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 3 && std::string_view(argv[2]) == "--metadata-audit") {
+            stage = "cold image admission";
+            cold_image_admission(fixture.path, profiles);
             stage = "closing profile handoff";
             closing_profile_handoff(fixture.path, profiles);
             stage = "current generation final verification";
@@ -3085,6 +3203,11 @@ int main(int argc, char** argv) {
             delayed_first_selection(fixture.path, profiles);
             stage = "delayed reader events";
             delayed_reader_events(fixture.path, profiles);
+            for (const auto* boundary : {"reader-watch", "reader-final-verification"}) {
+                stage = boundary;
+                delayed_reader_open(fixture.path, profiles, boundary, false);
+                delayed_reader_open(fixture.path, profiles, boundary, true);
+            }
             stage = "delayed cold observation";
             delayed_cold_observation(fixture.path, profiles);
             stage = "delayed idle events";

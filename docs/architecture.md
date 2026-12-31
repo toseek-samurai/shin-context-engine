@@ -320,6 +320,38 @@ unknown identities and a new connection require a snapshot or fresh query.
 latency and process-scoped memory. These features are included in the
 [current preview](README.md#current-preview). Answer correctness is assessed separately.
 
+The adapter accepts four outstanding source operations per connection,
+including at most two local FIFO waiters. A burst of queries to distinct
+explicit projects can send all four requests to service admission. The
+service knows which readers are cold and still executes at most two
+requests. Two readers waiting for qualification therefore leave both
+workers available for ready projects. Real contention for those workers
+still has the 500 ms service deadline. A matching immediate SOURCE read
+can use the same route while its parent window extends the ordinary wait.
+
+The input owner uses selectors only as scheduling hints. An unscoped
+operation, a repeated project in the burst, an unrelated read, a comparison
+or a session operation keeps the ordinary two-call dispatch limit.
+Nothing skips an earlier local waiter. Admission still resolves the grant
+at dispatch, verifies it again before returning evidence and keeps typed
+request IDs reserved through the terminal write. The stdio thread owns
+the FIFO. Under the admission mutex it either takes a free slot or arms
+a notification. The response worker releases the slot and signals a
+nonblocking pipe on POSIX or an auto-reset event on Windows. A signal
+sent before the input thread starts waiting remains observable. The
+earliest deadline applies even to a short read behind a long query.
+
+For the eight most recent queries
+with SOURCE locators the adapter keeps a separate scheduling receipt with
+the parent ID, a digest of the project selector and session, the wire
+snapshot, ordered paths and an absolute deadline. A matching path read must
+provide the exact snapshot. A numbered read must still resolve the latest
+unambiguous binding when dispatched. Either can wait until 15 seconds after
+the original query entered the adapter if this is longer than the ordinary
+500 ms. Explicit snapshot paths also work for clients without session
+attribution when both calls omit it. Receipts confer no source access.
+They cannot renew a wait, add capacity or bypass grant and freshness checks.
+
 The stdio adapter uses the SDK response worker for both successful tools
 and errors. On completion, the tool signals that worker. The worker checks
 the pending futures under the queue mutex before sleeping, so completion
@@ -333,10 +365,25 @@ For a repeatable latency check, pass `--mcp-samples 20` to the
 [installed service probe](../tests/tooling/probe_installed_local_service.py).
 It times extra diagnostic calls on the first project's warm connection.
 The probe rejects refusals and snapshot changes. The optional `warm_mcp`
-summary stores p50 and p95 in milliseconds. Wall time includes the local
-RPC and the cost of writing and decoding MCP frames. The time outside
-the RPC also includes client scheduling. Percentiles are computed for
-each metric independently and cannot be added together.
+summary stores p50 and p95 in milliseconds. Diagnostic responses expose
+`adapter_phase_ms` for the local FIFO (`queue`), the handoff to the SDK
+handler (`dispatch`), request checks before the primary bridge call
+(`prepare`), that call (`bridge`) and work through evidence binding
+(`complete`). The bridge includes `transport_duration_ms`. Service waits
+are reported separately in `work_performed.admission_wait_ms` when present.
+The probe's `outside_adapter` residual includes framing, delivery and
+client scheduling. Percentiles are independent and cannot be added.
+
+For a burst, pass two to four distinct `--project ROOT QUERY` pairs and
+`--mcp-parallel-samples 20`. One connection sends every question in the
+round before reading replies. The first project rotates each round. The
+probe correlates out-of-order replies by request ID and verifies both
+the project selector and the snapshot against the native query. The
+`parallel_mcp` section reports the first and last reply for each round
+and timing distributions by submission position. Each wall time starts
+at the beginning of its round. Choose a round count divisible by the
+number of projects for an even rotation. Run separate evidence checks
+for the expected source lines.
 
 Managed projects admit eligible text regardless of extension. A CSS, SCSS,
 HTML or Razor result identifies a bounded source range. Use the browser,
@@ -807,6 +854,25 @@ These additional clues expire with the question.
 
 ### Selecting source excerpts
 
+Explicit requests for tests can prefer matching test files and distinguish
+unit, integration and browser suites. Test tooling, negations, named file
+paths and incoming calls keep their ordinary routes. In selected files the
+reader can show a matching test declaration and a distant assertion for a
+named constant. It checks the method range and hash against verified bytes.
+Ambiguous assertions and overlapping method ranges disable that refinement.
+Script test titles are lexical excerpts. They do not establish coverage or
+show that a test passed.
+
+A compound name describing a client or request can match an identifier
+prefix in a free-form implementation question. When an unresolved name
+and a requested invocation occur together on one line, a unique matching
+fragment can replace another excerpt from the same file. The reader can reserve
+space for different implementations when the question describes several
+operations. For a size limit, a helper in the same directory needs both
+a comparison in code and a reference to its bound in a selected owner.
+These preferences are local to the question. They use existing candidate,
+projection and response limits and do not add call edges to the graph.
+
 A question can describe an operation without naming its API. For example,
 “How do multiple threads share a lazy resource?” can find a call to
 `std::call_once`. The reader checks a small engineering glossary for both
@@ -927,6 +993,17 @@ the code. It can join contiguous verified partitions and trims the result
 before an existing excerpt. The two excerpts share the ordinary eight
 slots. A detail can belong to a different function in the file. It supplies
 no evidence of a call between the two regions.
+
+For Java, a selected excerpt can end near the start of a second method.
+When the question names the top-level class, that method and one distinctive
+call, the reader can show the invocation beyond the visible lines. Indexed
+declaration ranges can rule out an unrelated caller before parsing. If
+the range inventory is unavailable, the reader can still inspect the file.
+It parses the already verified file within the existing syntax budget. The declaration
+must be unique, and the call must occur once in its body. A nested class,
+an overload, a syntax error or an overlapping excerpt cannot supply the
+missing lines. A lambda can contain the invocation. This detail uses one
+related slot and does not add a graph edge or claim runtime execution.
 
 For a question about a condition without a named function, the reader can
 also compare single-line `if` conditions in the passages it already inspected.
@@ -1315,6 +1392,40 @@ slot on a second requested operation. A unique documentation line listing
 two identifiers quoted in these excerpts can provide a compact reference.
 The original candidate ranking remains available for audit.
 
+**Unreleased source.** An implementation question may ask how a value
+is chosen and how fields are written. Core compares the operands of each
+action separately. A mixed-case modifier such as a format name can describe
+the data when it has no matching declaration. Explicit names and resolved
+declarations retain their own lookup rules.
+
+Each action can nominate a leading file. For long descriptions outside
+concept search, a field lookup can spend up to eight of the same 96
+fragment inspections. A matching setter name alone is insufficient.
+The reader checks branch labels or field names against visible operators
+and values, then compares whole lines in the verified file. A matching
+field read or a code example in a string cannot establish a write. These
+signals rank excerpts only. They do not establish that a value travels
+between the two files.
+
+**Unreleased source.** A selected span can already show a write to a
+compound field such as `row["damaged_parcels"] = damaged`. Preserve this
+evidence when at least two question terms match the key beyond the file
+name and the assigned variable corroborates one of them. The receiver,
+assignment and value must survive comment and string masking. The operation
+window stays inside the selected span, within 20 complete lines and 720
+bytes. Keep the original if narrowing would drop another matching write
+or a requested call. This prioritizes the actual text in the compact view
+without inferring a graph edge.
+
+For a question about two compound fields, an existing excerpt may show
+one field while the second assignment lies outside it. A spare related
+slot can include the missing statement. Core verifies the enclosing
+declaration against its syntax record and hash, then checks both sites
+with Tree-sitter. It skips ambiguous writes, nested callbacks, incomplete
+syntax and overlaps with existing excerpts. This uses only selected files
+and the remaining decision budget. It creates no new connection between
+objects or projects.
+
 An oversized import may supply an operation window. Its file relationship
 does not establish a call to a particular symbol. Four additional file
 probes and four related bodies remain separate ceilings. A failed probe
@@ -1356,6 +1467,34 @@ can write the JSON quotes and an optional escaped final newline directly.
 The JSON library handles all other segments, including UTF-8 validation.
 The receipt still lists every displayed and omitted body. Source coordinates
 and hashes remain attached to the same evidence.
+
+For a multi-step Python implementation question, remaining related slots
+can show distinct operations in the leading verified file or a uniquely
+named script already among the verified selections. The parser uses
+the shared decision budget and a complete syntax tree. It scores identifiers
+in statements and short control blocks, excluding comments and strings.
+An explicit script name can anchor module statements. A named function
+needs a visible declaration range or a direct call in the selected excerpt.
+A later module operation is separate evidence and has no function label.
+These ranges do not establish execution order or data flow. Each has its
+own offsets and hashes and competes within the existing view budget.
+
+For repeated questions the source reader can reuse the positions of Python
+declarations, statement groups, identifiers and direct calls. The reader
+owns these offsets under its existing request lock. It reads and verifies
+the complete selected file against the immutable inventory before looking
+up the inventory entry. Names and excerpts refer to the current request's
+bytes. Every question scores its own terms, spends its own probe, byte and
+record budgets, and checks competing evidence again. A selected-only refresh
+cannot use these offsets to add context.
+
+The reader reserves 32 KiB inside the 4 MiB search cache target. Four
+on-demand slots retain offsets for up to 160 groups and 1,024 name positions
+per file. A fifth eligible file replaces the oldest entry. A file of exactly
+64 KiB or an overflowing layout still follows the ordinary bounded parse.
+Incomplete walks never populate a slot. Replacing the reader drops all
+entries. The disk index format is unchanged.
+
 Consecutive path-only omissions with the same role and reason can share
 one `OMISSION` line. The `paths` array retains complete paths in order,
 including repetitions. Omissions with symbol or range details stay
@@ -1438,6 +1577,33 @@ and literal CMake links add structural evidence. Explicit HTTP comparisons
 operate on two authorized, independently verified inspection results. They
 do not merge the projects or establish runtime reachability.
 
+#### Native header visibility
+
+Core keeps the include spelling and file-local candidates in the extraction
+record. It resolves them against the current build declarations before reusing
+any C++ caller bindings. An added header, a competing module or a changed
+build rule can therefore change the graph without touching the caller.
+
+* CMake support covers simple literal source lists in `add_library`,
+  `add_executable` and `target_sources`, with local `PRIVATE` and `PUBLIC`
+  roots from `target_include_directories` on the same target in the same
+  list file. Simple quoted paths retain spaces. Unresolved include roots
+  and conflicting target search paths suppress even local header guesses.
+  Variables, generator expressions, inherited flags and conditional
+  configuration are outside this projection.
+* Unreal support reads the C# syntax tree of a matching `ModuleRules`
+  constructor in a selected `*.Build.cs`. It uses the module's `Public` and
+  `Private` directories. Only direct literal `Add` and array `AddRange`
+  statements on the public and private dependency lists can contribute
+  another local module's `Public` directory. A duplicate module name
+  cannot select a dependency. Conditional statements and arbitrary methods
+  supply no dependency evidence.
+
+No build file is executed. A second matching path suppresses the edge.
+These are static observations under the selected files and supported rules.
+The actual build may choose a different platform, configuration or generated
+header.
+
 ### Snapshot-bound analysis views
 
 Optional `inspect` views run on demand. They use the existing scanned source
@@ -1456,8 +1622,11 @@ The ordinary inventory stays independent of these requests.
   segment can nominate a file when the class prefix and method live in
   different partitions. All tokens of a compound segment must match.
   A match still needs the complete path and compatible methods. Literal
-  HEAD and OPTIONS requests retain their method. A conflicting Java
-  import rules out the corresponding Spring annotation. A JMS payload
+  HEAD and OPTIONS requests retain their method. Both explicit files and
+  discovery filter compatible verbs before paging. Other verbs provide
+  bounded mismatch evidence. An incomplete search cannot establish a
+  method conflict. A conflicting Java import or a local annotation type
+  shadows the short Spring name. A JMS payload
   alone cannot establish a named destination for a post-processor overload.
   The reader reparses at most
   1 MiB per file and 4 MiB in total. Exact key and role checks precede
@@ -1466,6 +1635,58 @@ The ordinary inventory stays independent of these requests.
   and after retrieval. The two snapshots are independent. Runtime routing,
   deployment and database identity remain unknown. No cross-project edges
   are persisted.
+
+  **Unreleased source.** The adapter can join the matching HTTP sites
+  into client, OpenAPI operation and handler steps. An optional explicit
+  YAML file uses its own scoped snapshot. When all local keys fit, filter
+  explicit files before applying the existing page bounds. Keep incompatible
+  HTTP verbs out of the matching pairs. Check ambiguity on the observed
+  pages before clipping the six displayed pairs. A typed request parameter
+  can supply a path hint, with its verb left unknown. For contract inspection
+  the YAML visitor checks the full tree while reserving the observation
+  budget for operations and workflow bindings. Normal indexing is unchanged.
+
+  The local comparison and filtered peer pages reserve a slot for each
+  distinct message, SQL or Retool key before repeated sites. A second
+  definition or descriptor has priority over repeated uses. These internal
+  pages have no continuation cursor. Ordinary contract inspections keep
+  source order and pagination. The adapter counts the two sides separately
+  before clipping pairs. Multiple listeners are possible, while competing
+  definitions of one SQL object or Retool resource are ambiguous.
+  The six displayed pairs carry the source addresses. Flow summaries
+  reference them by number and share the HTTP summary budget.
+
+  In the contract view, a Java sender may pass an imported static member
+  to a typed messaging wrapper. A direct Spring `ContainerProperties`
+  subclass can use the same member in `super(...name().toString())`
+  and register a listener in that constructor. Lookup can use the short
+  owner and field together to find a candidate when the import is distant.
+  The join requires the full imported identity and keeps symbolic and
+  literal keys separate. The symbolic link is always a hint. Configuration,
+  wrapper delegation and broker delivery remain unverified.
+
+  File inspections share the immutable scanned path directory of their
+  exact snapshot. Unbound CLI inspections build a local directory.
+  Only manifest rows are shared. Each inspection checks the current
+  exclusions, file contents, metadata and paths before delivery.
+
+  SQL contract inspection also recognizes column and table foreign keys.
+  When the SQL grammar rejects a named foreign key or a PostgreSQL
+  `GENERATED BY DEFAULT AS IDENTITY` column, the inspector checks the
+  error node, enclosing table and full clause spelling. It can blank the
+  constraint name prefix or identity modifier for one complete reparse.
+  This preserves byte and line positions and never changes the stored
+  source. Both passes share the parser and traversal limits. Any other
+  error or incomplete reparse withholds the file's contracts.
+
+  Each selected grant is rechecked at retrieval boundaries. Within one
+  boundary the adapter reads one settings revision for all participants
+  and verifies each project's identity and lifecycle. It reads settings
+  again at the next boundary. A transient
+  failure in a later leg permits one fresh inspection of the original
+  local snapshot. Only that verified local inventory can survive. A stale
+  snapshot, cancellation, identity change or revoked grant stops the comparison.
+  The independent inspections provide no atomic cross-project snapshot.
 
 - `surface` walks relative JS/TS module exports, including imported aliases,
   type-only exports and ordinary star re-exports. Explicit names shadow stars.
@@ -1645,6 +1866,24 @@ An exact call path with verified source fragments returns its source evidence
 without running document Brief. Incomplete, ambiguous or missing paths retain
 the normal source and document search. Both routes use the same freshness
 and selected-source verification.
+
+For a qualified endpoint such as `Trace Cart.add to Cart.refresh`, a reader
+can reuse declaration names and line numbers from the same verified file.
+Each lookup checks the complete file against the reader's immutable source
+map before consulting that directory. Java and TypeScript require a complete
+syntax walk. C++ uses only the independently completed call inventory
+described below. Competing declarations stay in the directory so a second
+query cannot turn an ambiguous name into a unique match.
+
+The directory holds up to eight files, each with at most 128 declarations
+and 3,000 bytes of names. For Java excerpts, a separate directory holds up
+to four method windows with at most 56 invocation sites each. A lookup
+must match the class and visible line range and still check the requested
+callee for duplicates. A lexical match inside a lambda does not prove a
+direct call. Overflow uses the ordinary uncached path. The reader reserves
+32 KiB and 4 KiB respectively from the existing search cache target.
+Neither directory retains source bodies, syntax trees or answers. Both
+expire with the reader.
 
 For C++ the syntax pass records free functions, namespace-qualified calls and
 directly bound local `const auto` lambdas. A lambda owns its own calls.
@@ -1856,8 +2095,9 @@ During active source verification on a wide tree, one optional helper per
 process can look up attributes for directories already admitted by the
 current walk. It borrows the owner's read-only keys. While the owner
 applies exclusions and checks closing stamps for one group, the helper can
-probe the next group. Each group of up to 48 listings shares a buffer
-of 768 entries. A directory with up to 64 names can use the available
+probe the next group. A walk can split work from four pending directories
+onwards. Each group of up to 16 listings shares a buffer of 768 entries.
+A directory with up to 64 names can use the available
 space. Before any lookup, the walker compares the number of predicted
 immediate children with the live entry count. A mismatch or insufficient
 space sends the directory straight to enumeration. A matching count still
@@ -2850,6 +3090,23 @@ optional routing and glossary files. After reading source bytes it verifies
 the layout again and compares the complete manifest byte for byte. File
 timestamps cannot establish freshness on this route.
 
+For an on-demand automatic reader, the service can overlap the ordered
+artifact stream and the source audit when the helper is free. It offers
+the optimization only when
+no refresh, query or other opening is active, a matching live qualification
+exists and memory reclamation has not limited readers. The worker requires
+descriptor headroom, a membership monitor, at least 8 MiB of artifacts
+and the normal four-reader verification allowance. One helper copies and
+verifies the stream in order. The owner keeps the monitor and at most two
+source readers. Other projects can still use the ordinary sequential path.
+
+The manifest, byte limits and disk layout must pass before the two tasks
+start. An early audit requires the saved snapshot ID and manifest digest.
+It uses source names only as lookup hints. Both tasks join under the same
+publication lock. The reader checks the complete stream and route before
+consuming the observation or reporting its failure. The generation
+fingerprint and independent closing checks remain mandatory.
+
 File fingerprint batches use at most eight readers per pass, including
 the batches used by generation admission. When the size limit requires a
 metadata check immediately before reading a source, that observation also
@@ -2911,6 +3168,26 @@ same bounded diagnostic record and do not extend the refresh deadline.
 and `source_routing_ms` measures building file routes. These counters
 describe work inside preparation. The resident's request wait and the
 worker's full lifetime are measured separately.
+
+#### Reader capacity and demand
+
+A service holds at most five resident readers. A successful query, read
+or inspection gives its reader a 30-second preference for slot retention.
+When space is needed, the service first considers idle readers without
+recent context use, ordered by last activity. Among recent readers it uses
+the time of the last successful context operation. A status check cannot
+renew that preference. Busy readers and projects with waiting admissions
+are excluded from slot eviction. The separate 768 MiB idle RSS target and
+memory reclamation rules still apply.
+
+A nonwaiting status can start a reader in a free slot or replace a reader
+without recent context use. When neither is available, the qualified
+project stays on standby. A probe during qualification can request earlier
+verification without reserving an eviction. Actual queries retain their
+original admission deadline and may displace a recently used idle reader.
+Ready and retirement events wake waiting clients. While a qualified
+reader is opening, the fallback retry runs every 500 ms instead of every
+100 ms. This does not extend execution contention or readiness budgets.
 
 #### Service startup and recovery
 
@@ -3099,6 +3376,35 @@ published reader also reports `reader_preparation.total_ms` and bounded
 `phase_ms` from worker entry through qualification and reader construction;
 request `wait_ms` and `service_duration_ms` include service-side queueing.
 A short search duration alone does not establish a fast cold response.
+On a cold automatic opening, `reader_preparation.source_audit_ms` measures
+the initial live source walk, content reads and closing inventory check.
+With `parallel_audit=true` it falls inside `qualification-snapshot`.
+Otherwise it falls inside `qualification-generation`. Compare the sum of
+the two phases across modes. Adding the nested duration would count it twice.
+
+An idle service can offer one helper to a cold automatic reader. For
+a sealed search image of at least 8 MiB the helper copies and checks
+the private image during qualification. The size is a scheduling hint.
+The service still checks the live inventory, generation and permissions.
+The reader requires a matching committed seal and a fresh pinned read
+before it can use the copy. It still checks every admitted source row.
+A failed speculative opening leaves normal cache verification in charge.
+This work and the parallel source audit share the same helper slot.
+The helper counts against the verification worker limit. A single-worker
+opening stays serial.
+
+The optional `reader_preparation.cache_overlap_ms` measures the helper's
+elapsed work on a prepared image, including any time the reader waited
+for it. The `reader-cache-join` phase records the wait alone. Do not add
+the helper duration to the reader total. Only `source_cache_preloaded`
+confirms that the reader actually used the copy.
+
+For restored source indexes, `reader_preparation.cache_restore_ms` breaks
+down the work inside `reader-source-cache`. It records image copy or seal
+confirmation, SQLite and full-text integrity checks, row validation,
+freshness checks and terminology construction. A preloaded database ran
+its integrity checks earlier, so its restore has zero integrity time.
+The breakdown excludes other setup work and is part of the phase time.
 
 The reader path holds a process-local source observation while it
 prepares. An unchanged healthy observation avoids repeated intermediate
@@ -3128,6 +3434,13 @@ uses one of the two existing execution slots. A pending request on another
 project or resident memory pressure prevents pairing. Preparation, verified
 selections during refresh, retries, inspection and session operations retain
 their own admission paths.
+
+On macOS the coordinator requests enough send buffer space for one
+bounded resident reply on its private socket. The kernel may grant less.
+The frame size limits and the two-second reply write deadline still apply.
+If a POSIX resident write is interrupted, the worker closes the channel.
+It cannot append a second error message to a partially written JSON frame.
+The coordinator only accepts complete frames with matching request IDs.
 
 Both RPCs pass validation before execution. The first request pins the
 publication and checks exclusions and filesystem delivery for this pair.
@@ -3219,6 +3532,15 @@ on admission and before returning a result. A qualified automatic reader keeps a
 admitted worktree metadata. Each check allows 10 ms for a synchronous
 FSEvents drain on a separate queue. Background membership probes retain
 their 20 ms wait budget.
+
+The same bounded wait applies at subscription, final preparation and
+handoff for a full automatic reader with a complete inventory digest.
+If delivery is late at subscription, compare the live inventory with the
+qualification audit before accepting the opening epoch. Final preparation,
+handoff and the first request each establish fresh evidence. Handoff
+requires a new read lock on the publication. An unavailable lock or a
+changed epoch prevents admission. The final content audit still runs.
+Readers without a complete digest keep the synchronous observation path.
 
 A synchronous flush can finish before macOS reports a new directory
 entry. A full automatic reader also checks the identity and change
@@ -3369,6 +3691,17 @@ The existing idle reconciliation, descriptor reserve, cache limits and selected
 source verification remain mandatory. Linux and Windows retain their native
 backends. Shared-root lifetime, concurrent subscription, root replacement and
 controlled descriptor-pressure fixtures cover this optimization.
+
+**Unreleased source.** During verified selection, a bare symbol query may
+omit a secondary file whose completed read no longer matches the published
+hash. A routed read still consumes its slot and byte budget. The first
+delivered source must contain the exact declaration, confirmed by bounded
+syntax facts and the compact view receipt. The physical declaration line
+must fit in the verified leading excerpt. A call on a clipped portion of
+the same line cannot prove that the declaration is visible. Report the number of omitted files in
+`source_coverage.changed_candidates_omitted` and keep coverage partial.
+Full reads, path constraints, changes to the leading file, unsafe paths,
+in-flight replacements and policy failures retain their original checks.
 
 ### Service event loop
 
@@ -3540,10 +3873,24 @@ runs. Back navigation reinspects the parent and restores the saved
 selection, scale and offset. The renderer transforms both layouts around
 the parent node and uses the same projection for pointer input.
 
-Presentation mode chooses a folder using the weights of displayed links
-and a logarithmic contribution from internal links. The route visits a
-neighbor and at most one folder level. A page without links can still
-show its groups. The tour never invents edges or fetches file previews.
+When no pair connects the visible groups, the same pass looks for a
+resolved link between different files inside a visible directory. Its
+nearest shared folder is a possible destination. The reader prefers a
+shallow split within a busy group and returns a slash offset in that
+group's verified source anchor if both byte budgets permit. For this split,
+the reader counts child groups in the scanned inventory to locate the
+earlier endpoint in display order. It returns only a numeric offset along
+with the anchor. The shortcut and tour request one verified page starting
+at that endpoint on the pinned snapshot. Ordinary folder entry still
+starts at zero. If the other endpoint falls outside the page, its related
+rank remains available. A separate count identifies links confined to
+individual files.
+
+At entry the map selects the source of the strongest displayed pair.
+Presentation mode favors connected groups, with a logarithmic contribution
+from internal links. It visits a real neighbor when available and at most
+one additional map. On a disconnected page the tour can jump to the
+suggested descendant. It never fabricates edges or fetches file previews.
 Its moving lights show direction only. Replaying the route reuses the two
 pages until the user leaves or the snapshot is retired. Hidden windows,
 paused tours and settled scenes need no continuous simulation.

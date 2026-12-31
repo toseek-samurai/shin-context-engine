@@ -1,4 +1,5 @@
 #include "source_context.h"
+#include "source_glossary.h"
 #include "context_internal.h"
 #include "source_read.h"
 #include "source_relations.h"
@@ -9,8 +10,94 @@
 
 #include <algorithm>
 #include <bit>
+#include <span>
 
 namespace shin::context {
+
+// Preserve all declarations capable of competing at a given line, including
+// unqualified names and duplicates. A directory never stores a path result.
+struct CallOwners::Directory {
+    struct Site { int line; std::uint16_t begin; std::uint8_t length, local_length; };
+    const std::string* canonical;
+    std::array<Site, 128> sites;
+    std::array<char, 3000> names;
+    std::size_t count = 0, used = 0;
+
+    bool append(int line, std::string_view local, std::string_view scope, std::string_view spelling) {
+        const auto length = scope.size() + spelling.size();
+        if (count == sites.size() || local.empty() || !spelling.ends_with(local) ||
+            length > UINT8_MAX || length > names.size() - used) return false;
+        const auto begin = used;
+        for (auto part : {scope, spelling}) {
+            std::copy(part.begin(), part.end(), names.data() + used);
+            used += part.size();
+        }
+        sites[count++] = {line, static_cast<std::uint16_t>(begin), static_cast<std::uint8_t>(length),
+                          static_cast<std::uint8_t>(local.size())};
+        return true;
+    }
+};
+
+CallOwners::CallOwners() {
+    static_assert(sizeof(*this) + sizeof(Directory) * std::tuple_size_v<decltype(entries)> <= budget);
+}
+CallOwners::~CallOwners() = default;
+
+CallOwners::Match CallOwners::lookup(const std::string& canonical, int line, std::string_view local,
+                                     std::string_view qualified) const {
+    for (const auto& entry : entries) {
+        if (!entry || entry->canonical != &canonical) continue;
+        const std::string_view names(entry->names.data(), entry->used);
+        const Directory::Site* match = nullptr;
+        for (const auto& site : std::span(entry->sites).first(entry->count)) {
+            if (site.line != line || site.local_length != local.size() ||
+                !names.substr(site.begin, site.length).ends_with(local)) continue;
+            if (match) return Match::ambiguous;
+            match = &site;
+        }
+        return match && names.substr(match->begin, match->length) == qualified ? Match::yes : Match::no;
+    }
+    return Match::miss;
+}
+
+namespace {
+// Keep the parsed path and the bounded directory on the same ownership rules.
+template<class Visitor>
+bool visit_call_owners(const SyntaxFacts& facts, Visitor visit) {
+    if (facts.language == "cpp") {
+        // Only the independent call collector supplies these definitions.
+        // The general declaration list may include parser recovery.
+        for (const auto& row : facts.cpp)
+            if ((row.kind == "definition" || row.kind == "static") &&
+                !visit(row.line, row.name, row.scope, row.name)) return false;
+    } else if (facts.complete) {
+        for (const auto& row : facts.declarations)
+            if ((row.kind == "function" || row.kind == "method" || row.kind == "arrow-function") &&
+                !visit(row.start_line, row.name, std::string_view{},
+                       row.qualified_name.empty() ? row.name : row.qualified_name)) return false;
+    }
+    return true;
+}
+} // namespace
+
+void CallOwners::remember(const std::string& canonical, const SyntaxFacts& facts) {
+    // The C++ collector commits only a finished walk, including when the
+    // full syntax pass verified every gap as a default argument "= {}".
+    // Never promote the file to complete or reuse its general declarations.
+    if (facts.language == "cpp") {
+        if (facts.cpp.empty()) return;
+    } else if (!facts.complete || (facts.language != "ts" && facts.language != "java")) return;
+    auto pending = std::make_unique<Directory>();
+    pending->canonical = &canonical;
+    const bool complete = visit_call_owners(facts, [&](int line, std::string_view local,
+                                                       std::string_view scope, std::string_view spelling) {
+        return pending->append(line, local, scope, spelling);
+    });
+    if (!complete || !pending->count) return;
+    entries[next] = std::move(pending);
+    next = (next + 1) % entries.size();
+}
+
 namespace {
 constexpr std::size_t kContextBytes = 32 * 1024;
 constexpr std::size_t kSerializedBodyBytes = 16 * 1024;
@@ -143,6 +230,34 @@ std::optional<Json> implementation_continuation(const RuntimeOptions& options, c
     return Json{{"path", path}, {"source_content_hash", row.at("source_content_hash")}, {"span_hash", fnv1a64(text)},
                 {"byte_start", begin}, {"byte_end", end}, {"start_line", first}, {"end_line", through},
                 {"target_symbol", owner->symbol_name}, {"range_origin", "implementation-continuation"}};
+}
+
+// Facts locate declarations by physical line. A call and its declaration
+// can share a line, so a clipped edge cannot prove the declaration is shown.
+// Use the already verified bytes, including the boundaries outside the view.
+bool shows_declaration(const RuntimeOptions& options, const Json& lead, std::string_view file,
+                       std::string_view query) {
+    const auto& path = lead.at("path").get_ref<const std::string&>();
+    if (!source_program_path(path) || !source_implementation_candidate(path)) return false;
+    const auto begin = lead.at("byte_start").get<std::size_t>();
+    const auto end = lead.at("byte_end").get<std::size_t>();
+    const auto first = lead.at("start_line").get<int>() + (begin && file[begin - 1] != '\n');
+    const auto last = lead.at("end_line").get<int>() -
+        (end < file.size() && file[end - 1] != '\n' && file[end] != '\n');
+    if (first > last) return false;
+    const auto probe = probe_fact_lines(options, path, first, last, 64);
+    return probe.complete && std::any_of(probe.facts.begin(), probe.facts.end(), [&](const FactRow& fact) {
+        if (!glossary_declaration(fact) || fact.symbol_name != query || fact.path != path ||
+            fact.line < first || fact.line > last || !fact.source.starts_with("source-fact:") ||
+            fact.span_hash.empty()) return false;
+        auto line = file.substr(begin, end - begin);
+        for (int i = lead.at("start_line").get<int>(); i < fact.line; ++i) {
+            const auto lf = line.find('\n');
+            if (lf == line.npos) return false;
+            line.remove_prefix(lf + 1);
+        }
+        return mentions_identifier(line.substr(0, line.find('\n')), query);
+    });
 }
 
 struct MaterializedSource {
@@ -301,7 +416,8 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                             const Json& ranked, const std::map<std::string, std::string>& sources,
                             const std::optional<std::vector<std::string>>& incoming_terms, std::string_view query,
                             SourceContextScope scope, const SourceGraph* ranked_graph, QuestionIntent intent,
-                            const SourcePreference* preference, const CallPathRequest* exact_path) {
+                            const SourcePreference* preference, const CallPathRequest* exact_path,
+                            SourceContextCache* cache) {
     require_context(ranked.is_array() && ranked.size() <= 8);
     Json context = {{"policy", "selected-source-and-declared-target-ranges-v5"},
         {"answer_complete", false}, {"compiler_semantics", false}, {"readiness_assessed", false},
@@ -353,9 +469,10 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         serialized_bodies += bytes;
         context["bodies"].push_back(std::move(body));
     };
-    const bool selected_only = scope == SourceContextScope::selected;
+    const bool selected_only = scope != SourceContextScope::with_relations;
     OperationWindows operations{!selected_only && !incoming_terms && preference &&
-        intent == QuestionIntent::implementation ? preference->operations : nullptr};
+        intent == QuestionIntent::implementation ? preference->operations : nullptr,
+        preference && preference->actions.active() ? &preference->actions : nullptr};
     const auto append_selection = [&](const Json& row, const MaterializedSource& file) {
         const auto left = row.at("byte_start").get<std::size_t>();
         const auto text = std::string_view(file.text).substr(left, row.at("byte_end").get<std::size_t>() - left);
@@ -407,38 +524,35 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         require_context(!selected_only && ranked.empty());
         std::map<std::string, SyntaxFacts> declarations;
         const auto qualify = [&](const CallEndpoint& endpoint, const std::string& file, int line) -> std::optional<bool> {
-            auto found = declarations.find(file);
-            if (found == declarations.end()) {
-                const auto* source = read_extra(file);
-                if (!source) return std::nullopt;
-                found = declarations.try_emplace(file, inspect_source_syntax(source->text, file)).first;
-            }
-            const auto& facts = found->second;
             auto name = std::string_view(endpoint.symbol);
             if (name.starts_with("::")) name.remove_prefix(2);
             const auto separator = name.find_last_of(".:");
             const auto local = separator == name.npos ? name : name.substr(separator + 1);
-            if (facts.language == "cpp") {
-                // The C++ collector accepts only independently observed
-                // definitions, including those outside a known parser gap.
-                const CppSite* declaration = nullptr;
-                for (const auto& row : facts.cpp) {
-                    if (row.line != line || row.name != local ||
-                        (row.kind != "definition" && row.kind != "static")) continue;
-                    if (declaration) return std::nullopt;
-                    declaration = &row;
-                }
-                return declaration && declaration->scope + declaration->name == name;
+            const auto* source = read_extra(file);
+            if (!source) return std::nullopt;
+            const auto& canonical = sources.find(file)->first;
+            if (cache) {
+                const auto match = cache->owners.lookup(canonical, line, local, name);
+                if (match == CallOwners::Match::ambiguous) return std::nullopt;
+                if (match != CallOwners::Match::miss) return match == CallOwners::Match::yes;
             }
-            if (!facts.complete) return std::nullopt;
-            const SyntaxDeclaration* declaration = nullptr;
-            for (const auto& row : facts.declarations) {
-                if (row.start_line != line || row.name != local ||
-                    (row.kind != "function" && row.kind != "method" && row.kind != "arrow-function")) continue;
-                if (declaration) return std::nullopt;
-                declaration = &row;
+            auto found = declarations.find(file);
+            if (found == declarations.end()) {
+                found = declarations.try_emplace(file, inspect_source_syntax(source->text, file)).first;
+                if (cache) cache->owners.remember(canonical, found->second);
             }
-            return declaration && (!declaration->qualified_name.empty() ? declaration->qualified_name : declaration->name) == name;
+            const auto& facts = found->second;
+            if (facts.language != "cpp" && !facts.complete) return std::nullopt;
+            std::optional<bool> match;
+            const auto unique = visit_call_owners(facts, [&](int at, std::string_view symbol,
+                                                             std::string_view scope, std::string_view spelling) {
+                if (at != line || symbol != local) return true;
+                if (match) return false;
+                match = name.starts_with(scope) && name.substr(scope.size()) == spelling;
+                return true;
+            });
+            if (!unique) return std::nullopt;
+            return match.value_or(false);
         };
         materialize_path(static_call_path(graph, *exact_path, qualify), context, sources, source_bytes, read_extra);
         return context;
@@ -449,6 +563,26 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         ? LocalFunction::find(graph, context.at("bodies"), *preference, query) : std::nullopt;
     Json refined;
     std::optional<Json> companion;
+    DecisionBudget decisions;
+    if (!selected_only && !incoming_terms && preference && preference->test_terms &&
+        context.at("omissions").empty()) {
+        std::set<std::string_view> inspected;
+        for (std::size_t i = 0; i < ranked.size(); ++i) {
+            const auto& row = ranked[i];
+            const auto& path = row.at("path").get_ref<const std::string&>();
+            if (!preference->file_priority(path) || !inspected.insert(path).second) continue;
+            const auto match = test_evidence(options, *preference->test_terms, query, row,
+                                             contents.at(path).text, decisions);
+            if (!match.primary) continue;
+            if (refined.is_null()) refined = ranked;
+            refined[i].update(*match.primary);
+            if (!companion && match.companion) {
+                companion = match.companion;
+                (*companion)["path"] = path;
+                (*companion)["source_content_hash"] = sources.at(path);
+            }
+        }
+    }
     if (!pair && operations.words && context.at("omissions").empty()) {
         const auto unique_path = [&](const Json& row) {
             return std::count_if(ranked.begin(), ranked.end(), [&](const auto& other) {
@@ -457,7 +591,12 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         };
         for (std::size_t i = 0; i < ranked.size(); ++i) {
             const auto& candidate = ranked.at(i);
-            if (candidate.value("range_origin", "") != "syntax-partition" ||
+            // A lexical name hit can point to a neighboring declaration
+            // when the requested signature crosses a partition boundary.
+            const auto origin = candidate.value("range_origin", "");
+            const bool scoped_hint = operations.actions && operations.actions->scoped() &&
+                origin == "implementation-window" && !candidate.contains("target_symbol");
+            if ((origin != "syntax-partition" && !scoped_hint) ||
                 context.at("bodies").at(i).at("state") != "complete") continue;
             const auto& path = candidate.at("path").get_ref<const std::string&>();
             // A second lexical match can already contain both requested
@@ -685,7 +824,6 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         ++attempted_related;
     }
     const GuardHint* guard = nullptr;
-    DecisionBudget decisions;
     bool unnamed_decision = false;
     bool unresolved_native = false;
     // An explicitly requested decision is more useful than an entire
@@ -714,6 +852,36 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
                 // suggestion. Keep an independent check in the same file
                 // eligible without attributing it to that declaration.
                 guard = &*preference->guard;
+            }
+        }
+    }
+    if (!selected_only && !incoming_terms && intent == QuestionIntent::implementation &&
+        selected_count && preference && preference->passages && attempted_related < kRelatedBodies &&
+        context.at("omissions").empty()) {
+        const auto& bodies = context.at("bodies");
+        for (std::size_t i = 0; i < selected_count; ++i) {
+            const auto& lead = bodies.at(i);
+            const auto& path = lead.at("path").get_ref<const std::string&>();
+            if (!path.ends_with(".java") || (!preference->target_file.empty() && preference->target_file != path)) continue;
+            // A call to a named method is often in an unrelated caller.
+            // Check indexed declarations before spending a syntax probe.
+            // An unavailable range inventory still permits direct parsing.
+            if (preference->owner_index) {
+                const int last = lead.at("end_line");
+                const auto owners = preference->owner_index->overlapping(path, lead.at("start_line"), last, true);
+                if (!owners.empty() && std::none_of(owners.begin(), owners.end(), [&](const auto& owner) {
+                        return (!owner.last || owner.last > last) && mentions_identifier(query, owner.name);
+                    })) continue;
+            }
+            const auto& text = contents.at(path).text;
+            const auto& canonical = sources.find(path)->first;
+            if (auto part = named_invocation(*preference->passages, query, bodies, lead, text, decisions,
+                                             {cache ? &cache->invocations : nullptr, &canonical})) {
+                const auto start = part->at("byte_start").get<std::size_t>();
+                const auto end = part->at("byte_end").get<std::size_t>();
+                append_body(std::move(*part), std::string_view(text).substr(start, end - start), "related");
+                ++attempted_related;
+                break;
             }
         }
     }
@@ -845,6 +1013,28 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         append_body(std::move(body), text, selected_only ? "selected" : "related");
     };
     for (const auto& [link, incoming] : retained) collect(link, incoming, false);
+    // Only already verified Python text may fill spare slots after graph evidence.
+    if (!selected_only && !incoming_terms && intent == QuestionIntent::implementation &&
+        selected_count && preference && preference->passages && attempted_related < kRelatedBodies &&
+        context.at("omissions").empty()) {
+        const auto& bodies = context.at("bodies");
+        if (const auto* path = python_operation_file(seeds, query, preference->target_file)) {
+            const auto& text = contents.at(*path).text;
+            const auto lead = std::find_if(bodies.begin(), bodies.end(), [&](const auto& b) { return b.at("path") == *path; });
+            require_context(lead != bodies.end());
+            // Only the manifest owns a stable key. The lead and text are
+            // request-local and may have different addresses on every read.
+            const auto& canonical = sources.find(*path)->first;
+            auto parts = python_operation_details(*preference->passages, query, bodies, *lead, text,
+                decisions, kRelatedBodies - attempted_related, {cache ? &cache->python : nullptr, &canonical});
+            for (auto& part : parts) {
+                const auto start = part.at("byte_start").get<std::size_t>();
+                const auto end = part.at("byte_end").get<std::size_t>();
+                append_body(std::move(part), std::string_view(text).substr(start, end - start), "related");
+                ++attempted_related;
+            }
+        }
+    }
     // Reuse one spare related-body slot, after graph evidence. No additional
     // source files are opened and a partial refresh never follows the old index.
     if (!selected_only && attempted_related < kRelatedBodies) {
@@ -948,7 +1138,8 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             const auto* bound = read_extra(path);
             if (!bound) return;
             const auto& file = *bound;
-            const auto offsets = source_line_offsets(file.text);
+            auto offsets = source_line_offsets(file.text);
+            if (offsets.back() == file.text.size()) offsets.pop_back();
             if (first < 1 || static_cast<std::size_t>(first) > offsets.size()) return;
             auto last = std::min(first + 20, static_cast<int>(offsets.size()));
             for (const auto& decl : preference->owner_index->overlapping(path, first, last, true)) {
@@ -1043,6 +1234,18 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             const auto end = check->at("byte_end").get<std::size_t>();
             const auto& source = contents.at(check->at("path").get_ref<const std::string&>()).text;
             append_body(std::move(*check), std::string_view(source).substr(begin, end - begin), "related");
+            ++attempted_related;
+        }
+        if (attempted_related < kRelatedBodies && context.at("omissions").empty() &&
+            (query.find(',') != query.npos || mentions_identifier(query, "and"))) {
+            std::vector<DecisionSource> verified;
+            for (const auto& path : seeds) verified.push_back({path, contents.at(path).text});
+            if (auto field = complementary_field_write(options, *preference, rows, verified, decisions)) {
+                const auto begin = field->at("byte_start").get<std::size_t>();
+                const auto end = field->at("byte_end").get<std::size_t>();
+                const auto& source = contents.at(field->at("path").get_ref<const std::string&>()).text;
+                append_body(std::move(*field), std::string_view(source).substr(begin, end - begin), "related");
+            }
         }
     }
     // Keep selected locators stable. The compact view schedules text by intent.
@@ -1058,6 +1261,10 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
     if (selected_only) std::rotate(bodies.begin(), extra, bodies.end());
     else std::stable_partition(extra, bodies.end(),
         [](const Json& body) { return body.at("range_origin") == "query-matched-declaration"; });
+    if (scope == SourceContextScope::selected_with_omissions &&
+        (bodies.empty() || !shows_declaration(options, bodies.front(),
+            contents.at(bodies.front().at("path").get_ref<const std::string&>()).text, query)))
+        throw_index_error("source-read-hash-mismatch", "Source bytes no longer match their published binding.");
     context["relations_omitted"] = context.at("eligible_relations").get<std::size_t>() - context["relations"].size();
     context["materialization_source_bytes"] = source_bytes;
     context["collection_complete"] = !selected_only && !candidates.empty() && context["omissions"].empty() &&

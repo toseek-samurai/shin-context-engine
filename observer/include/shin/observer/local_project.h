@@ -4,6 +4,8 @@
 #include <vector>
 #include <algorithm>
 
+namespace shin::context { struct PreloadedSourceCache; }
+
 namespace shin::observer {
 // Caller-reported identifier, never inferred from a shared process or used for authority.
 inline bool valid_reported_model(const std::string& value) {
@@ -21,6 +23,13 @@ struct LocalLiveQualification {
     std::string prior;
     std::string verified;
     bool reused = false;
+    // Scheduling only. A new reader must still establish its own source proof.
+    bool allow_parallel_audit = false;
+    bool parallel_audit_used = false;
+    bool allow_cache_overlap = false;
+    double cache_overlap_ms = 0;
+    std::shared_ptr<shin::context::PreloadedSourceCache> cold_cache;
+    double source_audit_ms = 0;
     std::string startup_snapshot;
     // Only a replacement reader can wait here. The service supplies the
     // committed snapshot and the matching live qualification on its own pipe.

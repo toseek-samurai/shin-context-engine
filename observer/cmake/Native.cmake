@@ -39,7 +39,7 @@ list(APPEND SHIN_NATIVE_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/observer_
 add_library(shin-observer-native STATIC ${SHIN_NATIVE_SOURCES})
 # Version-independent adapter contract. Service/Core/UI changes do not affect
 # this hash; changes to code that remains in a live MCP process require reload.
-set(mcp_contract_inputs src/mcp_main.cpp src/local_stdio.cpp src/local_service_client.cpp
+set(mcp_contract_inputs src/mcp_main.cpp src/local_stdio.cpp include/shin/observer/local_stdio.h src/local_service_client.cpp
     src/local_rpc.cpp src/local_mcp_bridge.cpp src/local_mcp_scope.cpp src/local_mcp_activity.cpp
     src/local_refresh_recovery.h include/shin/observer/local_refresh_stages.h
     include/shin/observer/validation_diagnostic.h

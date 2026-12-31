@@ -4,7 +4,7 @@
 
 namespace shin::ui::graph {
 
-// A tour samples the current projection and at most one direct child. It
+// A tour samples the current projection and at most one descendant. It
 // never follows a file locator or fetches a source line for presentation.
 struct Tour {
     struct Stop {
@@ -39,7 +39,9 @@ struct Tour {
         for (std::size_t i = 1; i < page.groups.size(); ++i) {
             const auto& candidate = page.groups[i];
             const auto& best = page.groups[winner];
-            if (prefer_folder && candidate.directory != best.directory) {
+            if ((degree[i] == 0) != (degree[winner] == 0)) {
+                if (degree[i]) winner = i;
+            } else if (prefer_folder && candidate.directory != best.directory) {
                 if (candidate.directory) winner = i;
             } else if (weight(i) > weight(winner) ||
                 (weight(i) == weight(winner) && candidate.files > best.files)) winner = i;
@@ -53,14 +55,13 @@ struct Tour {
             stops.push_back({inside, edge.from == center ? edge.to : edge.from, false});
             return;
         }
-        if (page.groups.size() > 1) stops.push_back({inside, center ? 0u : 1u, false});
     }
     void start(const Map& page) {
         *this = {};
         if (page.groups.empty()) return;
         playing = true;
         seconds = transition;
-        portal = hub(page, true);
+        portal = page.branch.empty() ? hub(page, true) : page.portal;
         stops.push_back({false, portal, true});
         add_neighbor(page, false, portal);
         stops.push_back({false, portal, false});

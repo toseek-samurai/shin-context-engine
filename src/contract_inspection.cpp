@@ -25,6 +25,13 @@ bool valid_key(const Json& key) {
                method == "DELETE" || method == "PATCH" || method == "HEAD" || method == "OPTIONS";
     }
     if (key.size() != 3) return false;
+    if (protocol == "java-topic") {
+        const auto last = name.rfind('.');
+        return (role == "producer" || role == "consumer") && name.front() != '.' &&
+            last != name.npos && last + 1 < name.size() && name.find('.') < last && name.find("..") == name.npos &&
+            name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.$") == name.npos &&
+            name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", last + 1) == name.npos;
+    }
     if (protocol == "sql") return role == "reference" || role == "definition";
     if (protocol == "retool") return role == "use" || role == "resource";
     return (protocol == "kafka" || protocol == "jms") && (role == "producer" || role == "consumer");
@@ -72,11 +79,14 @@ Json contract_lookup_request(const Json& items, bool& truncated) {
     return {{"view", "contract-lookup"}, {"keys", std::move(keys)}};
 }
 
+bool valid_contract_keys(const Json& keys) {
+    return keys.is_array() && keys.size() <= max_lookup_keys && std::all_of(keys.begin(), keys.end(), valid_key);
+}
+
 bool valid_contract_lookup(const Json& analysis) {
     if (!analysis.is_object() || analysis.size() != 2 || !analysis.contains("view") ||
         analysis.at("view") != "contract-lookup" || !analysis.contains("keys")) return false;
-    const auto& keys = analysis.at("keys");
-    return keys.is_array() && keys.size() <= max_lookup_keys && std::all_of(keys.begin(), keys.end(), valid_key);
+    return valid_contract_keys(analysis.at("keys"));
 }
 
 bool matching_contract_sites(const Json& a, const Json& b) {
@@ -90,7 +100,7 @@ bool contract_source_path(std::string_view path, const Json& keys) {
     for (const auto& key : keys) {
         const auto& protocol = key.at("protocol");
         if (protocol == "sql" && path.ends_with(".sql")) return true;
-        if ((protocol == "kafka" || protocol == "jms") && path.ends_with(".java")) return true;
+        if ((protocol == "kafka" || protocol == "jms" || protocol == "java-topic") && path.ends_with(".java")) return true;
         if (protocol == "http" && (path.ends_with(".java") || path.ends_with(".cs") || path.ends_with(".rsx") ||
             path.ends_with(".yml") || path.ends_with(".yaml") || source_script_path(path))) return true;
         if (protocol == "retool" && (path.ends_with(".rsx") || (path.starts_with("resources/") &&
@@ -116,13 +126,21 @@ void inspect_contracts(InspectionInputs& files, const std::string& path, Inspect
         rows.gaps.emplace("incomplete-syntax");
         return;
     }
+    if (syntax.unverified_kafka_listener) rows.gaps.emplace("unverified-kafka-listener");
     for (const auto& site : syntax.declarations) {
         const auto& kind = site.kind;
         if (kind.starts_with("http-")) http_site(site, rows);
         else if (kind == "table" || kind == "view")
             rows.add({{"protocol", "sql"}, {"role", "definition"}, {"name", site.name},
                       {"line", site.line}, {"object_type", kind}});
-        else if (kind.starts_with("kafka-") || kind.starts_with("jms-")) {
+        else if (kind == "java-topic-consumer" || kind == "java-topic-producer" || kind == "kafka-container") {
+            const bool symbolic = kind != "kafka-container";
+            const bool producer = kind == "java-topic-producer";
+            Json item{{"protocol", symbolic ? "java-topic" : "kafka"}, {"role", producer ? "producer" : "consumer"},
+                      {"name", site.name}, {"line", site.line}, {"hint", symbolic}};
+            if (!producer) item["listener_line"] = site.end_line;
+            rows.add(std::move(item));
+        } else if (kind.starts_with("kafka-") || kind.starts_with("jms-")) {
             const auto dash = kind.find('-');
             rows.add({{"protocol", kind.substr(0, dash)}, {"role", kind.substr(dash + 1)},
                       {"name", site.name}, {"line", site.line}});

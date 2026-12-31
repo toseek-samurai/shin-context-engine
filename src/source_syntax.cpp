@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 
 extern "C" const TSLanguage *tree_sitter_java(void);
@@ -521,7 +522,7 @@ bool cpp_default_gap(TSNode node, std::string_view content) {
 }
 
 void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::string_view content,
-                std::string_view path, std::size_t& visited, std::size_t& optional_gaps) {
+                std::string_view path, std::size_t& visited, std::size_t& optional_gaps, bool contracts) {
     TreeCursor cursor(ts_tree_root_node(tree));
     for (;;) {
         if (++visited > kMaxSyntaxNodes) {
@@ -575,7 +576,7 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
             if (language == SyntaxLanguage::ObjC || language == SyntaxLanguage::ObjCpp)
                 inspect_objective_c_declaration(facts, node, content);
         } else if (language == SyntaxLanguage::Structure) {
-            inspect_structure_node(facts, node, content, path);
+            inspect_structure_node(facts, node, content, path, contracts);
         } else {
             append_declaration(facts, node, typescript_declaration_kind(node), content, language);
             if (type == "import_statement" || type == "export_statement") {
@@ -591,6 +592,162 @@ void visit_tree(SyntaxFacts &facts, TSTree *tree, SyntaxLanguage language, std::
 }
 
 }  // namespace
+
+// Record the complete order of declarations and statements, including those
+// with no matches in the filling query. End indices delimit identifier slices.
+struct PythonStepCache::Layout {
+    struct Name { std::uint16_t begin, length; bool call; };
+    enum class Kind : std::uint16_t { declaration, body, module };
+    struct Row { Kind kind; std::uint16_t first, last, header_end, names_end; };
+    const std::string* canonical;
+    std::size_t bytes, rows = 0, names = 0;
+    std::array<Row, 160> groups;
+    std::array<Name, 1024> tokens;
+};
+
+PythonStepCache::PythonStepCache() {
+    static_assert(sizeof(*this) + sizeof(Layout) * std::tuple_size_v<decltype(entries)> <= budget);
+}
+PythonStepCache::~PythonStepCache() = default;
+
+std::vector<PythonScope> PythonStepCache::match(Binding file, std::string_view text, std::size_t& records,
+        const Identify& identify) {
+    using namespace structure;
+    using Kind = Layout::Kind;
+    if (text.empty() || text.size() > 64 * 1024 || !records) return {};
+    std::vector<PythonScope> scopes(1);
+    std::string identifiers;
+    // Budget and matching state belong to this question, including on hits.
+    const auto finish = [&](PythonScope& scope, PythonStep& step) {
+        if (identifiers.empty()) return true;
+        step.terms = identify(identifiers);
+        if (!step.terms) return true;
+        if (!records) return false;
+        --records;
+        scope.steps.push_back(std::move(step));
+        return true;
+    };
+    auto* cache = file.cache;
+    if (cache && file.canonical) {
+        for (const auto& entry : cache->entries) {
+            if (!entry || entry->canonical != file.canonical || entry->bytes != text.size()) continue;
+            ++cache->reused;
+            std::size_t index = 0;
+            for (std::size_t i = 0; i < entry->rows; ++i) {
+                const auto& row = entry->groups[i];
+                if (row.kind == Kind::declaration) {
+                    if (!records) return {};
+                    --records;
+                    const auto& token = entry->tokens[index++];
+                    scopes.push_back({text.substr(token.begin, token.length), row.first, row.header_end, row.last, {}});
+                    continue;
+                }
+                PythonStep step{row.first, row.last, 0, {}};
+                identifiers.clear();
+                for (; index < row.names_end; ++index) {
+                    const auto& token = entry->tokens[index];
+                    const auto name = text.substr(token.begin, token.length);
+                    if (token.call) step.direct_calls.push_back(name);
+                    else { identifiers.append(name); identifiers.push_back(' '); }
+                }
+                if (!finish(row.kind == Kind::module ? scopes.front() : scopes.back(), step)) return {};
+            }
+            return scopes;
+        }
+    }
+    ParseInput input{text};
+    const auto tree = parse_syntax_tree(input, structure_grammar("python"));
+    if (!tree || input.cancelled) return {};
+    const auto root = ts_tree_root_node(tree.get());
+    if (ts_node_has_error(root)) return {};
+    // A full-size file or a dense tree can exceed the compact representation.
+    // Stop recording only. The normal traversal and its checks still finish.
+    std::unique_ptr<Layout> layout;
+    if (cache && file.canonical && text.size() <= UINT16_MAX) {
+        layout = std::make_unique<Layout>();
+        layout->canonical = file.canonical;
+        layout->bytes = text.size();
+    }
+    const auto record_name = [&](TSNode node, bool call) {
+        if (!layout) return;
+        if (layout->names == layout->tokens.size()) { layout.reset(); return; }
+        const auto begin = ts_node_start_byte(node);
+        layout->tokens[layout->names++] = {static_cast<std::uint16_t>(begin),
+            static_cast<std::uint16_t>(ts_node_end_byte(node) - begin), call};
+    };
+    const auto record_group = [&](Kind kind, std::size_t first, std::size_t last, std::size_t header) {
+        if (!layout) return;
+        if (layout->rows == layout->groups.size()) { layout.reset(); return; }
+        layout->groups[layout->rows++] = {kind, static_cast<std::uint16_t>(first),
+            static_cast<std::uint16_t>(last), static_cast<std::uint16_t>(header),
+            static_cast<std::uint16_t>(layout->names)};
+    };
+    // Preserve short control structures, including both arms of a decision.
+    // Longer loops are containers, never a justification to include a file.
+    const auto visit = [&](auto&& self, TSNode node, PythonScope& scope, PythonStep* group, int depth) -> bool {
+        if (depth > 96 || ++input.syntax_nodes > kMaxSyntaxNodes) return false;
+        const auto kind = node_type(node);
+        if (kind == "comment" || kind == "string" || kind == "lambda") return true;
+        if (kind == "function_definition" || kind == "class_definition") return false;
+        PythonStep current;
+        if (!group) {
+            const auto first = ts_node_start_point(node).row + 1;
+            const auto last = ts_node_end_point(node).row + 1;
+            const bool control = kind == "if_statement" || kind == "for_statement" || kind == "while_statement";
+            if (kind == "expression_statement" || kind == "return_statement" || kind == "assert_statement" ||
+                (control && last - first < 8 && ts_node_end_byte(node) - ts_node_start_byte(node) <= 640)) {
+                identifiers.clear();
+                group = &current;
+                group->first = first;
+                group->last = last;
+            }
+        }
+        if (group && kind == "identifier") {
+            record_name(node, false);
+            identifiers.append(structure::node_text(node, text));
+            identifiers.push_back(' ');
+        } else if (group && kind == "call" && scope.name.empty()) {
+            const auto callee = field(node, "function");
+            if (!ts_node_is_null(callee) && node_type(callee) == "identifier") {
+                record_name(callee, true);
+                group->direct_calls.push_back(structure::node_text(callee, text));
+            }
+        }
+        for (auto n = child(node, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n))
+            if (!self(self, n, scope, group, depth + 1)) return false;
+        // Only relevant candidates enter the record inventory. Still visit
+        // the entire tree within its node, depth, byte and parser limits.
+        if (group == &current) {
+            record_group(scope.name.empty() ? Kind::module : Kind::body, current.first, current.last, 0);
+            return finish(scope, current);
+        }
+        return true;
+    };
+    for (auto n = child(root, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n)) {
+        const auto def = node_type(n) == "decorated_definition" ? field(n, "definition") : n;
+        if (ts_node_is_null(def)) return {};
+        if (node_type(def) == "function_definition") {
+            if (!records) return {};
+            --records;
+            const auto body = field(def, "body");
+            const auto name = field(def, "name");
+            if (ts_node_is_null(body) || ts_node_is_null(name)) return {};
+            auto& scope = scopes.emplace_back();
+            scope.name = structure::node_text(name, text);
+            scope.first = ts_node_start_point(def).row + 1;
+            scope.header_end = std::max(scope.first, static_cast<std::size_t>(ts_node_start_point(body).row));
+            scope.last = ts_node_end_point(def).row + 1;
+            record_name(name, false);
+            record_group(Kind::declaration, scope.first, scope.last, scope.header_end);
+            if (!visit(visit, body, scope, nullptr, 0)) return {};
+        } else if (!visit(visit, n, scopes.front(), nullptr, 0)) return {};
+    }
+    if (layout && layout->names) {
+        cache->entries[cache->next] = std::move(layout);
+        cache->next = (cache->next + 1) % cache->entries.size();
+    }
+    return scopes;
+}
 
 PythonLead python_lead(std::string_view prefix, std::string_view name, std::size_t following_bytes) {
     if (name.empty() || prefix.empty() || prefix.size() > 4096) return {};
@@ -766,7 +923,7 @@ SyntaxFacts ParsedSource::facts(std::string_view path, bool contracts) const {
     facts.complete = true;
     auto visited = input.syntax_nodes;
     std::size_t optional_gaps = 0;
-    visit_tree(facts, tree.get(), language, content, path, visited, optional_gaps);
+    visit_tree(facts, tree.get(), language, content, path, visited, optional_gaps, contracts);
     if (!facts.complete || facts.native_bodies.size() > NativeBody::per_file)
         facts.native_bodies.clear();
     const bool only_optional_gaps = facts.complete && optional_gaps && optional_gaps == facts.error_nodes;
@@ -778,7 +935,7 @@ SyntaxFacts ParsedSource::facts(std::string_view path, bool contracts) const {
     if ((language == SyntaxLanguage::Java || facts.language == "csharp") && facts.complete)
         structure::inspect_member_links({facts, content}, ts_tree_root_node(tree.get()), contracts);
     if ((language == SyntaxLanguage::Tsx || language == SyntaxLanguage::TypeScript) && (facts.complete || only_optional_gaps))
-        structure::inspect_script_links({facts, content}, ts_tree_root_node(tree.get()));
+        structure::inspect_script_links({facts, content}, ts_tree_root_node(tree.get()), contracts);
     if (language == SyntaxLanguage::Structure && facts.complete)
         inspect_structure_links(facts, ts_tree_root_node(tree.get()), content, path);
     return facts;
@@ -1221,6 +1378,40 @@ static void native_bounds(SyntaxGuard& guard, TSNode condition, TSNode action, s
     if (update.size() == 1) guard.update_operator = update.front();
 }
 
+static bool callable_node(std::string_view kind) {
+    return kind == "function_definition" || kind == "method_definition" ||
+        kind == "function_declaration" || kind == "method_declaration" || kind == "arrow_function" ||
+        kind == "function_expression" || kind == "lambda_expression" || kind == "local_function_statement";
+}
+
+bool same_field_owner(std::string_view declaration, std::string_view path,
+                      std::size_t anchor, std::size_t assignment) {
+    if (declaration.size() > 64 * 1024 || anchor >= declaration.size() || assignment >= declaration.size())
+        return false;
+    const ParsedSource parsed(declaration, path);
+    if (!parsed.tree || parsed.input.cancelled) return false;
+    const auto root = ts_tree_root_node(parsed.tree.get());
+    if (ts_node_has_error(root)) return false;
+    const auto owner = [&](std::size_t pos) -> TSNode {
+        const auto at = static_cast<uint32_t>(pos);
+        auto node = ts_node_descendant_for_byte_range(root, at, at + 1);
+        TSNode found{};
+        for (unsigned depth = 0; depth < 64 && !ts_node_is_null(node); ++depth) {
+            const auto kind = structure::node_type(node);
+            if (kind == "comment" || kind == "string_literal" || kind == "raw_string_literal" ||
+                kind == "template_string" || kind == "lambda") return {};
+            if (callable_node(kind)) {
+                if (!ts_node_is_null(found)) return {};
+                found = node;
+            }
+            node = structure::parent(node);
+        }
+        return ts_node_is_null(node) ? found : TSNode{};
+    };
+    const auto first = owner(anchor);
+    return !ts_node_is_null(first) && ts_node_eq(first, owner(assignment));
+}
+
 static std::optional<std::vector<SyntaxGuard>> collect_guards(
         TSNode root, std::string_view declaration, bool inspect_effect, bool native = false,
         NativeFloatTypes* types = nullptr) {
@@ -1233,9 +1424,7 @@ static std::optional<std::vector<SyntaxGuard>> collect_guards(
         if (++visited > 4096) return {};
         const auto node = ts_tree_cursor_current_node(cursor.get());
         const auto kind = structure::node_type(node);
-        const bool callable = kind == "function_definition" || kind == "method_definition" ||
-            kind == "function_declaration" || kind == "method_declaration" || kind == "arrow_function" ||
-            kind == "function_expression" || kind == "lambda_expression" || kind == "local_function_statement";
+        const bool callable = callable_node(kind);
         // A physical line can contain more than one top-level callable.
         // Do not lend a sibling's conditions to the first declaration.
         if (callable && owner_end && ts_node_start_byte(node) >= owner_end) return {};
@@ -1341,7 +1530,7 @@ std::string_view java_package(TSNode root, std::string_view source, std::string_
     return package;
 }
 
-JavaKeyWrite::Name java_name(std::string_view name, std::string_view text) {
+JavaName java_name(std::string_view name, std::string_view text) {
     if (name.empty()) return {};
     return {static_cast<std::uint32_t>(name.data() - text.data()), static_cast<std::uint32_t>(name.size())};
 }
@@ -1430,6 +1619,88 @@ std::vector<JavaKeyWrite> collect_java_writes(const ParsedSource& parsed, std::s
 }
 } // namespace
 
+std::optional<JavaInvocation> JavaInvocations::find(Binding file, std::string_view text, std::string_view type,
+                                                    int first, int last, std::string_view callee) {
+    using namespace structure;
+    static_assert(sizeof(JavaInvocations) + sizeof(Window) * std::tuple_size_v<decltype(windows)> <= budget);
+    auto* cache = file.canonical ? file.cache : nullptr;
+    if (cache) {
+        for (const auto& window : cache->windows) {
+            if (!window || window->canonical != file.canonical || window->first != first ||
+                window->last != last || window->type.in(text) != type) continue;
+            ++cache->reused;
+            std::optional<JavaInvocation> result;
+            for (const auto& site : std::span(window->sites).first(window->count)) {
+                if (site.callee.in(text) != callee) continue;
+                if (result) return {};
+                result = JavaInvocation{window->method.in(text), site.first, site.last};
+            }
+            return result;
+        }
+    }
+    const ParsedSource parsed(text, ".java");
+    const auto root = java_root(parsed);
+    if (ts_node_is_null(root)) return {};
+    TSNode owner{}, definition{};
+    for (auto n = child(root, 0); !ts_node_is_null(n); n = ts_node_next_named_sibling(n)) {
+        if (node_type(n) != "class_declaration" || structure::node_text(field(n, "name"), text) != type) continue;
+        if (!ts_node_is_null(owner)) return {};
+        owner = n;
+        for (auto m = child(field(n, "body"), 0); !ts_node_is_null(m); m = ts_node_next_named_sibling(m)) {
+            if (node_type(m) != "method_declaration") continue;
+            const int header = line_of(field(m, "name"));
+            if (header < first || header > last || end_line_of(m) <= last) continue;
+            if (!ts_node_is_null(definition)) return {};
+            definition = m;
+        }
+    }
+    const auto body = field(definition, "body");
+    if (ts_node_is_null(body)) return {};
+    const auto name = structure::node_text(field(definition, "name"), text);
+    for (auto m = child(field(owner, "body"), 0); !ts_node_is_null(m); m = ts_node_next_named_sibling(m)) {
+        if (node_type(m) == "method_declaration" && !ts_node_eq(m, definition) &&
+            structure::node_text(field(m, "name"), text) == name) return {};
+    }
+    std::unique_ptr<Window> pending;
+    if (cache) {
+        pending = std::make_unique<Window>();
+        pending->canonical = file.canonical;
+        pending->type = java_name(structure::node_text(field(owner, "name"), text), text);
+        pending->method = java_name(name, text);
+        pending->first = first;
+        pending->last = last;
+    }
+    std::optional<JavaInvocation> result;
+    TreeCursor cursor(body);
+    for (std::size_t visited = 0; visited < kMaxSyntaxNodes; ++visited) {
+        const auto node = ts_tree_cursor_current_node(cursor.get());
+        const auto kind = node_type(node);
+        if (kind == "method_invocation") {
+            const auto id = structure::node_text(field(node, "name"), text);
+            if (pending && pending->count == pending->sites.size()) pending.reset();
+            if (pending) pending->sites[pending->count++] = {java_name(id, text), line_of(node), end_line_of(node)};
+            if (id == callee) {
+                if (result) return {};
+                result = JavaInvocation{name, line_of(node), end_line_of(node)};
+            }
+        }
+        // Keep lambdas in lexical scope, but never borrow a nested type's body.
+        if (kind != "class_body" && kind != "enum_body" && kind != "interface_body" &&
+            ts_tree_cursor_goto_first_child(cursor.get())) continue;
+        while (!ts_tree_cursor_goto_next_sibling(cursor.get())) {
+            if (ts_tree_cursor_goto_parent(cursor.get())) continue;
+            // Only a completed walk can exclude a late duplicate. An
+            // overflowing method still has its ordinary uncached result.
+            if (pending && result) {
+                cache->windows[cache->next] = std::move(pending);
+                cache->next = (cache->next + 1) % cache->windows.size();
+            }
+            return result;
+        }
+    }
+    return {};
+}
+
 std::vector<JavaKeyWrite> java_key_writes(std::string_view text, std::string_view receiver, std::string_view key) {
     return collect_java_writes(ParsedSource(text, ".java"), receiver, key);
 }
@@ -1461,7 +1732,20 @@ std::optional<std::pair<int, int>> java_key_peer(std::string_view text, const Ja
 }
 
 SyntaxFacts inspect_contract_syntax(std::string_view content, std::string_view path) {
-    return ParsedSource(content, path).facts(path, true);
+    ParsedSource parsed(content, path);
+    std::string projected;
+    if (parsed.structure == "sql" && parsed.tree && !parsed.input.cancelled &&
+        ts_node_has_error(ts_tree_root_node(parsed.tree.get())) &&
+        structure::sql_contract_projection(ts_tree_root_node(parsed.tree.get()), content, projected,
+                                           parsed.input.syntax_nodes, kMaxSyntaxNodes)) {
+        // Contract inspection needs object names and source coordinates
+        // only. Reparse the entire offset-preserving projection once,
+        // charging both passes to the same input and traversal budgets.
+        parsed.tree.reset();
+        parsed.input.content = projected;
+        parsed.tree = parse_syntax_tree(parsed.input, structure_grammar(parsed.structure));
+    }
+    return parsed.facts(path, true);
 }
 
 SyntaxFacts inspect_source_syntax(std::string_view content, std::string_view path, SyntaxChunking* routing) {

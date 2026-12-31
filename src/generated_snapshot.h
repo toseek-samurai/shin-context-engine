@@ -1,6 +1,7 @@
 #pragma once
 
 #include "context_types.h"
+#include "snapshot_audit.h"
 #include "row_offsets.h"
 
 namespace shin::context {
@@ -28,7 +29,8 @@ public:
     // Capture fingerprints for cold admission while copying verified bytes once.
     // The returned snapshot owns the parsed manifest; observation retains its bytes and fingerprints.
     static std::shared_ptr<const GeneratedSnapshot> load_for_qualification(
-        RuntimeOptions options, SnapshotLoadLimits limits, VerifiedSnapshot& observation);
+        RuntimeOptions options, SnapshotLoadLimits limits, VerifiedSnapshot& observation,
+        const ReaderSourceAudit& audit = {});
 
     const RuntimeOptions& options() const noexcept { return options_; }
     const Json& manifest() const noexcept { return manifest_; }
@@ -50,7 +52,7 @@ public:
 private:
     static std::shared_ptr<const GeneratedSnapshot> load_impl(
         RuntimeOptions options, SnapshotLoadLimits limits, const VerifiedSnapshot* observation,
-        VerifiedSnapshot* admission);
+        VerifiedSnapshot* admission, const ReaderSourceAudit& audit = {});
     GeneratedSnapshot();
     struct Backing;
     std::string relative_key(const fs::path& path) const;

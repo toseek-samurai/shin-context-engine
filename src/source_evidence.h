@@ -5,6 +5,7 @@
 
 namespace shin::context {
 bool mentions_identifier(std::string_view text, std::string_view name);
+bool named_owner_excerpt(std::string_view question, std::string_view path, std::string_view text);
 std::string source_code_only(std::string_view text);
 std::string behavior_code(std::string_view text);
 struct TestSubject { std::string_view name, setup; };

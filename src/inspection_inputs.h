@@ -7,13 +7,16 @@ namespace shin::context {
 // A traversal borrows only scanned manifest bindings from this publication.
 // The live reader verifies the entire dependency set again before delivery.
 struct InspectionInputs {
-    std::map<std::string, const Json*> bindings;
+    std::optional<ScannedSourceDirectory> local;
+    const ScannedSourceDirectory& bindings;
     fs::path root;
     BoundSourceReader reader;
     std::map<std::string, FileMetadata> opened;
     std::size_t remaining = 4 * 1024 * 1024;
 
-    InspectionInputs(const fs::path& root, const Json& manifest);
+    InspectionInputs(const RuntimeOptions& options, const Json& manifest);
+    InspectionInputs(const InspectionInputs&) = delete;
+    InspectionInputs& operator=(const InspectionInputs&) = delete;
     std::string read(const std::string& path);
     bool available(const std::string& path) const;
 };
@@ -28,6 +31,14 @@ struct InspectionRows {
     // Optional filter for the second project, applied before pagination.
     const Json* contract_keys = nullptr;
     std::string_view contract_path;
+    // A comparison consumes one page. Reserve space for each requested
+    // endpoint and a second potentially conflicting definition.
+    bool distinct_first = false;
+    std::size_t first_sites = 0, priority_sites = 0;
+    void add_contract_site(Json item);
+    // At most two complementary HTTP roles per requested literal name.
+    // A different verb must not consume a match slot.
+    std::set<std::pair<std::string, std::string>> other_http_methods;
     void add(Json item);
 };
 

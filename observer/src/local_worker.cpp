@@ -4,6 +4,7 @@
 #include "local_sessions.h"
 #include "local_edit_index.h"
 #include "local_read_pair.h"
+#include "local_wait_events.h"
 #include "shin/observer/local_service_platform.h"
 #include "shin/observer/local_rpc.h"
 #include "shin/observer/local_query.h"
@@ -31,7 +32,7 @@ public:
             name != "preload-snapshot" && name != "preload-sources" && name != "preload-generation" &&
             name != "preload-graph" && name != "preload-cache" && name != "publication-wait" &&
             name != "reader-watch" && name != "reader-snapshot" && name != "reader-bindings" &&
-            name != "reader-source-cache" && name != "reader-final-verification") return;
+            name != "reader-cache-join" && name != "reader-source-cache" && name != "reader-final-verification") return;
         finish_stage(); current_ = name;
     }
     Json finish() {
@@ -371,7 +372,15 @@ LocalResidentFrame LocalResidentFrame::reply(Json response, bool reusable, Clock
     }
     const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     auto metric = local_worker_metric(response, elapsed, encoded.size() + 1);
-    if (!intervals.empty()) metric["reader_wait_ms"] = intervals;
+    if (!intervals.empty()) {
+        auto waits = intervals;
+        if (auto it = waits.find("thread_cpu_ms"); it != waits.end()) {
+            auto cpu = query_thread_cpu(*it);
+            if (!cpu.empty()) metric["thread_cpu_ms"] = std::move(cpu);
+            waits.erase(it);
+        }
+        if (!waits.empty()) metric["reader_wait_ms"] = std::move(waits);
+    }
     if (response.contains("result") && response.at("result").contains("phase_ms"))
         metric["phase_ms"] = response.at("result").at("phase_ms");
     // Only splice complete values serialized here. The measured bytes are
@@ -388,7 +397,12 @@ LocalResidentWorker::LocalResidentWorker(const Json& payload, const Continuation
     PreparationMeasurements preparation;
     request_.maintenance_progress = [&](const std::string& stage) { preparation.stage(stage); };
     if (!payload.is_object() || payload.size() != 7u + payload.contains("live_qualification") +
-            payload.contains("startup") + payload.contains("retain_on_change") + payload.contains("preload") ||
+            payload.contains("startup") + payload.contains("retain_on_change") + payload.contains("preload") +
+            payload.contains("parallel_audit") + payload.contains("parallel_cache") ||
+        (payload.contains("parallel_cache") && (payload.at("parallel_cache") != true ||
+            !payload.contains("startup") || payload.contains("preload") || payload.contains("live_qualification"))) ||
+        (payload.contains("parallel_audit") && (payload.at("parallel_audit") != true ||
+            !payload.contains("live_qualification") || payload.contains("startup") || payload.contains("preload"))) ||
         (payload.contains("retain_on_change") && payload.at("retain_on_change") != true) ||
         payload.at("schema_version") != "shin.local-resident.v1" ||
         payload.at("version") != SHIN_OBSERVER_VERSION || payload.at("core_version") != SHIN_VERSION)
@@ -400,6 +414,8 @@ LocalResidentWorker::LocalResidentWorker(const Json& payload, const Continuation
     request_.maintenance_workspace_identity = local_rpc::string_field(payload, "workspace_identity", 128);
     require_binding(request_);
     auto live = live_qualification(payload);
+    live.allow_parallel_audit = payload.contains("parallel_audit");
+    live.allow_cache_overlap = live.allow_parallel_audit || payload.contains("parallel_cache");
     if (payload.contains("preload")) {
         if (payload.at("preload") != true || !continuation || !live.prior.empty() || payload.contains("startup") ||
             !payload.contains("retain_on_change"))
@@ -461,6 +477,16 @@ LocalResidentWorker::LocalResidentWorker(const Json& payload, const Continuation
     preparation_["live_checks_reused"] = live.reused;
     if (live.await_publication) preparation_["publication_preloaded"] = true;
     preparation_["reader_preparation"] = preparation.finish();
+    if (live.cache_overlap_ms > 0)
+        preparation_["reader_preparation"]["cache_overlap_ms"] = live.cache_overlap_ms;
+    if (live.source_audit_ms > 0) {
+        preparation_["reader_preparation"]["source_audit_ms"] = live.source_audit_ms;
+        preparation_["reader_preparation"]["parallel_audit"] = live.parallel_audit_used;
+    }
+    if (auto cache = preparation_.find("cache_restore_ms"); cache != preparation_.end()) {
+        preparation_["reader_preparation"]["cache_restore_ms"] = std::move(*cache);
+        preparation_.erase(cache);
+    }
     request_.maintenance_progress = {};
 }
 bool LocalResidentWorker::observed_unchanged() const { return session_->observed_unchanged(); }

@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
             unsigned rendered = 0;
             for (const auto maximum_size : {ImVec2{520, 680}, ImVec2{620, 810}, ImVec2{400, 560}, ImVec2{448, 620}, ImVec2{432, 460}, ImVec2{360, 440}, ImVec2{280, 340}, ImVec2{280, 240}}) {
                 if (fit_test && maximum_size.x != 520) continue;
-                for (const auto* scenario : {"code-map", "code-tour", "code-graph", "code-search", "project-analytics", "project-analytics-single", "project-analytics-empty", "project-analytics-verified", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "profile-partial", "blocked", "worker-lost", "index-limit", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
+                for (const auto* scenario : {"code-map", "code-nested", "code-tour", "code-graph", "code-search", "project-analytics", "project-analytics-single", "project-analytics-empty", "project-analytics-verified", "project-analytics-offline", "first-run", "update", "cold", "current", "documentation-warning", "profile-partial", "blocked", "worker-lost", "index-limit", "offline", "pending", "warming", "history", "unknown-history", "projects", "projects-last-page", "project-states", "projects-status-updating", "project-status-updating",
                      "projection-partial", "timing-live-partial", "timing-live", "timing-retained", "timing-missing", "timing-offline", "timing-empty", "timing-partial",
                      "overview", "overview-hourly", "overview-warning", "overview-warning-short", "search-warning", "search-warning-details", "search-warning-invalid", "search-warning-opened", "settings", "settings-history", "about", "about-current", "about-checking", "about-error", "project-settings", "project-disconnect", "language-live-en", "language-live-ru", "language-live-auto", "sessions", "sessions-project", "sessions-partial", "sessions-full", "sessions-full-end", "sessions-empty", "sessions-notes", "sessions-details", "sessions-reorder-back", "sessions-unavailable", "sessions-omitted", "models", "models-partial", "models-stale", "models-details", "route-review", "profile-review", "profile-review-loading", "profile-review-error",
                      "profile-review-stale", "profile-review-waiting", "profile-review-success", "profile-review-partial", "profile-review-failed", "profile-review-disabled"}) {
@@ -912,6 +912,12 @@ int main(int argc, char** argv) {
                             }
                         });
                         graph_check_observation();
+                    }
+                    if (kind == "code-nested") {
+                        const auto button = std::find_if(ui_actions.begin(), ui_actions.end(),
+                            [](const auto& a) { return a.chart == graph_reveal && a.enabled; });
+                        if (button == ui_actions.end() || button->origin.y + button->size.y > size.y ||
+                            graph_window.group != 1) throw std::runtime_error("Hidden graph shortcut or wrong focus");
                     }
                     if (kind == "code-map") {
                         if (graph_layout.islands.size() != 16 || monitor_motion.active)

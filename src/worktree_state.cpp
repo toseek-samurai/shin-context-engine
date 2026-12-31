@@ -210,7 +210,7 @@ struct Selection {
 
 Selection select_worktree(const RuntimeOptions& options, const char* operation, ProjectFiles::Scan mode,
                           const ProjectFiles::TextVisitor& visit = {},
-                          const std::function<void()>& checkpoint = {}, const VerifiedSnapshot* name_hints = nullptr,
+                          const std::function<void()>& checkpoint = {}, const SnapshotSourceNames* name_hints = nullptr,
                           const std::function<void()>& progress = {}, ProjectFileClassifications* classifications = nullptr,
                           MetadataScanStats* stats = nullptr, ProjectFiles::HashHints* hashes = nullptr) {
     if (options.profile.automatic_project_files) {
@@ -267,7 +267,7 @@ void verify_inventory_stable(const RuntimeOptions& options, const CurrentInvento
 
 CurrentInventory load_current_inventory(const RuntimeOptions& options, DoctorSourceAudit* audit,
                                         const std::function<bool()>& unchanged_source_membership,
-                                        const VerifiedSnapshot* name_hints, CandidateCapture& capture,
+                                        const SnapshotSourceNames* name_hints, CandidateCapture& capture,
                                         const std::function<bool()>& source_event) {
     CurrentInventory inventory;
     ProjectFiles::TextVisitor visit;
@@ -490,7 +490,7 @@ void WorktreeInventory::require_selection(const std::vector<std::string>& select
 
 WorktreeInventory observe_worktree(const RuntimeOptions& options, DoctorSourceAudit* audit,
                                   const std::function<bool()>& unchanged_source_membership,
-                                  const VerifiedSnapshot* name_hints, CandidateReads* candidate,
+                                  const SnapshotSourceNames* name_hints, CandidateReads* candidate,
                                   const std::function<bool()>& source_event) {
     CandidateCapture capture(candidate);
     auto inventory = load_current_inventory(options, audit, unchanged_source_membership, name_hints, capture, source_event);

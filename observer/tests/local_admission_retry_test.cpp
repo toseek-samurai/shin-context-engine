@@ -102,6 +102,8 @@ void resource_admission() {
     waits.enter(AdmissionIntervals::qualification, start);
     waits.enter(AdmissionIntervals::qualification, start + 5ms);
     waits.enter(AdmissionIntervals::publication, start + 7ms);
+    check(waits.elapsed(start + 9ms) == Json{{"qualification", 7.0}, {"publication", 2.0}},
+          "diagnostic snapshots must include a wait still in progress");
     waits.enter(AdmissionIntervals::reader, start + 10ms);
     waits.enter(AdmissionIntervals::project, start + 11ms);
     waits.enter(AdmissionIntervals::none, start + 13ms);

@@ -94,6 +94,50 @@ void tours() {
           "single-file project invented a neighbor");
 }
 
+void branch_points() {
+    const Pin pin{"root", "project", "workspace", "binding", "snapshot"};
+    Request job;
+    job.operation = Operation::map;
+    job.pin = pin;
+    Json row{{"path","pkg/core/a.cpp"},{"directory","pkg"},{"files",2u},{"internal",1u},{"branch",8u}};
+    Json data{{"view","project-map"},{"scope","indexed-static-groups"},{"offset",0u},{"total",2u},
+              {"files",5u},{"links",1u},{"same_file",0u},{"pairs",0u},{"edges",Json::array()},
+              {"items",Json::array({Json{{"path","docs/a"},{"directory","docs"},{"files",3u},{"internal",0u}},row})}};
+    Json inventory{{"path",""},{"schema_version","shin.source-analysis-view.v1"},{"live_source_verified",true},
+                   {"snapshot_id",pin.snapshot},{"project",pin.project},{"workspace",pin.workspace},
+                   {"binding",pin.binding},{"analysis",data}};
+    auto decoded = decode_map(inventory,job,pin);
+    check(decoded.branch == "pkg/core" && decoded.initial_group() == 1, "missed nested branch");
+    for (const auto& rank : Json::array({-1, 1u, "0"})) {
+        auto wrong = inventory;
+        wrong["analysis"]["items"][1]["branch_offset"] = rank;
+        rejects([&] { decode_map(wrong,job,pin); });
+    }
+    auto missing = inventory;
+    missing["analysis"].erase("same_file");
+    check(decode_map(missing,job,pin).same_file == 0, "absent local counter blocked a valid page");
+    for (const auto& count : Json::array({-1, 1u, 2u, "1"})) {
+        auto wrong = inventory;
+        wrong["analysis"]["same_file"] = count;
+        rejects([&] { decode_map(wrong,job,pin); });
+    }
+    Tour tour;
+    tour.start(decoded);
+    check(tour.portal == 1 && tour.stops.size() == 2, "tour suggested a disconnected neighbor");
+    for (auto cut : {0u, 2u, 6u, 1025u}) {
+        auto wrong = inventory;
+        wrong["analysis"]["items"][1]["branch"] = cut;
+        rejects([&] { decode_map(wrong,job,pin); });
+    }
+    inventory["analysis"]["items"][1]["path"] = "pkg/../a/a.cpp";
+    rejects([&] { decode_map(inventory,job,pin); });
+    Map connected;
+    connected.groups = {{"archive",400,900,true},{"a.cpp",1,0,false},{"b.cpp",1,0,false}};
+    connected.flows = {{1,2,1}};
+    tour.start(connected);
+    check(connected.initial_group() == 1 && tour.portal != 0, "disconnected folder hides real flows");
+}
+
 void cancellation() {
     std::promise<void> entered, release;
     auto wait = release.get_future();
@@ -202,6 +246,22 @@ void live(const char* home, const char* root) {
     s.stage({"folder",0}); settle(s);
     s.cancel();
     check(!s.adjacent && s.map && s.region.folder.empty(), "cancel lost the parent or retained a child");
+    s.explore({"nested",0}); settle(s);
+    check(s.map && s.map->flows.empty() && s.map->branch == "nested/engine/core" &&
+          s.map->links == 2 && s.pin.snapshot == generation, "lost a deep branch in a disconnected folder");
+    check(s.map->branch_offset == 24, "nested shortcut failed to locate the connected page");
+    s.stage_child(s.map->portal, false); settle(s);
+    check(s.adjacent && s.destination.folder == "nested/engine" && !s.destination.offset,
+          "ordinary folder entry unexpectedly followed the shortcut");
+    s.cancel();
+    s.stage_child(s.map->portal, true); settle(s);
+    check(s.destination.offset == 24 && s.adjacent && s.adjacent->offset == 24,
+          "nested navigation reset the verified child offset");
+    check(s.adjacent && s.adjacent->flows.size() == 1 && s.adjacent->flows.front().weight == 2 &&
+          s.adjacent->branch.empty() && s.pin.snapshot == generation, "nested link did not lead to a real pair");
+    s.arrive(false);
+    check(s.back(), "cannot return from nested folder"); settle(s);
+    check(s.region.folder == "nested" && s.back(), "lost parent after a deep jump"); settle(s);
     auto wrong = s.pin;
     wrong.binding += "other";
     s.pin = wrong;
@@ -244,6 +304,7 @@ int main(int argc, char** argv) {
     try {
         pages();
         tours();
+        branch_points();
         cancellation();
         partial_project();
         if (argc == 3) live(argv[1], argv[2]);

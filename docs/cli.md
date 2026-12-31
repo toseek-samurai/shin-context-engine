@@ -259,6 +259,8 @@ budget. `admission_wait_limit_ms` reports the admission limit. If preparation
 continues, the CLI returns `project-updating`. The reason
 `waiting-for-qualification` means Shin is still checking the index.
 `reader-preparing` means the index qualified and the reader is warming.
+`reader-capacity` means the qualified project waited for a free reader slot.
+The diagnostic includes the time spent waiting in `admission_wait_ms.capacity`.
 
 In `service-status`, `refresh_workers` counts active refreshes and
 `peak_refresh_workers` records the peak since startup. `max_refresh_workers`
@@ -627,9 +629,10 @@ project paths are not retained. See the [activity contract](machine/mcp-activity
 MCP project status returns promptly when a reader needs background preparation.
 `state=preparing` is pending, not a project failure. For an on-demand project,
 `project_state=qualified` with `reader_state=warming` means its context already
-passed background checks and its in-memory reader is starting. Shin keeps a
-bounded set of readers in memory; releasing one does not detach the project or
-stop source observation. `project_state=refreshing` with
+passed background checks and its in-memory reader is starting.
+In the current source, `reader_state=standby` means a query can start the
+reader on demand. A nonwaiting status leaves recent readers in place when
+the five slots are occupied. The project remains enrolled and observed. `project_state=refreshing` with
 `reader_state=waiting-for-qualification` means current context still needs
 background qualification. Neither state calls for re-enrollment or profile edits.
 
@@ -643,7 +646,8 @@ service and transport deadlines. Cancellation ends that wait. A client-supplied 
 token permits elapsed-time notifications; the client decides how to display them.
 The status response itself does not spend that wait. An expired wait
 reports `waiting-for-qualification` while the index is being
-checked or `reader-preparing` once it has qualified. In both cases
+checked, `reader-capacity` while waiting for a reader slot, or `reader-preparing`
+during reader startup. In all three cases
 `execution_started=false`. A separate `refresh-timeout` means the background
 worker exceeded its own deadline. Follow the recovery guidance and continue
 useful work with direct sources.
@@ -716,7 +720,7 @@ To diagnose latency, inspect `telemetry.request_metrics.recent` in
 | Field | What it measures |
 | --- | --- |
 | `qualification`, `publication`, `reader` | Time admitted to the queue while the project qualifies, publishes or warms its reader |
-| `project`, `capacity` | Time queued behind a busy project or the service execution limit |
+| `project`, `capacity` | Time queued behind a busy project or waiting for a reader slot or execution capacity |
 | `index_lock`, `observation`, `source_index` | Time acquiring the publication lock, observation lock and shared source cursor |
 | `reply_order` | Time the second request waited for its turn to verify and deliver its result |
 | `notifications`, `source_check` | Time spent confirming filesystem events and checking selected file bytes |
@@ -725,6 +729,30 @@ To diagnose latency, inspect `telemetry.request_metrics.recent` in
 Only queue intervals are mutually exclusive. Reader measurements are part
 of execution and can include active work. Do not add them to the total
 request duration. An absent field means no measurable interval was reported.
+
+**Unreleased source.** On a successful diagnostic query, look for
+`work_performed.admission_wait_ms`. A request that times out in the service
+queue can return the same breakdown in `error.diagnostic.admission_wait_ms`.
+It includes only the five queue intervals above. For example, a request
+marked `cold` may have waited mostly for publication. Use `reader` for the
+observed wait for a reader and `phase_ms.final_verification` for the final
+checks during execution. A nonwaiting probe has no such queue breakdown.
+
+For measured queries the current source also records optional
+`thread_cpu_ms.source` and `thread_cpu_ms.documents`. Compare each with
+its own elapsed time in `phase_ms`. The CPU clock covers only the calling
+thread. A large gap can include disk access, locks, scheduler delays or
+work delegated to other threads. It cannot identify the cause on its own.
+For a cold reader, inspect `resident_projects[].preparation.reader_preparation`.
+The current source reports the initial source check in `source_audit_ms`
+and whether it ran alongside artifact verification in `parallel_audit`.
+Compare `qualification-snapshot` and `qualification-generation` together.
+The source check is already included. For restored indexes,
+[`cache_restore_ms`](architecture.md#reader-preparation) breaks down the cache work.
+When `cache_overlap_ms` is present, the worker prepared a private image
+during qualification. Its elapsed time overlaps the reported phases.
+Check `source_cache_preloaded` on the parent preparation object to see
+whether the reader used it.
 
 During refresh, a request waiting for the new snapshot keeps its place.
 When several requests are already queued at the first confirmed change,
@@ -743,8 +771,11 @@ Internal retries never renew either budget.
 ### Parallel MCP searches
 
 An agent can send four `shin_query` requests on
-one connection, each with its own `project`. The adapter runs two source
-operations at a time and queues two more in arrival order. Keep each
+one connection, each with its own `project`. The service can admit all
+four independent requests and execute two at a time. A project waiting
+for a reader leaves the workers available to ready projects. If projects
+repeat or the batch mixes other operations, the adapter keeps a local
+FIFO for up to two waiters. The combined limit is four source calls. Keep each
 result's `mcp_snapshot` with its project for follow-up reads. The connection
 accepts eight outstanding requests in total. Status, project discovery and
 help can use the other slots immediately.
@@ -753,7 +784,21 @@ A query can wait up to 15 seconds in the adapter queue. That wait counts
 toward its 20-second readiness budget and leaves at least five seconds for
 the service. For example, after eight seconds in the queue, the service has
 up to 12 seconds to prepare the reader. Search and response time are separate.
-Other source operations keep their 500 ms queue limit.
+An immediate `shin_read` can use the rest of the original 15-second queue
+window while other projects open. A matching read on an independent
+project can go directly to service admission. Send the query's `request_trace.request_id`
+as `parent_request_id` on the same connection with the same project and session.
+Use the exact returned snapshot and a SOURCE path, or use the numbered
+fragment form with its required session. Waiting preserves arrival order.
+No read starts a new 15-second window.
+
+Other source calls, including reads without a matching recent query, keep
+their ordinary 500 ms adapter wait. The service still checks the snapshot,
+access and freshness for every read. Its own execution wait stays at 500 ms.
+If the adapter explicitly says the read did not start,
+let the outstanding requests finish and retry the read once with the
+same project, snapshot, path and range. If the snapshot changed, run
+the query again before reading from a new generation.
 
 Cancellation, expiry and disconnection release a waiting request's slot.
 The journal distinguishes a full adapter, a full queue and an expired wait.
@@ -761,6 +806,11 @@ A `service-busy` response can include `shin.local-service-admission.v1`
 metadata identifying contention on one project, a global execution limit
 or a full waiting queue. Let current calls finish before trying a useful
 read again. There is no need to poll or repair the index.
+
+With `diagnostic=true`, check `adapter_phase_ms.queue` for local waiting
+and `work_performed.admission_wait_ms` for any service waits. Zero adapter
+wait means the request went directly to dispatch. Time in the service
+and the cost of sending the reply are separate.
 
 A peer's cancellation leaves other waiting requests intact. Shin checks
 lifecycle, authority and freshness again before dispatch. A query or path

@@ -75,6 +75,7 @@ Respect authority, freshness, integrity, safety and resource refusals.
 A status with `query_available=true` and `next_action=shin_query` permits one useful
 query while `local_ready=false`. `project_state=qualified` with
 `reader_state=warming` means its in-memory reader is starting.
+With `reader_state=standby`, the useful query starts that reader on demand.
 `project_state=refreshing` with `reader_state=waiting-for-qualification` means
 background qualification is pending. Submit the useful query once. The
 20-second readiness budget includes time queued in the adapter. Search and
@@ -128,3 +129,16 @@ project. Keep both explicit scoped snapshots and the local path. Verify each
 `peer_path`. Omit view, symbol, cursor and compare_http.
 Review hints, gaps and truncation. Page each file separately with
 `view=contracts`. Static matches do not prove runtime connections.
+When present, follow `contract_comparison.flows` in step order. Use
+one-based `match_numbers` to find evidence in `matches`. Count listener
+sites separately from pairs. Check competing SQL definitions or Retool
+descriptors before selecting a target. For a crowded local page, try
+starting from the other file with the same two scoped snapshots.
+Treat `java-topic-symbol` pairs as hints. Follow the listener line on its
+own side. Check the wrapper and actual topic name before claiming delivery.
+When advertised, use `compare_contracts.openapi` for a separate YAML file
+with its own project, snapshot and path. Reuse one snapshot per project.
+Read `contract_comparison.http_routes` in client, operation, handler order.
+Verify ambiguous sites and unknown methods. If comparison status is
+`unavailable`, use only the local inventory. A null pair count means unknown.
+Compare again at a later checkpoint with fresh scoped snapshots.

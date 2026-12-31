@@ -10,6 +10,16 @@ void graph_render_fixture(std::string_view kind) {
     scene.root = "/fixture/workspace";
     scene.publications = 12;
     ++scene.revision;
+    if (kind == "code-nested") {
+        auto& world = scene.map.emplace();
+        world.groups = {{"assets",41,0,true},{"modules",32,37,true},{"sample",9,0,true}};
+        world.files = 82;
+        world.links = 37;
+        world.total = world.groups.size();
+        world.portal = 1;
+        world.branch = "modules/render/engine";
+        scene.region.group = world.initial_group();
+    }
     if (kind == "code-map" || kind == "code-tour") {
         auto& world = scene.map.emplace();
         for (const auto& [path, files] : std::vector<std::pair<std::string, unsigned>>{

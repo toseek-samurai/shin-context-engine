@@ -72,6 +72,28 @@ SourceFocus source_query_focus(std::string_view query, const std::vector<std::st
         if (incoming || !re2::RE2::PartialMatch(query, data) || !re2::RE2::PartialMatch(query, processing))
             return SourceFocus::documentation;
     }
+    // Distinguish the requested evidence from a passing mention of tests.
+    // Explicit paths, exclusions and questions about test tooling keep
+    // their existing lexical or scoped routes.
+    if (!incoming && query.size() <= 512 && query.find_first_of("/\\`") == query.npos &&
+        !any({"not", "never", "without", "excluding", "except", "avoid"})) {
+        static const re2::RE2 scoped_or_negative(
+            R"((?i)\b(?:not|never|without|excluding|except|avoid)\b|n't|::|[A-Za-z_$]\w*\.[A-Za-z_$])");
+        static const re2::RE2 request(
+            R"((?i)^\s*(?:please\s+)?(?:which|what|where (?:is|are)|find|show(?: me)?|list|locate)\s+(?:(?:the|our|existing|automated|regression|functional|smoke|acceptance)\s+)*(?:(unit|integration|end-to-end|e2e|playwright|browser)\s+)?(?:tests?|specs?)\b)");
+        static const re2::RE2 tooling(
+            R"((?i)^\s+(?:calls?|invokes?|runner|command|config(?:uration)?|framework|fixtures?|helpers?|suite|environment|harness|setup|data|utilities|infrastructure)\b)");
+        auto rest = query;
+        std::string_view kind;
+        if (re2::RE2::Consume(&rest, request, &kind) && !re2::RE2::PartialMatch(rest, tooling) &&
+            !re2::RE2::PartialMatch(rest, scoped_or_negative)) {
+            if (kind.empty()) return SourceFocus::tests;
+            const auto target = to_lower(std::string(kind));
+            if (target == "unit") return SourceFocus::unit_tests;
+            if (target == "integration") return SourceFocus::integration_tests;
+            return SourceFocus::end_to_end_tests;
+        }
+    }
     if (any({"css", "scss", "sass", "stylesheet", "stylesheets", "styles"})) return SourceFocus::styles;
     const bool ui = any({"ui", "tsx", "jsx", "react", "antd", "mui"});
     const bool shared = any({"shared", "common", "reusable", "reuse", "reused"});
@@ -102,6 +124,39 @@ bool source_implementation_candidate(const std::string& path) {
     const std::string_view filename = std::string_view(path).substr(path.rfind('/') + 1);
     return !source_documentation_path(path) && !test_source_path(path) && !filename.starts_with("test_") &&
            filename != "LICENSE" && filename != "NOTICE";
+}
+
+bool test_focus(SourceFocus focus) {
+    return focus == SourceFocus::tests || focus == SourceFocus::unit_tests ||
+           focus == SourceFocus::integration_tests || focus == SourceFocus::end_to_end_tests;
+}
+
+int test_path_priority(SourceFocus focus, const std::string& path) {
+    if (!test_focus(focus) || source_documentation_path(path)) return 0;
+    const auto lower = to_lower(path);
+    const auto name = std::string_view(lower).substr(lower.rfind('/') + 1);
+    const auto segment = [&](std::string_view part) {
+        return lower.starts_with(part) || lower.find("/" + std::string(part)) != lower.npos;
+    };
+    const bool integration_dir = segment("integrationtest/") || segment("integrationtests/") ||
+        segment("integration-test/");
+    const bool integration = integration_dir ||
+        segment("integration/") || name.find("integrationtest") != name.npos ||
+        name.find(".integration.") != name.npos;
+    const bool e2e = segment("e2e/") || segment("playwright/") || name.find(".e2e.") != name.npos;
+    const bool browser = e2e || name.find(".browser.") != name.npos;
+    const bool named = name.starts_with("test_") || name.ends_with("_test.go") ||
+        name.find(".spec.") != name.npos || name.find(".test.") != name.npos ||
+        test_source_path(path.substr(path.rfind('/') + 1));
+    if (!named && !integration_dir && !e2e && !test_source_path(path)) return 0;
+    const bool match = (focus == SourceFocus::integration_tests && integration) ||
+        (focus == SourceFocus::end_to_end_tests && browser) ||
+        (focus == SourceFocus::unit_tests && !integration && !browser && named);
+    return 1 + named + 2 * match + (focus == SourceFocus::end_to_end_tests && e2e);
+}
+
+int SourcePreference::file_priority(const std::string& path) const {
+    return test_focus(focus) ? test_path_priority(focus, path) : prefers_path(path);
 }
 
 bool SourcePreference::prefers_path(std::string_view path) const {

@@ -200,6 +200,14 @@ pages. Select a group with off-page links and choose **Show related group**
 to start a page at its first connected neighbor outside the current view.
 **Back** returns to the original group.
 
+**Unreleased source.** A line represents a direction between two visible
+groups. The new map selects a connected group when one is available.
+If all connections lie deeper, choose **Show nested links** to jump to a
+folder at the first endpoint of a cross-file link. **Start tour** can
+follow the same shortcut. When the other end is on a different page,
+use **Show related group** to reach a connected neighbor. If the map
+reports only links within files, open a file to see its references. A folder may still have no lines between its children.
+
 The graph requires full source coverage. A partially available project
 can still answer searches over verified files. If Monitor briefly loses
 contact, it hides the graph and rechecks the view when the same snapshot returns.
@@ -292,6 +300,7 @@ Finish action, saved results and unattended installation behavior.
 
 ## Development and evidence
 
+- [Reliable answers across projects](reliable-answers.md) covers the current epic, acceptance criteria and evidence still needed.
 - [Architecture](architecture.md), [domain glossary](../GLOSSARY.md), [contributing](../CONTRIBUTING.md) and [test ownership](../tests/README.md).
 - [Agent maintenance](agent-maintenance.md) covers managed discovery, authority and Core qualification.
 - [Machine-readable contracts](machine/README.md) cover source identities and protocol boundaries.

@@ -24,6 +24,25 @@ int main() try {
     lookup.update({{"command","inspect"},{"query",""},{"snapshot","fnv1a64:0123456789abcdef"},
                    {"analysis",{{"view","contract-lookup"},{"keys",Json::array({key})}}}});
     local_rpc::validate_request(lookup);
+    auto scoped = lookup;
+    scoped["path"] = "schema.yaml";
+    scoped["analysis"]["view"] = "contracts";
+    local_rpc::validate_request(scoped);
+    auto seed = scoped;
+    seed["analysis"] = {{"view","contracts"},{"distinct_first",true}};
+    local_rpc::validate_request(seed);
+    for (const auto& flag : {Json(1), Json(false), Json("true")}) {
+        auto invalid = seed;
+        invalid["analysis"]["distinct_first"] = flag;
+        refused("invalid-inspect-view", [&] { local_rpc::validate_request(invalid); });
+    }
+    seed["analysis"]["keys"] = Json::array({key});
+    refused("invalid-inspect-view", [&] { local_rpc::validate_request(seed); });
+    for (const auto& keys : {Json::array(), Json::array({Json{{"name","/items"}}}), Json(9, key)}) {
+        auto invalid = scoped;
+        invalid["analysis"]["keys"] = keys;
+        refused("invalid-inspect-view", [&] { local_rpc::validate_request(invalid); });
+    }
     for (const auto& change : Json::array({
             {{"command","query"}}, {{"snapshot",""}}, {{"path","direct.ts"}}, {{"record","r"}},
             {{"query","other"}}, {{"symbol","other"}}, {{"cursor","next"}}
@@ -39,6 +58,9 @@ int main() try {
         auto invalid = lookup;
         invalid["analysis"]["keys"][0].update(change);
         refused("service-request-invalid", [&] { local_rpc::validate_request(invalid); });
+        invalid = scoped;
+        invalid["analysis"]["keys"][0].update(change);
+        refused("invalid-inspect-view", [&] { local_rpc::validate_request(invalid); });
     }
     auto forged = request;
     forged["live_qualification"] = std::string(64, 'a');

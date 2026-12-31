@@ -72,7 +72,7 @@ struct Budget {
     }
 };
 // Discard observations with a different structure before decoding them.
-constexpr std::uint32_t extraction_format = 13;
+constexpr std::uint32_t extraction_format = 14;
 struct Pack : Budget {
     std::string bytes;
     bool intern = true;
@@ -230,6 +230,15 @@ void fields(Stream& io, Facts& facts, Relations& in) {
         io(r.source_symbol); io(r.source_start_line);
     });
     strings(in.namespaces);
+    io.list(in.native, [&](auto& r) {
+        if constexpr (std::is_same_v<Stream, Pack>) io(static_cast<int>(r.kind));
+        else {
+            const auto tag = io.number();
+            if (tag > NativeDirective::unknown_include_dir) throw Miss{};
+            r.kind = static_cast<NativeDirective::Kind>(tag);
+        }
+        io(r.name); io(r.value); io(r.line); io(r.end);
+    });
     io.list(in.cpp, [&](auto& r) {
         io(r.scope); io(r.name); io(r.kind); io(r.owner);
         io(r.line); io(r.end); io(r.owner_line); io(r.parameters);

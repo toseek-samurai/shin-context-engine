@@ -235,7 +235,9 @@ Json inspection_relation_page(const Json& inspection, std::size_t delivered) {
 Json RetrievalSession::inspect(const std::string& path, const std::string& symbol, const std::string& cursor,
                                const Json& analysis) const {
     validate_inspect_path(path);
-    verify_project_exclusions();
+    // manifest() verifies current exclusions. Bind the inspected rows to
+    // that same opening check and retain the independent closing check.
+    const auto& admitted = manifest();
     const auto dot = symbol.find('.');
     const bool qualified = analysis.is_object() && analysis.contains("view") && analysis.at("view") == "context" &&
         dot != std::string::npos && dot > 0 && dot + 1 < symbol.size() && symbol.rfind('.') == dot;
@@ -245,7 +247,7 @@ Json RetrievalSession::inspect(const std::string& path, const std::string& symbo
         throw_usage_error("invalid-inspect-symbol", "Use an exact declaration name of up to 128 bytes.");
     if (!analysis.is_null()) {
         validate_inspection(analysis, symbol);
-        auto result = inspect_analysis(options_, manifest(), freshness_.snapshot_id, path, symbol, cursor, analysis);
+        auto result = inspect_analysis(options_, admitted, freshness_.snapshot_id, path, symbol, cursor, analysis);
         verify_project_exclusions();
         return result;
     }

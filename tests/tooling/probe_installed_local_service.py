@@ -25,31 +25,73 @@ def locator(value):
     raise RuntimeError('query-returned-no-source-or-document-locator')
 
 
-def measure_mcp(rpc, query, snapshot, count):
+def distribution(values):
+    ordered = sorted(values)
+    return {'p50': round(statistics.median(ordered), 3),
+            'p95': round(ordered[math.ceil(0.95 * len(ordered)) - 1], 3)}
+
+
+def sample_timing(reply, snapshot, elapsed, project=None):
+    if reply.get('isError'):
+        raise RuntimeError('mcp-sample-refused')
+    value = json.loads(reply['content'][0]['text'])
+    if not (snapshot and value.get('ok') and value.get('local_ready') and value.get('snapshot_id') == snapshot):
+        raise RuntimeError('mcp-warm-snapshot-unavailable')
+    if project and (value.get('mcp_project') != project or value.get('mcp_snapshot') != project + '/' + snapshot):
+        raise RuntimeError('mcp-sample-scope-mismatch')
+    phases = value['phase_ms']
+    row = {'wall': elapsed, 'transport': value['transport_duration_ms'], 'admission': phases['admission'],
+           'retrieval': phases['retrieval'], 'final_verification': phases['final_verification']}
+    parts = value.get('adapter_phase_ms')
+    if not isinstance(parts, dict) or set(parts) != {'queue', 'dispatch', 'prepare', 'bridge', 'complete'}:
+        raise RuntimeError('mcp-sample-invalid-timing')
+    row.update({'adapter_' + key: val for key, val in parts.items()})
+    if any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in row.values()):
+        raise RuntimeError('mcp-sample-invalid-timing')
+    # The bridge includes transport. Do not subtract the RPC twice.
+    if parts['bridge'] < row['transport'] or sum(parts.values()) > elapsed:
+        raise RuntimeError('mcp-sample-invalid-timing')
+    row['outside_transport'] = elapsed - row['transport']
+    row['outside_adapter'] = elapsed - sum(parts.values())
+    return row
+
+
+def summarize(rows):
+    return {key: distribution(row[key] for row in rows) for key in rows[0]}
+
+
+def measure_mcp(rpc, query, snapshot, count, project=None):
     """Sample the same connection after warmup. Retain no query or body."""
+    args = {'query': query, 'diagnostic': True}
+    if project:
+        args['project'] = project
     samples = []
     for _ in range(count):
         start = time.monotonic_ns()
-        reply = rpc('tools/call', {'name': 'shin_query', 'arguments': {'query': query, 'diagnostic': True}})
-        if reply.get('isError'):
-            raise RuntimeError('mcp-sample-refused')
-        value = json.loads(reply['content'][0]['text'])
-        elapsed = (time.monotonic_ns() - start) / 1e6
-        if not (snapshot and value.get('ok') and value.get('local_ready') and value.get('snapshot_id') == snapshot):
-            raise RuntimeError('mcp-warm-snapshot-unavailable')
-        transport = value['transport_duration_ms']
-        phases = value['phase_ms']
-        row = {'wall': elapsed, 'transport': transport, 'outside_transport': elapsed - transport,
-               'admission': phases['admission'], 'retrieval': phases['retrieval'],
-               'final_verification': phases['final_verification']}
-        if any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in row.values()):
-            raise RuntimeError('mcp-sample-invalid-timing')
-        samples.append(row)
-    def distribution(values):
-        return {'p50': round(statistics.median(values), 3),
-                'p95': round(sorted(values)[math.ceil(0.95 * count) - 1], 3)}
-    return {'samples': count, 'project_index': 0,
-            'ms': {key: distribution([row[key] for row in samples]) for key in samples[0]}}
+        reply = rpc('tools/call', {'name': 'shin_query', 'arguments': args})
+        samples.append(sample_timing(reply, snapshot, (time.monotonic_ns() - start) / 1e6, project))
+    return {'samples': count, 'project_index': 0, 'ms': summarize(samples)}
+
+
+def measure_parallel(batch, projects, count):
+    """Rotate input positions and match each out-of-order result to its own snapshot."""
+    positions = [[] for _ in projects]
+    first, last = [], []
+    for index in range(count):
+        offset = index % len(projects)
+        order = projects[offset:] + projects[:offset]
+        calls = [('tools/call', {'name': 'shin_query', 'arguments': {
+            'project': project, 'query': query, 'diagnostic': True}}) for project, query, _ in order]
+        replies = batch(calls)
+        if sorted(pos for pos, _, _ in replies) != list(range(len(order))):
+            raise RuntimeError('mcp-sample-incomplete')
+        for pos, reply, elapsed in replies:
+            project, _, snapshot = order[pos]
+            positions[pos].append(sample_timing(reply, snapshot, elapsed, project))
+        first.append(min(t for _, _, t in replies))
+        last.append(max(t for _, _, t in replies))
+    return {'waves': count, 'first_ms': distribution(first), 'last_ms': distribution(last),
+            'position_ms': [summarize(rows) for rows in positions]}
 
 
 def main():
@@ -62,6 +104,8 @@ def main():
     parser.add_argument('--repeats', type=int, default=1)
     parser.add_argument('--mcp-samples', type=int, default=0,
                         help='Additional warm diagnostic queries for the first project on one MCP connection (0..100)')
+    parser.add_argument('--mcp-parallel-samples', type=int, default=0,
+                        help='Rotate 2 to 4 distinct projects on one MCP connection (0..100 rounds)')
     args = parser.parse_args()
     ce = str(args.ce.resolve())
     home = str(args.home.resolve())
@@ -69,6 +113,11 @@ def main():
         parser.error('--repeats must be in 1..100')
     if not 0 <= args.mcp_samples <= 100:
         parser.error('--mcp-samples must be in 0..100')
+    roots = [root for root, _ in args.project]
+    if not 0 <= args.mcp_parallel_samples <= 100:
+        parser.error('--mcp-parallel-samples must be in 0..100')
+    if args.mcp_parallel_samples and (not 2 <= len(roots) <= 4 or len(set(roots)) != len(roots)):
+        parser.error('--mcp-parallel-samples requires 2..4 distinct projects and 1..100 rounds')
     done = threading.Event()
     samples, sample_errors, cases = [], [], []
 
@@ -131,23 +180,35 @@ def main():
                 'phase_ms': {key: result.get('phase_ms') for key, result in
                     [('query', value), ('inspect', inspected), ('read', read)]}})
         root, query = args.project[0]
-        adapter = subprocess.Popen([str(args.mcp.resolve()), '--root', root, '--home', home],
+        argv = [str(args.mcp.resolve()), '--home', home]
+        for selected in (roots if args.mcp_parallel_samples else [root]):
+            argv += ['--root', selected]
+        adapter = subprocess.Popen(argv,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         sequence, pending = 0, b''
 
-        def rpc(method, params):
+        def batch(calls):
             nonlocal sequence, pending
-            sequence += 1
-            adapter.stdin.write((json.dumps({'jsonrpc': '2.0', 'id': sequence, 'method': method, 'params': params}) + '\n').encode())
+            expected, replies = {}, []
+            start = time.monotonic_ns()
+            for position, (method, params) in enumerate(calls):
+                sequence += 1
+                expected[sequence] = position
+                adapter.stdin.write((json.dumps({'jsonrpc': '2.0', 'id': sequence,
+                    'method': method, 'params': params}) + '\n').encode())
             adapter.stdin.flush()
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline:
                 while b'\n' in pending:
                     line, pending = pending.split(b'\n', 1)
                     value = json.loads(line)
-                    if value.get('id') == sequence:
-                        assert 'error' not in value
-                        return value['result']
+                    if 'id' not in value:
+                        continue
+                    if value['id'] not in expected or 'error' in value:
+                        raise RuntimeError('native-mcp-unexpected-reply')
+                    replies.append((expected.pop(value['id']), value['result'], (time.monotonic_ns() - start) / 1e6))
+                    if not expected:
+                        return replies
                 if select.select([adapter.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
                     chunk = os.read(adapter.stdout.fileno(), 8192)
                     assert chunk, 'native MCP EOF'
@@ -155,21 +216,39 @@ def main():
                     assert len(pending) <= 1024 * 1024
             raise RuntimeError('native-mcp-timeout')
 
+        def rpc(method, params):
+            return batch([(method, params)])[0][1]
+
         initialized = rpc('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
             'clientInfo': {'name': 'shin-installed-qualification', 'version': '1'}})
         assert initialized['serverInfo']['name'] == 'shin'
         adapter.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         adapter.stdin.flush()
         catalog = rpc('tools/list', {})['tools']
-        assert {tool['name'] for tool in catalog} == {'shin_status', 'shin_query', 'shin_inspect', 'shin_read', 'shin_help', 'shin_checkpoint', 'shin_resume'}
+        tools = {'shin_status', 'shin_query', 'shin_inspect', 'shin_read', 'shin_help', 'shin_checkpoint', 'shin_resume'}
+        if args.mcp_parallel_samples:
+            tools.add('shin_projects')
+        assert {tool['name'] for tool in catalog} == tools
         assert all(tool['annotations']['readOnlyHint'] == (tool['name'] != 'shin_checkpoint') for tool in catalog)
+        scope = {}
+        if args.mcp_parallel_samples:
+            reply = rpc('tools/call', {'name': 'shin_projects', 'arguments': {}})
+            entries = json.loads(reply['content'][0]['text'])['projects']
+            handles = {row['root']: row['project'] for row in entries if row['binding_active']}
+            if set(handles) != set(roots) or len(set(handles.values())) != len(roots):
+                raise RuntimeError('native-mcp-catalog-mismatch')
+            scope['project'] = handles[root]
         for name, arguments in [('shin_status', {}), ('shin_query', {'query': query})]:
-            result = rpc('tools/call', {'name': name, 'arguments': arguments})
+            result = rpc('tools/call', {'name': name, 'arguments': {**scope, **arguments}})
             assert not result.get('isError')
             value = json.loads(result['content'][0]['text'])
             assert value['ok']
         if args.mcp_samples:
-            timings = measure_mcp(rpc, query, value.get('snapshot_id'), args.mcp_samples)
+            timings = measure_mcp(rpc, query, value.get('snapshot_id'), args.mcp_samples, scope.get('project'))
+        if args.mcp_parallel_samples:
+            snapshots = {case['root']: case['snapshot_id'] for case in cases}
+            selected = [(handles[r], q, snapshots[r]) for r, q in args.project]
+            parallel = measure_parallel(batch, selected, args.mcp_parallel_samples)
         adapter.stdin.close()
         adapter.stdin = None
         adapter.wait(timeout=10)
@@ -188,6 +267,8 @@ def main():
         'max_sampled_processes': max((row['processes'] for row in samples), default=None)}
     if args.mcp_samples:
         report['warm_mcp'] = timings
+    if args.mcp_parallel_samples:
+        report['parallel_mcp'] = parallel
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with args.report.open('x') as output:
         json.dump(report, output, indent=2)

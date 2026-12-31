@@ -148,6 +148,10 @@ public:
             row["model_id"] = input.value("model_id", "");
             if (auto waits = wait_events(input.value("wait_events_ms", Json())); !waits.empty())
                 row["wait_events_ms"] = waits.dump();
+            if (input.contains("thread_cpu_ms")) {
+                auto cpu = query_thread_cpu(input.at("thread_cpu_ms"));
+                if (!cpu.empty()) row["thread_cpu_ms"] = cpu.dump();
+            }
             for (const auto* key : {"admission", "documents", "source", "source_collection", "final_verification"})
                 row[key] = input.at("phase_ms").at(key);
         } else if (kind == "event") {
@@ -428,6 +432,7 @@ private:
                     if (!columns.contains("sleep_duration")) execute(raw, "ALTER TABLE events ADD COLUMN sleep_duration REAL");
                     if (!columns.contains("refresh_work")) execute(raw, "ALTER TABLE events ADD COLUMN refresh_work TEXT");
                     if (!columns.contains("wait_events_ms")) execute(raw, "ALTER TABLE events ADD COLUMN wait_events_ms TEXT");
+                    if (!columns.contains("thread_cpu_ms")) execute(raw, "ALTER TABLE events ADD COLUMN thread_cpu_ms TEXT");
                     for (const auto* name : {"wait_ms", "admission_retries"})
                         if (!columns.contains(name)) execute(raw, (std::string("ALTER TABLE events ADD COLUMN ") + name + " REAL").c_str());
                     execute(raw, "CREATE TABLE IF NOT EXISTS refresh_hourly("
@@ -472,8 +477,8 @@ private:
                         std::uint64_t batch_pruned = 0;
                         execute(raw, "BEGIN IMMEDIATE");
                         auto insert = prepare(raw, "INSERT INTO events(run,at_ms,kind,project,phase,method,outcome,duration,bytes,rss,workers,"
-                            "service_duration,admission,documents,source,source_collection,final_verification,reader_state,purpose,error_code,request_id,session_id,parent_request_id,follow_up,stage,wait_ms,admission_retries,generation_id,refresh_phases,active_duration,sleep_duration,refresh_work,model_id,wait_events_ms) "
-                            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)");
+                            "service_duration,admission,documents,source,source_collection,final_verification,reader_state,purpose,error_code,request_id,session_id,parent_request_id,follow_up,stage,wait_ms,admission_retries,generation_id,refresh_phases,active_duration,sleep_duration,refresh_work,model_id,wait_events_ms,thread_cpu_ms) "
+                            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)");
                         auto rollup = prepare(raw, "INSERT INTO refresh_hourly(project,hour_ms,attempts,successes,errors,paused,"
                             "wall_sum,wall_samples,active_sum,active_samples,sleep_sum,sleep_samples,active_max) "
                             "VALUES(?1,?2,1,?3,?4,?5,coalesce(?6,0),(?6 IS NOT NULL),coalesce(?7,0),(?7 IS NOT NULL),"
@@ -513,6 +518,8 @@ private:
                             bind_text(insert.get(), 33, row.value("model_id", ""));
                             if (row.contains("wait_events_ms")) bind_text(insert.get(), 34, row.at("wait_events_ms"));
                             else require_sql(raw, sqlite3_bind_null(insert.get(), 34) == SQLITE_OK);
+                            if (row.contains("thread_cpu_ms")) bind_text(insert.get(), 35, row.at("thread_cpu_ms"));
+                            else require_sql(raw, sqlite3_bind_null(insert.get(), 35) == SQLITE_OK);
                             require_sql(raw, sqlite3_step(insert.get()) == SQLITE_DONE && sqlite3_reset(insert.get()) == SQLITE_OK);
                             if (row.value("kind", "") == "refresh") {
                                 bind_text(rollup.get(), 1, row.value("project_id", ""));

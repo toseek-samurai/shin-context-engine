@@ -166,8 +166,8 @@ void MapCanvas::layer(const graph_ui::Map& page, const GraphLayout& layout, MapT
         const float strength = std::min(1.f, std::log2(1.f + float(it->weight)) / 8);
         const float dx = to.x - from.x, dy = to.y - from.y;
         const ImVec2 bend{(from.x + to.x) / 2 - dy * .20f, (from.y + to.y) / 2 + dx * .20f};
-        const auto stroke = alpha_color(color, (connected ? .74f : .12f + strength * .14f) * progress);
-        draw->AddBezierQuadratic(from, bend, to, stroke, (connected ? 1.6f : .75f) + strength * 1.8f);
+        const auto stroke = alpha_color(color, (connected ? .92f : .31f + strength * .20f) * progress);
+        draw->AddBezierQuadratic(from, bend, to, stroke, (connected ? 1.9f : 1.1f) + strength * 1.8f);
         if (!connected) continue;
         const auto along = [&](float t) {
             const float u = 1-t;

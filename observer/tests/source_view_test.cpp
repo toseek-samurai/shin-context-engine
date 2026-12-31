@@ -129,13 +129,31 @@ void context_delivery() {
     check(response.at("snapshot_id") == native.at("snapshot_id") && response.at("source_scope") == scope);
     check(!response.at("answer_complete").get<bool>() && !summary.at("answer_assessed").get<bool>());
 
+    auto secondary = native;
+    secondary["context"]["bodies"].push_back(body("a short example", "src/other.cpp"));
+    delivery.query({{"evidence", Json::array()}}, secondary, scope);
+    check(verify(response.at("source_context")).contains(2) && !delivery.shows_leading_source());
+
+    auto test = body("assertEquals(PACKET_TOO_LARGE, received);", "tests/PacketTest.java");
+    test["range_origin"] = "test-assertion-window";
+    auto signature = body("void rejectsLargePackets() {", "tests/PacketTest.java");
+    signature.update({{"range_origin", "test-declaration-window"}, {"role", "related"}});
+    auto crowded = Json::array();
+    for (int i = 0; i < 7; ++i) crowded.push_back(body(std::string(1000, 'x'), "src/doc" + std::to_string(i)));
+    crowded.push_back(test);
+    crowded.push_back(signature);
+    delivery.query({{"evidence", Json::array()}}, envelope(crowded).at("source_context"), scope);
+    const auto excerpt = verify(response.at("source_context"));
+    check(response.at("source_context").get_ref<const std::string&>().size() <= 8192 &&
+          excerpt.contains(8) && excerpt.contains(9) && excerpt.size() < crowded.size());
+
     auto visible = native;
     visible["context"]["bodies"][0]["text"] = "a visible source fragment\n";
     delivery.query({{"evidence", Json::array({{{"path", "docs/contract.md"}}})}}, visible, scope);
     response["source_coverage"] = {{"state", "partial"}};
     response["background_readiness"] = {{"qualified_resources", {{"resource_check", {{"ok", false}}}}}};
     delivery.summarize();
-    check(verify(response.at("source_context")).size() == 1);
+    check(verify(response.at("source_context")).size() == 1 && delivery.shows_leading_source());
     check(response.at("context_result").at("source_fragments_shown") == 1);
     check(response.at("context_result").at("document_records") == 1);
     check(response.at("context_result").at("evidence") == "partial");
@@ -364,6 +382,28 @@ int main() {
         result["results"][0]["query"] = "Who calls reviewPlan?";
         result["context"]["bodies"][3]["source_line"] = 12;
         check(verify(source_view(named, 4096)).contains(2));
+        // A named owner plus an exact invocation or markup ID can be
+        // decisive even when the lexical file was only the second hit.
+        const auto scoped = [](const std::string& path, const std::string& excerpt, const std::string& question) {
+            auto request = envelope(Json::array({body("leading"), body(excerpt + std::string(1400, 'x'), path),
+                body(std::string(1500, 'z'), "src/unrelated.java")}));
+            auto& native = request["source_context"];
+            native["results"] = Json::array({{{"query", question}}});
+            native["context"]["bodies"][2].update({{"role", "related"}, {"range_origin", "syntax-declaration"}});
+            const auto shown = verify(source_view(request, 4096));
+            check(shown.size() == 2 && shown.contains(1));
+            return shown.contains(2);
+        };
+        const std::string question = "Where does PackageLoader.open call resolve()?";
+        check(scoped("src/PackageLoader.java", "return resolve(input);\n", question));
+        check(!scoped("src/PackageLoader.java", "// resolve(input)\n", question));
+        check(!scoped("src/PackageLoader.java", "return resolver(input);\n", question));
+        check(!scoped("src/OtherPackageLoader.java", "return resolve(input);\n", question));
+        const std::string markup = "Where is the loadReceipts query in StockRoom?";
+        check(scoped("apps/StockRoom/view.rsx", "  id=\"loadReceipts\"\n", markup));
+        check(!scoped("apps/StockRoom/view.rsx", "  label=\"loadReceipts\"\n", markup));
+        check(!scoped("apps/StockRoom/view.rsx", "  id=\"loadReceipt\"\n", markup));
+        check(!scoped("apps/Other/view.rsx", "  id=\"loadReceipts\"\n", markup));
         Json many = Json::array();
         for (int i = 0; i < 12; ++i) many.push_back(body(std::string(600, 'a'), "src/record" + std::to_string(i) + ".cpp"));
         many[11]["role"] = "related";

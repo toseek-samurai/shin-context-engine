@@ -18,6 +18,9 @@
 #include <atomic>
 #include <mutex>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #ifdef __APPLE__
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -40,7 +43,15 @@ struct VerificationTiming {
     std::optional<std::chrono::nanoseconds> last_cpu;
 
     static std::optional<std::chrono::nanoseconds> thread_cpu() {
-#ifdef CLOCK_THREAD_CPUTIME_ID
+#if defined(_WIN32)
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
+            const auto ticks = [](FILETIME t) {
+                return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+            };
+            return std::chrono::nanoseconds((ticks(kernel) + ticks(user)) * 100);
+        }
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
         timespec value{};
         if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0)
             return std::chrono::seconds(value.tv_sec) + std::chrono::nanoseconds(value.tv_nsec);
@@ -197,9 +208,7 @@ struct LocalQuerySession::Impl {
                 if (options.profile.automatic_project_files && options.profile.bootstrap_only)
                     edits.note(path.lexically_relative(options.root), directory);
             });
-        changes->flush();
-        if (!changes->healthy()) throw Error("local-watcher-unavailable", "Reactive source observation could not start.");
-        epoch = changes->sequence();
+        establish_observation(qualification);
         stage("reader-snapshot");
         const core::SnapshotLoadLimits limits{config.max_snapshot_bytes, config.max_file_bytes};
         snapshot = qualification.snapshot ? std::move(qualification.snapshot) : core::GeneratedSnapshot::load(options, limits);
@@ -256,9 +265,6 @@ struct LocalQuerySession::Impl {
             discovery = std::make_unique<core::SourceDiscoveryIndex>(options, cache, qualification.admission.get(),
                 std::function<bool()>{}, qualification.preloaded_cache, qualification.committed_seal);
 #ifdef __APPLE__
-            if (qualification.admission && options.profile.automatic_project_files && options.profile.bootstrap_only &&
-                config.profile == "generic-source" && status.value("readiness_scope", "") == "automatic-project-files")
-                qualified_inventory = qualification.admission->source_metadata_digest(digest);
             if (!qualified_inventory.empty() &&
                 !observe_directories(config.root, exclusions.directories, nullptr, &directories))
                 throw Error("project-updating", "The project directory set changed during reader preparation.");
@@ -276,7 +282,7 @@ struct LocalQuerySession::Impl {
             }
         }
         stage("reader-final-verification");
-        guard();
+        guard_prepared();
         prepared_ms = core::elapsed_ms_since(started);
         prepared_at_ms = now_ms();
     }
@@ -297,6 +303,48 @@ struct LocalQuerySession::Impl {
                 core::throw_source_changed_during_verification("verify-source-metadata");
             if (progress) progress();
         };
+    }
+
+    void establish_observation([[maybe_unused]] const LocalReaderQualification& qualification) {
+#ifdef __APPLE__
+        if (!partial && qualification.prepare_source_discovery && qualification.admission &&
+            options.profile.automatic_project_files && options.profile.bootstrap_only &&
+            config.profile == "generic-source" && status.value("readiness_scope", "") == "automatic-project-files")
+            qualified_inventory = qualification.admission->source_metadata_digest(digest);
+        if (!qualified_inventory.empty()) {
+            const bool quiet = changes->flush_for_query();
+            epoch = changes->sequence();
+            // This subscription has no earlier baseline. A delayed flush
+            // requires an independent comparison with the opening audit.
+            if (!quiet && !inventory_matches(epoch, qualified_inventory, {}))
+                throw Error("project-updating", "Sources changed while starting the reader.");
+            return;
+        }
+#endif
+        changes->flush();
+        if (!changes->healthy()) throw Error("local-watcher-unavailable", "Reactive source observation could not start.");
+        epoch = changes->sequence();
+    }
+
+#ifdef __APPLE__
+    bool inventory_matches(std::uint64_t before, std::string_view expected,
+                           const std::function<void()>& progress) const {
+        try {
+            const auto observed = core::observe_interactive_worktree_metadata(
+                options, inventory_checkpoint(before, progress), classifications.get());
+            return !observed.payload.empty() && digest(observed.payload) == expected &&
+                   changes->healthy() && changes->sequence() == before;
+        } catch (const core::CliError&) {
+            return false;
+        }
+    }
+#endif
+
+    // Startup and handoff use separate observations under a publication
+    // lock. A late drain cannot authorize either one, or the first query.
+    void guard_prepared() {
+        ReadWindow current{false, {}, {}, {}};
+        guard(&current);
     }
 
     bool confirm_delivery(ReadWindow* read, LocalChanges::FlushTiming* wait,
@@ -321,19 +369,13 @@ struct LocalQuerySession::Impl {
             const auto checking = wait ? core::SteadyClock::now() : core::SteadyClock::time_point{};
             DirectoryStamps candidate;
             if (changed && !observe_directories(config.root, exclusions.directories, nullptr, &candidate)) return false;
-            try {
-                // Even our own late flush may predate an edit to an
-                // unselected file. Finish both membership and stamp checks.
-                const auto observed = core::observe_interactive_worktree_metadata(
-                    options, inventory_checkpoint(before, progress), classifications.get());
-                const auto expected = read->selected_only ? read->selection_inventory : std::string_view(qualified_inventory);
-                if (observed.payload.empty() || digest(observed.payload) != expected) return false;
-                if (!read->selected_only &&
-                    !observe_directories(config.root, exclusions.directories, changed ? &candidate : &directories, nullptr))
-                    return false;
-            } catch (const core::CliError&) {
+            // Even our own late flush may predate an edit to an
+            // unselected file. Finish both membership and stamp checks.
+            const auto expected = read->selected_only ? read->selection_inventory : std::string_view(qualified_inventory);
+            if (!inventory_matches(before, expected, progress)) return false;
+            if (!read->selected_only &&
+                !observe_directories(config.root, exclusions.directories, changed ? &candidate : &directories, nullptr))
                 return false;
-            }
             if (wait) {
                 wait->inventory_ms = core::elapsed_ms_since(checking);
                 wait->total_ms = core::elapsed_ms_since(start);
@@ -431,6 +473,16 @@ bool LocalQuerySession::observed_unchanged() {
     if (impl_->partial) {
         try { impl_->guard(); return true; } catch (const std::exception&) { return false; }
     }
+#ifdef __APPLE__
+    if (!impl_->qualified_inventory.empty()) {
+        try {
+            auto publication = shin::generated_io::IndexLock::try_read(impl_->config.out_dir);
+            if (!publication) return false;
+            impl_->guard_prepared();
+            return true;
+        } catch (const std::exception&) { return false; }
+    }
+#endif
     impl_->changes->flush();
     return impl_->changes->healthy() && impl_->changes->sequence() == impl_->epoch;
 }
@@ -468,8 +520,15 @@ Json LocalQuerySession::description() const {
         result["documentation_warnings"] = impl_->status.at("readiness").value("documentation_warnings", 0);
     result["source_scope"] = impl_->status.at("source_scope");
     if (can_retain_sources()) result["refresh_selection"] = true;
-    if (impl_->discovery && impl_->discovery->preparation_metrics().value("cache_preloaded", false))
-        result["source_cache_preloaded"] = true;
+    if (impl_->discovery) {
+        const auto cache = impl_->discovery->preparation_metrics();
+        if (cache.value("cache_preloaded", false)) result["source_cache_preloaded"] = true;
+        if (cache.at("cache_status") == "restored") {
+            result["cache_restore_ms"] = {{"image", cache.at("restore_image_ms")},
+                {"integrity", cache.at("restore_integrity_ms")}, {"records", cache.at("restore_records_ms")},
+                {"freshness", cache.at("freshness_ms")}, {"terms", cache.at("terminology_ms")}};
+        }
+    }
     if (impl_->partial) {
         result["retained_profile"] = true;
         result["profile_revision"] = impl_->status.at("profile_revision");
@@ -587,6 +646,17 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
         } catch (const core::CliError&) { omitted.insert(path); return false; }
     };
     double document_ms = 0, source_ms = 0, collection_ms = 0;
+    // A suspended or descheduled reader can have a long wall interval and
+    // little thread CPU. Keep this separate from time waiting for a slot.
+    const auto cpu_sample = [&] {
+        return reader_intervals ? VerificationTiming::thread_cpu() : std::nullopt;
+    };
+    const auto record_cpu = [&](const char* phase, std::optional<std::chrono::nanoseconds> before) {
+        if (!before) return;
+        if (const auto after = cpu_sample(); after && *after >= *before)
+            (*reader_intervals)["thread_cpu_ms"][phase] =
+                std::chrono::duration<double, std::milli>(*after - *before).count();
+    };
     const LocalEditIndex::Observation observation{state.snapshot->id(), selection_inventory,
         selection_edits, window.epoch.value_or(0)};
     std::optional<LocalEditIndex::Selection> edit;
@@ -625,6 +695,7 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
             core::throw_usage_error("missing-query", "A non-empty query is required.");
         if (!state.partial) {
             const auto source_started = core::SteadyClock::now();
+            const auto source_cpu = cpu_sample();
             if (!state.discovery) throw Error("service-method-denied", "Session preparation does not admit source queries.");
             {
                 std::lock_guard lock(state.discovery_mutex);
@@ -635,7 +706,14 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
                 source = selected_only ? state.discovery->selected_context_at_snapshot(state.options, request.query) :
                     state.discovery->context_at_snapshot(state.options, request.query);
             }
+            record_cpu("source", source_cpu);
             if (selected_only && source.at("context").at("bodies").empty()) return nullptr;
+            if (selected_only && source.contains("changed_candidates_omitted")) {
+                auto& coverage = result.at("source_coverage");
+                coverage["changed_candidates_omitted"] = source.at("changed_candidates_omitted");
+                coverage["notice"] = "Indexing changes. Some additional matches changed since publication and "
+                    "were omitted. Only the returned text is verified. Do not infer absence or complete coverage.";
+            }
             collection_ms = source.at("collection_ms").get<double>();
             source_ms = core::elapsed_ms_since(source_started);
         }
@@ -648,9 +726,11 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
                 {"query_coverage", {{"scope", "verified-call-path"}}}};
         } else {
             const auto document_started = core::SteadyClock::now();
+            const auto document_cpu = cpu_sample();
             const auto query = core::make_command_query_request(state.options.profile, {"--", request.query}, 4, 2);
             result["document_context"] = session.brief(query, core::BriefProjection::compact);
             document_ms = core::elapsed_ms_since(document_started);
+            record_cpu("documents", document_cpu);
         }
         if (state.partial) {
             const auto source_started = core::SteadyClock::now();
@@ -850,6 +930,9 @@ Json LocalQuerySession::execute(const LocalProjectRequest& request, ReadMode mod
     if (selected_only && request.command == "query") {
         auto& summary = result.at("context_result");
         if (summary.at("source_fragments_shown") == 0) return nullptr;
+        // A reduced selection is justified by the declaration in body 1.
+        // A locator, or the text of a different body, cannot replace it.
+        if (source.contains("changed_candidates_omitted") && !delivery.shows_leading_source()) return nullptr;
         summary["availability"] = "refreshing";
         if (edit) summary["source_basis"] = "edited-declaration";
         summary["notice"] = result.at("source_coverage").at("notice");

@@ -194,6 +194,15 @@ public:
     pid_t pid = -1;
     Impl(const fs::path& executable, const char* role) {
         channel.configure();
+#ifdef __APPLE__
+        // Darwin's local stream can hold only 8 KiB by default. Give a
+        // resident room for one bounded reply while the coordinator is
+        // busy. Backpressure and the write deadline still apply on failure.
+        if (std::string_view(role) == resident_command) {
+            constexpr int one_reply = static_cast<int>(output_limit);
+            (void)::setsockopt(channel.fd[1], SOL_SOCKET, SO_SNDBUF, &one_reply, sizeof(one_reply));
+        }
+#endif
         posix_spawn_file_actions_t actions;
         if (::posix_spawn_file_actions_init(&actions) != 0)
             throw Error("service-worker-failed", "Cannot initialize worker actions.");

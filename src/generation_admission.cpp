@@ -188,7 +188,7 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
           ? std::optional(DoctorSourceAudit{}) : std::nullopt),
       sources_(transferred ? *transferred : observation ? std::move(observation->inventory) :
           observe_worktree(options, source_audit_ ? &*source_audit_ : nullptr, unchanged_source_membership,
-                           observed_snapshot)),
+                           observed_snapshot ? &observed_snapshot->source_facts : nullptr)),
       unchanged_source_membership_(std::move(unchanged_source_membership)) {
     if (expected_sources && !same_inventory(sources_, *expected_sources))
         throw_source_changed_during_verification("verify-source-metadata");

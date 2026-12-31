@@ -45,7 +45,8 @@ struct Session {
     struct Region {
         std::string folder;
         std::size_t offset = 0;
-        std::size_t group = 0;
+        static constexpr std::size_t automatic = 24; // one beyond the largest page index
+        std::size_t group = automatic;
         float zoom = 1, x = 0, y = 0;
     };
     std::optional<Map> map, adjacent;
@@ -116,6 +117,12 @@ struct Session {
     }
     // Keep the current page visible until a single neighboring page has
     // passed the same inspection checks, with the same binding and snapshot.
+    void stage_child(std::size_t group, bool reveal) {
+        if (!map || group >= map->groups.size() || !map->groups[group].directory) return;
+        if (reveal && group == map->portal && !map->branch.empty())
+            stage({map->branch, map->branch_offset});
+        else stage({map->groups[group].path, 0});
+    }
     void stage(Region next) {
         if (!map || !focus.path.empty() || pin.snapshot.empty()) return;
         if ((adjacent || pending == Operation::map) && destination.folder == next.folder &&
@@ -200,10 +207,12 @@ struct Session {
         } else if (action == Operation::map) {
             if (map) {
                 adjacent = std::move(result->map);
+                if (destination.group == Region::automatic) destination.group = adjacent->initial_group();
                 ++adjacent_revision;
             } else {
                 pin = std::move(result->pin);
                 map = std::move(result->map);
+                if (region.group == Region::automatic) region.group = map->initial_group();
                 ++revision;
             }
         } else if (action == Operation::search) {

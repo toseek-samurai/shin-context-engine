@@ -5,6 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -47,7 +49,7 @@ struct ScriptUse {
 enum class SyntaxRelationDomain {
     workflow, kubernetes_config, helm_template, helm_value, terraform,
     python_symbol, gradle_module, gradle_catalog, sql_object, workflow_script, docker_stage, script_export,
-    script_method, typed_member, native_header, native_function, trigger_argument,
+    script_method, typed_member, native_header, native_function, unreal_module, trigger_argument,
     retool_workflow_block
 };
 
@@ -89,6 +91,9 @@ struct SyntaxFacts {
     std::string language;
     // False means parsing or bounded traversal did not observe a complete tree.
     bool complete = false;
+    // Contract-only evidence. A dynamic topic or listener is not a
+    // reason to discard other independently verified sites in this file.
+    bool unverified_kafka_listener = false;
     // Count observed during cursor traversal; it can be a lower bound when complete is false.
     std::size_t error_nodes = 0;
     std::string package_name;
@@ -146,6 +151,9 @@ struct SyntaxGuard {
     struct Operand { std::uint16_t begin = 0, end = 0; bool member = false; };
     std::array<Operand, 2> operands{};
 };
+// Offsets within one verified declaration. Nested callbacks are separate scopes.
+bool same_field_owner(std::string_view declaration, std::string_view path,
+                      std::size_t anchor, std::size_t assignment);
 std::vector<SyntaxGuard> declaration_guards(std::string_view declaration, std::string_view path,
                                             bool inspect_effect = false);
 // Search cues from primitive type nodes in the intact body only.
@@ -155,19 +163,51 @@ struct NativeFloatTypes {
 std::optional<std::vector<SyntaxGuard>> native_body_guards(
     std::string_view span, std::string_view path, const NativeBody& expected, NativeFloatTypes* types = nullptr);
 
+// A lexical invocation, including a deferred lambda. This does not resolve
+// the receiver or establish that control reaches the call.
+struct JavaInvocation {
+    std::string_view method; // borrows text
+    int first, last;
+};
+
 // Only offsets into a complete, verified Java file. Resolve names against
 // those same bytes, never the lifetime of the parser or a request buffer.
+struct JavaName {
+    std::uint32_t offset = 0, size = 0;
+    std::string_view in(std::string_view text) const { return text.substr(offset, size); }
+};
 struct JavaKeyWrite {
-    struct Name {
-        std::uint32_t offset = 0, size = 0;
-        std::string_view in(std::string_view text) const { return text.substr(offset, size); }
-    };
     int first = 0, last = 0, owner_start = 0;
-    Name receiver, key, owner, parameter_type{}, package{};
+    JavaName receiver, key, owner, parameter_type{}, package{};
     unsigned arguments = 0;
     // An observed pair can be ambiguous or nested in a callback. Its
     // spelling is known, but it cannot supply a statement or a caller.
     bool eligible() const { return first > 0; }
+};
+
+// A successful probe certifies one complete lexical method window. Names
+// are offsets into the current verified file, never borrowed across calls.
+class JavaInvocations {
+public:
+    static constexpr std::size_t budget = 4096;
+    struct Binding {
+        JavaInvocations* cache = nullptr;
+        const std::string* canonical = nullptr;
+    };
+    static std::optional<JavaInvocation> find(Binding file, std::string_view text, std::string_view type,
+                                               int first, int last, std::string_view callee);
+    std::size_t hits() const { return reused; }
+private:
+    struct Site { JavaName callee; int first, last; };
+    struct Window {
+        const std::string* canonical;
+        JavaName type, method;
+        int first, last;
+        std::array<Site, 56> sites;
+        std::size_t count = 0;
+    };
+    std::array<std::unique_ptr<Window>, 4> windows;
+    std::size_t next = 0, reused = 0;
 };
 // Includes the requested pair if observed, plus a bounded set of other
 // sites from the same completed traversal. Absence is not cached.
@@ -192,6 +232,42 @@ struct PythonLead {
     std::size_t statement = 0, statement_end = 0;
 };
 PythonLead python_lead(std::string_view prefix, std::string_view name, std::size_t following_bytes = 0);
+
+// Physical statement groups from one complete Python tree. Names borrow
+// the verified input. The first scope is the module, the rest are functions.
+struct PythonStep {
+    std::size_t first = 0, last = 0;
+    std::uint64_t terms = 0;
+    std::vector<std::string_view> direct_calls;
+};
+struct PythonScope {
+    std::string_view name;
+    std::size_t first = 0, header_end = 0, last = 0;
+    std::vector<PythonStep> steps;
+};
+
+// One owner per immutable source inventory, used under the reader's request
+// lock. Only complete syntax offsets survive a query, never a source view.
+class PythonStepCache {
+public:
+    static constexpr std::size_t budget = 32 * 1024;
+    using Identify = std::function<std::uint64_t(std::string_view)>;
+    PythonStepCache();
+    ~PythonStepCache();
+    // The key is the address of a path in the reader's immutable source
+    // map. Pass it only after checking the complete file against that map.
+    struct Binding {
+        PythonStepCache* cache = nullptr;
+        const std::string* canonical = nullptr;
+    };
+    static std::vector<PythonScope> match(Binding file, std::string_view verified,
+                                          std::size_t& records, const Identify& identify);
+    std::size_t hits() const { return reused; }
+private:
+    struct Layout;
+    std::array<std::unique_ptr<Layout>, 4> entries;
+    std::size_t next = 0, reused = 0;
+};
 struct NativeLead {
     static constexpr std::size_t max_bytes = 16 * 1024;
     std::size_t open;

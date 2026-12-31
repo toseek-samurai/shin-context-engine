@@ -260,6 +260,18 @@ def scenario(base):
             assert multi.tool('shin_read', {'project': a, 'path': 'quota.cpp', 'snapshot': qa['mcp_snapshot']})['ok']
             denied = multi.tool('shin_read', {'project': b, 'path': 'quota.cpp', 'snapshot': qa['mcp_snapshot']})
             assert denied['error']['code'] == 'mcp-snapshot-scope-mismatch'
+            # Send one burst, then leave stdin quiet. Terminal writes must
+            # wake the two waiting calls without a fifth client message.
+            burst = [(multi.send('tools/call', {'name': 'shin_query', 'arguments': {
+                'project': project, 'query': 'quotaLimit', 'diagnostic': True}}), project)
+                     for project in (a, b, a, b)]
+            for ticket, project in reversed(burst):
+                reply = json.loads(multi.response(ticket)['result']['content'][0]['text'])
+                assert reply['ok'] and reply['mcp_project'] == project
+                assert reply['mcp_snapshot'] == (qa if project == a else qb)['mcp_snapshot']
+                times = reply['adapter_phase_ms']
+                assert times['queue'] >= 0 and times['bridge'] >= reply['transport_duration_ms']
+                assert ('return 8181' if project == a else 'return 99') in reply['source_context']
         finally:
             multi.close()
 

@@ -619,13 +619,111 @@ Read `contract_comparison.matches` for up to six candidate pairs. Automatic
 lookup reports `peer_path` on each match and `files_checked` on the comparison.
 It uses up to eight distinct keys from the first local page and checks up to
 16 candidate files within the selected peer. Check `keys_skipped`,
-`candidates_truncated`, local `analysis.gaps` and `peer_gaps`. With an explicit
-peer path the adapter compares the first pages of those two files.
+`candidates_truncated`, local `analysis.gaps` and `peer_gaps`. In dev.179,
+an explicit peer path compares the first pages of those two files.
 
 `observed_pairs` counts pairs on the returned pages only. If `truncated` is
 true, narrow the search to a known peer path or inspect each file separately
 with `view=contracts` and `source_inventory.analysis.next_cursor`. A missing
 pair cannot establish absence, even if every candidate fit the budget.
+
+#### Follow messages, SQL references and Retool resources
+
+**Unreleased source.** When the adapter advertises `flows`, read
+`contract_comparison.flows` alongside `matches`. Each entry groups one
+protocol, name and local role. The two `steps` keep their logical
+order even when you start at the receiving end.
+
+| Steps | How to interpret multiple sites |
+|---|---|
+| Kafka or JMS producer → consumer | Several senders or listeners may be legitimate. Check the broker, consumer group or queue configuration separately. |
+| Java topic symbol → Spring Kafka listener | Treat `basis=java-topic-symbol` as a hint. Check the imported constant, its runtime name, the sending wrapper and the listener implementation. |
+| SQL reference → definition | Several queries can use a table. Competing table or view definitions are ambiguous. A name without a schema is a hint. |
+| Retool use → resource | Several app queries or workflow blocks can use the same resource. Competing descriptors for one ID are ambiguous. A descriptor with `scope=file` identifies the whole file. |
+
+For example, two sends and three listeners can yield six candidate
+pairs. Check `steps[].sites` for the two independent counts.
+`match_numbers` refers to entries in `matches`, starting at 1. Resolve
+the local and peer lines under the corresponding path and snapshot.
+Only the displayed pairs supply addresses for a follow-up read.
+
+For a direct Spring `ContainerProperties` subclass, the topic and listener
+can be on different lines. Follow `local_listener_line` or
+`peer_listener_line` to `setMessageListener` on the corresponding side.
+An imported Java member such as `example.Channels.ITEMS` is a symbolic
+key. A broker topic spelled exactly the same cannot match that symbol.
+Dynamic configuration or competing registrations can produce
+`unverified-kafka-listener`. Check the constructor directly in that case.
+
+A `static-candidate` is source evidence. Review `ambiguous` targets and
+verify `hint` matches independently. For `incomplete` results, check gaps,
+remaining counts and the difference between `observed_pairs` and the
+number of displayed matches. A step marked `not-observed` has no matching
+site on the selected pages. A `not-shown` step has no displayed pair.
+
+The comparison reserves room for distinct message, SQL and resource
+keys before repeated sites. If `selection=distinct-contracts-first`
+appears in the local analysis, request a separate `view=contracts` page
+to read the file in source order. HTTP routes and flows share six
+summaries and 6144 bytes. Check `flows_truncated` and
+`http_routes_truncated`. For a large file, start at the other end with
+the same two scoped snapshots and name the large file as the peer.
+
+For a slow comparison, set `diagnostic=true`. Completed comparisons
+include `contract_comparison.phase_ms`. Compare `local.rpc` and
+`peer.rpc` with `matching` and `grant_rechecks`. Admission, retrieval
+and final verification are parts of each service call. The handler
+duration includes these calls and stops before reply serialization.
+
+#### Follow an HTTP request through OpenAPI
+
+**Unreleased source.** When the adapter advertises
+`compare_contracts.openapi`, the previous example can also return
+`contract_comparison.http_routes`. If the peer contains both the specification
+and implementation, try automatic lookup first. When the specification lives
+elsewhere, query its project and name the exact YAML file.
+
+```json
+{
+  "project": "CLIENT_HANDLE",
+  "snapshot": "CLIENT_MCP_SNAPSHOT",
+  "path": "src/client.ts",
+  "compare_contracts": {
+    "project": "API_HANDLE",
+    "snapshot": "API_MCP_SNAPSHOT",
+    "path": "src/ItemsController.java",
+    "openapi": {
+      "project": "SPEC_HANDLE",
+      "snapshot": "SPEC_MCP_SNAPSHOT",
+      "path": "api/items.yaml"
+    }
+  }
+}
+```
+
+Use the same snapshot for every file from one project. Each route lists
+client, operation and handler in that order, even when starting at the
+handler. Resolve `side=local` against the original request, `peer` against
+the comparison and `openapi` against the explicit specification. An
+automatically discovered step carries its own path.
+
+| Route status | How to use the evidence |
+|---|---|
+| `static-candidate` | Inspect the three source lines. Check the service address and runtime routing independently. |
+| `hint` | Verify the wrapper, HTTP method or convention behind the suggested connection. |
+| `ambiguous` | Review the competing sites. Use an explicit peer path to narrow the comparison. |
+| `method-conflict` | Check which HTTP verb the caller actually uses. The other verb cannot establish this connection. |
+| `incomplete` | Check the missing steps, page limits and gaps before drawing a conclusion. |
+
+When the local page fits the eight-key filter, an explicit peer file is
+filtered by those names before pagination. A plain `view=contracts`
+inspection still pages through the entire file.
+
+If `contract_comparison.status=unavailable`, only the rechecked local
+inventory is usable. `observed_pairs=null` means the comparison could not
+finish. Check `unavailable_side` and `reason`. Continue with the local
+evidence and compare again at a later checkpoint with current snapshots.
+An expired snapshot or revoked grant requires a fresh authorized request.
 
 ### Queries during preparation and refresh
 
@@ -636,7 +734,12 @@ project or a reader still preparing returns its status immediately.
 When `shin_status` reports `state=preparing`, submit the useful `shin_query`.
 `query_available=true` explicitly permits that call while `local_ready=false`.
 `project_state=qualified` and `reader_state=warming` mean the verified context
-remains available for an on-demand reader. `project_state=refreshing` and
+is being opened by a reader. In the current source, `reader_state=standby`
+means the project is qualified and a useful query can request a reader.
+If the query returns `reader-capacity`, its wait for a free reader slot expired.
+The project is still qualified. Continue with authorized direct sources and
+try a fresh query at a later checkpoint.
+`project_state=refreshing` and
 `reader_state=waiting-for-qualification` mean background qualification is pending.
 The query can spend up to 20 seconds waiting for readiness, including time
 in the adapter queue. Search and response delivery take additional time.
@@ -644,6 +747,13 @@ There is no need to sleep or poll. Clients that supply a progress token can
 display elapsed-time notifications; cancellation releases the pending request.
 A pending status has no snapshot or source evidence. After the query deadline or
 a real policy/permission blocker, direct-source work remains available.
+
+When several projects are involved, send one focused `shin_query` per
+project on the same connection. Up to four can be outstanding. A ready
+project can answer while other readers open. Match responses by request
+ID and keep each project's `mcp_snapshot` with its own result. For a
+follow-up, include the original `request_trace.request_id` as
+`parent_request_id`. See [parallel MCP searches](cli.md#parallel-mcp-searches).
 
 After a background timeout, `shin_status` can return `state=preparing`,
 `reason_code=refresh-timeout` and `query_available=true`. Submit one useful
@@ -663,6 +773,13 @@ Look for `state=refreshing`, `retrieval_ready=true` and
 `source_coverage.reason=project-updating`. Only the returned source text is
 verified. New or changed files, document conclusions and relationships may be
 missing. An absent match cannot rule out a definition or caller.
+
+**Unreleased source.** For a symbol such as `calculateTotal`, a changed
+example no longer has to delay a verified declaration. If
+`source_coverage.changed_candidates_omitted` is present, it counts distinct
+matching files left out because their contents changed. Use the returned
+snapshot to read the definition. Ask again after publication for other
+matches or dependencies. An explicit file request still requires that file.
 
 For a question such as `Where is calculateTotal defined?`, the reply may
 instead have `query_scope=verified-edited-source`. Shin checked a declaration

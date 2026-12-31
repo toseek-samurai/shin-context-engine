@@ -17,6 +17,7 @@ const char* graph_kind(const graph_ui::Site& site) {
     using shin::ui::tr;
     if (site.kind == "source-call") return tr("Call");
     if (site.kind == "source-import") return tr("Import");
+    if (site.kind == "source-include") return tr("Include");
     if (site.kind == "source-jsx") return tr("JSX component");
     if (site.kind == "source-implements") return tr("Implementation");
     if (site.kind == "source-deferred-call") return tr("Deferred call");
@@ -58,6 +59,9 @@ void graph_action(int code, const std::string& target) {
             graph_window.remember();
             s.open({item.path, {}, {}});
         }
+    } else if (code == graph_reveal && s.map && !s.map->branch.empty()) {
+        graph_window.select(s.map->portal);
+        graph_window.fly(false, true);
     } else if (code == graph_related && s.map && graph_window.group < s.map->groups.size()) {
         const auto& item = s.map->groups[graph_window.group];
         if (item.outside()) {
@@ -369,7 +373,13 @@ void render_graph_inspector(const graph_ui::Map& page) {
     if (group.outside()) {
         ImGui::TextWrapped(tr("Off page · %zu incoming · %zu outgoing"), group.incoming, group.outgoing);
         action_button(tr("Show related group"), graph_related);
-    } else if (!found) ImGui::TextWrapped("%s", tr("No matching links on this page."));
+    } else if (!found) {
+        if (!page.branch.empty() && page.portal == index)
+            ImGui::TextWrapped("%s", tr("Links are inside this folder. Open it to see which groups connect."));
+        else if (page.pairs > page.flows.size())
+            ImGui::TextWrapped("%s", tr("Only the strongest links are shown on this page."));
+        else ImGui::TextWrapped("%s", tr("No matching links on this page."));
+    }
     ImGui::Spacing();
     ImGui::Separator();
     heading(tr("On this page"));
@@ -455,8 +465,18 @@ void graph_workspace() {
         else {
             map_canvas(map, std::max(246.f, ImGui::GetContentRegionAvail().y - 53));
             ImGui::PushFont(nullptr, 13);
+            if (map.flows.empty() && !map.branch.empty() && !doc.traveling()) {
+                action_button(tr("Show nested links"), graph_reveal);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", map.branch.c_str());
+                if (canvas > 490) ImGui::SameLine();
+            }
             ImGui::PushStyleColor(ImGuiCol_Text, muted);
             ImGui::TextWrapped("%s", s.pending == graph_ui::Operation::map ? tr("Loading project map…") :
+                map.flows.empty() && !map.branch.empty() ? tr("No links between these groups. Connections are deeper inside.") :
+                map.flows.empty() && !map.links ? tr("No static links in this folder.") :
+                map.links && map.links == map.same_file ? tr("All links stay within individual files. Open a file to explore them.") :
+                map.flows.empty() && map.outside ? tr("Connected groups are on another page.") :
+                map.flows.empty() ? tr("No links between the groups on this page.") :
                 s.adjacent && !doc.traveling() ? tr("Folder preview · double-click to enter. Up to 196 dots per group.") :
                 tr("Drag to pan · scroll to zoom · double-click to open. Up to 196 dots per group."));
             ImGui::PopStyleColor();

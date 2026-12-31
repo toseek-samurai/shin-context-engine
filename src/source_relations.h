@@ -71,7 +71,17 @@ private:
     Observations* observed_;
 };
 
+// Per-file observations only. Header visibility is joined against the
+// current build declarations after both fresh and reused files are available.
+struct NativeDirective {
+    enum Kind { header, declaration, call, module, dependency, source, include_dir, unknown_include_dir };
+    Kind kind;
+    std::string name, value;
+    int line = 0, end = 0;
+};
+
 struct SourceRelationInputs {
+    std::vector<NativeDirective> native;
     std::vector<LinkRow> direct;
     std::vector<SourceBinding> bindings;
     std::vector<SourceReference> references;
@@ -86,6 +96,8 @@ struct SourceRelationInputs {
 };
 
 // Adapter inputs are structural observations, never compiler or runtime proof.
+void bind_native_headers(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
+                         std::vector<SourceRelationInputs>& inputs);
 void bind_cpp_calls(const std::vector<std::string>& paths, const std::set<std::string>& indexed,
                     std::vector<SourceRelationInputs>& inputs, std::span<const unsigned char> retained = {});
 void inspect_build_links(const std::string& path, const std::string& content,

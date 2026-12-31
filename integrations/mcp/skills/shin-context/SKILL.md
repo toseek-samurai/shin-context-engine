@@ -94,6 +94,19 @@ project. Keep both explicit scoped snapshots and the local path. Verify each
 `peer_path`. Omit view, symbol, cursor and compare_http.
 Review hints, gaps and truncation. Page each file separately with
 `view=contracts`. Static matches do not prove runtime connections.
+When present, follow `contract_comparison.flows` in step order. Use
+one-based `match_numbers` to find evidence in `matches`. Count listener
+sites separately from pairs. Check competing SQL definitions or Retool
+descriptors before selecting a target. For a crowded local page, try
+starting from the other file with the same two scoped snapshots.
+Treat `java-topic-symbol` pairs as hints. Follow the listener line on its
+own side. Check the wrapper and actual topic name before claiming delivery.
+When advertised, use `compare_contracts.openapi` for a separate YAML file
+with its own project, snapshot and path. Reuse one snapshot per project.
+Read `contract_comparison.http_routes` in client, operation, handler order.
+Verify ambiguous sites and unknown methods. If comparison status is
+`unavailable`, use only the local inventory. A null pair count means unknown.
+Compare again at a later checkpoint with fresh scoped snapshots.
 
 ## Project setup and recovery
 
@@ -115,8 +128,9 @@ its stated scope. Missing paths and relationships are inconclusive.
 
 A status with `state=preparing` and `query_available=true` permits the useful
 `shin_query`, even while `local_ready=false`. `project_state=qualified` with
-`reader_state=warming` identifies reader startup; `project_state=refreshing`
-means qualification is pending. The query has up to 20 seconds for readiness,
+`reader_state=warming` identifies reader startup. With `reader_state=standby`,
+the query starts the reader. `project_state=refreshing` means qualification
+is pending. The query has up to 20 seconds for readiness,
 including the adapter queue.
 Progress tokens and cancellation are supported. Do not poll status or sleep.
 If waiting expires or a real blocker prevents access, use authorized direct

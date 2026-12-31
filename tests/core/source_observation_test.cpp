@@ -617,7 +617,7 @@ void medium_audit_matches_serial_discovery(const fs::path& parent) {
             for (const auto& item : batch)
                 expect(item.content_hash == fnv1a64(item.content) && bodies.emplace(item.path, item.content).second,
                        "incorrect or repeated medium audit read");
-        }, {}, mode, &hints);
+        }, {}, mode, &hints.source_facts);
         expect(std::ranges::equal(files.sources.paths, std::views::keys(bodies)), "incomplete medium audit");
         return bodies;
     };
@@ -656,7 +656,7 @@ void wide_reconciliation_matches_serial_discovery(const fs::path& parent) {
             for (const auto& file : batch)
                 expect(file.content_hash == fnv1a64(file.content) && bodies.emplace(file.path, file.content).second,
                        "mismatched fingerprint or duplicate provisional visit");
-        }, {}, mode, hints);
+        }, {}, mode, hints ? &hints->source_facts : nullptr);
         expect(std::ranges::equal(files.sources.paths, std::views::keys(bodies)), "incomplete wide selection");
         return std::pair{std::move(files), std::move(bodies)};
     };

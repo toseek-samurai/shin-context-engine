@@ -136,6 +136,7 @@ set(SHIN_CONTEXT_CORE_SOURCES
     src/program_structure.cpp
     src/build_structure.cpp
     src/build_links.cpp
+    src/native_headers.cpp
     src/sql_structure.cpp
     src/objc_syntax.cpp
     src/syntax_source_facts.cpp
@@ -374,7 +375,7 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
         src/source_vocabulary.cpp src/source_terminology.cpp src/source_operation_hints.cpp src/source_associations.cpp
         src/source_statement.cpp src/source_guard_context.cpp
         src/source_context.cpp src/source_implementation.cpp src/source_member_windows.cpp src/source_operation_windows.cpp
-        src/source_call_windows.cpp src/source_property.cpp
+        src/source_call_windows.cpp src/source_property.cpp src/source_actions.cpp src/source_test_evidence.cpp
         src/source_cache_sqlite.cpp src/incremental_index.cpp ${SHIN_SOURCE_CACHE})
     target_link_libraries(shin-source-discovery-provider PRIVATE re2::re2)
     FetchContent_GetProperties(shin_re2 SOURCE_DIR shin_re2_headers)
@@ -392,6 +393,7 @@ if(SHIN_CONTEXT_BUILD_SOURCE_DISCOVERY)
     if(BUILD_TESTING)
         add_executable(shin-source-discovery-tests
             tests/core/source_discovery_test.cpp
+            tests/core/source_actions_test.cpp
             tests/core/source_guard_test.cpp
             tests/core/source_property_test.cpp)
         target_link_libraries(shin-source-discovery-tests PRIVATE shin-source-discovery-provider SQLite::SQLite3)

@@ -563,9 +563,44 @@ struct Module {
         return method.empty() ? Word("?") : method;
     }
 
-    void http(const Observations& out, const Site& site) const {
-        if (site.kind != "source-call" || !site.member.empty() || hidden(site) ||
+    // A function parameter hides a global request helper. Only a direct
+    // return through a typed, imported request interface can be a path
+    // hint. Its forwarding behavior and default verb remain unknown.
+    bool request_parameter(const Site& site) const {
+        if (site.local != "request" || shadowed.contains(site.local) || imports.contains(site.local)) return false;
+        const auto call = parent(site.tag);
+        auto statement = parent(call);
+        if (node_type(statement) == "await_expression") statement = parent(statement);
+        if (node_type(statement) != "return_statement" || node_type(parent(statement)) != "statement_block")
+            return false;
+        const auto fn = parent(parent(statement));
+        if (node_type(fn) != "function_declaration" && node_type(fn) != "arrow_function" &&
+            node_type(fn) != "function_expression") return false;
+        const auto params = field(fn, "parameters");
+        bool found = false;
+        for (auto param = child(params, 0); !ts_node_is_null(param); param = ts_node_next_named_sibling(param)) {
+            if (ts_node_is_extra(param)) continue;
+            const auto pattern = field(param, "pattern");
+            if (node_type(pattern) != "identifier") return false;
+            if (node_text(pattern, source) != site.local) continue;
+            if (found || node_type(param) != "required_parameter") return false;
+            const auto type = child(field(param, "type"), 0);
+            if (node_type(type) != "type_identifier") return false;
+            const auto imported = type_imports.find(node_text(type, source));
+            if (imported == type_imports.end() || !imported->second.symbol.ends_with("Request")) return false;
+            const auto leaf = filename(imported->second.module);
+            const auto module = leaf.substr(0, leaf.find_last_of('.'));
+            if (module != "api" && module != "client" && module != "http" && module != "request") return false;
+            found = true;
+        }
+        return found;
+    }
+
+    void http(const Observations& out, const Site& site, bool contracts) const {
+        if (site.kind != "source-call" || !site.member.empty() ||
             definitions.contains(site.local) || type_imports.contains(site.local)) return;
+        const bool scoped = hidden(site);
+        if (scoped && (!contracts || !request_parameter(site))) return;
         const auto it = imports.find(site.local);
         // A local module may export a function named fetch that performs
         // no I/O. Resolve imported calls by public binding, never by alias.
@@ -583,7 +618,8 @@ struct Module {
                                  : wrapper_verb(it->second, args);
         if (verb.empty()) return;
         const auto url = list_item(args, 0);
-        route(out, url, verb, route_path(url), direct ? "http-client" : "http-client-hint");
+        const auto path = contracts && node_type(url) == "identifier" ? std::string(prefix(url)) : route_path(url);
+        route(out, url, verb, path, direct && !scoped ? "http-client" : "http-client-hint");
     }
 
     void triggers(const Observations& out) const {
@@ -753,7 +789,7 @@ ScriptInterface collect_script_exports(TSNode root, Word source) {
     return result;
 }
 
-void inspect_script_links(const Observations& out, TSNode root) {
+void inspect_script_links(const Observations& out, TSNode root, bool contracts) {
     // The normal syntax walk already bounded and validated this tree.
     Module module(out.content);
     module.walk(root);
@@ -786,7 +822,7 @@ void inspect_script_links(const Observations& out, TSNode root) {
         for (const auto& site : module.sites) {
             const auto it = module.imports.find(site.local);
             const bool primary = site.kind == "source-call" || site.kind == "source-jsx";
-            if (!partial && pass == 0 && primary) module.http(out, site);
+            if (!partial && pass == 0 && primary) module.http(out, site, contracts);
             const unsigned priority = !primary ? 2 : it == module.imports.end() ? 1 : 0;
             if (pass != priority || module.hidden(site)) continue;
             if (out.facts.script.size() >= kObservationLimit) { out.facts.complete = false; break; }

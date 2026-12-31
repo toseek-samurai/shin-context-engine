@@ -1,6 +1,7 @@
 #include "inspection_analysis.h"
 #include "inspection_inputs.h"
 #include "context_internal.h"
+#include "generated_snapshot.h"
 #include "project_files.h"
 #include "session_contract.h"
 
@@ -42,6 +43,10 @@ void validate_inspection(const Json& analysis, const std::string& symbol) {
                                   valid_line(analysis.at("line"))))) return;
     if (!symbol.empty()) invalid_options();
     if ((view == "surface" || view == "contracts") && analysis.size() == 1) return;
+    if (view == "contracts" && analysis.size() == 2 && analysis.contains("distinct_first") &&
+        analysis.at("distinct_first") == true) return;
+    if (view == "contracts" && analysis.size() == 2 && analysis.contains("keys") &&
+        !analysis.at("keys").empty() && valid_contract_keys(analysis.at("keys"))) return;
     if (view != "impact" || analysis.size() != 2 || !analysis.contains("changes")) invalid_options();
     const auto& ranges = analysis.at("changes");
     if (!ranges.is_array() || ranges.empty() || ranges.size() > 16) invalid_options();
@@ -69,23 +74,21 @@ void inspection_option(Json& analysis, std::string_view option, std::string_view
     } else invalid_options();
 }
 
-InspectionInputs::InspectionInputs(const fs::path& folder, const Json& manifest) : root(folder), reader(root) {
-    for (const auto& source : manifest.at("source_fact_sources")) {
-        if (source.at("status") == "scanned" && !bindings.emplace(source.at("path").get<std::string>(), &source).second)
-            throw_index_error("source-read-invalid-binding", "Ambiguous source binding.", false);
-    }
-}
+InspectionInputs::InspectionInputs(const RuntimeOptions& options, const Json& manifest)
+    : bindings(options.generated_snapshot && &manifest == &options.generated_snapshot->manifest()
+                   ? options.generated_snapshot->scanned_sources() : local.emplace(manifest)),
+      root(options.root), reader(root) {}
 
 bool InspectionInputs::available(const std::string& path) const {
-    const auto it = bindings.find(path);
-    if (it == bindings.end() || opened.size() >= 16) return false;
-    const auto size = it->second->at("bytes").get<std::uintmax_t>();
+    const auto* source = bindings.find(path);
+    if (!source || opened.size() >= 16) return false;
+    const auto size = source->at("bytes").get<std::uintmax_t>();
     return size <= 1024 * 1024 && size <= remaining;
 }
 
 std::string InspectionInputs::read(const std::string& path) {
     if (!available(path)) throw_usage_error("inspect-page-budget", "Source exceeds the bounded inspection window.");
-    const auto& source = *bindings.at(path);
+    const auto& source = *bindings.find(path);
     const auto before = file_metadata(root / path);
     auto content = reader.read(path, source.at("content_hash"), 1024 * 1024);
     if (before != file_metadata(root / path) || content.size() != source.at("bytes").get<std::uintmax_t>())
@@ -95,12 +98,57 @@ std::string InspectionInputs::read(const std::string& path) {
     return content;
 }
 
+// Keep a single bounded page: one row per key, then a second definition
+// when it can establish ambiguity, then repeated uses in encounter order.
+// The admission decision can use only this page, even for a very large file.
+void InspectionRows::add_contract_site(Json item) {
+    ++total;
+    const auto same = [&](const auto& row) {
+        return row.at("protocol") == item.at("protocol") && row.at("role") == item.at("role") &&
+               row.at("name") == item.at("name");
+    };
+    using Difference = Json::difference_type;
+    const auto first_end = items.begin() + static_cast<Difference>(first_sites);
+    std::size_t slot;
+    if (std::none_of(items.begin(), first_end, same)) {
+        if (first_sites == page_limit) return;
+        slot = first_sites++;
+    } else if ((item.at("role") == "definition" || item.at("role") == "resource") &&
+               priority_sites < page_limit &&
+               std::none_of(first_end, items.begin() + static_cast<Difference>(priority_sites), same)) {
+        slot = priority_sites;
+    } else {
+        if (items.size() < page_limit) items.push_back(std::move(item));
+        return;
+    }
+    priority_sites = std::min(page_limit, priority_sites + 1);
+    if (items.size() == page_limit) items.erase(items.end() - 1);
+    items.insert(items.begin() + static_cast<Difference>(slot), std::move(item));
+}
+
 void InspectionRows::add(Json item) {
     if (contract_keys) {
-        if (std::none_of(contract_keys->begin(), contract_keys->end(),
-                         [&](const auto& key) { return matching_contract_sites(key, item); })) return;
-        item["path"] = contract_path;
+        // Both explicit files and discovery reserve page slots for compatible
+        // methods. Different verbs are bounded, optional negative evidence.
+        const auto relevant = [&](const auto& key) {
+            return matching_contract_sites(key, item);
+        };
+        if (std::none_of(contract_keys->begin(), contract_keys->end(), relevant)) {
+            if (item.at("protocol") == "http" && !item.value("hint", false)) {
+                for (const auto& key : *contract_keys) {
+                    if (key.at("protocol") == "http" && key.at("name") == item.at("name") &&
+                        key.at("role") != item.at("role")) {
+                        other_http_methods.emplace(item.at("name").get<std::string>(), item.at("role").get<std::string>());
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        if (!contract_path.empty()) item["path"] = contract_path;
     }
+    if ((distinct_first || contract_keys) && item.at("protocol") != "http")
+        return add_contract_site(std::move(item));
     if (total++ < offset || items.size() >= page_limit) return;
     items.push_back(std::move(item));
 }
@@ -128,10 +176,16 @@ Json finish_inspection(const InspectionInputs& files, InspectionRows& rows, cons
         out["remaining"] = rows.total - next;
         out["next_cursor"] = !binding.empty() && next < rows.total ? Json(page_cursor(binding, next)) : Json(nullptr);
         // Leave room for the client's snapshot and workspace envelope.
-        if (out.dump(0).size() <= 6144 && result.dump(2).size() + 1 <= 64 * 1024) return result;
+        if (out.dump(0).size() <= 6144 && result.dump(2).size() + 1 <= 64 * 1024) break;
         if (items.size() <= 1) throw_usage_error("inspect-page-budget", "A single analysis item exceeds the inspection budget.");
         items.erase(items.size() - 1);
     }
+    if (!rows.other_http_methods.empty()) {
+        out["other_http_methods"] = rows.other_http_methods;
+        if (out.dump(0).size() > 6144 || result.dump(2).size() + 1 > 64 * 1024)
+            out.erase("other_http_methods");
+    }
+    return result;
 }
 
 } // namespace
@@ -139,21 +193,30 @@ Json finish_inspection(const InspectionInputs& files, InspectionRows& rows, cons
 Json inspect_analysis(const RuntimeOptions& options, const Json& manifest, const std::string& snapshot,
                       const std::string& path, const std::string& symbol, const std::string& cursor,
                       const Json& analysis) {
-    const auto binding = Json::array({options.root.generic_string(), snapshot, path, symbol, analysis}).dump();
+    const bool comparison = analysis.contains("keys") || analysis.contains("distinct_first");
+    if (comparison && !cursor.empty())
+        throw_usage_error("invalid-inspect-cursor", "Page each file separately without the comparison filter.");
+    const auto binding = comparison ? std::string{} :
+        Json::array({options.root.generic_string(), snapshot, path, symbol, analysis}).dump();
     InspectionRows rows;
     rows.offset = page_offset(binding, cursor);
-    InspectionInputs files(options.root, manifest);
+    InspectionInputs files(options, manifest);
     if (!files.bindings.contains(path))
         throw_usage_error("source-read-unknown-file", "Inspection requires a scanned file from the current snapshot.");
     if (analysis.at("view") == "surface") inspect_script_surface(files, path, rows);
-    else if (analysis.at("view") == "contracts") inspect_contracts(files, path, rows);
+    else if (analysis.at("view") == "contracts") {
+        rows.distinct_first = analysis.contains("distinct_first");
+        if (rows.distinct_first) rows.summary["selection"] = "distinct-contracts-first";
+        if (analysis.contains("keys")) rows.contract_keys = &analysis.at("keys");
+        inspect_contracts(files, path, rows);
+    }
     else inspect_symbols(options, files, path, symbol, analysis, rows);
     return finish_inspection(files, rows, snapshot, path, analysis, binding);
 }
 
 Json inspect_contract_candidates(const RuntimeOptions& options, const Json& manifest, const std::string& snapshot,
                                  const Json& analysis, const std::vector<std::string>& paths, bool truncated) {
-    InspectionInputs files(options.root, manifest);
+    InspectionInputs files(options, manifest);
     InspectionRows rows;
     rows.contract_keys = &analysis.at("keys");
     for (const auto& path : paths) {

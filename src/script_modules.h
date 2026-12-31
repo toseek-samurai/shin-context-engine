@@ -4,9 +4,11 @@
 
 namespace shin::context {
 
+class ScannedSourceDirectory;
+
 // Project configuration is taken from the same observed bytes
 // as the rest of the index. Never read a path supplied by a configuration.
-std::vector<std::string> relative_script_modules(const std::map<std::string, const Json*>& files,
+std::vector<std::string> relative_script_modules(const ScannedSourceDirectory& files,
                                                  const std::string& path, const std::string& module);
 bool module_configuration(std::string_view path);
 // These entries can change the interpretation of uses in other files.

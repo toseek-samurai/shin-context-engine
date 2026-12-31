@@ -37,6 +37,37 @@ int main() {
             bounded.begin(std::to_string(1000 + i))->complete({"snapshot", "parent"});
         refused(bounded, "1000");
         require(bounded.resolve("1128").snapshot == "snapshot");
+        McpReadWindows windows;
+        const auto now = std::chrono::steady_clock::now();
+        const auto ordinary = now + std::chrono::milliseconds(500);
+        const auto end = now + std::chrono::seconds(12);
+        const Json scope{{"project", "project-a"}, {"session_id", "chat"}};
+        const Json rows = Json::array({Json{{"path", "src/box.py"}}});
+        Json read = scope;
+        read.update({{"parent_request_id", "first"}, {"snapshot", "binding-a"}, {"path", "src/box.py"}});
+        require(windows.deadline(read, ordinary) == ordinary);
+        windows.remember(scope, "first", "binding-a", rows, end);
+        require(windows.deadline(read, ordinary) == end);
+        // Another read cannot renew a deadline, or shorten an ordinary wait.
+        require(windows.deadline(read, end - std::chrono::seconds(1)) == end);
+        require(windows.deadline(read, end + std::chrono::seconds(1)) == end + std::chrono::seconds(1));
+        for (const char* field : {"session_id", "project", "snapshot", "path", "parent_request_id"}) {
+            auto other = read;
+            other.erase(field);
+            require(windows.deadline(other, ordinary) == ordinary);
+            other[field] = "different";
+            require(windows.deadline(other, ordinary) == ordinary);
+        }
+        auto numbered = scope;
+        numbered["parent_request_id"] = "first";
+        numbered["source_numbers"] = Json::array({1});
+        require(windows.deadline(numbered, ordinary) == end);
+        for (const auto& invalid : {Json::array(), Json::array({0}), Json::array({2}), Json::array({1,1}), Json("1")}) {
+            numbered["source_numbers"] = invalid;
+            require(windows.deadline(numbered, ordinary) == ordinary);
+        }
+        for (int n = 0; n < 8; ++n) windows.remember(scope, std::to_string(n), "binding-a", rows, end);
+        require(windows.deadline(read, ordinary) == ordinary);
         std::cout << "Follow-up scope, concurrency, expiry and capacity passed.\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -230,7 +230,7 @@ void yaml_kubernetes(const Observations& out, TSNode node, std::string_view key_
     out.relation(SyntaxRelationDomain::kubernetes_config, node, symbol, declaration);
 }
 
-void inspect_yaml(const Observations& out, TSNode node, std::string_view path) {
+void inspect_yaml(const Observations& out, TSNode node, std::string_view path, bool contracts) {
     if (!yaml_pair(node)) return;
     if (unquote_yaml(node_text(field(node, "key"), out.content)) == "paths" &&
         !ts_node_is_null(yaml_entry(yaml_document(node), "openapi", out.content)) &&
@@ -243,13 +243,18 @@ void inspect_yaml(const Observations& out, TSNode node, std::string_view path) {
                  verb = ts_node_next_named_sibling(verb)) {
                 const auto key_node = field(verb, "key");
                 const auto method = unquote_yaml(node_text(key_node, out.content));
-                if (method != "get" && method != "post" && method != "put" && method != "patch" && method != "delete") continue;
+                if (method != "get" && method != "post" && method != "put" && method != "patch" && method != "delete" &&
+                    !(contracts && (method == "head" || method == "options"))) continue;
                 std::string upper(method);
                 for (auto& c : upper) c = static_cast<char>(c - 'a' + 'A');
                 route(out, key_node, upper, resource, "http-operation");
             }
         }
     }
+    // The visitor still checks every node for syntax errors and enforces
+    // the same limits. Schema properties do not consume contract slots.
+    // Retool resource bindings come from the checked document root.
+    if (contracts) return;
     const auto key = yaml_key_path(node, out.content);
     if (key.empty()) return;
     out.declaration(node, field(node, "key"), key, "key");
@@ -366,6 +371,62 @@ void inspect_groovy(const Observations& out, TSNode node, std::string_view path)
     }
 }
 
+// Build rules are executable C#. Only accept standalone literal additions
+// in the matching ModuleRules constructor. Never evaluate a target or a
+// conditional branch, or interpret a string/comment as a build instruction.
+void unreal_dependency(const Observations& out, TSNode statement) {
+    if (node_type(statement) != "expression_statement") return;
+    const auto call = child(statement, 0);
+    if (node_type(call) != "invocation_expression") return;
+    const auto method = field(call, "function");
+    if (node_type(method) != "member_access_expression") return;
+    const auto object = node_text(field(method, "expression"), out.content);
+    if (object != "PrivateDependencyModuleNames" && object != "PublicDependencyModuleNames") return;
+    const auto operation = node_text(field(method, "name"), out.content);
+    const auto args = field(call, "arguments");
+    if (list_arity(args) != 1) return;
+    const auto value = list_item(list_item(args, 0), 0);
+    const auto add = [&](TSNode item) {
+        if (node_type(item) != "string_literal") return;
+        const auto name = literal(node_text(item, out.content));
+        if (!name.empty()) out.relation(SyntaxRelationDomain::unreal_module, item, name, false);
+    };
+    if (operation == "Add") add(value);
+    else if (operation == "AddRange" && (node_type(value) == "array_creation_expression" ||
+             node_type(value) == "implicit_array_creation_expression")) {
+        for (auto list = child(value, 0); !ts_node_is_null(list); list = ts_node_next_named_sibling(list)) {
+            if (node_type(list) != "initializer_expression") continue;
+            for (auto item = child(list, 0); !ts_node_is_null(item); item = ts_node_next_named_sibling(item))
+                add(item);
+        }
+    }
+}
+
+void unreal_module(const Observations& out, TSNode root, std::string_view file) {
+    const auto name = file.substr(0, file.size() - std::string_view(".Build.cs").size());
+    if (literal(name).empty()) return;
+    for (auto cls = child(root, 0); !ts_node_is_null(cls); cls = ts_node_next_named_sibling(cls)) {
+        if (node_type(cls) != "class_declaration" || node_text(field(cls, "name"), out.content) != name) continue;
+        bool module = false;
+        for (auto base = child(cls, 0); !ts_node_is_null(base); base = ts_node_next_named_sibling(base))
+            if (node_type(base) == "base_list" && node_text(list_item(base, 0), out.content) == "ModuleRules")
+                module = true;
+        if (!module) return;
+        TSNode constructor{};
+        for (auto member = child(field(cls, "body"), 0); !ts_node_is_null(member); member = ts_node_next_named_sibling(member)) {
+            if (node_type(member) != "constructor_declaration") continue;
+            if (!ts_node_is_null(constructor) || node_text(field(member, "name"), out.content) != name) return;
+            constructor = member;
+        }
+        const auto body = field(constructor, "body");
+        if (node_type(body) != "block") return;
+        out.relation(SyntaxRelationDomain::unreal_module, field(cls, "name"), name, true);
+        for (auto stmt = child(body, 0); !ts_node_is_null(stmt); stmt = ts_node_next_named_sibling(stmt))
+            unreal_dependency(out, stmt);
+        return;
+    }
+}
+
 void inspect_csharp(const Observations& out, TSNode node) {
     const auto type = node_type(node);
     if (type == "class_declaration" || type == "struct_declaration" || type == "interface_declaration" ||
@@ -443,10 +504,11 @@ const TSLanguage* structure_grammar(std::string_view language) noexcept {
     return nullptr;
 }
 
-void inspect_structure_node(SyntaxFacts& facts, TSNode node, std::string_view content, std::string_view path) {
+void inspect_structure_node(SyntaxFacts& facts, TSNode node, std::string_view content, std::string_view path,
+                            bool contracts) {
     const Observations out{facts, content};
     if (out.exhausted()) return;
-    if (facts.language == "yaml") inspect_yaml(out, node, path);
+    if (facts.language == "yaml") inspect_yaml(out, node, path, contracts);
     else if (facts.language == "hcl") inspect_hcl(out, node);
     else if (facts.language == "gotmpl") inspect_template(out, node);
     else if (facts.language == "python") inspect_python(out, node);
@@ -457,7 +519,7 @@ void inspect_structure_node(SyntaxFacts& facts, TSNode node, std::string_view co
     }
     else if (facts.language == "csharp") inspect_csharp(out, node);
     else if (facts.language == "css") inspect_css(out, node);
-    else if (facts.language == "sql") inspect_sql(out, node);
+    else if (facts.language == "sql") inspect_sql(out, node, contracts);
     else if (facts.language == "dockerfile") inspect_dockerfile(out, node);
     else if (facts.language == "shell") inspect_shell(out, node);
     else if (facts.language == "toml") inspect_gradle_catalog(out, node);
@@ -466,6 +528,8 @@ void inspect_structure_node(SyntaxFacts& facts, TSNode node, std::string_view co
 void inspect_structure_links(SyntaxFacts& facts, TSNode root, std::string_view content, std::string_view path) {
     const Observations out{facts, content};
     if (facts.language == "python") inspect_python_links(out, root);
+    else if (facts.language == "csharp" && path.ends_with(".Build.cs"))
+        unreal_module(out, root, filename(path));
     else if (facts.language == "dockerfile") inspect_docker_links(out, root);
     else if (facts.language == "yaml" && retool_workflow_yaml(path)) inspect_retool_workflow_ports(out, root);
 }

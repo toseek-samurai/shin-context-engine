@@ -55,10 +55,45 @@ int main() {
             "typed reader warmup evidence was lost at the error boundary");
         check(local_mcp_recovery("project-updating", warming, "query").at("reader_state") == "warming",
               "reader warmup was reported as an unqualified project");
+        auto capacity = warming;
+        capacity["reason"] = "reader-capacity";
+        check(bounded_admission_diagnostic(capacity).is_null(), "reader capacity without wait accepted");
+        capacity["admission_wait_ms"] = {{"reader", 5000}};
+        check(bounded_admission_diagnostic(capacity).is_null(), "missing capacity interval accepted");
+        capacity["admission_wait_ms"] = {{"qualification", 3000}, {"capacity", 2000}};
+        const auto exhausted = local_mcp_recovery("project-updating", capacity, "query");
+        check(exhausted.at("reader_state") == "standby" && exhausted.at("project_state") == "qualified" &&
+              exhausted.at("diagnostic") == capacity && exhausted.at("max_attempts_per_checkpoint") == 1 &&
+              exhausted.at("message").get<std::string>().find("free reader slot") != std::string::npos,
+              "no reader slot was reported as warmup or lost its accounting");
+        capacity["context_qualified"] = false;
+        check(bounded_admission_diagnostic(capacity).is_null(), "unqualified reader capacity accepted");
+        auto standby = warming;
+        standby["reason"] = "reader-standby";
+        check(bounded_admission_diagnostic(standby) == standby, "qualified standby lost");
+        standby["context_qualified"] = false;
+        check(bounded_admission_diagnostic(standby).is_null(), "unqualified standby accepted");
+        standby.erase("context_qualified");
+        check(bounded_admission_diagnostic(standby).is_null(), "standby without qualification accepted");
         auto pending = warming;
         pending["reason"] = "waiting-for-qualification";
         check(bounded_admission_diagnostic(pending).is_null(), "inconsistent qualification evidence accepted");
         pending["context_qualified"] = false;
+        auto delayed = pending;
+        delayed["admission_wait_ms"] = {{"qualification", 3.5}, {"publication", 4997}};
+        check(local_mcp_recovery("project-updating", delayed, "query").at("diagnostic") == delayed,
+              "a timed out request lost the actual admission intervals");
+        for (const auto& invalid : {Json::object(), Json("publication"), Json{{"source_index", 1}},
+                                    Json{{"reader", -1}}, Json{{"capacity", 60001}}, Json{{"project", false}},
+                                    Json{{"publication", "123"}}}) {
+            auto malformed = delayed;
+            malformed["admission_wait_ms"] = invalid;
+            check(bounded_admission_diagnostic(malformed).is_null(), "invalid queue evidence escaped");
+        }
+        delayed = admission;
+        delayed["reason"] = "waiting-capacity";
+        delayed["admission_wait_ms"] = {{"reader", 2}};
+        check(bounded_admission_diagnostic(delayed).is_null(), "an immediate refusal acquired a queue wait");
         auto active = pending;
         active["active_refresh_stage"] = "source-cache-transfer";
         active["refresh_elapsed_ms"] = 23000;
@@ -240,6 +275,10 @@ int main() {
         const auto snapshot = std::string("fnv1a64:0123456789abcdef");
         const auto sa = scopes.snapshot(pa, snapshot), sb = scopes.snapshot(pb, snapshot);
         check(sa != sb && scopes.native_snapshot(pa, sa) == snapshot, "snapshot scoping");
+        scopes.verify_comparison({pa, pb});
+        refused("mcp-project-denied", [&] { scopes.verify_comparison({pa, "missing", pb}); });
+        refused("mcp-snapshot-invalid", [&] { (void)scopes.native_snapshot(pa, pa + "/"); });
+        refused("mcp-snapshot-invalid", [&] { (void)scopes.native_snapshot(pa, pa + "/a/b"); });
         refused("mcp-snapshot-scope-mismatch", [&] { (void)scopes.native_snapshot(pb, sa); });
         refused("mcp-snapshot-scope-mismatch", [&] { (void)scopes.native_snapshot(pa, snapshot); });
         auto left = std::async(std::launch::async, [&] { for (int i=0;i<20;++i) check(scopes.select(pa).root == a, "parallel A changed"); });
@@ -259,6 +298,7 @@ int main() {
         check(!scopes.catalog().at("projects")[0].at("binding_active").get<bool>() && scopes.select(pb).root == b, "detach affected neighbor");
         set_local_project_lifecycle(f.workspace(a), f.binding(a), "active");
         refused("mcp-project-changed", [&] { scopes.verify(pa); });
+        refused("mcp-project-changed", [&] { scopes.verify_comparison({pb, pa}); });
         const LocalMcpScope reattached(f.home, {a, b});
         const auto fresh = reattached.catalog().at("projects")[0].at("project").get<std::string>();
         check(fresh != pa, "reattach reused revoked selector");

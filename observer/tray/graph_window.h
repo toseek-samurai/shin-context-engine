@@ -66,7 +66,7 @@ struct GraphWindow {
         dwell = 0;
         redraw = 3;
     }
-    void fly(bool returning) {
+    void fly(bool returning, bool reveal = false) {
         auto& s = session;
         if (!s.map || traveling() || tour.active() || !s.focus.path.empty()) return;
         if (returning) {
@@ -75,7 +75,7 @@ struct GraphWindow {
         } else {
             if (group >= s.map->groups.size() || !s.map->groups[group].directory) return;
             remember();
-            s.stage({s.map->groups[group].path, 0});
+            s.stage_child(group, reveal);
         }
         if (!s.adjacent && !s.pending) return;
         flight = returning ? Flight::leave : Flight::enter;
@@ -86,7 +86,8 @@ struct GraphWindow {
         if (!session.map || session.map->groups.empty() || !session.focus.path.empty() || traveling()) return;
         tour.start(*session.map);
         const auto& folder = session.map->groups[tour.portal];
-        if (folder.directory) session.stage({folder.path, 0});
+        if (folder.directory) session.stage_child(tour.portal, true);
+        else session.cancel();
         if (session.adjacent) tour.include_child(*session.adjacent);
         redraw = 3;
     }

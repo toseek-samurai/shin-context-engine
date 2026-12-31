@@ -81,6 +81,31 @@ struct Glossary {
     }
 };
 
+// Resolve ownership while the parser's complete file is still available.
+// At lookup time a bounded probe of an arbitrary prefix of the facts could
+// miss either a nested type or an overload later in the file.
+bool direct_member(const std::vector<FactRow>& rows, const FactRow& method, std::string_view owner) {
+    bool found = false;
+    for (const auto& item : rows) {
+        if (item.record_type.ends_with("-syntax-incomplete")) return false;
+        if (&item == &method || item.range_origin != "syntax") continue;
+        const auto& kind = item.record_type;
+        const bool type = kind.ends_with("-class") || kind.ends_with("-struct") || kind.ends_with("-record") ||
+                          kind.ends_with("-enum") || kind.ends_with("-interface");
+        if (!type && !kind.ends_with("-method") && !kind.ends_with("-function")) continue;
+        // An anonymous implementation inside this body may declare its
+        // own same-named method. Only strict containment proves nesting.
+        if (method.start_line < item.start_line && item.end_line < method.end_line) continue;
+        if (!type && item.symbol_name == method.symbol_name) return false;
+        const bool encloses = item.start_line < method.start_line && item.end_line >= method.end_line;
+        if (type && item.symbol_name == owner) {
+            if (found || !encloses || item.status != "active" || item.verification_level != "source-observed") return false;
+            found = true;
+        } else if (encloses || item.start_line == method.start_line) return false;
+    }
+    return found;
+}
+
 // Start with syntax ranges, then inspect at most one display window
 // per callable. Keep the complete file's string/comment state while masking.
 // Never assign one declaration's behavior to another on the same line.
@@ -92,11 +117,30 @@ void observe_bodies(SourceFactSource& source, std::string_view text, const std::
     starts.push_back(text.size());
     const auto code = behavior_code(text);
     auto& observations = source.behaviors;
+    const auto owner = member_file_stem(source.path);
+    std::size_t probes = 0;
     for (const auto& fact : rows) {
         if (!glossary_declaration(fact) || fact.start_line < 1 || fact.end_line < fact.start_line ||
             static_cast<std::size_t>(fact.end_line) >= starts.size()) continue;
         const auto begin = starts[fact.start_line-1];
         std::size_t length = starts[fact.end_line] - begin;
+        if ((length > MethodOpening::member_bytes || fact.end_line - fact.start_line >= MethodOpening::member_lines) &&
+            probes < kDescriptionsPerFile && !owner.empty() && is_ascii_upper(owner.front()) &&
+            fact.source.starts_with("source-fact:") && !fact.record_type.ends_with("-component") &&
+            !fact.symbol_name.empty() && fact.symbol_name.size() <= 80 &&
+            fact.symbol_name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == fact.symbol_name.npos) {
+            ++probes;
+            int last = fact.start_line - 1;
+            while (last < fact.end_line && last - fact.start_line + 1 < MethodOpening::member_lines &&
+                   starts[last + 1] - begin <= MethodOpening::excerpt_bytes) ++last;
+            if (fact.line >= fact.start_line && fact.line <= last &&
+                mentions_identifier(std::string_view(code).substr(starts[fact.line - 1],
+                    starts[fact.line] - starts[fact.line - 1]), fact.symbol_name) &&
+                direct_member(rows, fact, owner)) {
+                source.method_openings.push_back({fact.start_line, fact.line, last, fact.symbol_name,
+                    fnv1a64(text.substr(begin, starts[last] - begin))});
+            }
+        }
         if (length > 1024) {
             const auto last = text.rfind('\n', begin + 1023);
             if (last == text.npos || last < begin) continue;
@@ -248,11 +292,22 @@ std::string source_glossary(const GeneratedRows& rows) {
     const auto examples = bind_test_descriptions(rows);
     const auto callers = unique_callers(rows);
     if (glossary.full()) glossary = {};
+    // A second package can have the same type and a shorter method.
+    // Count it even when it needs no opening of its own.
+    using MemberKey = std::pair<std::string_view, std::string_view>;
+    std::map<MemberKey, std::string_view> owners;
+    for (const auto& file : files)
+        for (const auto& h : file.method_openings)
+            owners.emplace(MemberKey{member_file_stem(file.path), h.name}, file.path);
     std::string result, locations;
     std::size_t count = 0, anchors = 0;
     for (const auto& fact : rows.facts) {
         if (!glossary_declaration(fact)) continue;
         const auto& name = fact.symbol_name;
+        if (!owners.empty()) {
+            const auto it = owners.find({member_file_stem(fact.path), name});
+            if (it != owners.end() && it->second != fact.path) it->second = {};
+        }
         if (name.empty() || name.size() > 80 ||
             name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != name.npos) continue;
         const auto file = std::lower_bound(files.begin(), files.end(), fact.path,
@@ -334,6 +389,20 @@ std::string source_glossary(const GeneratedRows& rows) {
                 std::to_string(body.open) + '\t' + std::to_string(body.end) + '\t' + body.span_hash + '\n';
             if (++count + anchors > kGlossaryNames || result.size() > kGlossaryBytes) {
                 result.resize(before);
+                return result;
+            }
+        }
+    }
+    // Append openings last. Overflow drops only this entire optional group.
+    const auto start = result.size();
+    for (const auto& file : files) {
+        for (const auto& h : file.method_openings) {
+            if (owners.at({member_file_stem(file.path), h.name}) != file.path) continue;
+            result += "^" + std::to_string(&file - files.data()) + '\t' + std::to_string(h.line) + '\t' +
+                std::to_string(h.first) + '\t' + std::to_string(h.last) + '\t' +
+                h.hash.substr(8) + '\t' + h.name + '\n';
+            if (++count + anchors > kGlossaryNames || result.size() > kGlossaryBytes) {
+                result.resize(start);
                 return result;
             }
         }

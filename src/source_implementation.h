@@ -126,6 +126,7 @@ struct HandlerDecision {
 // Request-local work on already verified files. A lexical window
 // cannot supply a symbol binding or establish a relationship.
 struct OperationWindows {
+    static constexpr std::size_t max_bytes = 720;
     const SourcePassageQuery* words;
     const SourceActions* actions = nullptr;
     std::size_t remaining = 64 * 1024;

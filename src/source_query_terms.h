@@ -16,7 +16,8 @@ class SourceTerminology;
 enum class SourceFocus { lexical, styles, documentation, components, named, tests, unit_tests, integration_tests, end_to_end_tests };
 bool test_focus(SourceFocus focus);
 int test_path_priority(SourceFocus focus, const std::string& path);
-enum class UsageKind { jsx, shared_jsx, call, function_value, definition, callee, dependency, python_start, native_start };
+enum class UsageKind { jsx, shared_jsx, call, function_value, definition, callee, dependency, python_start, native_start,
+                       http_entry, dispatch_step, member_opening };
 enum class QuestionIntent { literal, lookup, definition, callers, callees, callback, implementation, direct_callers, imports, condition };
 struct DeclarationTarget {
     std::string path;
@@ -27,6 +28,7 @@ struct DeclarationTarget {
     std::size_t sites;
     UsageKind usage = UsageKind::jsx;
     bool path_scoped = false;
+    std::string opening_hash{};
 };
 struct CallAmbiguity {
     std::vector<DeclarationTarget> groups{};

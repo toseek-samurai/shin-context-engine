@@ -451,6 +451,7 @@ struct TypedMembers {
         const auto body = field(node, "body");
         Names fields;
         Methods local_methods;
+        std::set<Text> inherited_methods;
         std::map<uint32_t, int> declarations;
         bool partial = false;
         bool inherited = false;
@@ -517,7 +518,10 @@ struct TypedMembers {
                 }
                 const auto params = field(d, "parameters");
                 const auto count = list_arity(params);
-                if (method_name != "equals" && method_name != "wait")
+                // One unknown arity keeps the whole imported overload set
+                // ambiguous. We cannot inspect declarations on base types.
+                const bool inherited_overload = inherited && !inherited_methods.insert(method_name).second;
+                if (!inherited_overload && method_name != "equals" && method_name != "wait")
                     out.facts.relations.back().member_arity = count + 1;
                 if (inherited) continue;
                 const auto param = identifier(field(child(params, 0), "type"), out.content);

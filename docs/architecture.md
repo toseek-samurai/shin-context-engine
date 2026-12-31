@@ -598,13 +598,13 @@ An incremental build observes the current original bytes even when
 reusing extracted declarations. It rebinds clues against the current
 documents and graph. A cached reader uses the glossary from the admitted
 snapshot. The glossary has a shared limit of 48,000 rows and 4 MiB.
-The writer drops optional native body hints first, then optional
-declaration locations. Each section is kept or discarded as a whole.
+The writer drops optional method openings first, then native body hints,
+then declaration locations. Each section is kept or discarded as a whole.
 If the vocabulary alone exceeds either limit, it omits the glossary.
 The reader discards the hint if its word index would exceed 240,000
 postings. No project configuration is required.
 
-In `source-glossary-v4`, rows starting with `@` follow the vocabulary.
+In `source-glossary-v5`, rows starting with `@` follow the vocabulary.
 They bind a file ordinal and a declaration line to a syntax range, span
 hash and name. The reader keeps offsets into the verified publication.
 These rows have no vote in term matching. A short action and object
@@ -872,6 +872,15 @@ operations. For a size limit, a helper in the same directory needs both
 a comparison in code and a reference to its bound in a selected owner.
 These preferences are local to the question. They use existing candidate,
 projection and response limits and do not add call edges to the graph.
+
+For a multi-part HTTP dispatch question, the reader can inspect up to
+32 search results for Java files with Spring mapping annotations. It looks
+for one handler with resolved calls to two classes that cover distinct
+parts of the question. One of the calls may pass through a local helper.
+The reader checks the mapping on the actual method after masking comments
+and strings. A tie or an exhausted graph probe leaves ordinary ranking in
+place. Up to four excerpts share the usual file and response budgets.
+These are static call sites. A request may take a different branch.
 
 A question can describe an operation without naming its API. For example,
 “How do multiple threads share a lazy resource?” can find a call to
@@ -1260,6 +1269,21 @@ that calls it and show the call arguments in a second excerpt. Overloads,
 hidden spans and incomplete declaration probes retain lexical ranking.
 These excerpts share the existing source budget and add no graph edges.
 
+An exact lookup such as `TripPlanner.buildJourney` can also find the
+opening of a method that exceeds 160 lines or 4,096 bytes. At index time
+Shin checks the syntax records for an unambiguous direct member of a type
+named after its file. A same-named method strictly inside the requested
+body belongs to a different scope. A separate overload or the same
+type and method in another file cancels the hint.
+
+The last section of the glossary uses `^` rows for these openings. Each
+records a file ordinal, name, declaration line, line range and independent
+hash. The reader verifies the entire file against the snapshot and checks
+the opening hash before returning whole lines within 1,024 bytes. The
+method name and opening brace must fit. The complete method keeps its
+original range and hash for inspection. Caller and operation questions
+keep their existing search paths.
+
 A repeated record constructor can expose a compound key matching a phrase
 in the question. In the leading file the reader can show the matching
 entry and its nearby initializer before the code consuming the collection.
@@ -1392,7 +1416,7 @@ slot on a second requested operation. A unique documentation line listing
 two identifiers quoted in these excerpts can provide a compact reference.
 The original candidate ranking remains available for audit.
 
-**Unreleased source.** An implementation question may ask how a value
+**Since dev.180.** An implementation question may ask how a value
 is chosen and how fields are written. Core compares the operands of each
 action separately. A mixed-case modifier such as a format name can describe
 the data when it has no matching declaration. Explicit names and resolved
@@ -1407,7 +1431,7 @@ field read or a code example in a string cannot establish a write. These
 signals rank excerpts only. They do not establish that a value travels
 between the two files.
 
-**Unreleased source.** A selected span can already show a write to a
+**Since dev.180.** A selected span can already show a write to a
 compound field such as `row["damaged_parcels"] = damaged`. Preserve this
 evidence when at least two question terms match the key beyond the file
 name and the assigned variable corroborates one of them. The receiver,
@@ -1636,7 +1660,7 @@ The ordinary inventory stays independent of these requests.
   deployment and database identity remain unknown. No cross-project edges
   are persisted.
 
-  **Unreleased source.** The adapter can join the matching HTTP sites
+  **Since dev.180.** The adapter can join the matching HTTP sites
   into client, OpenAPI operation and handler steps. An optional explicit
   YAML file uses its own scoped snapshot. When all local keys fit, filter
   explicit files before applying the existing page bounds. Keep incompatible
@@ -1716,6 +1740,12 @@ arity, overload, varargs declaration, explicit inheritance or nested class preve
 inference. Implicit Object overloads also constrain `equals` and `wait`.
 Calls inside lambdas retain their location without claiming the enclosing
 method as their direct caller. Dispatch remains a static approximation.
+
+For fields and parameters of an explicitly imported Java type, the graph
+can distinguish overloaded methods by argument count. The declarations
+must come from one file and exactly one fixed signature must match that
+count. An unknown arity, a variadic declaration or explicit inheritance
+disables overload selection. The resolver does not infer argument types.
 
 Same-class Java calls share the file observation budget. Repeated sites
 with the same caller, target and line collapse before admission. Declarations,
@@ -3692,7 +3722,7 @@ source verification remain mandatory. Linux and Windows retain their native
 backends. Shared-root lifetime, concurrent subscription, root replacement and
 controlled descriptor-pressure fixtures cover this optimization.
 
-**Unreleased source.** During verified selection, a bare symbol query may
+**Since dev.180.** During verified selection, a bare symbol query may
 omit a secondary file whose completed read no longer matches the published
 hash. A routed read still consumes its slot and byte budget. The first
 delivered source must contain the exact declaration, confirmed by bounded

@@ -44,7 +44,7 @@ struct Location {
 };
 
 Location location(std::string_view rest) {
-    require_glossary(rest.starts_with('@'));
+    require_glossary(rest.starts_with('@') || rest.starts_with('^'));
     rest.remove_prefix(1);
     const auto file = number(take_field(rest));
     const int line = number<int>(take_field(rest)), first = number<int>(take_field(rest));
@@ -87,6 +87,19 @@ void SourceTerminology::build(sqlite3* db, const RuntimeOptions& options,
         bytes += static_cast<std::size_t>(input.gcount());
         require_glossary(bytes <= kGlossaryBytes && ++records <= kGlossaryNames);
         auto rest = std::string_view(row, static_cast<std::size_t>(input.gcount()) - 1);
+        if (rest.starts_with('^')) {
+            const auto entry = location(rest);
+            require_glossary(entry.file < paths.size() && entry.last - entry.first < MethodOpening::member_lines);
+            const auto* path = paths[entry.file];
+            const auto owner = member_file_stem(*path);
+            require_glossary(!owner.empty() && is_ascii_upper(owner.front()));
+            const auto key = std::string(owner) + "." + std::string(entry.name);
+            const auto [at, unique] = openings.emplace(key, Opening{path, entry.first, entry.last,
+                "fnv1a64:" + std::string(entry.digest)});
+            if (!unique) at->second.path = nullptr;
+            continue;
+        }
+        require_glossary(openings.empty());
         if (rest.starts_with('~')) {
             const auto [file, body] = body_location(rest);
             require_glossary(file < paths.size());
@@ -171,6 +184,11 @@ void SourceTerminology::build(sqlite3* db, const RuntimeOptions& options,
     };
     if (!std::is_sorted(behaviors.begin(), behaviors.end(), order))
         std::sort(behaviors.begin(), behaviors.end(), order);
+}
+
+const SourceTerminology::Opening* SourceTerminology::method_opening(std::string_view qualified) const {
+    const auto found = openings.find(qualified);
+    return found == openings.end() || !found->second.path ? nullptr : &found->second;
 }
 
 std::vector<SourceTerminology::Declaration> SourceTerminology::declarations(

@@ -3,9 +3,13 @@
 
 namespace shin::context {
 inline constexpr std::string_view kSourceGlossaryFile = "docs/kb/generated/source-glossary.tsv";
-inline constexpr char kSourceGlossaryFormat[] = "source-glossary-v4";
+inline constexpr char kSourceGlossaryFormat[] = "source-glossary-v5";
 inline constexpr std::size_t kGlossaryNames = 48000, kGlossaryBytes = 4 * 1024 * 1024;
 inline constexpr std::size_t kDescriptionsPerFile = 16, kDescriptionBytes = 160;
+inline std::string_view member_file_stem(std::string_view path) {
+    const auto name = path.substr(path.rfind('/') + 1);
+    return name.substr(0, name.rfind('.'));
+}
 
 // The incremental renderer must keep these declarations until the current
 // document and graph evidence has been bound to them.

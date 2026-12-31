@@ -111,7 +111,7 @@ ImplementationDetails OperationWindows::find(const std::string& path, std::strin
         const auto end = newline == code.npos ? code.size() : newline + 1;
         auto text = std::string_view(code).substr(start, end - start);
         Line line{start, end, 0, 0};
-        if (text.size() <= 720) {
+        if (text.size() <= max_bytes) {
             line.terms = words->word_bits(text);
             std::string_view declared;
             if ((actions || line.terms) && text.find('(') != text.npos)
@@ -163,7 +163,7 @@ ImplementationDetails OperationWindows::find(const std::string& path, std::strin
         // Preserve the original if it also contains a requested call that
         // would be lost by narrowing it.
         const auto fits = [&](std::size_t first, std::size_t last) {
-            return last - first < 20 && lines[last].end - lines[first].begin <= 720 &&
+            return last - first < 20 && lines[last].end - lines[first].begin <= max_bytes &&
                    lines[first].begin >= selected->at("byte_start") && lines[last].end <= selected->at("byte_end");
         };
         if (!fits(field->first, field->last)) return {};
@@ -186,7 +186,7 @@ ImplementationDetails OperationWindows::find(const std::string& path, std::strin
         ActionEvidence evidence;
         const auto indent = code.find_first_not_of(" \t", lines[i].begin) - lines[i].begin;
         for (auto j = i; j < lines.size() && j < i + 20; ++j) {
-            if (lines[j].end - lines[i].begin > 720) break;
+            if (lines[j].end - lines[i].begin > max_bytes) break;
             if (j > i && lines[j].header) break;
             candidate.last = j;
             candidate.operations |= lines[j].calls & ~subject;

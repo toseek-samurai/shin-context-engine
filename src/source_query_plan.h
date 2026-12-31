@@ -27,6 +27,8 @@ public:
     SourceQueryPlan& operator=(const SourceQueryPlan&) = delete;
     void prepare_condition(sqlite3* db, const std::string& query);
     void prepare_context(sqlite3* db, const std::string& query, const SourceTerminology& terminology);
+    bool seeks_http_dispatch(std::string_view question) const;
+    void select_http_dispatch(const SourceGraph& graph, const std::vector<std::string>& files);
 
     SourceQuery input;
     SourcePreference preference;
@@ -38,6 +40,7 @@ private:
     std::optional<SourcePassageQuery> passage_query;
     bool deferred_condition = false;
 };
+bool mapped_http_method(std::string_view header);
 class BoundSourceReader;
 // Reader-local syntax facts. A key is a canonical inventory path and two
 // exact spellings in its freshly verified bytes. Never retain query strings,

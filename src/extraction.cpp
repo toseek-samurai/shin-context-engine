@@ -1845,6 +1845,7 @@ SourceFactBuildResult build_source_fact_rows(const Profile& profile, const fs::p
             // A pinned read, including validation, derives them independently.
             source.descriptions.clear();
             source.behaviors.clear();
+            source.method_openings.clear();
             source.java_write_keys = 0;
             collect_source_descriptions(source, content, rows);
             if (result.file_routing && path.ends_with(".java"))

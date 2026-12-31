@@ -410,6 +410,14 @@ struct SourceDescription {
     std::string words, subject;
 };
 
+// A separately hashed opening, never a shorter replacement for a method fact.
+struct MethodOpening {
+    static constexpr int member_lines = 160;
+    static constexpr std::size_t member_bytes = 4096, excerpt_bytes = 1024;
+    int first, line, last;
+    std::string name, hash;
+};
+
 struct SourceFactSource {
     std::string path;
     std::string content_hash;
@@ -422,6 +430,7 @@ struct SourceFactSource {
     std::vector<SourceDescription> descriptions{};
     // Derived from source bytes on every scan, including extraction reuse.
     std::vector<std::pair<int, std::uint64_t>> behaviors{};
+    std::vector<MethodOpening> method_openings{};
     std::vector<NativeBody> native_bodies{};
 };
 

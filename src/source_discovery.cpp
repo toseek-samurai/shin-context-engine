@@ -2026,6 +2026,31 @@ void append_declaration(Json& rows, const DeclarationTarget& target, const std::
     const auto first = static_cast<std::size_t>(target.line - 1);
     auto last = std::min(first + 24, static_cast<std::size_t>(target.end_line));
     const auto begin = offsets[first];
+    if (target.usage == UsageKind::member_opening) {
+        const auto stop = static_cast<std::size_t>(target.end_line);
+        const auto end = stop < offsets.size() ? offsets[stop] : content.size();
+        if (end <= begin || end - begin > MethodOpening::excerpt_bytes || stop - first > MethodOpening::member_lines)
+            return;
+        const auto text = std::string_view(content).substr(begin, end - begin);
+        if (fnv1a64(text) != target.opening_hash)
+            throw_index_error("source-read-span-mismatch", "Method opening does not match its source bytes.", false);
+        const auto code = source_code_only(text);
+        const auto brace = code.find('{');
+        if (brace == code.npos || !mentions_identifier(std::string_view(code).substr(0, brace), target.symbol)) return;
+        auto row = index_fragment(target.path, {begin, end}, offsets, text).locator(hash);
+        row["range_origin"] = "named-declaration-window";
+        row["target_symbol"] = target.symbol;
+        rows.push_back(std::move(row));
+        return;
+    }
+    // A Java invocation starts at its receiver. Its selector may occupy
+    // the next physical line. Keep the same operation-window byte bound.
+    if (target.usage == UsageKind::http_entry && last < offsets.size() &&
+        last < first + 24 && offsets[last] - begin < OperationWindows::max_bytes) {
+        const auto continuation = std::string_view(content).substr(offsets[last], OperationWindows::max_bytes);
+        const auto start = continuation.find_first_not_of(" \t");
+        if (start != continuation.npos && continuation[start] == '.') ++last;
+    }
     PythonLead lead;
     std::optional<NativeLead> native;
     if (target.usage == UsageKind::python_start) {
@@ -2045,10 +2070,12 @@ void append_declaration(Json& rows, const DeclarationTarget& target, const std::
         if (!native) return;
         last = std::min({first + 24, first + static_cast<std::size_t>(native->lines), offsets.size()});
     }
+    const bool dispatch = target.usage == UsageKind::http_entry || target.usage == UsageKind::dispatch_step;
+    const auto budget = dispatch ? OperationWindows::max_bytes : 640;
     auto end = begin;
     for (auto line = first + 1; line <= last; ++line) {
         const auto next = line < offsets.size() ? offsets[line] : content.size();
-        if (next - begin > 640) break;
+        if (next - begin > budget) break;
         end = next;
     }
     const auto text = std::string_view(content).substr(begin, end - begin);
@@ -2057,6 +2084,14 @@ void append_declaration(Json& rows, const DeclarationTarget& target, const std::
     if ((target.usage == UsageKind::dependency || target.usage == UsageKind::callee) &&
         !mentions_identifier(source_code_only(text), target.symbol)) return;
     auto row = index_fragment(target.path, {begin, end}, offsets, text).locator(hash);
+    if (dispatch) {
+        const auto code = source_code_only(text);
+        if (!mentions_identifier(code, target.symbol)) return;
+        if (target.usage == UsageKind::http_entry ? !mapped_http_method(code) : rows.empty()) return;
+        row["range_origin"] = "operation-window";
+        rows.push_back(std::move(row));
+        return;
+    }
     if (target.usage == UsageKind::dependency) {
         if (rows.empty() || !call_owner_window(rows.front().at("range_origin").get_ref<const std::string&>())) return;
         row["range_origin"] = "referenced-definition";
@@ -3686,6 +3721,26 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
         if (!expression.empty() && scope == SourceContextScope::with_relations) {
             if (auto question = PropertyQuestion::parse(query, *plan))
                 property.emplace(PropertySearch{std::move(*question), sources, current_graph, property_sites});
+            if (!property && plan->seeks_http_dispatch(query)) {
+                // Both index shapes keep annotation tokens. Fetch metadata
+                // only; the ordinary declaration route verifies each file.
+                auto sites = operation_shortlist(raw, "chunks",
+                    R"fts(("RequestMapping" OR "GetMapping" OR "PostMapping" OR "PutMapping" OR "DeleteMapping" OR "PatchMapping") AND ()fts"
+                    + expression + ")");
+                std::vector<std::string> files;
+                int rc;
+                while ((rc = source_sql_step(sites.get(), "HTTP handlers")) == SQLITE_ROW) {
+                    const auto id = sqlite3_column_int64(sites.get(), 0);
+                    require(known_row(id) && sqlite3_bind_int64(record.get(), 1, id) == SQLITE_OK &&
+                            source_sql_step(record.get(), "HTTP handler path") == SQLITE_ROW, "source-discovery-row-binding");
+                    const auto data = Json::parse(column_text(record.get(), 0));
+                    const auto path = (file_routing ? data : data.at("path")).get<std::string>();
+                    require(sqlite3_reset(record.get()) == SQLITE_OK && sources.contains(path), "source-discovery-row-binding");
+                    if (path.ends_with(".java") && program_match(path)) append_unique_string(files, path);
+                }
+                require(rc == SQLITE_DONE, "source-discovery-sql");
+                if (!files.empty()) plan->select_http_dispatch(current_graph(), files);
+            }
         }
         std::string selected_path;
         if (scope == SourceContextScope::selected) {
@@ -3702,11 +3757,17 @@ Json SourceDiscoveryIndex::Impl::query(const RuntimeOptions& binding, const std:
                 property ? &*property : nullptr, work, file_coverage,
                 std::span(lookup).first(eligible ? lookup_size : 0), selected_path);
         } else if (!expression.empty()) {
+            std::string_view prior_path;
+            std::string content;
+            std::vector<std::size_t> offsets;
             for (const auto& owner : preference.declarations) {
                 if (!sources.contains(owner.path)) continue;
-                auto content = candidates.read(owner.path, sources.at(owner.path), source_file_budget(options));
-                append_declaration(ranked, owner, content, source_line_offsets(content),
-                                   sources.at(owner.path), preference.anchors);
+                if (prior_path != owner.path) {
+                    content = candidates.read(owner.path, sources.at(owner.path), source_file_budget(options));
+                    offsets = source_line_offsets(content);
+                    prior_path = owner.path;
+                }
+                append_declaration(ranked, owner, content, offsets, sources.at(owner.path), preference.anchors);
             }
             const auto locate = [&](auto id) {
                 require(known_row(id), "source-discovery-row-binding");

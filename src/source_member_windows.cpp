@@ -1,6 +1,7 @@
 #include "source_implementation.h"
 #include "context_internal.h"
 #include "source_evidence.h"
+#include "source_glossary.h"
 #include "source_passage.h"
 #include "source_query_terms.h"
 #include "source_read.h"
@@ -13,13 +14,7 @@
 
 namespace shin::context {
 namespace {
-constexpr std::size_t max_records = 64, max_members = 4, max_member_bytes = 4096, max_excerpt = 1024;
-constexpr int max_member_lines = 160;
-
-std::string_view file_stem(std::string_view path) {
-    const auto name = path.substr(path.rfind('/') + 1);
-    return name.substr(0, name.rfind('.'));
-}
+constexpr std::size_t max_records = 64, max_members = 4, max_excerpt = MethodOpening::excerpt_bytes;
 
 bool type_declaration(const FactRow& fact) {
     const auto& kind = fact.record_type;
@@ -204,7 +199,7 @@ MemberQuestion MemberQuestion::parse(std::string_view question, const std::strin
     // A qualified type can be declared in a file with a different name.
     // A bare type requires an independent match against the leading file.
     MemberQuestion result;
-    const auto stem = file_stem(path);
+    const auto stem = member_file_stem(path);
     const bool named_file = !stem.empty() && is_ascii_upper(stem.front()) && mentions_identifier(question, stem);
     if (named_file) result.owner = stem;
     static const re2::RE2 qualified(R"(\b([A-Z][\w$]{0,127})(?:[.#]|::)([A-Za-z_$][\w$]{0,127})\b)");
@@ -263,10 +258,10 @@ void MemberQuestion::refine(const RuntimeOptions& options, std::string_view ques
             offsets = source_line_offsets(masked);
             offsets.push_back(masked.size());
         }
-        if (fact.start_line < 1 || fact.end_line < fact.start_line || fact.end_line - fact.start_line >= max_member_lines ||
+        if (fact.start_line < 1 || fact.end_line < fact.start_line || fact.end_line - fact.start_line >= MethodOpening::member_lines ||
             static_cast<std::size_t>(fact.end_line) >= offsets.size()) return false;
         const auto begin = offsets[fact.start_line - 1], end = offsets[fact.end_line];
-        if (end - begin > max_member_bytes) return false;
+        if (end - begin > MethodOpening::member_bytes) return false;
         const auto span = std::string_view(masked).substr(begin, end - begin);
         if (fnv1a64(span) != fact.span_hash)
             throw_index_error("source-read-span-mismatch", "Selected declaration does not match its source bytes.", false);

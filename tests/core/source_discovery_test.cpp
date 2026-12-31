@@ -959,7 +959,96 @@ void python_cache_checks() {
     }
 }
 
+void large_member_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    const std::string path = "src/TripPlanner.java";
+    std::string source = "class TripPlanner {\n    void preview() { buildJourney(); }\n";
+    for (int i = 0; i < 70; ++i) source += "    void extra" + std::to_string(i) + "() {}\n";
+    source += "    @Deprecated\n    void buildJourney() {\n        start();\n";
+    for (int i = 0; i < 180; ++i) source += "        go();\n";
+    source += "        finish();\n    }\n}\n";
+    f.write(path, source);
+    const auto wide = std::string(5000, 'x');
+    f.write("src/Route.ts", "export class Route {\n  preview() { this.depart(); }\n"
+            "  depart() {\n    board();\n    // " + wide + "\n  }\n}\n");
+    f.write("src/Station.java", "class Station {\n  void start() {\n    // " + wide +
+            "\n  }\n  void start(int code) {}\n}\n");
+    f.write("src/Depot.java", "class Depot {\n  class Inner {\n    void park() {\n      // " +
+            wide + "\n    }\n  }\n}\n");
+    f.write("src/a/Platform.java", "package a;\nclass Platform {\n  void open() {\n    // " + wide + "\n  }\n}\n");
+    f.write("src/b/Platform.java", "package b;\nclass Platform {\n  void open() {}\n}\n");
+    f.write("src/a/Coach.java", "package a;\nclass Coach {\n  void depart() {\n"
+            "    assign(new Crew() {\n      public void depart() { check(); }\n    });\n    // " +
+            wide + "\n  }\n}\n");
+    f.write("src/b/Coach.java", "package b;\nclass Coach {\n  void park() {}\n}\n");
+    f.write("src/Terminal.java", "class Terminal {\n    void waitForTrain(" + wide + " arg) {\n    }\n}\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    for (int pass = 0; pass < 2; ++pass) {
+        SourceDiscoveryIndex reader(binding, f.base / "cache");
+        for (const auto* q : {"Where is TripPlanner.buildJourney defined?", "TripPlanner.buildJourney",
+                              "TripPlanner.buildJourney()",
+                              "Show the definition of TripPlanner#buildJourney"}) {
+            const auto response = reader.context_at_snapshot(binding, q);
+            const auto& lead = response.at("context").at("bodies").front();
+            const auto text = lead.at("text").get<std::string>();
+            expect(lead.at("path") == path && lead.value("target_symbol", "") == "buildJourney" &&
+                   text.starts_with("    @Deprecated\n    void buildJourney() {\n        start();") &&
+                   text.ends_with('\n') && text.size() <= 1024 && lead.at("span_hash") == fnv1a64(text) &&
+                   text == source.substr(lead.at("byte_start").get<std::size_t>(), text.size()),
+                   "a large method must expose its verified opening despite distant calls and unrelated declarations");
+        }
+        const auto ts = reader.context_at_snapshot(binding, "Where is Route.depart defined?");
+        const auto& lead = ts.at("context").at("bodies").front();
+        expect(lead.value("target_symbol", "") == "depart" && lead.at("text") == "  depart() {\n    board();\n",
+               "a byte-limited method must end before an oversized line");
+        const auto nested = reader.context_at_snapshot(binding, "Where is Coach.depart defined?");
+        const auto& outer = nested.at("results")[0].at("candidates").front();
+        expect(outer.at("path") == "src/a/Coach.java" && outer.at("start_line") == 3 &&
+               outer.at("range_origin") == "named-declaration-window",
+               "a callback declared strictly inside the requested method cannot be its overload");
+        const auto incoming = reader.context_at_snapshot(binding, "Who calls TripPlanner.buildJourney?");
+        const auto& caller = incoming.at("results")[0].at("candidates").front();
+        expect(caller.at("range_origin") == "call-declaration-window" && caller.at("call_sites") == 1,
+               "a caller question must preserve the existing graph evidence");
+        for (const auto* q : {"Where is Station.start defined?", "Where is Depot.park defined?",
+                              "Where is Terminal.waitForTrain defined?", "Where is Platform.open defined?",
+                              "Where is TripPlanner.buildJourney not defined?"}) {
+            const auto result = reader.context_at_snapshot(binding, q);
+            for (const auto& row : result.at("results")[0].at("candidates"))
+                expect(row.at("range_origin") != "named-declaration-window",
+                       "an ambiguous, oversized or excluded declaration must not receive an opening");
+        }
+    }
+    const auto digest = [](const std::string& text) { return fnv1a64(text); };
+    IncrementalSources prior(digest);
+    (void)generate_outputs(f.options.profile, f.options.root, nullptr, &prior);
+    f.write("src/A.java", "class A {}\n");
+    IncrementalSources next(digest);
+    next.previous = std::move(prior.next);
+    const auto updated = generate_outputs(f.options.profile, f.options.root, nullptr, &next);
+    const auto& glossary = updated.files.at(std::string(kSourceGlossaryFile));
+    expect(next.reused() && glossary.find("\tbuildJourney\n") != std::string::npos &&
+           glossary.find("\topen\n") == std::string::npos &&
+           updated.files == generate_outputs(f.options.profile, f.options.root).files,
+           "incremental method openings must rebind file ordinals and preserve ambiguity");
+    f.publish();
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    SourceDiscoveryIndex reader(binding);
+    const auto stamp = fs::last_write_time(f.options.root / path);
+    source.replace(source.find("finish"), 6, "return");
+    f.write(path, source);
+    fs::last_write_time(f.options.root / path, stamp);
+    rejected([&] { reader.context_at_snapshot(binding, "Where is TripPlanner.buildJourney defined?"); },
+             "source-read-hash-mismatch");
+}
+
 void member_window_checks(const fs::path& parent) {
+    large_member_checks(parent);
     Fixture f(parent);
     f.options.profile.source_fact_extensions.insert(f.options.profile.source_fact_extensions.end(), {".java", ".ts"});
     const auto pad = "// " + std::string(1010, 'z') + "\n";
@@ -6009,6 +6098,7 @@ void large_automatic_source_checks(const fs::path& parent) {
         f.write("theme/part" + std::to_string(i) + ".css", ".shared-ui-controls .tables { padding: 0; }\n");
     discovery_test::add_property_routes(f);
     discovery_test::add_action_routes(f);
+    discovery_test::add_dispatch_routes(f);
     native_definition_sources(f);
     depot_sources(f, 20);
     terminology_sources(f);
@@ -6049,6 +6139,7 @@ void large_automatic_source_checks(const fs::path& parent) {
                "preparation reports distinct validation, routing and terminology phases");
         const auto property = discovery_test::check_property_routes(f, *reader, binding);
         discovery_test::check_action_routes(*reader, binding);
+        discovery_test::check_dispatch_routes(*reader, binding);
         check_native_definitions(*reader, binding, true);
         check_terminology_route(*reader, binding, true);
         check_glossary_route(*reader, binding, true);
@@ -6194,6 +6285,7 @@ void large_automatic_source_checks(const fs::path& parent) {
         expect(discovery_test::check_property_routes(f, restored, binding) == property,
                "restored file routing preserves property excerpts");
         discovery_test::check_action_routes(restored, binding);
+        discovery_test::check_dispatch_routes(restored, binding);
         expect(restored.context_at_snapshot(binding, "shared UI controls for tables").at("context") == ui,
                "restored file routing preserves JSX declaration and site evidence");
         expect(restored.context_at_snapshot(binding, "RoutedWitness").at("context") == projected,

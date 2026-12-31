@@ -12,6 +12,22 @@ constexpr std::uintmax_t kMaxGraphBytes = 64U * 1024U * 1024U;
 constexpr std::string_view kCSharpMember = "member:cs:";
 constexpr std::string_view kCSharpReceiver = "member:cs-receiver:";
 
+// Only imported Java receivers provide both a qualified owner and the
+// invocation arity. Keep the ordinary symbol ambiguous for all other uses.
+struct JavaOverloads {
+    std::string_view path;
+    std::map<int, const SourceBinding*> methods;
+    bool uncertain = false;
+
+    void add(const SourceBinding& method) {
+        if (path.empty()) path = method.declaration_path;
+        if (method.member_arity <= 0 || method.declaration_path != path) uncertain = true;
+        if (uncertain) return;
+        auto [at, unique] = methods.emplace(method.member_arity, &method);
+        if (!unique) at->second = nullptr;
+    }
+};
+
 struct CSharpType {
     const SourceBinding* declaration;
     int flags;
@@ -175,6 +191,7 @@ std::vector<LinkRow> resolve_source_relations(std::vector<SourceRelationInputs> 
     // still cannot nominate a declaration.
     using Key = std::pair<std::string_view, std::string_view>;
     std::map<Key, const SourceBinding*> bindings;
+    std::map<Key, JavaOverloads> java_overloads;
     CSharpTypes csharp_types;
     std::map<std::string_view, std::string_view> namespaces;
     std::vector<LinkRow> links;
@@ -232,7 +249,14 @@ std::vector<LinkRow> resolve_source_relations(std::vector<SourceRelationInputs> 
             if (!binding.scope.empty() && !binding.symbol.empty() &&
                 indexed_paths.contains(binding.declaration_path)) {
                 auto [at, unique] = bindings.emplace(Key{binding.scope, binding.symbol}, &binding);
-                if (!unique) at->second = nullptr;
+                if (!unique) {
+                    if (binding.scope.starts_with("member:java:")) {
+                        auto& overloads = java_overloads[at->first];
+                        if (at->second) overloads.add(*at->second);
+                        overloads.add(binding);
+                    }
+                    at->second = nullptr;
+                }
                 if (binding.scope.starts_with("member:property:") && !input.namespaces.empty())
                     namespaces.emplace(binding.declaration_path, input.namespaces.front());
             }
@@ -293,8 +317,17 @@ std::vector<LinkRow> resolve_source_relations(std::vector<SourceRelationInputs> 
                 reference.kind == "source-resource-binding")) continue;
             std::string target;
             std::string status = "unresolved";
-            if (found != bindings.end() && found->second) {
-                const auto& binding = *found->second;
+            const SourceBinding* selected = found == bindings.end() ? nullptr : found->second;
+            if (!selected && found != bindings.end() && reference.member_arity > 0 &&
+                (reference.kind == "source-call" || reference.kind == "source-deferred-call")) {
+                const auto group = java_overloads.find(found->first);
+                if (group != java_overloads.end() && !group->second.uncertain) {
+                    const auto method = group->second.methods.find(reference.member_arity);
+                    if (method != group->second.methods.end()) selected = method->second;
+                }
+            }
+            if (selected) {
+                const auto& binding = *selected;
                 if (reference.member_arity && binding.member_arity != reference.member_arity) continue;
                 if (reference.kind == "source-member") {
                     const auto ns = namespaces.find(binding.declaration_path);
@@ -313,7 +346,7 @@ std::vector<LinkRow> resolve_source_relations(std::vector<SourceRelationInputs> 
             links.push_back({reference.path, reference.kind, reference.target_symbol,
                              reference.target_symbol, status, std::move(target), reference.line});
             if (status == "resolved") {
-                const auto& binding = *found->second;
+                const auto& binding = *selected;
                 if (!binding.declared_name.empty()) links.back().target = binding.declared_name;
                 if (binding.payload_path.empty() && binding.end_line >= binding.line && binding.line > 0) {
                     if (binding.range_origin != "rsx-opening-tag" && binding.range_origin != "syntax-declaration")

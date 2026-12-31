@@ -5,6 +5,7 @@
 #include "source_implementation.h"
 #include "source_passage.h"
 #include "source_query_terms.h"
+#include "source_relations.h"
 
 namespace shin::context::discovery_test {
 namespace {
@@ -220,10 +221,133 @@ void compound_owner_checks(const fs::path& parent) {
            "a subsequent lookup inherited a prior compound preference");
 }
 
+void add_dispatch_routes(Fixture& f) {
+    const auto separation = "\n// " + std::string(1100, ' ') + "\n";
+    f.write("src/web/ScheduledTripResource.java", R"java(package web;
+import rail.ScheduledTripStore;
+import rail.PassengerIdentity;
+import org.springframework.web.bind.annotation.GetMapping;
+class ScheduledTripResource {
+    private final ScheduledTripStore store;
+    private final PassengerIdentity identity;
+)java" + separation + R"java(    @GetMapping("/trips")
+    String serve(String key) {
+        var trip = store
+                .lookup(key);
+        return prepare(trip);
+    }
+)java" + separation + R"java(    private String prepare(String trip) {
+        return identity.resolve(trip, true);
+    }
+}
+)java");
+    f.write("src/rail/ScheduledTripStore.java", R"java(package rail;
+public class ScheduledTripStore {
+    public String lookup(String key) { return journeys.get(key); }
+}
+)java");
+    f.write("src/rail/PassengerIdentity.java", R"java(package rail;
+public class PassengerIdentity {
+    public String resolve(String trip) { return "guest"; }
+    public String resolve(int trip) { return "other"; }
+    public String resolve(String trip, boolean active) { return current(trip, active); }
+}
+)java");
+    for (int i = 0; i < 12; ++i)
+        f.write("src/imports/Trip" + std::to_string(i) + ".java",
+                "class Trip" + std::to_string(i) + " { void dispatch() {} }\n"
+                "// HTTP requests for scheduled trip dispatch, trip definition reads and passenger identity resolution\n");
+}
+
+void check_dispatch_routes(SourceDiscoveryIndex& reader, const RuntimeOptions& binding) {
+    for (auto question : {
+             "Where are scheduled trip HTTP requests handled, trip details loaded and passenger identity resolved?",
+             "How does the HTTP handler dispatch scheduled trips, read trip definitions and resolve passenger identity?"}) {
+        const auto response = reader.context_at_snapshot(binding, question);
+        const auto& rows = response.at("context").at("bodies");
+        const auto shown = [&](std::size_t limit, const char* file, const char* snippet) {
+            for (std::size_t i = 0; i < std::min(limit, rows.size()); ++i) {
+                const auto& text = rows[i].at("text").get_ref<const std::string&>();
+                if (rows[i].at("path") == file && text.find(snippet) != text.npos &&
+                    rows[i].at("span_hash") == fnv1a64(text)) return true;
+            }
+            return false;
+        };
+        expect(shown(3, "src/web/ScheduledTripResource.java", "String serve(") &&
+               shown(3, "src/web/ScheduledTripResource.java", ".lookup(key)") &&
+               shown(10, "src/web/ScheduledTripResource.java", "identity.resolve(trip, true)") &&
+               shown(10, "src/rail/ScheduledTripStore.java", "journeys.get(key)") &&
+               shown(10, "src/rail/PassengerIdentity.java", "current(trip, active)"),
+               "HTTP entry, data access, local handoff and distinct overload must survive selection");
+        expect(response.at("results")[0].at("candidates").size() <= 8, "HTTP dispatch candidate limit");
+    }
+}
+
+void dispatch_checks(const fs::path& parent) {
+    Fixture f(parent);
+    f.options.profile.automatic_project_files = true;
+    f.options.profile.source_fact_roots = {"."};
+    f.options.profile.source_fact_extensions.clear();
+    add_dispatch_routes(f);
+    f.write("src/rail/Variable.java", "package rail; public class Variable {\n"
+        "public void visit(int value) {}\npublic void visit(String... values) {}\n}\n");
+    f.write("src/rail/Inherited.java", "package rail; public class Inherited extends Base {\n"
+        "public void visit(int value) {}\npublic void visit() {}\n}\n");
+    f.write("src/Other.java", "import rail.PassengerIdentity; import rail.Variable; import rail.Inherited;\n"
+        "class Other { void run(PassengerIdentity id, Variable v, Inherited base) {\n"
+        "id.resolve(4);\nv.visit(4);\nbase.visit(4);\n} }\n");
+    f.publish();
+    auto binding = f.options;
+    binding.generated_snapshot = GeneratedSnapshot::load(binding);
+    const auto graph = reader_source_graph(binding);
+    int matched = 0, uncertain = 0;
+    for (const auto& edge : graph->links) {
+        if (edge.kind != "source-call") continue;
+        if (edge.path == "src/Other.java") {
+            expect(edge.status != "resolved", "ambiguous, inherited or variadic overload bound");
+            ++uncertain;
+        }
+        if (edge.target == "resolve" && edge.status == "resolved" &&
+            edge.source_symbol == "prepare" && edge.target_start_line == 5) ++matched;
+    }
+    expect(matched == 1 && uncertain == 3, "only one imported method matches by fixed arity");
+    SourceDiscoveryIndex reader(binding);
+    check_dispatch_routes(reader, binding);
+    const auto scope = "Where are scheduled trip HTTP requests handled, trip details loaded and passenger identity resolved?";
+    const auto assert_no_flow = [](const Json& result) {
+        const auto& candidates = result.at("results").at(0).at("candidates");
+        expect(std::none_of(candidates.begin(), candidates.end(), [](const auto& row) {
+            return row.value("range_origin", "") == "operation-window";
+        }), "ambiguous or excluded handler received a dispatch promotion");
+    };
+    assert_no_flow(reader.context_at_snapshot(binding,
+        "Which tests cover scheduled trip HTTP dispatch, trip details and passenger identity?"));
+    assert_no_flow(reader.context_at_snapshot(binding,
+        "Where are scheduled trip HTTP requests handled without resolving passenger identity?"));
+    // No permissions or byte checks may be inherited from an earlier lookup.
+    const auto endpoint = "src/web/ScheduledTripResource.java";
+    auto source = read_file(f.options.root / endpoint);
+    const auto stamp = fs::last_write_time(f.options.root / endpoint);
+    auto edited = source;
+    edited.replace(edited.find("lookup"), 6, "update");
+    f.write(endpoint, edited);
+    fs::last_write_time(f.options.root / endpoint, stamp);
+    rejected([&] { reader.context_at_snapshot(binding, scope); }, "source-read-hash-mismatch");
+    f.write(endpoint, source);
+    source.replace(source.find("ScheduledTripResource"), std::string("ScheduledTripResource").size(),
+                   "ScheduledTripEndpoint");
+    f.write("src/web/ScheduledTripEndpoint.java", source);
+    f.publish();
+    binding.generated_snapshot = GeneratedSnapshot::load(f.options);
+    SourceDiscoveryIndex competing(binding);
+    assert_no_flow(competing.context_at_snapshot(binding, scope));
+}
+
 void action_checks(const fs::path& parent) {
     evidence_checks();
     test_owner_checks(parent);
     compound_owner_checks(parent);
+    dispatch_checks(parent);
     Fixture f(parent);
     f.options.profile.source_fact_extensions.push_back(".kt");
     add_action_routes(f);

@@ -72,7 +72,7 @@ struct Budget {
     }
 };
 // Discard observations with a different structure before decoding them.
-constexpr std::uint32_t extraction_format = 14;
+constexpr std::uint32_t extraction_format = 15;
 struct Pack : Budget {
     std::string bytes;
     bool intern = true;
@@ -158,6 +158,9 @@ void write_observations(Pack& out, const SourceFactSource& file) {
         out(static_cast<std::uint32_t>(item.second));
         out(static_cast<std::uint32_t>(item.second >> 32));
     });
+    out.list(file.method_openings, [&](const MethodOpening& h) {
+        out(h.first); out(h.line); out(h.last); out(h.name); out(h.hash);
+    });
 }
 
 void read_observations(Unpack& in, SourceFactSource& file, std::size_t facts, bool vocabulary) {
@@ -181,6 +184,14 @@ void read_observations(Unpack& in, SourceFactSource& file, std::size_t facts, bo
         if (!valid_line(item.first) || std::popcount(item.second) < 2) throw Miss{};
     }, facts);
     if (!std::is_sorted(file.behaviors.begin(), file.behaviors.end())) throw Miss{};
+    in.list(file.method_openings, [&](MethodOpening& h) {
+        in(h.first); in(h.line); in(h.last); in(h.name); in(h.hash);
+        if (!valid_line(h.first) || !valid_line(h.last) || h.first > h.line || h.line > h.last ||
+            h.last - h.first >= MethodOpening::member_lines || h.name.empty() || h.name.size() > 80 ||
+            h.name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != h.name.npos ||
+            h.hash.size() != 24 || !h.hash.starts_with("fnv1a64:") ||
+            h.hash.find_first_not_of("0123456789abcdef", 8) != h.hash.npos) throw Miss{};
+    }, std::min(facts, kDescriptionsPerFile));
 }
 
 template<class Stream, class Source>
@@ -728,7 +739,7 @@ bool IncrementalSources::reuse(std::size_t index, const SourceFactPathResult& pa
         return true;
     } catch (const Miss&) {
         rows.clear(); inputs = {}; source.routing_terms.clear(); source.native_bodies.clear(); chunks = 0;
-        source.descriptions.clear(); source.behaviors.clear(); source.java_write_keys = 0;
+        source.descriptions.clear(); source.behaviors.clear(); source.method_openings.clear(); source.java_write_keys = 0;
         return false;
     }
 }

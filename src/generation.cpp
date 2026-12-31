@@ -1216,6 +1216,7 @@ static void render_generated_output(const Profile& profile, GeneratedRows& rows,
     for (auto& file : rows.source_facts.sources) {
         decltype(file.descriptions){}.swap(file.descriptions);
         decltype(file.behaviors){}.swap(file.behaviors);
+        decltype(file.method_openings){}.swap(file.method_openings);
         decltype(file.native_bodies){}.swap(file.native_bodies);
     }
     const auto glossary_rows = std::count(glossary.begin(), glossary.end(), '\n');

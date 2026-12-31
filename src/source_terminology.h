@@ -29,6 +29,12 @@ public:
     };
     NameHints name_hints(const SourcePassageQuery& query, std::span<const std::string> files = {}) const;
     std::optional<SourceVocabulary::Target> exact_declaration(sqlite3* db, std::string_view subject) const;
+    struct Opening {
+        const std::string* path;
+        int first, last;
+        std::string hash;
+    };
+    const Opening* method_opening(std::string_view qualified) const;
     // Bounded file hints only. A native prototype and its definition can
     // have the same spelling, so verify the body before emitting a window.
     std::vector<SourceVocabulary::Target> native_candidates(sqlite3* db, std::string_view subject,
@@ -73,6 +79,7 @@ private:
     std::vector<Position> positions;
     struct BodyFile { const std::string* path; unsigned ordinal, offset, count; };
     std::vector<BodyFile> body_files;
+    std::map<std::string, Opening, std::less<>> openings;
     bool ordered_names = true;
     std::unordered_map<std::string, std::vector<unsigned>> postings;
 };

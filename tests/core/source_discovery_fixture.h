@@ -54,6 +54,8 @@ void guard_checks(const fs::path& parent);
 void action_checks(const fs::path& parent);
 void add_action_routes(Fixture& fixture);
 void check_action_routes(SourceDiscoveryIndex& reader, const RuntimeOptions& binding);
+void add_dispatch_routes(Fixture& fixture);
+void check_dispatch_routes(SourceDiscoveryIndex& reader, const RuntimeOptions& binding);
 void property_write_checks(const fs::path& parent);
 void add_property_routes(Fixture& fixture);
 Json check_property_routes(Fixture& fixture, SourceDiscoveryIndex& index, const RuntimeOptions& binding);

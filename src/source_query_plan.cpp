@@ -432,6 +432,24 @@ SourceQueryPlan::SourceQueryPlan(const RuntimeOptions& options, sqlite3* raw, co
                                                         0, 0, UsageKind::native_start});
             }
         }
+        // Only an explicit definition or bare qualified lookup can choose
+        // an opening. A question about the body keeps its operation evidence.
+        if (!mixed && !request && !incoming_terms && preference.declarations.empty() &&
+            question.file.empty() && clause.size() <= 512 && clause.find_first_of("/\\") == clause.npos &&
+            (intent == QuestionIntent::definition || intent == QuestionIntent::lookup)) {
+            static const re2::RE2 member(R"(\b([A-Z][\w$]{0,127})(?:[.#]|::)([a-zA-Z_]\w{0,79})\b(?:\(\))?)");
+            std::string_view tail = clause, owner, name;
+            if (re2::RE2::FindAndConsume(&tail, member, &owner, &name) &&
+                !tail.starts_with("(") && !tail.starts_with("::") &&
+                !(tail.size() > 1 && tail.front() == '.' && is_ascii_alnum(tail[1])) &&
+                !re2::RE2::PartialMatch(tail, member) &&
+                (intent == QuestionIntent::definition || re2::RE2::FullMatch(clause, member))) {
+                const auto key = std::string(owner) + "." + std::string(name);
+                if (const auto* hit = terminology.method_opening(key); hit && source_implementation_candidate(*hit->path))
+                    preference.declarations.push_back({*hit->path, std::string(name), hit->first, hit->last,
+                        0, 0, UsageKind::member_opening, false, hit->hash});
+            }
+        }
         // Only a general lookup or a usage question can be served by JSX.
         const bool allow_jsx = context_intent == QuestionIntent::callers ||
                                context_intent == QuestionIntent::lookup ||

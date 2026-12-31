@@ -1,8 +1,8 @@
 {
-  "tag": "v2.0.5-dev.179",
-  "core_version": "2.0.5-dev.61",
-  "archive": "shin-local-2.0.5-dev.179-macos-arm64.zip",
-  "url": "https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.179/shin-local-2.0.5-dev.179-macos-arm64.zip",
-  "bytes": 70561691,
-  "sha256": "a4d9693ccd7362a90c48c6ea47ac55062c87c96cfbbd2b33f04a830127726bbc"
+  "tag": "v2.0.5-dev.180",
+  "core_version": "2.0.5-dev.62",
+  "archive": "shin-local-2.0.5-dev.180-macos-arm64.zip",
+  "url": "https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/shin-local-2.0.5-dev.180-macos-arm64.zip",
+  "bytes": 71357039,
+  "sha256": "1982b2ff29ea4f78d958e7f3c7b061f4ff7f254600c175115c361b943aa31d3c"
 }

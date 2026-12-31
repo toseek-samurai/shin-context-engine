@@ -730,7 +730,7 @@ Only queue intervals are mutually exclusive. Reader measurements are part
 of execution and can include active work. Do not add them to the total
 request duration. An absent field means no measurable interval was reported.
 
-**Unreleased source.** On a successful diagnostic query, look for
+**Since dev.180.** On a successful diagnostic query, look for
 `work_performed.admission_wait_ms`. A request that times out in the service
 queue can return the same breakdown in `error.diagnostic.admission_wait_ms`.
 It includes only the five queue intervals above. For example, a request

@@ -122,11 +122,12 @@ shin-ce mcp-config --client rider --root /path/to/project --text
 
 ## After an upgrade
 
-When upgrading from dev.175 to dev.178 or later, reconnect Shin once in each
-running MCP client to load the new adapter. If you see `mcp-protocol-changed`,
-reconnect and repeat the query. Your enrolled folders and agent grants carry over.
+When upgrading from dev.179 or earlier to dev.180 or later, reconnect Shin
+once in each running MCP client to load the new adapter. If you see
+`mcp-protocol-changed`, reconnect and repeat the query. Your enrolled folders
+and agent grants carry over.
 
-The [desktop code graph](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/README.md#code-graph) in dev.179 needs no additional
+The [desktop code graph](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/README.md#code-graph) introduced in dev.179 needs no additional
 MCP configuration. Open it from a project in Monitor once indexing finishes.
 
 1. **Check indexing.** Shin rebuilds indexes in the background. The installer
@@ -629,7 +630,7 @@ pair cannot establish absence, even if every candidate fit the budget.
 
 #### Follow messages, SQL references and Retool resources
 
-**Unreleased source.** When the adapter advertises `flows`, read
+**Since dev.180.** When the adapter advertises `flows`, read
 `contract_comparison.flows` alongside `matches`. Each entry groups one
 protocol, name and local role. The two `steps` keep their logical
 order even when you start at the receiving end.
@@ -677,7 +678,7 @@ duration includes these calls and stops before reply serialization.
 
 #### Follow an HTTP request through OpenAPI
 
-**Unreleased source.** When the adapter advertises
+**Since dev.180.** When the adapter advertises
 `compare_contracts.openapi`, the previous example can also return
 `contract_comparison.http_routes`. If the peer contains both the specification
 and implementation, try automatic lookup first. When the specification lives
@@ -774,7 +775,7 @@ Look for `state=refreshing`, `retrieval_ready=true` and
 verified. New or changed files, document conclusions and relationships may be
 missing. An absent match cannot rule out a definition or caller.
 
-**Unreleased source.** For a symbol such as `calculateTotal`, a changed
+**Since dev.180.** For a symbol such as `calculateTotal`, a changed
 example no longer has to delay a verified declaration. If
 `source_coverage.changed_candidates_omitted` is present, it counts distinct
 matching files left out because their contents changed. Use the returned

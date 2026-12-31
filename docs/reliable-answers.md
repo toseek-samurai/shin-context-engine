@@ -10,11 +10,14 @@ Keep the existing deadlines, permissions, resource limits and response budgets.
 
 ## Current work in the source tree
 
-These are the regression cases covered by the current unreleased source.
+The regression suite covers published behavior and the [dev.181 candidate](releases/v2.0.5-dev.181.md).
 
 | Scenario | Required result | Regression coverage |
+| --- | --- | --- |
 | A question asks for tests while guides repeat every keyword | Prefer the requested suite. Keep the test declaration and a distant matching assertion visible. Reject comments, stale files and instructions about test tooling. | [Test selection](../tests/core/source_actions_test.cpp), [source delivery](../observer/tests/source_view_test.cpp) |
 | A request, its configuration and a size check live in separate files | Retain all three excerpts within five results on the fixture. Require a matching owner reference and comparison for the helper. Preserve subsequent named lookups. | [Coordinated operations](../tests/core/source_actions_test.cpp) |
+| A Java HTTP handler reads a trip and resolves the passenger identity through a helper | Show the mapped method and its store call in the first three excerpts. Show the helper, store and identity method within ten. Reject stale bytes, tied handlers and ambiguous overloads. | [HTTP dispatch checks](../tests/core/source_actions_test.cpp) |
+| A qualified lookup names a method larger than the analysis window | Show its declaration first, including annotations when they fit. Preserve direct caller queries. Check long lines, overloads, nested methods, duplicate owners, cached reads and an edit outside the excerpt. | [Large method checks](../tests/core/source_discovery_test.cpp) |
 | An example changes while a symbol definition stays current | Show the verified declaration and disclose omitted files. Keep waiting if only a mention is available or the requested file itself changed. | [Core file routing](../tests/core/source_discovery_test.cpp), [held publication](../observer/tests/local_service_test.py), [four outstanding MCP queries](../observer/tests/local_mcp_test.py) |
 | A multi-part question matches a field write and a similarly named method | Keep the matching assignment visible within the existing response budget. Comments, comparisons and unrelated values must not take priority. | [Operation windows](../tests/core/source_discovery_test.cpp), [delivery receipts](../observer/tests/source_view_test.cpp) |
 | One project is ready, one reader is cold, one publication is held and a fourth request is cancelled | The ready query finishes first. The cold query can finish while publication is still held. Cancellation frees its slot. The edited file becomes available after publication. Compare request diagnostics with the journal. | [Mixed service requests](../observer/tests/local_service_test.py), [MCP deadline and cancellation](../observer/tests/local_mcp_test.py) |

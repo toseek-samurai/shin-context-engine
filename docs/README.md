@@ -8,12 +8,12 @@
 
 ## Current preview
 
-[Download preview dev.179](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.179)
-or read the [release notes](releases/v2.0.5-dev.179.md).
-The packages use Core **2.0.5-dev.61** and Observer, CLI and MCP **2.0.5-dev.179**.
-The desktop packages also include Monitor **2.0.5-dev.179**.
+[Download preview dev.180](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.180)
+or read the [release notes](releases/v2.0.5-dev.180.md).
+The packages use Core **2.0.5-dev.62** and Observer, CLI and MCP **2.0.5-dev.180**.
+The desktop packages also include Monitor **2.0.5-dev.180**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
-their [platform publication checks](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52761460301).
+their [platform publication checks](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52946699697).
 Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
 CI run, attempt and SHA-256 values.
@@ -23,9 +23,18 @@ There is no stable public release yet.
 
 ### Next preview in source
 
-The [dev.180 candidate](releases/v2.0.5-dev.180.md) improves test and
-implementation excerpts, cross-project contract comparisons, concurrent
-MCP requests and navigation to nested links in Monitor.
+The [dev.181 candidate](releases/v2.0.5-dev.181.md) adds verified openings
+for large methods and improves multi-step Java HTTP searches.
+
+### Changes in dev.180
+
+- Find tests and assertions across separate source ranges.
+- [Follow HTTP requests through OpenAPI](native-client-setup.md#follow-an-http-request-through-openapi)
+  and compare message destinations, SQL objects and Retool resources across projects.
+- Search ready projects while other readers warm up. Reconnect running MCP
+  clients when upgrading from dev.179.
+- Open [Code graph](#code-graph) and choose **Show nested links** to explore
+  connections below the current folders.
 
 ### Changes in dev.179
 
@@ -206,8 +215,8 @@ pages. Select a group with off-page links and choose **Show related group**
 to start a page at its first connected neighbor outside the current view.
 **Back** returns to the original group.
 
-**Unreleased source.** A line represents a direction between two visible
-groups. The new map selects a connected group when one is available.
+**Since dev.180.** A line represents a direction between two visible
+groups. The map selects a connected group when one is available.
 If all connections lie deeper, choose **Show nested links** to jump to a
 folder at the first endpoint of a cross-file link. **Start tour** can
 follow the same shortcut. When the other end is on a different page,

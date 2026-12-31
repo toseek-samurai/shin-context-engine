@@ -753,7 +753,7 @@ project on the same connection. Up to four can be outstanding. A ready
 project can answer while other readers open. Match responses by request
 ID and keep each project's `mcp_snapshot` with its own result. For a
 follow-up, include the original `request_trace.request_id` as
-`parent_request_id`. See [parallel MCP searches](cli.md#parallel-mcp-searches).
+`parent_request_id`. See [parallel MCP searches](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/cli.md#parallel-mcp-searches).
 
 After a background timeout, `shin_status` can return `state=preparing`,
 `reason_code=refresh-timeout` and `query_available=true`. Submit one useful

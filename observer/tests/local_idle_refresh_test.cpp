@@ -1452,6 +1452,7 @@ void delayed_cold_observation(const fs::path& base, const fs::path& profiles) {
     using namespace std::chrono_literals;
     const auto request = project(base, profiles, "delayed-cold", 11);
     const auto workspace = request.home / "projects" / digest(request.root.string());
+    const auto original = parse_json(read_text(workspace / "state.json", 65536, true)).at("prepared_snapshot");
     const auto source = request.root / "quota.cpp";
     const auto stamp = fs::last_write_time(source);
     const std::vector<fs::path> roots{request.root, workspace / "index", workspace};
@@ -1487,7 +1488,36 @@ void delayed_cold_observation(const fs::path& base, const fs::path& profiles) {
           result.at("observation").at("status") == "stale" &&
           result.at("refresh_work").at("idle_checkpoint_miss") == "observation-deferred",
           "delayed opening hid a same-size edit or supplied checkpoint authority");
-    check(hit(warm(worker, request)), "cold observation did not recover after native delivery");
+    // Releasing the callbacks is not a delivery fence. Complete the actual
+    // edit using the worktree from the stalled turn, as the controller does.
+    // Publication invalidates the old checkpoint and cannot be an idle hit.
+    project_queue.flush();
+    session_queue.flush();
+    const auto published = worker.execute(payload(request, result.at("observation").at("worktree_id")),
+                                          [] { return false; });
+    check(published.value("ok", false) && published.value("phase", "") == "current" &&
+          published.value("rebuilt", false) && !hit(published) && published.at("snapshot_id") != original,
+          "cold observation did not publish the same-size edit");
+    session_queue.flush();
+    // Count only unchanged turns. A deferred opening needs a fresh full
+    // check and a late workspace event can veto that check's checkpoint.
+    std::string misses;
+    for (int turn = 0; turn < 4; ++turn) {
+        const auto idle = worker.execute(payload(request), [] { return false; });
+        check(idle.value("ok", false) && idle.value("phase", "") == "current" && !idle.at("rebuilt").get<bool>() &&
+              idle.at("observation").at("snapshot_current") == true &&
+              idle.at("observation").at("snapshot_id") == published.at("snapshot_id"),
+              "cold recovery changed the newly published snapshot");
+        const auto& work = idle.at("refresh_work");
+        if (hit(idle)) {
+            check(turn > 0 && work.at("source_content_reverified") == false &&
+                  work.at("generated_content_reverified") == false,
+                  "cold recovery skipped the full check or misreported reuse");
+            return;
+        }
+        misses += " " + work.value("idle_checkpoint_miss", "unknown");
+    }
+    throw std::runtime_error("cold observation did not recover after native delivery:" + misses);
 }
 
 void delayed_retry_events(const fs::path& base, const fs::path& profiles) {

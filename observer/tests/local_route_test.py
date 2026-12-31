@@ -452,13 +452,21 @@ class LocalRouteTests(unittest.TestCase):
         self.assertGreater(tick['refresh_work']['qualification_reused_output_files'], 0)
         receipt = self.workspace() / 'qualification/state.json'
         qualified = (receipt.read_bytes(), receipt.stat().st_mtime_ns)
-        idle = self.ce('watch', '--samples', '1')['watch']['last_result']
+        # A new CLI process opens an optional watcher during admission.
+        # If native delivery is late, the first tick must verify the bytes
+        # before the same process can safely reuse the checkpoint.
+        watch = self.ce('watch', '--samples', '2')['watch']
+        self.assertEqual(watch['ticks'], 2)
+        for counter in ('failures', 'publications', 'preparations', 'recoveries'):
+            self.assertEqual(watch[counter], 0, (counter, watch))
+        self.assertTrue(watch['change_monitor_healthy'])
+        idle = watch['last_result']
         self.assertEqual(idle['phase'], 'current')
         self.assertFalse(idle['rebuilt'])
         self.assertFalse(idle['prepared_new_snapshot'])
         self.assertEqual(idle['snapshot_id'], tick['snapshot_id'])
         self.assertTrue(idle['quality_reuse']['reused'])
-        self.assertIs(idle['refresh_work']['idle_checkpoint_hit'], True)
+        self.assertIs(idle['refresh_work'].get('idle_checkpoint_hit'), True, idle['refresh_work'])
         self.assertIsInstance(idle['refresh_work']['metadata_reconciliation_ms'], (int, float))
         self.assertGreaterEqual(idle['refresh_work']['metadata_reconciliation_ms'], 0)
         self.assertIs(idle['refresh_work']['source_content_reverified'], False)

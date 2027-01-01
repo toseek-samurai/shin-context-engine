@@ -266,9 +266,10 @@ static std::uint32_t initial_bit(std::string_view key) noexcept {
 }
 
 constexpr std::size_t kMaxProbeKeyBytes = 32;
+constexpr std::size_t kMaxLinearKeyBytes = 128;
 
-// All alternatives must use the same bounded substring check. A miss on
-// the shortest spelling also rules out any spelling that contains it.
+// A miss on the shortest spelling rules out every spelling containing it.
+// Longer keys using the conservative subsequence test cannot share a miss.
 static unsigned char shared_probe_slot(const PreparedTermGroup& group) {
     if (group.size() < 2 || group.size() > 255) return 0;
     const auto shortest = std::min_element(group.begin(), group.end(), [](const auto& a, const auto& b) {
@@ -276,7 +277,7 @@ static unsigned char shared_probe_slot(const PreparedTermGroup& group) {
     });
     if (shortest->compact.empty()) return 0;
     for (const auto& term : group) {
-        if (term.compact.size() > kMaxProbeKeyBytes || has_non_ascii(term.compact) ||
+        if (term.compact.size() > kMaxLinearKeyBytes || has_non_ascii(term.compact) ||
             term.compact.find(shortest->compact) == std::string::npos) return 0;
     }
     return static_cast<unsigned char>(1 + (shortest - group.begin()));
@@ -379,12 +380,13 @@ static std::size_t second_probe_offset(std::string_view key) noexcept {
 }
 
 // Check 16 possible starts together so the compiler can vectorize misses.
-// A matching pair only admits its own block to exact substring search.
+// Matching sample bytes only admit a block to exact substring search.
 static bool contains_compact_spelling(std::string_view probe, std::string_view key) {
     if (key.empty()) return true;
     if (key.size() > probe.size()) return false;
     constexpr std::size_t width = 16;
     auto offset = second_probe_offset(key);
+    const auto middle = key.size() / 2;
     const auto positions = probe.size() - key.size() + 1;
 #ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
     experiment::vocabulary.compact_positions += positions;
@@ -394,6 +396,7 @@ static bool contains_compact_spelling(std::string_view probe, std::string_view k
         unsigned char possible = 0;
         for (std::size_t i = 0; i < width; ++i) {
             const auto mismatch = (probe[start + i] ^ key.front()) |
+                                  (probe[start + i + middle] ^ key[middle]) |
                                   (probe[start + i + offset] ^ key[offset]);
             possible |= mismatch == 0;
         }
@@ -429,17 +432,18 @@ static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view 
     // canonical composition. The authoritative vocabulary handles these fields.
     if (!ascii && has_non_ascii(compact)) return true;
     if (compact.empty()) return true;
-    // Reuse one folded field across query groups. Limit both scratch space
-    // and the cost of substring search on repetitive input. Longer keys or
-    // larger fields use the bounded streaming probes below.
-    if (text.size() <= kMaxSectionIndexedTextBytes && compact.size() <= kMaxProbeKeyBytes) {
+    // Reuse one folded field across aliases and query groups. Keep the
+    // existing search window and streaming limits on repetitive input.
+    if (text.size() <= kMaxSectionIndexedTextBytes && compact.size() <= kMaxLinearKeyBytes) {
         auto& probe = field.ascii_probe;
         if (probe.empty()) {
             probe.resize(text.size());
             unsigned char combined = 0;
+            std::uint32_t mask = 0;
             std::size_t length = 0;
             for (const unsigned char c : text) {
                 combined |= c;
+                mask |= std::uint32_t{1} << (c & 31);
                 probe[length] = static_cast<char>(ascii_lower(c));
                 length += is_ascii_alnum(c);
             }
@@ -448,10 +452,19 @@ static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view 
                 return true;
             }
             probe.resize(length);
+            // Long fields skipped the initial mask. Reuse this complete
+            // ASCII pass to reject impossible groups on subsequent visits.
+            field.byte_mask = mask;
         }
-        return contains_compact_spelling(probe, compact);
+        if (compact.size() <= kMaxProbeKeyBytes) return contains_compact_spelling(probe, compact);
+        // Reject an absent suffix before building the prefix table. The
+        // suffix cannot start earlier than its offset within a full match.
+        // A hit still needs the linear matcher over the entire spelling.
+        const auto suffix = compact.size() - kMaxProbeKeyBytes;
+        if (probe.size() < compact.size() ||
+            !contains_compact_spelling(std::string_view(probe).substr(suffix), compact.substr(suffix))) return false;
     }
-    if (compact.size() > 128) {
+    if (compact.size() > kMaxLinearKeyBytes) {
         // Long phrase queries keep the original bounded-memory conservative probe.
         std::size_t matched = 0;
         for (const unsigned char raw : text) {
@@ -461,7 +474,7 @@ static bool could_contain_lexical_term(FieldMatchInput& field, std::string_view 
         }
         return false;
     }
-    std::array<std::size_t, 128> prefix;
+    std::array<std::size_t, kMaxLinearKeyBytes> prefix;
     prefix[0] = 0;
     for (std::size_t i = 1, matched = 0; i < compact.size(); ++i) {
         while (matched && compact[i] != compact[matched]) matched = prefix[matched - 1];

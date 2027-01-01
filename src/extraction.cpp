@@ -1740,10 +1740,7 @@ void inspect_source_fact_content(const Profile& profile, const fs::path& root,
         !ProjectFiles::is_document(path)) {
         scan_lexical_text(profile, path, content, rows, "source", file_routing);
     }
-    std::vector<std::size_t> offsets{0};
-    for (std::size_t i = 0; i < content.size(); ++i) {
-        if (content[i] == '\n') offsets.push_back(i + 1);
-    }
+    const auto offsets = source_line_offsets(content);
     std::map<std::pair<int, int>, std::string> hashes;
     std::unordered_map<std::string, unsigned> occurrences;
     for (FactRow& row : rows) {

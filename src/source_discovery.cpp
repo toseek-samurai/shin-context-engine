@@ -1006,9 +1006,7 @@ std::optional<PassageHit> select_association(const std::vector<AssociationCandid
 SourcePassageQuery::OperationHit scoped_operation_hit(
         const SourcePassageQuery& query, const std::vector<SourceTerminology::Range>& ranges,
         std::string_view text, const std::string& path, int first, std::size_t prefix, bool& tied) {
-    std::vector<std::size_t> offsets{0};
-    for (std::size_t i = 0; i < text.size(); ++i)
-        if (text[i] == '\n') offsets.push_back(i + 1);
+    const auto offsets = source_line_offsets(text);
     SourcePassageQuery::OperationHit best;
     int through = 0;
     for (auto it = ranges.begin(); it != ranges.end(); ++it) {
@@ -2239,7 +2237,8 @@ void validate_source_discovery_query_budget(const std::string& query) {
 
 struct PreloadedSourceCache {
     SteadyClock::time_point deadline;
-    Database database{nullptr, sqlite3_close};
+    std::shared_ptr<sqlite3> database;
+    bool cloned = false;
     std::string (*digest)(const std::string&) = nullptr;
     std::string seal;
 };
@@ -2319,7 +2318,7 @@ struct SourceDiscoveryIndex::Impl {
     std::string snapshot_id;
     mutable std::mutex mutex;
     SteadyClock::time_point deadline;
-    Database database{nullptr, sqlite3_close};
+    std::shared_ptr<sqlite3> database;
     std::size_t chunks = 0;
     std::map<std::string, std::string> sources;
     // The immutable source map owns all paths. Size and the optional
@@ -2355,6 +2354,7 @@ struct SourceDiscoveryIndex::Impl {
     bool invalidated = false;
     bool persisted_cache = false;
     bool cache_preloaded = false;
+    bool cache_cloned = false;
     std::string cache_status = "disabled";
 };
 
@@ -2419,10 +2419,7 @@ void SourceDiscoveryIndex::seed_update(const RuntimeOptions& options, const fs::
     });
     if (copied != SourceCacheCopy::copied) return;
     try {
-        sqlite3_limit(raw, SQLITE_LIMIT_LENGTH, 16384);
-        sqlite3_limit(raw, SQLITE_LIMIT_SQL_LENGTH, 16384);
-        require(sqlite3_db_config(raw, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) == SQLITE_OK &&
-                sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK, "source-discovery-sql");
+        require(set_source_sql_limits(raw), "source-discovery-sql");
         auto header = prepare(raw, "SELECT payload FROM cache_meta WHERE id=0");
         if (source_sql_step(header.get(), "cache header") != SQLITE_ROW) return;
         const auto saved = Json::parse(column_text(header.get(), 0));
@@ -2441,22 +2438,13 @@ void SourceDiscoveryIndex::seed_update(const RuntimeOptions& options, const fs::
 }
 
 namespace {
-void set_sql_deadline(sqlite3* db, SteadyClock::time_point& deadline) {
-    sqlite3_progress_handler(db, 1000, [](void* pointer) {
-        return SteadyClock::now() >= *static_cast<const SteadyClock::time_point*>(pointer) ? 1 : 0;
-    }, &deadline);
-}
-
 void configure(sqlite3* db, SteadyClock::time_point& deadline) {
-    // SQLite owns the temporary file and spills pages instead of retaining the
-    // complete FTS image. This is a page-cache target, not a total RSS promise.
+    // A detached image already contains a schema. Apply the same fences
+    // before the first pragma that can cause SQLite to read it.
+    require(set_source_sql_limits(db), "source-discovery-sql");
+    set_sql_deadline(db, deadline);
     set_search_cache(db, 0);
     execute(db, "PRAGMA mmap_size=0; PRAGMA temp_store=FILE");
-    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16384);
-    sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, 16384);
-    require(sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) == SQLITE_OK &&
-            sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK, "source-discovery-sql");
-    set_sql_deadline(db, deadline);
     register_source_concepts(db);
 }
 
@@ -2475,12 +2463,45 @@ Database temporary_database(SteadyClock::time_point& deadline, bool initialize) 
     return db;
 }
 
-void verify_cache_integrity(sqlite3* raw, const Json& schema) {
+SourceCacheCopy open_cached_reader(const SourceCache& cache, SteadyClock::time_point& deadline,
+                                   std::shared_ptr<sqlite3>& db, bool& cloned,
+                                   const std::function<bool(std::size_t, const SourceCache::ReadRange&)>& verify = {}) {
+    if (auto image = cache.clone_for_reader(deadline)) {
+        const bool verified = !verify || verify(image->size, image->read);
+        if (SteadyClock::now() >= deadline) return SourceCacheCopy::expired;
+        if (!verified) return SourceCacheCopy::invalid;
+        if (auto connection = open_reader_image(std::move(*image))) {
+            try {
+                configure(connection.get(), deadline);
+            } catch (const CliError& error) {
+                // A malformed derived image may fail on the first pragma,
+                // before the usual integrity checks. Keep deadlines distinct.
+                if (error.code() == "source-discovery-sql") return SourceCacheCopy::invalid;
+                throw;
+            }
+            db = std::move(connection);
+            cloned = true;
+            return SourceCacheCopy::copied;
+        }
+    }
+    if (SteadyClock::now() >= deadline) return SourceCacheCopy::expired;
+    db = temporary_database(deadline, false);
+    return copy_source_cache(cache, db.get(), deadline, verify);
+}
+
+void verify_cache_integrity(sqlite3* raw, const Json& schema, SteadyClock::time_point deadline) {
     require(database_schema(raw) == schema, "source-cache-schema");
-    auto health = prepare(raw, "PRAGMA quick_check(1)");
-    require(source_sql_step(health.get(), "cache integrity") == SQLITE_ROW && column_text(health.get(), 0) == "ok" &&
-            source_sql_step(health.get(), "cache integrity") == SQLITE_DONE, "source-cache-integrity");
-    execute(raw, "INSERT INTO chunks(chunks) VALUES('integrity-check')");
+    // Connect the expected virtual table before preparing the database check.
+    // The pinned SQLite calls FTS5 xIntegrity here, including the same content
+    // checksum as the writer's integrity-check command. Check the whole main
+    // schema: a check of the backing tables alone does not verify postings.
+    (void)prepare(raw, "SELECT rowid FROM main.chunks LIMIT 0");
+    auto health = prepare(raw, "PRAGMA main.quick_check(1)");
+    const bool valid = source_sql_step(health.get(), "cache integrity") == SQLITE_ROW &&
+        column_text(health.get(), 0) == "ok" && source_sql_step(health.get(), "cache integrity") == SQLITE_DONE;
+    // A virtual-table check can report an interrupted nested scan as a row.
+    if (SteadyClock::now() >= deadline) source_discovery_timeout("cache integrity");
+    require(valid, "source-cache-integrity");
 }
 }
 
@@ -2506,26 +2527,26 @@ std::shared_ptr<PreloadedSourceCache> preload_source_cache(
     prepared->deadline = deadline;
     prepared->digest = digest;
     auto& db = prepared->database;
-    db = temporary_database(prepared->deadline, false);
     {
         // Never recover pending writes or hold the private image lock while
         // waiting for the publisher's final receipt.
         SourceCache cache(directory, key, SourceCache::Open::existing);
-        const auto copy = copy_source_cache(cache, db.get(), deadline, [&](std::size_t size, const auto& read) {
+        const auto copy = open_cached_reader(cache, prepared->deadline, db, prepared->cloned, [&](std::size_t size, const auto& read) {
             prepared->seal = source_image_seal(digest, size, read);
             return SteadyClock::now() < deadline;
         });
         if (copy != SourceCacheCopy::copied) return {};
     }
     const auto schema = temporary_database(prepared->deadline, true);
-    verify_cache_integrity(db.get(), database_schema(schema.get()));
+    verify_cache_integrity(db.get(), database_schema(schema.get()), prepared->deadline);
     return prepared;
 }
 
 bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& binding, const Json& schema,
                                          const std::map<std::string, std::string>& admitted_sources, const Opening& opening) {
     const auto restore_started = SteadyClock::now();
-    Database loaded(nullptr, sqlite3_close);
+    std::shared_ptr<sqlite3> loaded;
+    bool cloned = false;
     auto* early = opening.preloaded;
     if (early && early->database && opening.admission && !opening.committed_seal.empty() &&
         early->seal == opening.committed_seal) {
@@ -2537,13 +2558,16 @@ bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& b
         });
         require(same, "source-cache-file-changed");
         loaded = std::move(early->database);
+        cloned = early->cloned;
         set_sql_deadline(loaded.get(), deadline);
     }
     const bool warmed = bool(loaded);
     if (!warmed) {
         if (early) early->database.reset();
-        loaded = temporary_database(deadline, false);
-        const auto copy = copy_source_cache(cache, loaded.get(), deadline);
+        const auto copy = open_cached_reader(cache, deadline, loaded, cloned);
+        // A partial backup due to a deadline says nothing about the
+        // committed image. A rebuild would spend the same expired budget.
+        if (copy == SourceCacheCopy::expired) source_discovery_timeout("cache copy");
         cache_status = copy == SourceCacheCopy::missing ? "created" : "rebuilt";
         if (copy != SourceCacheCopy::copied) return false;
     }
@@ -2552,7 +2576,7 @@ bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& b
         restore_image_ms = elapsed_ms_since(restore_started);
         if (!warmed) {
             const auto checking = SteadyClock::now();
-            verify_cache_integrity(raw, schema);
+            verify_cache_integrity(raw, schema, deadline);
             restore_integrity_ms = elapsed_ms_since(checking);
         }
         const auto validating = SteadyClock::now();
@@ -2622,6 +2646,7 @@ bool SourceDiscoveryIndex::Impl::restore(const SourceCache& cache, const Json& b
     } catch (const Json::exception&) { return false; }
     database = std::move(loaded);
     cache_preloaded = warmed;
+    cache_cloned = cloned;
     cache_status = "restored";
     return true;
 }
@@ -3477,7 +3502,7 @@ Json SourceDiscoveryIndex::Impl::preparation_metrics() const {
     return {{"files", files}, {"source_bytes", total_bytes}, {"chunks", chunks},
             {"cache_status", persisted_cache && cache_status == "disabled" ? "persisted" : cache_status},
             {"index_builds", cache_status == "restored" || incremental ? 0 : 1},
-            {"cache_preloaded", cache_preloaded},
+            {"cache_preloaded", cache_preloaded}, {"cache_cloned", cache_cloned},
             {"restore_image_ms", restore_image_ms}, {"restore_integrity_ms", restore_integrity_ms},
             {"restore_records_ms", restore_records_ms},
             {"cache_update_bytes", cache_update.image_bytes}, {"cache_retained_bytes", cache_update.retained_bytes},

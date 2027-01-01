@@ -292,6 +292,21 @@ int telemetry_scenario() {
                 if (row.at("active_issue") != true || row.at("error_code") != code ||
                     row.at("next_action") != action || row.at("retry_after_ms") != 60000) return 83;
             }
+            for (const std::string code : {"refresh-timeout", "source-discovery-timeout",
+                                           "resident-preparation-timeout", "source-cache-busy"}) {
+                LocalTelemetry timed;
+                timed.record("/project/cold", {{"phase", "blocked"}, {"ticks", 1}, {"publications", 0},
+                    {"failures", 1}, {"refresh_authority", "unqualified"},
+                    {"last_result", {{"ok", false}, {"error", {{"code", code}}}}}});
+                timed.refresh_result("/project/cold", {{"outcome", "error"}, {"error_code", code},
+                    {"last_stage", "source-cache-transfer"}, {"duration_ms", 60000.0}});
+                const auto row = timed.snapshot().at("project_states").at(0);
+                if (row.at("recovering") != true || row.at("error_code") != code ||
+                    row.at("next_action") != "wait-for-background-refresh" ||
+                    (code == "source-cache-busy" ? row.contains("last_timeout_stage")
+                                                 : row.at("last_timeout_stage") != "source-cache-transfer"))
+                    throw std::runtime_error("Verification retry state or timeout stage changed");
+            }
         }
         LocalTelemetry telemetry;
         Json state{{"phase", "checking"}, {"ticks", 0}, {"publications", 0}, {"failures", 0},

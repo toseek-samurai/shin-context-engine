@@ -77,7 +77,8 @@ public:
     class PendingReader {
     public:
         PendingReader(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
-                      std::function<bool()> membership, std::unique_ptr<AuditedWorktree> sources);
+                      std::function<bool()> membership, std::unique_ptr<AuditedWorktree> sources,
+                      const std::shared_ptr<const GeneratedSnapshot>& reader = {});
         std::shared_ptr<const GenerationAdmission> confirm(const RuntimeOptions& options,
             const VerifiedSnapshot& snapshot, const std::string& qualified_fingerprint) &&;
     private:
@@ -85,7 +86,8 @@ public:
     };
     // Optional observations come from a fresh verified load under the same
     // publication lock, never a persisted metadata cache. They only deduplicate
-    // output hashing; source observation and final verify_content remain required.
+    // output hashing and decoding. Full readers may lend their immutable
+    // graph. Source observation and final verify_content remain required.
     // A process-local native observation may deduplicate intermediate membership
     // walks. It never skips live file metadata or the final full byte/inventory
     // fences; false/unavailable observation restores ordinary complete walks.
@@ -93,7 +95,8 @@ public:
         const RuntimeOptions& options, const std::string& qualified_fingerprint,
         const VerifiedSnapshot* observed_snapshot = nullptr,
         std::function<bool()> unchanged_source_membership = {}, bool audit_automatic_sources = false,
-        std::unique_ptr<AuditedWorktree> observation = {});
+        std::unique_ptr<AuditedWorktree> observation = {},
+        const std::shared_ptr<const GeneratedSnapshot>& reader = {});
     // Compare exact live observations captured on this lock to the admitted
     // generation, including file identities. Does not accept a persisted cache.
     void verify_observed_content(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
@@ -144,7 +147,8 @@ private:
                                  bool audit_automatic_sources = false, const WorktreeInventory* expected_sources = nullptr,
                                  std::function<bool()> unchanged_source_membership = {},
                                  std::unique_ptr<AuditedWorktree> observation = {},
-                                 const WorktreeInventory* transferred = nullptr);
+                                 const WorktreeInventory* transferred = nullptr,
+                                 const std::shared_ptr<const GeneratedSnapshot>& reader = {});
     // Never expose this provisional binding before joint byte verification.
     friend class SourceDiscoveryIndex;
     friend class ValidationGeneration;

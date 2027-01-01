@@ -141,30 +141,66 @@ bool native_function(const FactRow& row) {
     return row.record_type == "cpp-function" || row.record_type == "c-function";
 }
 
+bool scoped_callable(const FactRow& row) {
+    return row.record_type == "java-method" || row.record_type == "csharp-method" ||
+           row.record_type == "ts-method" || row.record_type == "python-function";
+}
+
+// A bare method name is not a cross-revision identity. Only pair a direct
+// member of one observed type, or a module-level Python function. Both
+// sides of the comparison have already passed the 256-record bound.
+std::optional<std::string> scoped_identity(const FactRow& method, std::span<const FactRow> rows) {
+    const FactRow* owner = nullptr;
+    for (const auto& row : rows) {
+        if (&row == &method || row.range_origin != "syntax" ||
+            row.start_line > method.start_line || row.end_line < method.end_line) continue;
+        const auto& kind = row.record_type;
+        if (kind.ends_with("-function") || kind.ends_with("-method")) return {};
+        if (!kind.ends_with("-class") && !kind.ends_with("-struct") && !kind.ends_with("-interface") &&
+            !kind.ends_with("-record") && !kind.ends_with("-enum")) continue;
+        if (owner || row.start_line == method.start_line || row.symbol_name.empty()) return {};
+        owner = &row;
+    }
+    if (owner) return owner->symbol_name + "." + method.symbol_name;
+    if (method.record_type == "python-function") return method.symbol_name;
+    return {};
+}
+
 // Pair only unique declarations in the same file. Overload sets, renames
 // and partial syntax stay in the ordinary scope review.
 void compare_declarations(Json& record, std::span<const FactRow> before, std::span<const FactRow> after) {
     constexpr std::size_t max_facts = 256;
     constexpr std::size_t max_changes = 4;
-    if (after.size() > max_facts) {
+    if (before.size() > max_facts || after.size() > max_facts) {
         record["declaration_review_limited"] = true;
         return;
     }
-    using Key = std::pair<std::string_view, std::string_view>;
+    using Key = std::pair<std::string_view, std::string>;
     using Groups = std::map<Key, std::vector<const FactRow*>>;
-    const auto group = [](std::span<const FactRow> rows) {
+    std::set<std::pair<std::string_view, std::string_view>> unpaired;
+    const auto group = [&](std::span<const FactRow> rows) {
         Groups result;
         for (const auto& row : rows) {
-            if (row.range_origin != "syntax" || row.span_hash.empty() || row.symbol_name.empty() ||
-                (!native_function(row) && row.record_type != "ts-function" && row.record_type != "ts-arrow-function"))
+            if (row.range_origin != "syntax" || row.span_hash.empty() || row.symbol_name.empty()) continue;
+            if (scoped_callable(row)) {
+                const auto identity = scoped_identity(row, rows);
+                if (identity) result[{row.record_type, *identity}].push_back(&row);
+                else {
+                    // A member whose owner disappeared from syntax may still
+                    // exist. Do not call the other side an addition or removal.
+                    unpaired.emplace(row.record_type, row.symbol_name);
+                    record["declaration_review_limited"] = true;
+                }
                 continue;
+            }
+            if (!native_function(row) && row.record_type != "ts-function" && row.record_type != "ts-arrow-function") continue;
             std::string_view name = row.symbol_name;
             if (native_function(row)) {
                 for (const auto& term : row.identifier_terms)
                     if (term.ends_with(name) && term.size() > name.size() &&
                         term.substr(0, term.size() - name.size()).ends_with("::")) { name = term; break; }
             }
-            result[{row.record_type, name}].push_back(&row);
+            result[{row.record_type, std::string(name)}].push_back(&row);
         }
         return result;
     };
@@ -177,6 +213,7 @@ void compare_declarations(Json& record, std::span<const FactRow> before, std::sp
         const auto old = previous.find(key), now = current.find(key);
         const auto* a = old == previous.end() ? nullptr : old->second.front();
         const auto* b = now == current.end() ? nullptr : now->second.front();
+        if (unpaired.contains({key.first, (a ? a : b)->symbol_name})) continue;
         if ((old != previous.end() && old->second.size() != 1) ||
             (now != current.end() && now->second.size() != 1)) {
             const auto hashes = [](const Groups& groups, const Key& key) {
@@ -200,6 +237,10 @@ void compare_declarations(Json& record, std::span<const FactRow> before, std::sp
         changes.push_back({{"symbol", truncate_text(std::string(key.second), 128)}, {"record_type", key.first},
             {"change", !a ? "added" : !b ? "removed" : "span-changed"},
             {"before", location(a, "published-snapshot")}, {"after", location(b, "observed-worktree")}});
+        // Keep the graph's spelling separate from the qualified display
+        // name. Never join a truncated label to an observed call.
+        if (a && a->symbol_name.size() <= 128) changes.back()["before"]["source_symbol"] = a->symbol_name;
+        if (key.second.size() > 128) changes.back()["symbol_truncated"] = true;
         if (a && b && native_function(*a) && a->summary != b->summary)
             changes.back()["observed_header_changed"] = true;
     }
@@ -243,7 +284,8 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
             return row.record_type.ends_with("-syntax-incomplete");
         });
     };
-    const bool review_declarations = candidate.depth == 0 && (source_native_path(path) || source_script_path(path));
+    const bool review_declarations = candidate.depth == 0 && (source_native_path(path) || source_script_path(path) ||
+        path.ends_with(".java") || path.ends_with(".cs") || path.ends_with(".py"));
     std::set<std::string> previous_spans;
     for (const FactRow& row : prior.facts) {
         if (!row.span_hash.empty()) previous_spans.insert(row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash);
@@ -322,12 +364,22 @@ Json path_evidence(const RuntimeOptions& options, const std::string& path, const
         std::set<std::pair<std::string, int>> seen;
         for (const auto& row : prior.facts) {
             const bool native = native_function(row);
-            if ((!native && !row.record_type.starts_with("ts-")) || row.range_origin != "syntax" ||
+            const bool scoped = scoped_callable(row);
+            if (scoped) {
+                if (!record.contains("declaration_changes")) continue;
+                const auto& changes = record.at("declaration_changes");
+                if (std::none_of(changes.begin(), changes.end(), [&](const Json& change) {
+                    return change.at("record_type") == row.record_type && !change.at("before").is_null() &&
+                           change.at("before").at("start_line") == row.start_line &&
+                           change.at("before").at("span_hash") == row.span_hash;
+                })) continue;
+            }
+            if ((!native && !scoped && !row.record_type.starts_with("ts-")) || row.range_origin != "syntax" ||
                 row.symbol_name.empty() || row.span_hash.empty() ||
-                current_spans.contains(row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash) ||
+                (!scoped && current_spans.contains(row.record_type + "\n" + row.symbol_name + "\n" + row.span_hash)) ||
                 !seen.emplace(row.symbol_name, row.line).second) continue;
             if (!chain_budget || chains.size() == 3) { record["chain_review_limited"] = true; break; }
-            const auto declaration = native ? row.start_line : row.line;
+            const auto declaration = native || scoped ? row.start_line : row.line;
             auto review = symbol_chains(graph, path, row.symbol_name, static_cast<unsigned>(depth), chain_budget, declaration, true);
             if (review.at("budget_exhausted") == true) record["chain_review_limited"] = true;
             if (review.at("distinct_owners_by_hop").at(0) == 0) continue;

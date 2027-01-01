@@ -335,6 +335,143 @@ class ImpactTests(unittest.TestCase):
         self.assertIsNone(change["after"])
         self.assertNotIn("symbol_chains", self.record(self.impact("--depth", "0"), "src/leaf.ts"))
 
+    def test_offline_review_preserves_observation_scope_and_previous_calls(self):
+        leaf = self.root / "src" / "leaf.ts"
+        leaf.write_text("export function compute() {return 1}\nexport function sibling() {}\n")
+        (leaf.parent / "run.ts").write_text(
+            "import { compute, sibling } from './leaf'\n"
+            "export function run() {return compute()}\nexport function unrelated() {sibling()}\n")
+        (leaf.parent / "run.test.ts").write_text(
+            "import { run } from './run'\nexport function verifyRun() {run()}\n")
+        self.build()
+        leaf.write_text(leaf.read_text().replace("return 1", "return 2"))
+        first = self.impact("--depth", "2")
+        self.build()
+        leaf.write_text("export function sibling() {}\n")
+        second = self.impact("--depth", "2")
+        call = next(edge for item in second["reread"] for edge in item["relations"]
+                    if edge["kind"] == "source-call" and edge["target_symbol"] == "compute")
+        trace = {k: second[k] for k in ("root", "profile", "snapshot_id")}
+        trace.update(schema_version="shin.review-observations.v1", run="example",
+                     calls=[call, dict(call, target_symbol="other"), dict(call, line=99)])
+
+        def report(expected=0, rule="src/=src/", focus=None):
+            tool = FIXTURE.parents[2] / "tools" / "review_impact.py"
+            paths = [self.base / name for name in ("first.json", "second.json", "trace.json")]
+            for path, payload in zip(paths, (first, second, trace)):
+                path.write_text(json.dumps(payload, separators=(",", ":")))
+            proc = subprocess.run([sys.executable, "-B", str(tool), *paths[:2],
+                                   "--observations", paths[2], "--forbid", rule,
+                                   *([] if focus is None else ["--focus", focus])],
+                                  text=True, capture_output=True, timeout=10)
+            self.assertEqual(proc.returncode, expected, proc.stderr)
+            if expected:
+                self.assertEqual(proc.stdout, "")
+                return None
+            return json.loads(proc.stdout)
+
+        output = report()
+        last = output["captures"][1]
+        self.assertNotIn("reported_run", output["captures"][0])
+        self.assertEqual(last["file_map"]["files"][0],
+                         {"path": "src/run.ts", "incoming_files": 1, "outgoing_files": 1})
+        self.assertEqual(last["captured_named_call_sites"], 3)
+        self.assertNotIn("focus_map", last)
+        focused = report(focus="src/run.ts")["captures"][1]["focus_map"]
+        self.assertEqual(focused["status"], "captured-static-sites")
+        self.assertEqual(focused["callers"]["files"][0]["path"], "src/run.test.ts")
+        self.assertEqual(focused["callers"]["files"][0]["example"]["target"], "run")
+        callee, = focused["callees"]["files"]
+        self.assertEqual((callee["path"], callee["sites"]), ("src/leaf.ts", 2))
+        self.assertEqual(callee["example"], {"caller": "run", "caller_start_line": 2, "call_line": 2,
+                                            "target": "compute", "target_start_line": 1,
+                                            "source_state": "unchanged"})
+        self.assertEqual(report(focus="run.ts")["captures"][1]["focus_map"]["status"], "no-captured-named-call")
+        for invalid in ("/src/run.ts", "src/../run.ts", "C:/src/run.ts", "src\\run.ts", ""):
+            report(2, focus=invalid)
+        self.assertEqual(len(last["snapshot_boundary_matches"]), 3)
+        self.assertFalse(report(rule="src/=src-other/")["captures"][1]["snapshot_boundary_matches"])
+        report(2, rule="../=src/")
+        self.assertEqual(last["changes"][0]["unchanged_callers_in_snapshot"],
+                         [{"path": "src/run.ts", "caller": "run", "line": 2}])
+        self.assertEqual(last["static_test_or_example_paths"][0]["outward_steps"][-1]["symbol"], "verifyRun")
+        self.assertTrue(output["repeated_declarations"][0]["observations"][1]["same_span_as_previous_after"])
+        self.assertEqual(last["reported_run"]["authority"], "caller-reported")
+        self.assertEqual([r["comparison"] for r in last["reported_run"]["observations"]],
+                         ["same-static-site", "different-target-at-site", "not-in-captured-sites"])
+        self.assertFalse(output["complete_semantic_impact"])
+        trace["calls"].append(call)
+        report(2)
+        trace["calls"].pop()
+        trace["calls"][0] = dict(call, kind="source-import")
+        report(2)
+        trace["calls"][0] = call
+        trace["snapshot_id"] = first["snapshot_id"]
+        report(2)
+        trace["snapshot_id"] = second["snapshot_id"]
+        first["reread"][0]["declaration_changes"][0]["after"]["span_hash"] = "different"
+        self.assertFalse(report()["repeated_declarations"][0]["observations"][1]["same_span_as_previous_after"])
+        first["root"] += "/other"
+        report(2)
+
+    def test_offline_focus_counts_only_distinct_direct_static_sites_per_capture(self):
+        # Independently capped directions, duplicate sites and a same-file call.
+        import runpy
+        review = runpy.run_path(str(FIXTURE.parents[2] / "tools/review_impact.py"))["review"]
+        edge = dict(kind="source-call", basis="published-snapshot", source_symbol="run",
+                    source_start_line=1, line=4, to="src/core.ts", target_symbol="value",
+                    target_start_line=2, source_state="unchanged")
+        calls = [dict(edge, **{"from": f"src/{n}.ts"}) for n in range(8)]
+        more = [calls[0], dict(calls[7], line=3), dict(calls[0], kind="source-callback", line=5),
+                dict(edge, **{"from": "src/core.ts"}), dict(edge, **{"from": "src/core.ts", "to": "src/7.ts"}),
+                dict(edge, **{"from": "src/parent.ts", "to": "src/0.ts"})]
+        pack = dict(schema_version="shin.impact-pack.v1", command="impact", ok=True, root="/example",
+                    profile="demo", snapshot_id="one", policy={"graph_basis": "published-snapshot"},
+                    worktree={"worktree_id": "work"}, coverage={"returned_paths": 2}, tests_to_review=[],
+                    reread=[{"path": "src/core.ts", "relations": calls}, {"path": "src/7.ts", "relations": more}])
+        empty = dict(pack, snapshot_id="two", reread=[], coverage={"returned_paths": 0})
+        first, second = review([pack, empty], focus="src/core.ts")["captures"]
+        focus = first["focus_map"]
+        self.assertEqual(focus["internal_sites"], 1)
+        self.assertEqual(focus["callers"]["total_files"], 8)
+        self.assertEqual(focus["callers"]["omitted_files"], 2)
+        self.assertEqual([item["path"] for item in focus["callers"]["files"]],
+                         [f"src/{n}.ts" for n in (7, 0, 1, 2, 3, 4)])
+        self.assertEqual([item["sites"] for item in focus["callers"]["files"]], [2, 1, 1, 1, 1, 1])
+        self.assertEqual(focus["callers"]["files"][0]["example"]["call_line"], 3)
+        self.assertEqual([item["path"] for item in focus["callees"]["files"]], ["src/7.ts"])
+        self.assertEqual(second["focus_map"]["status"], "no-captured-named-call")
+
+    def test_named_member_changes_use_the_owner_and_fail_closed_on_overloads(self):
+        self.change_profile(sourceFactExtensions=[".java", ".cs", ".py", ".ts", ".js", ".rsx", ".json"])
+        files = {
+            "Rate.java": ("class Rate {\n  int read() {return 1;}\n  int show() {return read();}\n}\n"
+                          "class Spare {\n  int read() {return 2;}\n}\n", "Rate.read"),
+            "Store.cs": ("class Store {\n  public int Read() {return 1;}\n}\n", "Store.Read"),
+            "limits.py": ("def fetch():\n    return 1\n", "fetch"),
+        }
+        for name, (text, _) in files.items():
+            (self.root / "src" / name).write_text(text)
+        overload = self.root / "src" / "Other.java"
+        overload.write_text("class Other {\n int read() {return 1;}\n int read(int x) {return x;}\n}\n")
+        self.build()
+        for name, (text, _) in files.items():
+            (self.root / "src" / name).write_text("\n" + text.replace("return 1", "return 3"))
+        overload.write_text(overload.read_text().replace("return 1", "return 5"))
+        result = self.impact("--depth", "2")
+        for name, (_, symbol) in files.items():
+            record = self.record(result, "src/" + name)
+            change, = record["declaration_changes"]
+            self.assertEqual((change["change"], change["symbol"]), ("span-changed", symbol))
+            self.assertEqual(change["after"]["start_line"], change["before"]["start_line"] + 1)
+        java = self.record(result, "src/Rate.java")
+        self.assertEqual(java["symbol_chains"][0]["distinct_owners_by_hop"][0], 1)
+        self.assertEqual(java["symbol_chains"][0]["basis"], "historical-snapshot")
+        ambiguous = self.record(result, "src/Other.java")
+        self.assertTrue(ambiguous["declaration_review_limited"])
+        self.assertNotIn("declaration_changes", ambiguous)
+        self.assertNotIn("symbol_chains", ambiguous)
+
     def test_stale_default_require_current_and_strict_are_distinct(self):
         current_bytes = self.change_member(preserve_mtime=True)
         soft = self.impact("--depth", "0")

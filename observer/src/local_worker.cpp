@@ -483,6 +483,12 @@ LocalResidentWorker::LocalResidentWorker(const Json& payload, const Continuation
         preparation_["reader_preparation"]["source_audit_ms"] = live.source_audit_ms;
         preparation_["reader_preparation"]["parallel_audit"] = live.parallel_audit_used;
     }
+    if (preparation_.value("source_cache_cloned", false))
+        preparation_["reader_preparation"]["source_cache_cloned"] = true;
+    if (auto bytes = preparation_.find("snapshot_cloned_bytes"); bytes != preparation_.end()) {
+        preparation_["reader_preparation"]["snapshot_cloned_bytes"] = *bytes;
+        preparation_.erase(bytes);
+    }
     if (auto cache = preparation_.find("cache_restore_ms"); cache != preparation_.end()) {
         preparation_["reader_preparation"]["cache_restore_ms"] = std::move(*cache);
         preparation_.erase(cache);

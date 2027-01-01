@@ -355,6 +355,16 @@ void render_graph_inspector(const graph_ui::Map& page) {
     ImGui::Spacing();
     ImGui::Separator();
     heading(tr("Connected groups"));
+    const auto& review = graph_layout.review;
+    ImGui::TextWrapped(tr("Visible groups · %zu in · %zu out"),
+                       review.incoming[index].count(), review.outgoing[index].count());
+    if (review.high_fan_in(index))
+        ImGui::TextWrapped("%s", tr("Highest incoming group count on this page."));
+    if (review.in_cycle(index, index)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, amber);
+        ImGui::TextWrapped("%s", tr("Cycle between visible groups. Inspect the files to verify."));
+        ImGui::PopStyleColor();
+    }
     bool found = false;
     for (const auto& edge : page.flows) {
         if (index != edge.from && index != edge.to) continue;
@@ -363,10 +373,13 @@ void render_graph_inspector(const graph_ui::Map& page) {
         const auto& path = page.groups.at(peer).path;
         const auto name = std::string(index == edge.from ? "→  " : "←  ") +
             clipped(graph_file(path), ImGui::GetContentRegionAvail().x - 98) + "   " + std::to_string(edge.weight);
-        ImGui::PushID(static_cast<int>(edge.from * 24 + edge.to));
+        ImGui::PushID(static_cast<int>(edge.from * graph_ui::Map::capacity + edge.to));
+        const bool cycle = review.in_cycle(index, peer);
+        if (cycle) ImGui::PushStyleColor(ImGuiCol_Text, amber);
         if (ImGui::Selectable(name.c_str())) {
             graph_window.select(peer);
         }
+        if (cycle) ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path.c_str());
         ImGui::PopID();
     }

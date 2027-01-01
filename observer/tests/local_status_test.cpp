@@ -13,6 +13,25 @@ void check_project_refresh_status() {
         {"telemetry", {{"project_states", Json::array({retry})}}}});
     if (waiting.find("Shin retries automatically") == std::string::npos || waiting.find("timed out") != std::string::npos)
         throw std::runtime_error("An unverified publication needs actionable retry guidance");
+    for (const auto* timeout : {"refresh-timeout", "source-discovery-timeout", "resident-preparation-timeout"}) {
+        auto project = retry;
+        project["error_code"] = timeout;
+        if (project_state(project, true) != ProjectState::retrying ||
+            shin::ui::explain(timeout).cause != shin::ui::explain("refresh-timeout").cause ||
+            project_state(project, false) != ProjectState::offline)
+            throw std::runtime_error("Verification timeout lost its bounded recovery guidance");
+        project["recovering"] = false;
+        if (project_state(project, true) != ProjectState::blocked)
+            throw std::runtime_error("A timeout alone advertised an unconfirmed recovery");
+    }
+    auto busy = retry;
+    busy["error_code"] = "source-cache-busy";
+    if (project_state(busy, true) != ProjectState::retrying ||
+        shin::ui::explain("source-cache-busy").cause != shin::ui::explain("writer-busy").cause)
+        throw std::runtime_error("Cache lock contention needs busy guidance");
+    busy["error_code"] = "source-cache-io";
+    if (project_state(busy, true) != ProjectState::blocked)
+        throw std::runtime_error("An I/O error was mistaken for cache lock contention");
     const Json selecting{{"root", "/live"}, {"phase", "coalescing"}, {"query_ready", false},
         {"verified_source_selection", true}, {"query_phase", "verified-sources"}};
     const auto summary = local_status_text({{"command", "service-status"}, {"service_running", true},

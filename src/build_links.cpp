@@ -1,4 +1,5 @@
 #include "source_relations.h"
+#include "source_read.h"
 #include <iomanip>
 #include <pugixml/pugixml.hpp>
 #include <re2/re2.h>
@@ -30,8 +31,7 @@ void maven(const std::string& path, const std::string& text,
     auto project = doc.child("project");
     if (!project) return;
     const auto dir = fs::path(path).parent_path();
-    std::vector<std::size_t> starts{0};
-    for (std::size_t i = 0; i < text.size(); ++i) if (text[i] == '\n') starts.push_back(i + 1);
+    const auto starts = source_line_offsets(text);
     const auto line = [&](pugi::xml_node node) {
         const auto offset = static_cast<std::size_t>(node.offset_debug());
         return static_cast<int>(std::upper_bound(starts.begin(), starts.end(), offset) - starts.begin());

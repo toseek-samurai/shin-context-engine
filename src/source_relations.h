@@ -129,6 +129,24 @@ struct GraphLink {
     std::uint32_t destination = absent;
 };
 
+// One immutable slice of SourceGraph::file_edges. Keep path keys in their
+// original nodes so GraphLink references survive moves of the whole graph.
+class FileEdges {
+public:
+    std::size_t size() const { return count_; }
+    const std::uint32_t* begin() const { return first_; }
+    const std::uint32_t* end() const { return count_ ? first_ + count_ : first_; }
+    bool operator==(const FileEdges& other) const {
+        return size() == other.size() && std::equal(begin(), end(), other.begin());
+    }
+
+private:
+    friend class FileEdgeBuilder;
+    const std::uint32_t* first_ = nullptr;
+    std::uint32_t count_ = 0;
+    std::uint32_t tail_ = GraphLink::absent;
+};
+
 struct SourceGraph {
     // Entries borrow path keys from these node-based containers. Moving
     // the whole graph transfers the nodes. Copying would alias another
@@ -138,8 +156,9 @@ struct SourceGraph {
     SourceGraph& operator=(const SourceGraph&) = delete;
     SourceGraph(SourceGraph&&) = default;
     SourceGraph& operator=(SourceGraph&&) = default;
-    std::map<std::string, std::vector<std::uint32_t>> incoming;
-    std::map<std::string, std::vector<std::uint32_t>> outgoing;
+    std::vector<std::uint32_t> file_edges;
+    std::map<std::string, FileEdges> incoming;
+    std::map<std::string, FileEdges> outgoing;
     std::set<std::string> disconnected_paths;
     // Stable across moves. Keep arbitrary display text and overflow labels
     // out of the shared dictionary. Appending never moves an earlier value.
@@ -147,6 +166,9 @@ struct SourceGraph {
     std::deque<std::string> relation_strings;
     std::set<GraphResolution> resolutions;
     std::vector<GraphLink> links;
+    // Queries tolerate separators. Generation admission requires one
+    // valid record per physical line, including in an already built graph.
+    bool skipped_blank_row = false;
     // Offsets only. No duplicate path or spelling storage on the reader.
     std::vector<std::uint32_t> named_callers;
     // Also include unresolved calls. A narrow search window cannot prove

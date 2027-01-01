@@ -65,6 +65,9 @@ struct GeneratedSnapshot::Backing {
 #else
 struct GeneratedSnapshot::Backing {
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file{std::tmpfile(), std::fclose};
+#ifdef __APPLE__
+    SnapshotMappings mappings;
+#endif
     void* address = MAP_FAILED;
     std::size_t size = 0;
 
@@ -120,9 +123,14 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     auto lock = lock_index_for_read(options.out_root);
     auto backing = std::make_unique<Backing>();
     const auto append = [&](std::string_view bytes) { backing->append(bytes); };
+    SnapshotMappings* mappings = nullptr;
+#ifdef __APPLE__
+    if (admission) mappings = &backing->mappings;
+#endif
     std::optional<VerifiedSnapshot> loaded;
     if (!observation) {
-        loaded = load_verified_snapshot(options.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes, append, audit);
+        loaded = load_verified_snapshot(options.out_root, limits.maximum_payload_bytes, limits.maximum_file_bytes,
+                                        append, audit, mappings);
         observation = &*loaded;
     } else {
         if (observation->out_root != options.out_root)
@@ -179,16 +187,39 @@ std::shared_ptr<const GeneratedSnapshot> GeneratedSnapshot::load_impl(RuntimeOpt
     std::size_t offset = verified.manifest_content().size();
     result->files_.emplace((kGeneratedDir / "manifest.json").generic_string(), result->backing_->view(0, offset));
     for (const auto& [key, entry] : verified.files) {
-        const auto bytes = result->backing_->view(offset, static_cast<std::size_t>(entry.bytes));
+        const auto length = static_cast<std::size_t>(entry.bytes);
+        const auto* mapped = mappings && mappings->contains(key) ? mappings->at(key).get() : nullptr;
+        const auto bytes = mapped ? std::string_view(mapped, length) : result->backing_->view(offset, length);
         result->files_.emplace(key, bytes);
         if (key.ends_with(".index.tsv") && bytes.size() >= SparseRowOffsets::minimum_bytes)
             result->row_indexes_.try_emplace(key, bytes);
-        offset += bytes.size();
+        if (!mapped) offset += length;
     }
     verify_manifest_bytes(result->options_.out_root, verified.manifest_content());
     result->payload_bytes_ = total;
-    if (admission) *admission = std::move(*loaded);
+    if (admission) {
+        result->qualification_manifest_ = loaded->manifest_bytes;
+        result->qualification_links_ = loaded->fingerprints.at((kGeneratedDir / "links.jsonl").generic_string());
+        *admission = std::move(*loaded);
+    }
     return result;
+}
+
+std::uintmax_t GeneratedSnapshot::cloned_bytes() const noexcept {
+#ifdef __APPLE__
+    return payload_bytes_ - backing_->size;
+#else
+    return 0;
+#endif
+}
+
+bool GeneratedSnapshot::owns_link_observation(const VerifiedSnapshot& observation) const {
+    if (observation.out_root != options_.out_root || observation.snapshot_id != id_ ||
+        !observation.manifest_bytes || qualification_manifest_.lock() != observation.manifest_bytes)
+        return false;
+    const auto link = observation.fingerprints.find((kGeneratedDir / "links.jsonl").generic_string());
+    return link != observation.fingerprints.end() && link->second.metadata == qualification_links_.metadata &&
+        link->second.content_hash == qualification_links_.content_hash;
 }
 
 const ProjectIgnoreBinding& GeneratedSnapshot::declared_exclusions() const {

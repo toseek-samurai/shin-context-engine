@@ -210,6 +210,11 @@ class McpTests(unittest.TestCase):
     def test_timeout_query_offer_requires_a_service_waiting_slot(self):
         listener = self.delayed_service()
         child = self.adapter()
+        for code in ('refresh-timeout', 'source-discovery-timeout', 'resident-preparation-timeout', 'source-cache-busy'):
+            with self.subTest(code=code):
+                self.check_timeout_query_offer(listener, child, code)
+
+    def check_timeout_query_offer(self, listener, child, code):
         admission = dict(schema_version='shin.local-service-admission.v1', reason='waiting-for-qualification',
                          context_qualified=False, execution_started=False, query_workers=0, max_query_workers=2,
                          waiting_requests=0, max_waiting_requests=4, wait_limit_ms=5000, execution_wait_limit_ms=500)
@@ -218,7 +223,7 @@ class McpTests(unittest.TestCase):
                                         ('query', admission, False)]:
             request_id, connection = self.pending_query(child, listener, method)
             with connection:
-                error = dict(code='refresh-timeout', message='Verification timed out.')
+                error = dict(code=code, message='Verification timed out.')
                 if detail is not None:
                     error['diagnostic'] = detail
                 response = dict(schema_version='shin.local-rpc.v1', request_id=child.last_service_request['request_id'],
@@ -232,13 +237,14 @@ class McpTests(unittest.TestCase):
             for key in ('snapshot_id', 'source_context', 'mcp_snapshot'):
                 self.assertNotIn(key, result)
             if offered:
-                self.assertEqual(result['reason_code'], 'refresh-timeout')
+                self.assertEqual(result['reason_code'], code)
+                self.assertEqual('timed out' in result['message'], code != 'source-cache-busy')
                 self.assertEqual(result['state'], 'preparing')
                 self.assertFalse(result['retrieval_ready'] or result['local_ready'])
                 self.assertEqual(result['next_action'], 'shin_query')
                 self.assertEqual(result['recovery']['retry_after_ms'], 0)
             else:
-                self.assertEqual(result['error']['code'], 'refresh-timeout')
+                self.assertEqual(result['error']['code'], code)
                 self.assertGreater(result['recovery']['retry_after_ms'], 0)
 
     def test_status_probe_does_not_wait_for_cold_reader(self):
@@ -3693,6 +3699,28 @@ fetch("/local");''')
             self.assertTrue(stopped['result']['stop_requested'])
         server.wait(timeout=8)
         self.assertEqual(server.returncode, 0)
+
+    def test_cold_reader_cache_lock_keeps_one_query_until_requalified(self):
+        _, root = self.qualified_cold_project()
+        client = self.adapter(root)
+        workspace = self.home / 'projects' / hashlib.sha256(str(root).encode()).hexdigest()
+        cache, = (workspace / 'observer/source-cache').glob('*.lock')
+        with cache.open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            request_id = self.send(client, 'tools/call',
+                                   {'name': 'shin_query', 'arguments': {'query': 'readLimit'}})
+            state = self.wait_service_state(
+                lambda s: s['resident_errors'].get(str(root)) == 'source-cache-busy')
+            self.assertEqual(state['waiting_requests'], 1)
+            self.assertFalse(any(r['root'] == str(root) for r in state['qualified_projects']))
+            project = next(p for p in state['telemetry']['project_states'] if p['root'] == str(root))
+            self.assertTrue(project['recovering'])
+            self.assertFalse(project['query_ready'])
+        result = json.loads(self.response(client, request_id, timeout=25)['result']['content'][0]['text'])
+        self.assertTrue(result['ok'], result.get('error'))
+        self.assertIn('return ', result['source_context'])
+        self.assertNotIn(str(root), self.raw('service-status')['result']['resident_errors'])
+        self.finish_adapter(client)
 
     def test_cold_reader_permission_diagnostic_reaches_waiting_and_later_calls(self):
         server, root = self.qualified_cold_project()

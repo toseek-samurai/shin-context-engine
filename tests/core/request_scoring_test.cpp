@@ -342,9 +342,11 @@ void shared_spelling_and_early_rejection() {
     check({"client", "customer"}, "customer", true);
     check({"office", "offices"}, "oﬃce", true);
     check({"café", "cafés"}, "cafe\u0301s", true);
-    for (std::size_t size : {31, 32, 33}) {
+    for (std::size_t size : {31, 32, 33, 96, 127}) {
         const std::string key(size, 'x');
         check({key, key + "s"}, key + "s", true);
+        check({"x", key}, "unrelated", false);
+        check({"client", key + "client"}, "client", true);
     }
     for (const auto size : {kMaxSectionIndexedTextBytes, kMaxSectionIndexedTextBytes + 1}) {
         check({"clients", "client"}, std::string(size - 6, ' ') + "client", true);
@@ -361,18 +363,43 @@ void spelling_windows_and_word_boundaries() {
     };
     // Each offset is measured in folded bytes. Cover every lane, the
     // scalar tail, and a candidate that straddles two blocks.
-    for (std::size_t width : {2, 3, 15, 16, 17, 31, 32, 33}) {
+    for (std::size_t width : {2, 3, 15, 16, 17, 31, 32, 33, 63, 96, 127, 128}) {
         const auto key = "a" + std::string(width - 2, 'b') + "z";
         for (std::size_t offset = 0; offset <= 48; ++offset) {
             const auto before = std::string(offset, 'x') + " / ";
             check(before + key, key, Kind::exact);
             check(before + key + " " + std::string(48 - offset, 'x'), key, Kind::exact);
             check(before + key.substr(0, width - 1), key, Kind::none);
+            if (width > 32) {
+                check(before + "c" + key.substr(1), key, Kind::none);
+                check(before + key.substr(1) + " " + key, key, Kind::exact);
+            }
         }
     }
     // A matching first and last byte can precede the real hit.
     check("cxxxe " + std::string(40, 'x') + " CACHE", "cache", Kind::exact);
     check("cxxxe " + std::string(40, 'x') + " cxxxe", "cache", Kind::none);
+    // Prove the long-key filter against a complete vocabulary that never
+    // visits the spelling probe. Exercise both orders on one reused field.
+    for (std::size_t width : {32, 33, 64, 96, 127, 128}) {
+        const auto key = "k" + std::string(width - 2, 'a') + "z";
+        const auto suffix_match = "b" + key.substr(1);
+        const auto folded = "K" + key.substr(1);
+        for (const auto& text : {key, folded, suffix_match, suffix_match + " " + key,
+                                 std::string(100, 'x') + " " + key, key + "extra"}) {
+            for (const bool reversed : {false, true}) {
+                FieldMatchInput actual{"summary", text, 20, true};
+                FieldMatchInput reference{"summary", text, 20, true};
+                reference.lexical_terms = lexical_match_terms(text);
+                reference.lexical_ready = true;
+                for (const bool first : {reversed, !reversed}) {
+                    const auto term = prepare_match_term(first ? key : suffix_match);
+                    require(field_match_kind(actual, term) == field_match_kind(reference, term),
+                            "long spelling changed complete vocabulary evidence");
+                }
+            }
+        }
+    }
     // Repeated pairs can pass the cheap test throughout the first block.
     // Put the only true spelling at each start of the next block or tail.
     for (std::size_t start = 16; start <= 48; ++start) {

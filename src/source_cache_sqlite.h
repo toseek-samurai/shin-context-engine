@@ -6,6 +6,10 @@
 #include <sqlite3.h>
 
 namespace shin::context {
+bool set_source_sql_limits(sqlite3* db);
+// The caller owns the deadline and keeps it alive until close or replacement.
+void set_sql_deadline(sqlite3* db, SteadyClock::time_point& deadline);
+
 [[noreturn]] void source_discovery_timeout(const char* stage);
 
 // These private connections are interrupted only by the deadline handler.
@@ -20,7 +24,11 @@ inline int source_sql_step(sqlite3_stmt* statement, const char* stage) {
     return source_sql_result(sqlite3_step(statement), stage);
 }
 
-enum class SourceCacheCopy { missing, invalid, copied };
+enum class SourceCacheCopy { missing, invalid, expired, copied };
+
+// Only the detached file belongs to this connection. The publication lock
+// and the slot's original descriptor never escape the opening operation.
+std::shared_ptr<sqlite3> open_reader_image(SourceCache::ReaderImage image);
 
 // Copies from a pinned private file into SQLite's temporary database. SQLite
 // pages the input, and the cache owner verifies the file before accepting it.

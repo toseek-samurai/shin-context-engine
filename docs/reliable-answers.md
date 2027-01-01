@@ -10,7 +10,7 @@ Keep the existing deadlines, permissions, resource limits and response budgets.
 
 ## Current work in the source tree
 
-The regression suite covers published behavior and the [dev.181 candidate](releases/v2.0.5-dev.181.md).
+The regression suite covers published behavior and the [dev.182 candidate](releases/v2.0.5-dev.182.md).
 
 | Scenario | Required result | Regression coverage |
 | --- | --- | --- |

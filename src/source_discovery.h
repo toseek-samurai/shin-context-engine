@@ -8,8 +8,8 @@ struct VerifiedSnapshot;
 struct PreloadedSourceCache;
 // Size hint only. Never reuse this opening for admission or integrity.
 bool source_cache_at_least(const RuntimeOptions& options, const fs::path& directory, std::uintmax_t minimum);
-// An opaque temporary SQLite copy, never a reader. A publisher hint may
-// schedule this work, but only a committed receipt can admit the copy.
+// An isolated SQLite image, never a ready reader. A publisher hint may
+// schedule this work, but only a committed receipt can admit the image.
 std::shared_ptr<PreloadedSourceCache> preload_source_cache(
     const RuntimeOptions& options, const fs::path& directory,
     std::string (*digest)(const std::string&), std::chrono::steady_clock::time_point deadline);

@@ -162,7 +162,10 @@ active queries, and request counters for the current run. Omit `--text` for JSON
 | **Verified files** | Use the verified excerpts. A temporary snapshot for an edited definition covers just that file. Search again after refresh before concluding a caller is missing. |
 | `state=preparing` and `query_available=true` | Submit one useful `shin_query`. Let it wait for readiness. |
 | `service-busy` | Let the active calls finish. Retry a useful read once if it is still needed. |
+| `source-cache-busy` | Another operation holds the search cache lock. If `shin_status` reports `query_available=true`, send one fresh query. Leave the cache and its lock in place. |
 | `refresh-timeout` | Background verification ran out of time. Shin retries. Follow the [recovery guidance](native-client-setup.md#queries-during-preparation-and-refresh). |
+| `source-discovery-timeout` | Source discovery or search cache verification reached its deadline. Check `query_available` before submitting a fresh query. |
+| `resident-preparation-timeout` | The reader took too long to open. A fresh query can wait for requalification if `query_available=true`. |
 | Partial coverage or a documentation warning | Open the project details to see omissions, hidden ranges or broken links. Use the verified evidence that remains available. |
 
 ### Project scope and coverage
@@ -480,6 +483,11 @@ limit still applies. `observed` counts output items across pages, while
 Static sites do not prove test execution. Zero indexed sites cannot rule out
 dynamic calls, method dispatch or references in unobserved code.
 
+For a saved standalone Core `impact` capture, the optional
+[offline review tool](performance-and-review.md#review-saved-changes-locally)
+can group callers and callees around a file with `--focus`. It reads the
+historical capture and has no access to the running service.
+
 For a JS/TS method, qualify the declaration with its class name. Use
 the declaring file to disambiguate classes in different packages.
 
@@ -649,7 +657,8 @@ reports `waiting-for-qualification` while the index is being
 checked, `reader-capacity` while waiting for a reader slot, or `reader-preparing`
 during reader startup. In all three cases
 `execution_started=false`. A separate `refresh-timeout` means the background
-worker exceeded its own deadline. Follow the recovery guidance and continue
+worker exceeded its own deadline. A timeout during source discovery or reader
+startup keeps its original reason code. Follow the recovery guidance and continue
 useful work with direct sources.
 No polling or manual index rebuild is needed. CLI project status keeps its
 existing waiting behavior. Use `shin_status` for background watch progress.
@@ -746,13 +755,17 @@ work delegated to other threads. It cannot identify the cause on its own.
 For a cold reader, inspect `resident_projects[].preparation.reader_preparation`.
 The current source reports the initial source check in `source_audit_ms`
 and whether it ran alongside artifact verification in `parallel_audit`.
-Compare `qualification-snapshot` and `qualification-generation` together.
-The source check is already included. For restored indexes,
+Compare the sum of `qualification-snapshot`, `qualification-generation`
+and `reader-bindings`. A full reader can build its graph earlier during
+admission. The source check is already included. For restored indexes,
 [`cache_restore_ms`](architecture.md#reader-preparation) breaks down the cache work.
 When `cache_overlap_ms` is present, the worker prepared a private image
 during qualification. Its elapsed time overlaps the reported phases.
 Check `source_cache_preloaded` on the parent preparation object to see
 whether the reader used it.
+In the dev.182 candidate, `snapshot_cloned_bytes` counts logical artifact
+bytes in private macOS mappings. The separate `source_cache_cloned` flag
+refers to the SQLite search cache.
 
 During refresh, a request waiting for the new snapshot keeps its place.
 When several requests are already queued at the first confirmed change,

@@ -515,6 +515,7 @@ bool LocalQuerySession::can_retain_sources() const {
 Json LocalQuerySession::description() const {
     Json result = {{"snapshot_id", impl_->snapshot->id()}, {"payload_bytes", impl_->snapshot->payload_bytes()},
         {"preparation_ms", impl_->prepared_ms}, {"prepared_at_ms", impl_->prepared_at_ms}, {"observation_epoch", impl_->epoch}};
+    if (const auto bytes = impl_->snapshot->cloned_bytes()) result["snapshot_cloned_bytes"] = bytes;
     if (impl_->status.contains("source_coverage")) result["source_coverage"] = impl_->status.at("source_coverage");
     if (impl_->status.contains("readiness"))
         result["documentation_warnings"] = impl_->status.at("readiness").value("documentation_warnings", 0);
@@ -523,6 +524,7 @@ Json LocalQuerySession::description() const {
     if (impl_->discovery) {
         const auto cache = impl_->discovery->preparation_metrics();
         if (cache.value("cache_preloaded", false)) result["source_cache_preloaded"] = true;
+        if (cache.value("cache_cloned", false)) result["source_cache_cloned"] = true;
         if (cache.at("cache_status") == "restored") {
             result["cache_restore_ms"] = {{"image", cache.at("restore_image_ms")},
                 {"integrity", cache.at("restore_integrity_ms")}, {"records", cache.at("restore_records_ms")},

@@ -22,16 +22,16 @@ Windows ZIP/MSI packaging route are described in the [Windows guide](https://git
 
 ## Download a preview release
 
-The [dev.180 release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.180)
-includes the [Apple Silicon kit](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/shin-local-2.0.5-dev.180-macos-arm64.zip),
-[its SHA-256 checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/shin-local-2.0.5-dev.180-macos-arm64.zip.sha256)
-and the independent Updater. You can [inspect the installer](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/install.sh)
+The [dev.181 release](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.181)
+includes the [Apple Silicon kit](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/shin-local-2.0.5-dev.181-macos-arm64.zip),
+[its SHA-256 checksum](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/shin-local-2.0.5-dev.181-macos-arm64.zip.sha256)
+and the independent Updater. You can [inspect the installer](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/install.sh)
 before running it. Public downloads require no GitHub account.
 
 For one-command installation or update:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/install.sh | sh
 ```
 
 If you downloaded the script separately, run `sh install.sh`.
@@ -644,7 +644,7 @@ first-launch check on a clean machine; an ad-hoc signature alone does not
 establish that experience.
 
 Exact-archive qualification checks upgrades from three pinned macOS kits.
-For dev.180, `previous_release_test.py` used dev.179 for automatic enrollment,
+For dev.181, `previous_release_test.py` used dev.179 for automatic enrollment,
 exclusions, MCP handoff and recovery, and dev.89 for external profiles.
 The [release guide](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/releasing.md#check-the-previous-macos-kit)
 explains how to select the previous published kit.

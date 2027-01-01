@@ -895,6 +895,14 @@ void assert_load_rejections(const fs::path& parent) {
         const auto materialized = GeneratedSnapshot::load_for_qualification(options, {}, observed_while_loading);
         expect(materialized->id() == observed.snapshot_id && materialized->manifest() == observed.manifest &&
                materialized->file(sections) == read_file(sections), "single-pass load changed resident evidence");
+        expect(materialized->owns_link_observation(observed_while_loading) &&
+               !materialized->owns_link_observation(observed), "link observation crossed a snapshot load");
+        auto swapped = observed_while_loading;
+        swapped.manifest_bytes = std::make_shared<const std::string>(observed.manifest_content());
+        expect(!materialized->owns_link_observation(swapped), "reader accepted a replaced manifest observation");
+        swapped = observed_while_loading;
+        swapped.fingerprints.erase((kGeneratedDir / "links.jsonl").generic_string());
+        expect(!materialized->owns_link_observation(swapped), "reader accepted a missing link fingerprint");
         expect(observed_while_loading.fingerprints.size() == observed.fingerprints.size() &&
                observed_while_loading.fingerprints.at((kGeneratedDir / "sections.jsonl").generic_string()).content_hash ==
                    observed.fingerprints.at((kGeneratedDir / "sections.jsonl").generic_string()).content_hash,

@@ -3,6 +3,7 @@
 #include "source_read.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace shin::context {
 
@@ -34,12 +35,26 @@ std::string BoundSourceReader::read(const std::string& path, const std::string& 
     });
 }
 
-std::vector<std::size_t> source_line_offsets(const std::string& content) {
+std::vector<std::size_t> source_line_offsets(std::string_view content, LineEnd end) {
+    const auto breaks = static_cast<std::size_t>(std::count(content.begin(), content.end(), '\n'));
     std::vector<std::size_t> offsets;
-    offsets.reserve(1 + static_cast<std::size_t>(std::count(content.begin(), content.end(), '\n')));
+    offsets.reserve(1 + breaks + (end == LineEnd::append));
     offsets.push_back(0);
-    for (std::size_t i = 0; i < content.size(); ++i)
-        if (content[i] == '\n') offsets.push_back(i + 1);
+    // Frequent short searches cost more than the byte loop on dense input.
+    // The count needed for exact allocation gives us the density for free.
+    if (breaks > content.size() / 16) {
+        for (std::size_t i = 0; i < content.size(); ++i)
+            if (content[i] == '\n') offsets.push_back(i + 1);
+    } else {
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < breaks; ++i) {
+            const auto* next = static_cast<const char*>(std::memchr(content.data() + at, '\n', content.size() - at));
+            // The count and search use the same immutable view.
+            at = static_cast<std::size_t>(next - content.data()) + 1;
+            offsets.push_back(at);
+        }
+    }
+    if (end == LineEnd::append) offsets.push_back(content.size());
     return offsets;
 }
 

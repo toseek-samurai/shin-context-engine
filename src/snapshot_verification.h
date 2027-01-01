@@ -27,7 +27,7 @@ struct VerifiedSnapshot {
     std::string profile_config_hash;
     std::string generator_version;
     Json row_counts = Json::object();
-    std::map<std::string, std::string> sources;
+    SnapshotSourceNames sources;
     SnapshotSourceNames source_facts;
     std::map<std::string, SnapshotFile> files;
     // Byte observations from this load, reusable only with matching metadata
@@ -45,12 +45,16 @@ fs::path canonical_snapshot_root(const std::string& value,
 FileFingerprint stream_snapshot_file(
     const fs::path& path, std::uintmax_t expected_bytes,
     const std::function<void(std::string_view)>& consume);
+// An ordered reader can accept large artifacts as private, read-only
+// mappings. The ordinary stream receives all other bytes in order.
+using SnapshotMappings = std::map<std::string, std::shared_ptr<const char>>;
 VerifiedSnapshot load_verified_snapshot(
     const fs::path& out_root,
     std::uintmax_t maximum_payload_bytes = std::numeric_limits<std::uintmax_t>::max(),
     std::uintmax_t maximum_file_bytes = std::numeric_limits<std::uintmax_t>::max(),
     const std::function<void(std::string_view)>& consume = {},
-    const ReaderSourceAudit& audit = {});
+    const ReaderSourceAudit& audit = {},
+    SnapshotMappings* mappings = nullptr);
 // Callers must reserve these reader slots. Ordered byte consumers always
 // use load_verified_snapshot.
 inline constexpr unsigned kRefreshSnapshotReaders = 4;

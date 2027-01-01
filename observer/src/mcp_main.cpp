@@ -1,4 +1,5 @@
 #include "shin/observer/local_service.h"
+#include "shin/observer/local_refresh_stages.h"
 #include "shin/observer/local_client_setup.h"
 #include "shin/observer/local_stdio.h"
 #include "shin/observer/local_installation.h"
@@ -952,7 +953,7 @@ int run(int argc, char** argv, char** environment) {
                     try { result = method == "projects" ? scopes->catalog() : bridge.request(request, cancelled); }
                     catch (const Error& error) {
                         if (method != "status" || !error.diagnostic.is_object()) throw;
-                        const bool retrying = error.code == "refresh-timeout" && timeout_query_available(error.diagnostic);
+                        const bool retrying = retryable_preparation(error.code) && recovery_query_available(error.diagnostic);
                         if (!retrying && error.code != "project-updating") throw;
                         const auto reason = error.diagnostic.value("reason", "");
                         const bool standby = reason == "reader-standby";

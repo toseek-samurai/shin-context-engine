@@ -821,7 +821,7 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                          std::shared_ptr<const core::GeneratedSnapshot>* reader_snapshot = nullptr, bool fresh_generation = false,
                          const std::function<void(const std::string&)>& progress = {},
                          CurrentObservation* current = nullptr, LocalLiveQualification* live = nullptr,
-                         std::uint64_t revision = 0) {
+                         std::uint64_t revision = 0, bool prepare_source_graph = false) {
     RefreshMeasurements local;
     auto& m = metrics ? *metrics : local;
     m.progress = progress;
@@ -955,7 +955,8 @@ Json qualified_readiness(core::RuntimeOptions& options, const std::vector<std::s
                 if (cold && !reader_sources) read_sources(snapshot.source_facts);
                 return core::GenerationAdmission::reuse(options, saved->at("generation_fingerprint"),
                     &snapshot, membership, options.profile.automatic_project_files,
-                    current ? std::move(current->sources) : std::move(reader_sources));
+                    current ? std::move(current->sources) : std::move(reader_sources),
+                    cold && prepare_source_graph ? materialized : nullptr);
             });
           // A normal reader can race a save just like the startup reader.
           // Its committed receipt still names this manifest but no longer
@@ -2143,7 +2144,8 @@ static Json local_project_impl(const LocalProjectRequest& input) {
         refresh_stage(request, "qualification");
         return qualified_readiness(options, {}, config, data, binding, quality_key,
             published_qualification, metrics, request.query_session ? &reader_snapshot : nullptr, fresh_kit,
-            request.maintenance_progress, current, request.live_qualification, lifecycle.revision);
+            request.maintenance_progress, current, request.live_qualification, lifecycle.revision,
+            !request.prepare_session_only);
     };
     const auto qualify = [&](const Json& readiness) {
         if (readiness.at("ok") != true || readiness.at("quality_reuse").at("reused") != false) return;
@@ -2373,15 +2375,15 @@ static Json local_project_impl(const LocalProjectRequest& input) {
                 &reader_input.sources->audit, reader_input.membership, &reader_input.snapshot->source_facts);
             if (!core::worktree_observation_complete(reader_input.sources->inventory))
                 throw Error("project-updating", "Incomplete reader preload.");
-            refresh_stage(request, "preload-generation");
-            reader_input.pending_reader.emplace(options, *reader_input.snapshot, reader_input.membership,
-                                                std::move(reader_input.sources));
             // The graph belongs only to these immutable bytes. No session,
             // cache mutation or serving authority exists before confirmation.
             refresh_stage(request, "preload-graph");
             auto route = options;
             route.generated_snapshot = reader_input.reader;
             (void)core::reader_source_graph(route);
+            refresh_stage(request, "preload-generation");
+            reader_input.pending_reader.emplace(options, *reader_input.snapshot, reader_input.membership,
+                                                std::move(reader_input.sources), reader_input.reader);
         }
         refresh_stage(request, "publication-wait");
         auto [committed, proof] = live->await_publication([&](auto deadline) {

@@ -4956,10 +4956,34 @@ void mixed_impact(const fs::path& parent) {
            moved.outgoing == graph->outgoing && moved.incoming == graph->incoming &&
            moved.resolution_issues == graph->resolution_issues && moved.named_callers == graph->named_callers,
            "resident and on-disk graph inventories must agree");
-    for (const auto& [path, edges] : moved.outgoing)
-        for (auto i : edges) expect(&moved.links.at(i).path == &path, "source path must share its adjacency key");
-    for (const auto& [path, edges] : moved.incoming)
-        for (auto i : edges) expect(&moved.links.at(i).resolved_path == &path, "target path must share its adjacency key");
+    // Independently rebuild the file lists from the decoded rows. Both
+    // readers use the same builder, so comparing the two alone is insufficient.
+    std::map<std::string, std::vector<std::uint32_t>> expected_in, expected_out;
+    for (std::size_t i = 0; i < moved.links.size(); ++i) {
+        const auto& link = moved.links[i];
+        if (link.status != "ok" && link.status != "resolved") continue;
+        expected_in[link.resolved_path].push_back(static_cast<std::uint32_t>(i));
+        expected_out[link.path].push_back(static_cast<std::uint32_t>(i));
+        if (link.kind != "source-call" && link.kind != "source-construct")
+            expect(link.owner == GraphLink::absent && link.destination == GraphLink::absent,
+                   "file positions must not become call vertices");
+    }
+    std::size_t used = 0;
+    const auto check_groups = [&](const auto& groups, const auto& expected, bool incoming) {
+        expect(groups.size() == expected.size(), "unexpected file groups");
+        for (const auto& [key, ids] : groups) {
+            expect(ids.begin() == moved.file_edges.data() + used && std::ranges::equal(ids, expected.at(key)),
+                   "file grouping must preserve site order and multiplicity without holes");
+            for (auto i : ids) {
+                const auto& link = moved.links.at(i);
+                expect(&(incoming ? link.resolved_path : link.path) == &key, "edge must borrow its own file key");
+            }
+            used += ids.size();
+        }
+    };
+    check_groups(moved.incoming, expected_in, true);
+    check_groups(moved.outgoing, expected_out, false);
+    expect(used == moved.file_edges.size(), "graph retained unused adjacency slots");
     for (std::size_t i = 0; i < moved.links.size(); ++i) {
         const auto& disk = moved.links[i];
         const auto& memory = graph->links[i];
@@ -7907,6 +7931,83 @@ void incremental_cache_checks(const fs::path& parent) {
     expect(!stats.retained_bytes, "small replacement retained old bytes");
 }
 
+std::string check_report(sqlite3* db, const char* pragma) {
+    sqlite3_stmt* raw = nullptr;
+    const auto prepared = sqlite3_prepare_v2(db, pragma, -1, &raw, nullptr);
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> row(raw, sqlite3_finalize);
+    expect(prepared == SQLITE_OK && sqlite3_step(raw) == SQLITE_ROW && sqlite3_column_type(raw, 0) == SQLITE_TEXT,
+           "SQLite integrity report missing");
+    const std::string report(reinterpret_cast<const char*>(sqlite3_column_text(raw, 0)));
+    expect(sqlite3_step(raw) == SQLITE_DONE, "unexpected SQLite integrity result");
+    return report;
+}
+
+void detached_reader_checks(const fs::path& parent) {
+    Fixture f(parent);
+    const auto folder = fs::absolute(f.base / "detached");
+    const std::string key = "ace1234500010001";
+    auto deadline = SteadyClock::now() + std::chrono::seconds(30);
+    std::optional<SourceCache::ReaderImage> image;
+    {
+        SourceCache cache(folder, key);
+        sqlite3* raw = nullptr;
+        const auto opened = sqlite3_open("", &raw);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> writer(raw, sqlite3_close);
+        expect(opened == SQLITE_OK && set_source_sql_limits(raw), "private writer");
+        expect(sqlite3_exec(raw,
+            "PRAGMA page_size=4096; CREATE VIRTUAL TABLE chunks USING fts5(body);"
+            "INSERT INTO chunks VALUES('independentReader');"
+            "CREATE TABLE records(data BLOB);"
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1100)"
+            " INSERT INTO records SELECT zeroblob(8192) FROM seq;",
+            nullptr, nullptr, nullptr) == SQLITE_OK, "large image for the detached reader");
+        save_source_cache(raw, cache, deadline, nullptr);
+        expect(fs::file_size(folder / (key + ".sqlite")) >= 8 * 1024 * 1024, "small reader image fixture");
+        expect(!cache.clone_for_reader(SteadyClock::now()), "expired clone began work");
+        image = cache.clone_for_reader(deadline);
+        if (!image) {
+            // Exercise the exact same SQLite adapter even on a filesystem
+            // without a native clone operation.
+            auto bytes = std::make_shared<std::string>(cache.load().value());
+            image = SourceCache::ReaderImage{bytes->size(), [bytes](std::size_t at, std::span<char> out) {
+                expect(bytes->copy(out.data(), out.size(), at) == out.size(), "short fixture read");
+            }};
+        }
+    }
+    auto db = open_reader_image(std::move(*image));
+    expect(db && set_source_sql_limits(db.get()), "detached database open");
+    set_sql_deadline(db.get(), deadline);
+    // Mutate the very same inode first. Holding a descriptor for the
+    // published file would survive a rename but fail this check.
+    fs::resize_file(folder / (key + ".sqlite"), 0);
+    {
+        SourceCache replacement(folder, key);
+        replacement.save("next publication");
+    }
+    const auto sql = [&](const char* text) { return sqlite3_exec(db.get(), text, nullptr, nullptr, nullptr); };
+    expect(sqlite3_db_readonly(db.get(), "main") == 1 && check_report(db.get(), "PRAGMA main.quick_check(1)") == "ok",
+           "detached main must pass the full check in read-only mode");
+    expect(sql("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-32;"
+               "CREATE VIRTUAL TABLE temp.route_fragments USING fts5(body);"
+               "BEGIN; INSERT INTO temp.route_fragments VALUES('ephemeral'); ROLLBACK;"
+               "CREATE TEMP TABLE spill(data BLOB); INSERT INTO spill SELECT data FROM main.records;") == SQLITE_OK,
+           "detached reader lost integrity checking, temporary FTS or file spill");
+    expect(sql("INSERT INTO chunks VALUES('unexpected')") == SQLITE_READONLY,
+           "a detached connection wrote to the main database");
+    sqlite3_db_release_memory(db.get());
+    sqlite3_stmt* statement = nullptr;
+    const auto prepared = sqlite3_prepare_v2(db.get(),
+        "SELECT (SELECT count(*) FROM chunks WHERE chunks MATCH 'independentReader'),"
+        " (SELECT count(*) FROM chunks), (SELECT count(*) FROM temp.route_fragments),"
+        " (SELECT count(*) FROM temp.spill)", -1, &statement, nullptr);
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> row(statement, sqlite3_finalize);
+    expect(prepared == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW &&
+           sqlite3_column_int(statement, 0) == 1 && sqlite3_column_int(statement, 1) == 1 &&
+           sqlite3_column_int(statement, 2) == 0 && sqlite3_column_int(statement, 3) == 1100,
+           "detached reader did not retain the original image");
+    expect(SourceCache(folder, key).load() == "next publication", "reader changed the replacement");
+}
+
 void streamed_cache_checks(const fs::path& parent) {
     Fixture f(parent);
     SourceCache slot(fs::absolute(f.base / "streamed"), "acc1234500010001");
@@ -7930,6 +8031,21 @@ void streamed_cache_checks(const fs::path& parent) {
     });
     expect(save_source_cache(raw, slot, deadline, &hash) == want && slot.load() == expected,
            "streamed page bytes or ordered seal changed");
+    expect(!slot.clone_for_reader(deadline), "small image bypassed the ordinary SQLite copy");
+    {
+        sqlite3* copy = nullptr;
+        const auto status = sqlite3_open(":memory:", &copy);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> private_copy(copy, sqlite3_close);
+        expect(status == SQLITE_OK, "open cache copy fixture");
+        bool verified = false;
+        const auto expired = copy_source_cache(slot, copy, SteadyClock::now(),
+            [&](std::size_t, const auto&) { verified = true; return true; });
+        expect(expired == SourceCacheCopy::expired && !verified && slot.load() == expected,
+               "expired cache copy must not start work or invalidate the published image");
+        expect(copy_source_cache(slot, copy, deadline, [](std::size_t, const auto&) { return false; }) ==
+                   SourceCacheCopy::invalid && copy_source_cache(slot, copy, deadline) == SourceCacheCopy::copied,
+               "an invalid cache proof and a fresh copy must remain distinct from timeout");
+    }
     rejected([&] { slot.save_image(4, [](const auto& write) { write("abc"); }); });
     rejected([&] { slot.save_image(4, [](const auto& write) { write("ab"); write("cde"); }); });
     rejected([&] { slot.save_image(SourceCache::maximum_bytes + 1, [](const auto&) {}); });
@@ -7999,6 +8115,32 @@ void disk_checks(const fs::path& parent) {
         expect(read_file(database) == before, "queries never persist query text");
     }
     {
+        // Alter just the stored text, keeping SQLite's B-tree, row IDs,
+        // lengths, metadata and FTS postings intact. A page-only check passes.
+        auto bytes = std::make_shared<std::string>(before);
+        const auto term = bytes->find("persistentNeedle");
+        expect(term != std::string::npos, "missing FTS content fixture");
+        bytes->replace(term, 16, "persistentThread");
+        expect(bytes->size() == before.size(), "corruption changed image length");
+        auto probe = open_reader_image({bytes->size(), [bytes](std::size_t at, std::span<char> out) {
+            expect(bytes->copy(out.data(), out.size(), at) == out.size(), "short FTS fixture read");
+        }});
+        expect(probe && set_source_sql_limits(probe.get()) && sqlite3_db_readonly(probe.get(), "main") == 1,
+               "read-only FTS probe unavailable");
+        expect(check_report(probe.get(), "PRAGMA main.quick_check(chunks_content)") == "ok" &&
+               check_report(probe.get(), "PRAGMA main.quick_check(1)") != "ok",
+               "whole-database check must reject inconsistent postings even when the content table is healthy");
+        SourceCache damaged(cache, database.stem().string());
+        damaged.save(*bytes);
+    }
+    {
+        SourceDiscoveryIndex repaired(f.options, cache);
+        const auto result = repaired.query(f.options, {"persistentNeedle"});
+        expect(result.at("cache").at("status") == "rebuilt" &&
+               result.at("results")[0].at("candidates") == baseline.at("results")[0].at("candidates"),
+               "inconsistent FTS content was served or its verified reconstruction changed the result");
+    }
+    {
         SourceCache old_format(cache, database.stem().string());
         const auto saved = old_format.load();
         if (!saved) throw std::runtime_error("expected cache artifact");
@@ -8012,6 +8154,17 @@ void disk_checks(const fs::path& parent) {
         SourceDiscoveryIndex upgraded(f.options, cache);
         expect(upgraded.query(f.options, {"persistentNeedle"}).at("cache").at("status") == "rebuilt",
                "old projection cache is never reused");
+    }
+    {
+        SourceCache damaged(cache, database.stem().string());
+        damaged.save(std::string(8 * 1024 * 1024, '!'));
+    }
+    {
+        SourceDiscoveryIndex repaired(f.options, cache);
+        const auto result = repaired.query(f.options, {"persistentNeedle"});
+        expect(result.at("cache").at("status") == "rebuilt" &&
+               result.at("results")[0].at("candidates") == baseline.at("results")[0].at("candidates"),
+               "invalid large image must take the verified rebuild path");
     }
     { std::ofstream corrupt(database, std::ios::trunc); corrupt << "interrupted artifact"; }
     {
@@ -8473,6 +8626,7 @@ void index_checks(const fs::path& parent) {
     snapshot_checks(parent);
     asserted_example_checks(parent);
     context_checks(parent);
+    detached_reader_checks(parent);
     streamed_cache_checks(parent);
     incremental_cache_checks(parent);
     disk_checks(parent);

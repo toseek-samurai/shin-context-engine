@@ -13,10 +13,18 @@ PROFILES = Path(__file__).resolve().parents[2] / "profiles"
 
 class BenchmarkSmoke(unittest.TestCase):
     def test_periodic_false_hit_does_not_disable_later_block_checks(self):
+        # "ab" passes the old two-byte probe but misses the middle 'd'.
+        # "axdb" also matches the middle, forcing full comparison and a
+        # false block before the long run of misses and the final hit.
+        for prefix in ("", "axdb"):
+            with self.subTest(prefix=prefix):
+                self.check_periodic_spelling(prefix)
+
+    def check_periodic_spelling(self, prefix):
         with tempfile.TemporaryDirectory(prefix="shin-periodic-") as temp:
             root, output = Path(temp) / "root", Path(temp) / "index"
             root.mkdir()
-            (root / "README.md").write_text("# Entry\n" + "ab" * 256 + " acdb\n", encoding="utf-8")
+            (root / "README.md").write_text("# Entry\n" + prefix + "ab" * 256 + " acdb\n", encoding="utf-8")
             subprocess.check_output([CORE, "--root", root, "--out-dir", output, "--profile-dir",
                                      PROFILES, "--profile", "generic-source", "build"])
             args = [root, output, PROFILES, "generic-source"]
@@ -25,7 +33,10 @@ class BenchmarkSmoke(unittest.TestCase):
             self.assertEqual(profile["compact_hash"], plain["compact_hash"])
             self.assertEqual(profile["evidence_count"], 1)
             work = profile["spelling_work"]
-            self.assertGreater(work["compact_false_blocks"], 0)
+            if prefix:
+                self.assertGreater(work["compact_false_blocks"], 0)
+            else:
+                self.assertEqual(work["compact_false_blocks"], 0)
             self.assertGreaterEqual(work["compact_skipped"], 16)
             self.assertLessEqual(work["compact_skipped"] + 16 * work["compact_false_blocks"],
                                  work["compact_positions"])

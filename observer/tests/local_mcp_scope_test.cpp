@@ -38,7 +38,8 @@ int main() {
 #ifndef _WIN32
         ::umask(0077);
 #endif
-        for (const auto* code : {"project-updating", "refresh-timeout", "refresh-suspended", "service-busy"}) {
+        for (const auto* code : {"project-updating", "refresh-timeout", "source-discovery-timeout",
+                                 "resident-preparation-timeout", "refresh-suspended", "service-busy"}) {
             const auto hint = local_mcp_recovery(code);
             check(hint.at("kind") == "transient" && hint.at("max_attempts_per_checkpoint") == 1 &&
                 hint.at("same_project_required") == true && hint.at("fresh_snapshot_required") == true,
@@ -120,7 +121,7 @@ int main() {
               "a confirmed retry slot must offer one useful query");
         auto full = pending;
         full["waiting_requests"] = 4;
-        check(!timeout_query_available(full) && !timeout_query_available(nullptr) && !timeout_query_available(warming) &&
+        check(!recovery_query_available(full) && !recovery_query_available(nullptr) && !recovery_query_available(warming) &&
               local_mcp_recovery("refresh-timeout", pending, "query").at("retry_after_ms") != 0,
               "an unconfirmed or exhausted timeout offered another immediate query");
         const auto recovery = local_mcp_recovery("project-updating", pending, "query");

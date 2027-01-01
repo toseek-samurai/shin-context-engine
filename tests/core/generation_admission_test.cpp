@@ -7,6 +7,7 @@
 #include "snapshot_verification.h"
 #include "generated_io.h"
 #include "generated_snapshot.h"
+#include "source_relations.h"
 
 #include <chrono>
 #ifdef __APPLE__
@@ -642,25 +643,80 @@ void streamed_link_checks(RuntimeOptions options, const fs::path& root, std::map
     }
     files.at(manifest) = description.dump();
     shin::generated_io::publish_snapshot(root, kGeneratedDir, files);
-    const auto lock = lock_index_for_read(root);
+    // Use the same canonical route as a managed reader, including when
+    // the system temporary directory is reached through a symlink.
+    options.root = fs::canonical(options.root);
+    options.out_root = fs::canonical(root);
+    const auto lock = lock_index_for_read(options.out_root);
     const auto certificate = generation_fingerprint(options);
-    auto snapshot = load_verified_snapshot(root);
+    auto snapshot = load_verified_snapshot(options.out_root);
     const auto proof = GenerationAdmission::reuse(options, certificate, &snapshot);
     expect(bool(proof), "split link records changed the generation identity");
+    VerifiedSnapshot observed;
+    const auto reader = GeneratedSnapshot::load_for_qualification(options, {}, observed);
+    const auto admit = [&](const VerifiedSnapshot& evidence) {
+        return GenerationAdmission::reuse(options, certificate, &evidence, {}, true, {}, reader);
+    };
+    const auto resident = admit(observed);
+    expect(resident && resident->fingerprint() == proof->fingerprint(),
+           "resident dependencies changed the streamed generation identity");
+    // The same publication opened twice still represents two observations.
+    refuses([&] { admit(snapshot); });
+    auto altered = observed;
+    altered.fingerprints.at(links).content_hash = fnv1a64("wrong graph");
+    refuses([&] { admit(altered); });
+    altered = observed;
+    ++altered.fingerprints.at(links).metadata.file_id;
+    refuses([&] { admit(altered); });
     for (const auto* target : {"missing-first", "missing-last"}) {
         fs::create_directory(options.root / target);
         refuses([&] { proof->verify_content(options); });
+        refuses([&] { resident->verify_content(options); });
+        expect(!admit(observed), "graph status overrode the live target");
         fs::remove(options.root / target);
         proof->verify_content(options);
+        resident->verify_content(options);
     }
     // Replacing only the supplied digest must be rejected during the read,
     // even when the actual graph is syntactically valid and unchanged.
     snapshot.fingerprints.at(links).content_hash = fnv1a64("wrong graph");
     refuses([&] { GenerationAdmission::reuse(options, certificate, &snapshot); });
+    const auto stamp = fs::last_write_time(root / links);
+    auto edit = files.at(links);
+    edit[label] = 'z';
+    write(root / links, edit);
+    fs::last_write_time(root / links, stamp);
+    refuses([&] { resident->verify_content(options); });
+    refuses([&] { admit(observed); });
     for (const auto& invalid : {first + "\n\n" + last, first + "\n" + last.substr(0, last.size() - 1)}) {
         write(root / links, invalid);
         refuses([&] { (void)generation_fingerprint(options); });
     }
+}
+
+void blank_link_check(RuntimeOptions options, const fs::path& root, std::map<std::string, std::string> files) {
+    options.out_root = root;
+    const auto links = (kGeneratedDir / "links.jsonl").generic_string();
+    const auto manifest = (kGeneratedDir / "manifest.json").generic_string();
+    files.at(links).insert(0, " \t\r\n");
+    auto description = parse_json_text(files.at(manifest), "fixture");
+    for (auto& file : description.at("generated_file_integrity").at("files")) {
+        if (file.at("path") != links) continue;
+        file["bytes"] = files.at(links).size();
+        file["content_hash"] = fnv1a64(files.at(links));
+    }
+    files.at(manifest) = description.dump();
+    shin::generated_io::publish_snapshot(root, kGeneratedDir, files);
+    options.root = fs::canonical(options.root);
+    options.out_root = fs::canonical(root);
+    const auto lock = lock_index_for_read(root);
+    VerifiedSnapshot observed;
+    const auto reader = GeneratedSnapshot::load_for_qualification(options, {}, observed);
+    auto route = options;
+    route.generated_snapshot = reader;
+    expect(reader_source_graph(route)->skipped_blank_row, "graph lost the skipped separator");
+    refuses([&] { GenerationAdmission::reuse(options, "", &observed, {}, true, {}, reader); });
+    refuses([&] { (void)generation_fingerprint(options); });
 }
 
 void pad_snapshot_artifacts(std::map<std::string, std::string>& files) {
@@ -687,6 +743,9 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
     const auto docs = (kGeneratedDir / "documents.jsonl").generic_string();
     pad_snapshot_artifacts(files);
     shin::generated_io::publish_snapshot(root, kGeneratedDir, files);
+#ifdef __APPLE__
+    fs::permissions(root / facts, fs::perms::owner_read | fs::perms::owner_write);
+#endif
     std::uintmax_t bytes = 0;
     for (const auto& entry : files) bytes += entry.second.size();
     expect(bytes > size + size / 2, "large snapshot fixture missing artifacts");
@@ -839,6 +898,25 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
         refuses([&] { proof->verify_and_load_snapshot(options, bytes - 1, size); });
         refuses([&] { proof->verify_and_load_snapshot(options, bytes, size - 1); });
     }
+    // The reader must never map the live publisher inode. Exercise a mixed
+    // snapshot and the ordinary fallback with exactly the same logical limit.
+    VerifiedSnapshot original;
+    const auto pinned = GeneratedSnapshot::load_for_qualification(options, {bytes, size}, original);
+    expect(pinned->payload_bytes() == bytes && pinned->cloned_bytes() <= size,
+           "private storage changed the charged snapshot size");
+#ifdef __APPLE__
+    const auto probe_path = root / "probe";
+    if (::clonefile((root / facts).c_str(), probe_path.c_str(), 0) == 0) {
+        fs::remove(probe_path);
+        expect(pinned->cloned_bytes() == size, "eligible private artifact was copied");
+    }
+    fs::permissions(root / facts, fs::perms::owner_read);
+    VerifiedSnapshot fallback;
+    const auto copied = GeneratedSnapshot::load_for_qualification(options, {bytes, size}, fallback);
+    expect(!copied->cloned_bytes() && copied->payload_bytes() == bytes && copied->id() == pinned->id() &&
+           copied->file(copied->options().out_root / facts) == files.at(facts), "ordinary copy changed the snapshot");
+    fs::permissions(root / facts, fs::perms::owner_read | fs::perms::owner_write);
+#endif
     write(root / kGeneratedDir / "extra", "unexpected");
     refuses([&] { load_refresh_snapshot(root, bytes, size); });
     const auto before = calls;
@@ -852,6 +930,10 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
         damaged.back() = '!';
         write(root / path, damaged);
         fs::last_write_time(root / path, stamp);
+        VerifiedSnapshot rejected;
+        refuses([&] { GeneratedSnapshot::load_for_qualification(options, {bytes, size}, rejected); });
+        expect(!rejected.manifest_bytes && pinned->file(pinned->options().out_root / path) == files.at(path),
+               "an altered publication escaped verification or changed a private mapping");
         refuses([&] { load_refresh_snapshot(root, bytes, size); });
         refuses([&] { load_refresh_snapshot(root, bytes, size, {}, true); });
         refuses([&] { load_refresh_snapshot(root, bytes, size, audit); });
@@ -861,6 +943,9 @@ void refresh_snapshot_checks(RuntimeOptions options, const fs::path& root, std::
         expect(load_refresh_snapshot(root, bytes, size).snapshot_id == ordered.snapshot_id,
                "failed refresh contaminated a subsequent verification");
     }
+    fs::resize_file(root / facts, 0);
+    expect(pinned->file(pinned->options().out_root / facts) == files.at(facts), "truncation changed a retained snapshot");
+    write(root / facts, files.at(facts));
 }
 
 void doctor_streams(RuntimeOptions options, const fs::path& root, const GeneratedOutput& output) {
@@ -1129,6 +1214,7 @@ void test(const fs::path& base, const fs::path& registry) {
     const auto output = generate_outputs(options.profile, options.root);
     streamed_candidate(options, output, base / "streamed-candidate");
     streamed_link_checks(options, base / "streamed-links", output.files);
+    blank_link_check(options, base / "blank-link", output.files);
     doctor_streams(options, base / "doctor-streams", output);
     refresh_snapshot_checks(options, base / "large-index", output.files);
     shin::generated_io::publish_snapshot(options.out_root, kGeneratedDir, output.files);

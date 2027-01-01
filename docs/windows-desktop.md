@@ -16,10 +16,10 @@ Before upgrading to dev.171 or later, [review your exclusions](local-kit.md#proj
 Shin no longer masks credentials in included files or checks values in
 task notes and execution reports.
 
-Choose a Windows x64 package from [preview dev.180](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.180).
+Choose a Windows x64 package from [preview dev.181](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.181).
 
-- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/shin-desktop-2.0.5-dev.180-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/shin-desktop-2.0.5-dev.180-windows-AMD64.msi.sha256)
-- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/shin-desktop-2.0.5-dev.180-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/shin-desktop-2.0.5-dev.180-windows-AMD64.zip.sha256)
+- [MSI for desktop installation](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/shin-desktop-2.0.5-dev.181-windows-AMD64.msi) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/shin-desktop-2.0.5-dev.181-windows-AMD64.msi.sha256)
+- [Portable ZIP](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/shin-desktop-2.0.5-dev.181-windows-AMD64.zip) · [SHA-256](https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/shin-desktop-2.0.5-dev.181-windows-AMD64.zip.sha256)
 
 In PowerShell, compare `Get-FileHash -Algorithm SHA256 .\path\to\downloaded-package`
 with the matching checksum before use. After upgrading,

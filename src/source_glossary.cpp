@@ -1,4 +1,5 @@
 #include "source_glossary.h"
+#include "source_read.h"
 #include "source_evidence.h"
 #include "source_behavior.h"
 #include "context_internal.h"
@@ -111,10 +112,7 @@ bool direct_member(const std::vector<FactRow>& rows, const FactRow& method, std:
 // Never assign one declaration's behavior to another on the same line.
 void observe_bodies(SourceFactSource& source, std::string_view text, const std::vector<FactRow>& rows) {
     if (std::none_of(rows.begin(), rows.end(), glossary_declaration)) return;
-    std::vector<std::size_t> starts{0};
-    for (std::size_t i = 0; i < text.size(); ++i)
-        if (text[i] == '\n') starts.push_back(i + 1);
-    starts.push_back(text.size());
+    const auto starts = source_line_offsets(text, LineEnd::append);
     const auto code = behavior_code(text);
     auto& observations = source.behaviors;
     const auto owner = member_file_stem(source.path);

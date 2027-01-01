@@ -3,13 +3,15 @@
 #include "context_internal.h"
 
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #if defined(__APPLE__)
-#include <sys/clonefile.h>
+#include "private_clone_macos.h"
 #elif defined(__linux__)
 #include <linux/fs.h>
 #include <sys/ioctl.h>
@@ -87,6 +89,33 @@ Fd clone_image(int directory, const char* source, const char* pending, std::size
 #endif
 }
 
+// Never lend SQLite a descriptor for the published inode. The reader has
+// no writable path and never creates or consumes the writer's pending slot.
+Fd private_reader_file(int source, int directory) {
+#if defined(__APPLE__)
+    (void)directory;
+    return Fd(private_reader_clone(source, [] { checked(false, "source-cache-file-changed"); }));
+#elif defined(FICLONE) && defined(O_TMPFILE)
+    Fd copy(::openat(directory, ".", O_RDWR | O_CLOEXEC | O_TMPFILE | O_EXCL, 0600));
+    if (copy.value < 0 || ::ioctl(copy.value, FICLONE, source)) return Fd{};
+    return copy;
+#else
+    (void)source; (void)directory;
+    return Fd{};
+#endif
+}
+
+void read_range(int fd, std::size_t length, std::size_t offset, std::span<char> buffer) {
+    checked(offset <= length && buffer.size() <= length - offset);
+    while (!buffer.empty()) {
+        const auto count = ::pread(fd, buffer.data(), buffer.size(), static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        checked(count > 0, "source-cache-file-changed");
+        offset += static_cast<std::size_t>(count);
+        buffer = buffer.subspan(static_cast<std::size_t>(count));
+    }
+}
+
 void write_range(int fd, std::size_t offset, std::string_view bytes) {
     while (!bytes.empty()) {
         const auto count = ::pwrite(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
@@ -126,7 +155,10 @@ struct SourceCache::Impl {
                           access | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
         checked(lock.value >= 0);
         private_file(status(lock.value));
-        checked(::flock(lock.value, LOCK_EX | LOCK_NB) == 0, "source-cache-busy");
+        while (::flock(lock.value, LOCK_EX | LOCK_NB) != 0) {
+            if (errno == EINTR) continue;
+            checked(false, errno == EWOULDBLOCK ? "source-cache-busy" : "source-cache-io");
+        }
         verify_directory();
         if (mode == Open::recover) {
             check_name(pending);
@@ -148,6 +180,20 @@ struct SourceCache::Impl {
         if (::fstatat(directory.value, file.c_str(), &s, AT_SYMLINK_NOFOLLOW) == 0) private_file(s);
         else checked(errno == ENOENT);
     }
+    template<class Visit> bool visit_image(const Visit& visit) const {
+        verify_directory();
+        Fd file(::openat(directory.value, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        if (file.value < 0) { checked(errno == ENOENT); return false; }
+        const auto before = status(file.value);
+        private_file(before);
+        if (before.st_size < 0 || static_cast<std::uintmax_t>(before.st_size) > maximum_bytes) return false;
+        visit(file.value, static_cast<std::size_t>(before.st_size));
+        struct stat named {};
+        checked(::fstatat(directory.value, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+                same(before, status(file.value)) && same(before, named), "source-cache-file-changed");
+        verify_directory();
+        return true;
+    }
     fs::path path;
     std::string name, pending;
     Fd directory, lock;
@@ -157,29 +203,38 @@ SourceCache::SourceCache(const fs::path& directory, const std::string& key, Open
 SourceCache::~SourceCache() = default;
 
 bool SourceCache::read_image(const ReadImage& visit) const {
-    impl_->verify_directory();
-    Fd file(::openat(impl_->directory.value, impl_->name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-    if (file.value < 0) { checked(errno == ENOENT); return false; }
-    const auto before = status(file.value);
-    private_file(before);
-    // An oversized owned artifact is a cache miss, never an unbounded read.
-    if (before.st_size < 0 || static_cast<std::uintmax_t>(before.st_size) > maximum_bytes) return false;
-    const auto length = static_cast<std::size_t>(before.st_size);
-    visit(length, [&](std::size_t offset, std::span<char> buffer) {
-        checked(offset <= length && buffer.size() <= length - offset);
-        while (!buffer.empty()) {
-            const auto count = ::pread(file.value, buffer.data(), buffer.size(), static_cast<off_t>(offset));
-            if (count < 0 && errno == EINTR) continue;
-            checked(count > 0, "source-cache-file-changed");
-            offset += static_cast<std::size_t>(count);
-            buffer = buffer.subspan(static_cast<std::size_t>(count));
-        }
+    return impl_->visit_image([&](int fd, std::size_t length) {
+        visit(length, [=](std::size_t offset, std::span<char> buffer) { read_range(fd, length, offset, buffer); });
     });
-    struct stat named {};
-    checked(::fstatat(impl_->directory.value, impl_->name.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
-            same(before, status(file.value)) && same(before, named), "source-cache-file-changed");
-    impl_->verify_directory();
-    return true;
+}
+
+std::optional<SourceCache::ReaderImage> SourceCache::clone_for_reader(SteadyClock::time_point deadline) const {
+    std::optional<ReaderImage> result;
+    impl_->visit_image([&](int fd, std::size_t length) {
+        if (length < 8 * 1024 * 1024 || SteadyClock::now() >= deadline) return;
+        auto copy = private_reader_file(fd, impl_->directory.value);
+        if (copy.value < 0) return;
+        const auto original = status(fd);
+        const auto info = status(copy.value);
+        checked(S_ISREG(info.st_mode) && info.st_uid == ::geteuid() && (info.st_mode & 07777) == 0600 &&
+                info.st_nlink == 0 && info.st_dev == original.st_dev && info.st_ino != original.st_ino &&
+                info.st_size == original.st_size, "source-cache-file-changed");
+        // Check the detached file against the pinned original before allowing
+        // any SQL. In particular a newly opened clone is not proof of identity.
+        constexpr std::size_t block = 64 * 1024;
+        auto bytes = std::make_unique_for_overwrite<char[]>(2 * block);
+        for (std::size_t at = 0; at < length; at += block) {
+            if (SteadyClock::now() >= deadline) return;
+            const auto n = std::min(block, length - at);
+            read_range(fd, length, at, {bytes.get(), n});
+            read_range(copy.value, length, at, {bytes.get() + block, n});
+            checked(!std::memcmp(bytes.get(), bytes.get() + block, n), "source-cache-file-changed");
+        }
+        checked(same(info, status(copy.value)), "source-cache-file-changed");
+        result = ReaderImage{length, [file = std::make_shared<Fd>(std::move(copy)), length]
+            (std::size_t offset, std::span<char> buffer) { read_range(file->value, length, offset, buffer); }};
+    });
+    return result;
 }
 
 void SourceCache::save_image(std::size_t size, const WriteImage& produce, Update* update) const {

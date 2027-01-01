@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "shin/observer/local_status.h"
+#include "shin/observer/local_refresh_stages.h"
 #include "shin/observer/validation_diagnostic.h"
 
 namespace shin::ui {
@@ -118,7 +119,7 @@ inline Explanation explain(const std::string& code) {
     if (code == "refresh-not-current") return {
         tr("Shin could not verify the current index. Search is paused for this project."),
         tr("Shin will retry automatically. If this repeats, copy the report. No project changes are needed.")};
-    if (code == "refresh-timeout") return {
+    if (observer::verification_timeout(code)) return {
         tr("Verification took too long. Search is paused for this project."),
         tr("Shin will check again automatically. If the delay persists, copy the diagnostic report.")};
     if (code == "refresh-worker-disconnected" || code == "refresh-worker-failed") return {
@@ -151,7 +152,7 @@ inline Explanation explain(const std::string& code) {
     if (code == "refresh-validation-failed" || code == "project-check-failed") return {
         shin::ui::tr("New context failed required checks. Previous data was preserved."),
         shin::ui::tr("Shin will check the project again after changes. If this persists, save a report for Shin support; check settings do not need changing.")};
-    if (code == "writer-busy" || code == "project-busy" || code == "service-busy") return {
+    if (code == "source-cache-busy" || code == "writer-busy" || code == "project-busy" || code == "service-busy") return {
         shin::ui::tr("Another operation is using the resource; this does not imply index corruption."),
         shin::ui::tr("Shin will retry automatically after the current operation finishes.")};
     if (code.find("authority") != std::string::npos || code.find("grant") != std::string::npos ||
@@ -398,7 +399,7 @@ inline RecoveryOptions recovery_options(const Json& project, bool connected) {
         return {false, RecoveryAction::search, tr("Review required"), overview.next};
     // Only known technical retries qualify. An unfamiliar or authority-related
     // refusal must never promise that a reset or repeated attempts can fix it.
-    const bool transient = code == "project-updating" || code == "refresh-timeout" || code == "refresh-suspended" ||
+    const bool transient = code == "project-updating" || observer::retryable_preparation(code) || code == "refresh-suspended" ||
         code == "refresh-superseded" || code == "file-changed-during-verification" || code == "refresh-not-current" ||
         code == "stale-index" || code == "worktree-not-current" || code == "query-snapshot-changed" ||
         code == "writer-busy" || code == "project-busy" || code == "service-busy";

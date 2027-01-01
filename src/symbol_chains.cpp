@@ -91,6 +91,9 @@ Json symbol_chains(const SourceGraph& graph, const std::string& path, const std:
     Json result = {{"scope", "static-named-callers"}, {"runtime_reachability_proven", false},
             {"max_hops", depth_limit}, {"edges_examined", initial_budget - remaining}, {"budget_exhausted", limited},
             {"distinct_owners_by_hop", std::move(by_depth)}, {"examples", std::move(witnesses)}};
+    // Reaching a boundary says nothing about the presence of another caller.
+    // Keep it distinct from running out of edge probes during a hop.
+    if (depth_limit && counts[depth_limit - 1]) result["depth_reached"] = true;
     if (!test_witnesses.empty())
         result["test_or_example_witnesses"] = {{"execution", "not-run"}, {"examples", std::move(test_witnesses)}};
     return result;

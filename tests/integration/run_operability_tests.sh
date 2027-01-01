@@ -1251,6 +1251,20 @@ assert_json "$work_root/diff-identical.json" \
   >"$work_root/diff-same-root-alias.json"
 assert_json "$work_root/diff-same-root-alias.json" '.identical and .from.out_root == .to.out_root'
 
+# A row position belongs to one manifest only. A reorder must not turn
+# every path into a change, and edits to non-key fields must still count.
+permuted="$work_root/permuted"
+cp -R "$out" "$permuted"
+permuted_manifest="$permuted/docs/kb/generated/manifest.json"
+"$jq_bin" '.sources |= reverse | .source_fact_sources |= reverse |
+  .sources[0].annotation = "different" | .source_fact_sources[0].annotation = "different"' \
+  "$permuted_manifest" >"$permuted_manifest.tmp"
+mv "$permuted_manifest.tmp" "$permuted_manifest"
+"$tool" snapshot-diff --from "$out" --to "$permuted" >"$work_root/diff-permuted.json"
+assert_json "$work_root/diff-permuted.json" \
+  '.summary.sources_changed == 1 and .summary.source_facts_changed == 1 and
+   .summary.sources_added == 0 and .summary.source_facts_removed == 0'
+
 printf '\nThe current capability policy is version two.\n' >>"$root_two/docs/architecture.md"
 printf '%s\n' '# Added Context' '' 'A newly published fixture document.' >"$root_two/docs/added-context.md"
 rm "$root_two/docs/current-handoff.md"

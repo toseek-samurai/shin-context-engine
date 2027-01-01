@@ -2,6 +2,7 @@
 #include "project_files.h"
 #include "request_scoring.h"
 #include <bit>
+#include <span>
 #include "unicode_text.h"
 #ifdef SHIN_EXPERIMENT_AGGREGATE_RECOVERY
 #include "aggregate_recovery_experiment.h"
@@ -1587,13 +1588,21 @@ static MatchScore score_fields(std::vector<FieldMatchInput>& fields,
     // Visit the highest score bounds first so strong identifier evidence can
     // make a long summary irrelevant. Keep original positions for effective
     // ties: prefixes score one even when their nominal bounds differ.
-    std::vector<std::size_t> order;
-    order.reserve(fields.size());
-    for (std::size_t i = 0; i < fields.size(); ++i) order.push_back(i);
+    // Keep short orders on the stack. Sections already in bound order
+    // skip sorting, even when they have many topics.
+    std::array<std::size_t, 32> local;
+    std::vector<std::size_t> overflow;
+    if (fields.size() > local.size()) overflow.resize(fields.size());
+    std::span<std::size_t> order(overflow.empty() ? local.data() : overflow.data(), fields.size());
+    bool sorted = true;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        order[i] = i;
+        if (i && fields[i].score > fields[i - 1].score) sorted = false;
+    }
 #ifdef SHIN_EXPERIMENT_BRIEF_PROFILE
     experiment::vocabulary.input_fields += fields.size();
 #endif
-    std::sort(order.begin(), order.end(), [&](auto left, auto right) {
+    if (!sorted) std::sort(order.begin(), order.end(), [&](auto left, auto right) {
         return fields[left].score != fields[right].score ? fields[left].score > fields[right].score : left < right;
     });
     MatchScore match;

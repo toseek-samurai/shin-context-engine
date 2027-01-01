@@ -262,7 +262,7 @@ void LocalTelemetry::record(const fs::path& root, const Json& state) {
                 value["next_action"] = advice->action;
     }
     const bool active_issue = phase == "blocked" || (phase == "checking" && project.completed_phase == "blocked");
-    const bool retrying = active_issue && (value.at("error_code") == "refresh-timeout" ||
+    const bool retrying = active_issue && (retryable_preparation(value.at("error_code").get_ref<const std::string&>()) ||
         (value.at("error_code") == "refresh-not-current" && value.at("retry_after_ms") > 0));
     if (retrying) value["next_action"] = "wait-for-background-refresh";
     value["recovering"] = retrying || (!active_issue && (phase == "checking" || phase == "coalescing") &&
@@ -590,7 +590,7 @@ void LocalTelemetry::refresh_result(const fs::path& root, const Json& report) {
         {"error_code", diagnostic_code(report.value("error_code", ""))},
         {"last_stage", local_refresh_stage(report.value("last_stage", "")) ? report.value("last_stage", "") : ""},
         {"phases", std::move(phases)}};
-    if (row.at("error_code") == "refresh-timeout") {
+    if (verification_timeout(row.at("error_code").get_ref<const std::string&>())) {
         if (const auto it = projects.find(root.string()); it != projects.end())
             it->second.last_timeout_stage = row.at("last_stage").get<std::string>();
     }

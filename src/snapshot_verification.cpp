@@ -3,6 +3,11 @@
 #include "generated_io.h"
 #include "snapshot_verification.h"
 #include <future>
+#ifdef __APPLE__
+#include "private_clone_macos.h"
+#include <cstring>
+#include <sys/mman.h>
+#endif
 
 #ifdef _WIN32
 #include "shin/windows/file.h"
@@ -22,6 +27,7 @@ constexpr std::uintmax_t kMaxSnapshotManifestBytes = 64ULL * 1024ULL * 1024ULL;
 #ifndef _WIN32
 class ReadDescriptor {
 public:
+    explicit ReadDescriptor(int fd) : value(fd) {}
     explicit ReadDescriptor(const fs::path& path)
         : value(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)) {}
     ~ReadDescriptor() { if (value >= 0) ::close(value); }
@@ -92,10 +98,10 @@ std::uintmax_t required_nonnegative_size(const Json& object,
     }
 }
 
-std::map<std::string, std::string> load_manifest_entities(
+SnapshotSourceNames load_manifest_entities(
     const Json& manifest,
     const std::string& field) {
-    std::map<std::string, std::string> entities;
+    SnapshotSourceNames entities;
     const Json* rows = find_json_field(manifest, field);
     if (rows == nullptr || !rows->is_array()) {
         throw_index_error("snapshot-manifest-invalid",
@@ -109,9 +115,9 @@ std::map<std::string, std::string> load_manifest_entities(
                                   " row must be an object.",
                               false);
         }
-        const std::string path = json_string_value(row, "path");
+        auto path = json_string_value(row, "path");
         if (!profile_relative_path_valid(path) ||
-            !entities.emplace(path, fnv1a64(row.dump())).second) {
+            !entities.emplace(std::move(path), entities.size()).second) {
             throw_index_error("snapshot-manifest-invalid",
                               "Generated manifest " + field +
                                   " has an invalid or duplicate path.",
@@ -244,8 +250,10 @@ std::string hash_snapshot_artifact(std::string_view bytes, const std::function<v
     return hash.get();
 }
 
-FileFingerprint stream_snapshot_file(const fs::path& path, std::uintmax_t expected_bytes,
-                                     const std::function<void(std::string_view)>& consume) {
+namespace {
+FileFingerprint read_snapshot_file(const fs::path& path, std::uintmax_t expected_bytes,
+                                   const std::function<void(std::string_view)>& consume,
+                                   [[maybe_unused]] std::shared_ptr<const char>* mapping) {
     const auto metadata = file_metadata(path);
     const auto changed = [] {
         throw_index_error("snapshot-integrity-failed", "Snapshot artifact changed while loading.");
@@ -271,21 +279,70 @@ FileFingerprint stream_snapshot_file(const fs::path& path, std::uintmax_t expect
         static_cast<std::uint64_t>(info.st_dev) != metadata.device_id ||
         static_cast<std::uint64_t>(info.st_ino) != metadata.file_id)
         changed();
-    std::array<char, 64 * 1024> buffer;
+    constexpr std::size_t block = 64 * 1024;
+    std::array<char, block> buffer;
+#ifdef __APPLE__
+    const bool eligible = mapping && expected_bytes >= kConcurrentSnapshotBytes &&
+        info.st_uid == ::geteuid() && info.st_nlink == 1 && (info.st_mode & 07777) == 0600;
+    const ReadDescriptor copy(eligible ? private_reader_clone(input.value, changed) : -1);
+    struct stat detached{};
+    std::unique_ptr<char[]> comparison;
+    if (copy.value >= 0) {
+        if (::fstat(copy.value, &detached) || !S_ISREG(detached.st_mode) ||
+            detached.st_dev != info.st_dev || detached.st_ino == info.st_ino || detached.st_nlink ||
+            detached.st_uid != ::geteuid() || (detached.st_mode & 07777) != 0600 ||
+            detached.st_size != info.st_size) changed();
+        comparison = std::make_unique_for_overwrite<char[]>(block);
+    }
+#endif
     auto remaining = expected_bytes;
     while (remaining != 0) {
         const auto count = ::read(input.value, buffer.data(), std::min<std::uintmax_t>(remaining, buffer.size()));
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) changed();
-        observe(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
+#ifdef __APPLE__
+        if (comparison) {
+            // Keep the original read and hash. Compare with bounded scratch
+            // before mapping so unused pages never enter the reader's RSS.
+            for (ssize_t done = 0; done < count;) {
+                const auto n = ::read(copy.value, comparison.get() + done, static_cast<std::size_t>(count - done));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) changed();
+                done += n;
+            }
+            const auto length = static_cast<std::size_t>(count);
+            if (std::memcmp(buffer.data(), comparison.get(), length) != 0) changed();
+            hash.update({buffer.data(), length});
+        } else
+#endif
+            observe(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
         remaining -= static_cast<std::uintmax_t>(count);
     }
     ssize_t extra;
     do { extra = ::read(input.value, buffer.data(), 1); } while (extra < 0 && errno == EINTR);
     if (extra != 0) changed();
+#ifdef __APPLE__
+    if (comparison) {
+        struct stat after{};
+        if (::fstat(copy.value, &after) || after.st_size != detached.st_size || after.st_nlink ||
+            after.st_ctimespec.tv_sec != detached.st_ctimespec.tv_sec ||
+            after.st_ctimespec.tv_nsec != detached.st_ctimespec.tv_nsec) changed();
+        const auto length = static_cast<std::size_t>(expected_bytes);
+        void* address = ::mmap(nullptr, length, PROT_READ, MAP_PRIVATE, copy.value, 0);
+        if (address == MAP_FAILED)
+            throw_index_error("snapshot-backing-unavailable", "Cannot map a private snapshot artifact.");
+        mapping->reset(static_cast<const char*>(address), [address, length](const char*) { ::munmap(address, length); });
+    }
+#endif
 #endif
     if (file_metadata(path) != metadata) changed();
     return {metadata, hash.digest()};
+}
+} // namespace
+
+FileFingerprint stream_snapshot_file(const fs::path& path, std::uintmax_t expected_bytes,
+                                     const std::function<void(std::string_view)>& consume) {
+    return read_snapshot_file(path, expected_bytes, consume, nullptr);
 }
 
 void verify_manifest_bytes(const fs::path& out_root, std::string_view expected) {
@@ -307,7 +364,7 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
                                  unsigned readers,
                                  const std::function<void()>& independent_audit = {},
                                  bool capture_segments = false,
-                                 const ReaderSourceAudit& audit = {}) {
+                                 const ReaderSourceAudit& audit = {}, SnapshotMappings* mappings = nullptr) {
     if (shin::generated_io::publication_in_progress(out_root)) {
         throw CliError(
             "publication-incomplete", "index",
@@ -512,12 +569,14 @@ VerifiedSnapshot verify_snapshot(const fs::path& out_root,
         auto* buffer = !capture_segments ? nullptr : file.path == facts ? &snapshot.captured_facts :
             file.path == terms ? &snapshot.captured_terms : nullptr;
         if (buffer) buffer->reserve(static_cast<std::size_t>(file.bytes));
+        std::shared_ptr<const char> mapping;
         auto actual = buffer ? stream_snapshot_file(full_path, file.bytes,
                                  [buffer](std::string_view bytes) { buffer->append(bytes); }) :
-                               stream_snapshot_file(full_path, file.bytes, consume);
+                               read_snapshot_file(full_path, file.bytes, consume, mappings ? &mapping : nullptr);
         if (actual.content_hash != file.content_hash)
             throw_index_error("snapshot-integrity-failed",
                               "Generated snapshot file does not match its manifest: " + file.path, false);
+        if (mapping) mappings->emplace(file.path, std::move(mapping));
         return actual;
     };
     if (concurrent) {
@@ -575,8 +634,12 @@ VerifiedSnapshot load_verified_snapshot(const fs::path& out_root,
                                         std::uintmax_t maximum_payload_bytes,
                                         std::uintmax_t maximum_file_bytes,
                                         const std::function<void(std::string_view)>& consume,
-                                        const ReaderSourceAudit& audit) {
-    return verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, consume, 1, {}, false, audit);
+                                        const ReaderSourceAudit& audit, SnapshotMappings* mappings) {
+    SnapshotMappings pending;
+    auto result = verify_snapshot(out_root, maximum_payload_bytes, maximum_file_bytes, consume, 1, {}, false,
+                                  audit, mappings && consume ? &pending : nullptr);
+    if (mappings) *mappings = std::move(pending);
+    return result;
 }
 
 VerifiedSnapshot load_refresh_snapshot(const fs::path& out_root, std::uintmax_t maximum_payload_bytes,

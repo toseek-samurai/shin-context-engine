@@ -1,4 +1,5 @@
 #include "shin/observer/local_status.h"
+#include "shin/observer/local_refresh_stages.h"
 #include <algorithm>
 #include <iomanip>
 #include <map>
@@ -58,7 +59,7 @@ ProjectState project_state(const Json& project, bool connected) {
     if (!connected) return ProjectState::offline;
     const auto& code = field(project, "error_code");
     if (field(project, "phase") != "stopped" && active_issue(project) && field(project, "recovering") == true &&
-        (code == "refresh-timeout" || code == "refresh-not-current"))
+        code.is_string() && (retryable_preparation(code.get_ref<const std::string&>()) || code == "refresh-not-current"))
         return ProjectState::retrying;
     if (active_issue(project) || field(project, "query_phase") == "blocked") return ProjectState::blocked;
     if (field(project, "phase") == "stopped") return ProjectState::stopped;
@@ -200,7 +201,7 @@ std::string local_status_text(const Json& status) {
             out << "  Search covers verified unchanged files and eligible edited definitions during indexing.\n";
         if (state == ProjectState::blocked) out << "  Issue: " << label(field(row, "error_code")) << '\n';
         if (state == ProjectState::retrying)
-            out << (field(row, "error_code") == "refresh-not-current"
+            out << (field(row, "error_code") == "refresh-not-current" || field(row, "error_code") == "source-cache-busy"
                 ? "  Index verification is pending. Shin retries automatically. No project changes are needed.\n"
                 : "  Verification timed out. Search resumes after the automatic check.\n");
         if (state == ProjectState::current || state == ProjectState::standby) {

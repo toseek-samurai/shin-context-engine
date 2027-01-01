@@ -1,6 +1,7 @@
 #include "context_internal.h"
 #include "generated_io.h"
 #include "generated_snapshot.h"
+#include "source_relations.h"
 
 #include <chrono>
 
@@ -81,6 +82,7 @@ void inspect_analysis_checks(const fs::path& parent) {
         "export function route() { return store() }\n"
         "export function pass() { enqueue(commit) }\n");
     f.write("src/save.test.ts", "import {commit} from './actions';\ncommit();\n");
+    f.write("src/route.test.ts", "import {route} from './main';\nexport function exercise() { route() }\n");
     f.write("src/overload.cpp", "int run(int n) { return n; }\n"
         "double run(double n) { return n; }\n");
     f.write("src/merged.ts", "export const Key = Symbol();\nexport type Key = typeof Key;\n"
@@ -140,8 +142,19 @@ void inspect_analysis_checks(const fs::path& parent) {
     expect(review.at("declarations") == 1 && review.at("direct_sites") == 3 &&
            review.at("test_or_example_sites") == 1, "changes deduplicated without losing callback or test");
     expect(review.at("items").back().at("role") == "indirect" &&
-           review.at("items").back().at("chains").at("distinct_owners_by_hop") == Json::array({1, 1, 0}),
+           review.at("items").back().at("chains").at("distinct_owners_by_hop") == Json::array({1, 1, 1}),
            "callback does not extend a call chain");
+    const auto& chain = review.at("items").back().at("chains");
+    expect(test_or_example("src/ServerTests.java") && test_or_example("api/RouteTest.cs") &&
+           test_or_example("test_route.py") && test_or_example("api/route_test.py") &&
+           !test_or_example("src/test_utils/route.py") && !test_or_example("test_bridge.cpp") &&
+           !test_or_example("src/api.test.data/main.py"), "classify test leaves and explicit test directories");
+    const auto& tests = chain.at("test_or_example_witnesses");
+    expect(chain.at("depth_reached") == true && chain.at("budget_exhausted") == false &&
+           tests.at("execution") == "not-run" && tests.at("examples").size() == 1 &&
+           tests.at("examples")[0].size() == 3 && tests.at("examples")[0][2].at("path") == "src/route.test.ts" &&
+           tests.at("examples")[0][2].at("use_line") == 2,
+           "a changed declaration needs a static path to a test, without claiming execution");
     expect(review.at("gaps") == Json::array({"deleted-source"}), "deletion needs a previous snapshot");
     rejects([&] { inspect("actions.ts", "", {{"view", "impact"}, {"changes", Json::array({
         Json{{"start_line", 7}, {"end_line", 7}}})}}); }, "invalid-inspect-view");

@@ -3,6 +3,7 @@
 #include "generated_row_decoder.h"
 #include "project_files.h"
 #include "source_relations.h"
+#include <utility>
 
 namespace shin::context {
 namespace {
@@ -172,8 +173,11 @@ bool named_source_relation_kind(std::string_view kind) noexcept {
 bool test_or_example(std::string_view path) {
     for (const auto part : {"test/", "tests/", "e2e/", "__tests__/", "examples/", "demo/", "stories/"})
         if (path.starts_with(part) || path.find(std::string("/") + part) != path.npos) return true;
-    return path.find(".spec.") != path.npos || path.find(".test.") != path.npos ||
-        path.find(".stories.") != path.npos || path.ends_with("Test.java") || path.ends_with("Tests.cs");
+    const auto file = path.substr(path.rfind('/') + 1);
+    return file.find(".spec.") != file.npos || file.find(".test.") != file.npos ||
+        file.find(".stories.") != file.npos || file.ends_with("Test.java") || file.ends_with("Tests.java") ||
+        file.ends_with("Tests.cs") || file.ends_with("Test.cs") || file.ends_with("_test.py") ||
+        (file.starts_with("test_") && file.ends_with(".py"));
 }
 
 bool jsx_usage_site(const GraphLink& link) noexcept {
@@ -394,6 +398,42 @@ std::vector<LinkRow> resolve_source_relations(std::vector<SourceRelationInputs> 
     return links;
 }
 
+// Before call vertices exist, the two vacant ID slots thread file edges
+// backwards in input order. Drain both chains before assigning vertex IDs.
+// This needs no per-file vector, second path lookup or edge-sized scratch.
+class FileEdgeBuilder {
+public:
+    void append(GraphLink& edge, std::uint32_t id, FileEdges& out, FileEdges& in) {
+        edge.owner = std::exchange(out.tail_, id);
+        edge.destination = std::exchange(in.tail_, id);
+        ++out.count_;
+        ++in.count_;
+        ++connected_;
+    }
+
+    void finish(SourceGraph& graph) const {
+        graph.file_edges.resize(connected_ * 2);
+        auto* next = graph.file_edges.data();
+        const auto drain = [&](auto& paths, std::uint32_t GraphLink::*slot) {
+            for (auto& [path, list] : paths) {
+                list.first_ = next;
+                next += list.count_;
+                auto* cursor = next;
+                auto id = std::exchange(list.tail_, GraphLink::absent);
+                while (id != GraphLink::absent) {
+                    *--cursor = id;
+                    id = std::exchange(graph.links[id].*slot, GraphLink::absent);
+                }
+            }
+        };
+        drain(graph.incoming, &GraphLink::destination);
+        drain(graph.outgoing, &GraphLink::owner);
+    }
+
+private:
+    std::size_t connected_ = 0;
+};
+
 namespace {
 enum class LinkText { retain, discard };
 
@@ -433,6 +473,17 @@ void index_call_vertices(SourceGraph& graph) {
 SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
     const fs::path path = options.out_root / kGeneratedDir / "links.jsonl";
     SourceGraph graph;
+    FileEdgeBuilder files;
+    // Rows normally arrive in source order, with runs of same-file calls.
+    // Only reuse an exact, already validated map key. Unsorted input and
+    // disconnected rows still go through the ordinary validation path.
+    auto last_out = graph.outgoing.end();
+    auto last_in = graph.incoming.end();
+    const auto lookup = [](auto& paths, auto last, const std::string& key) {
+        if (last != paths.end() && last->first == key) return std::pair{last, true};
+        const auto pos = paths.lower_bound(key);
+        return std::pair{pos, pos != paths.end() && pos->first == key};
+    };
     const auto& empty = *graph.relation_labels.emplace().first;
     // Bounded construction scratch. Collisions only lose sharing, never
     // identity. No hash table survives on the resident reader.
@@ -479,16 +530,14 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         const std::string* source = nullptr;
         const std::string* destination = nullptr;
         if (link.line >= 1 && (link.status == "resolved" || link.status == "ok")) {
-            auto out = graph.outgoing.lower_bound(link.path);
-            auto in = graph.incoming.lower_bound(link.resolved_path);
-            if (((out != graph.outgoing.end() && out->first == link.path) || relative_source_path(link.path)) &&
-                ((in != graph.incoming.end() && in->first == link.resolved_path) || relative_source_path(link.resolved_path))) {
-                out = graph.outgoing.try_emplace(out, link.path);
-                in = graph.incoming.try_emplace(in, link.resolved_path);
-                out->second.push_back(index);
-                in->second.push_back(index);
-                source = &out->first;
-                destination = &in->first;
+            const auto [out, known_source] = lookup(graph.outgoing, last_out, link.path);
+            const auto [in, known_target] = lookup(graph.incoming, last_in, link.resolved_path);
+            if ((known_source || relative_source_path(link.path)) &&
+                (known_target || relative_source_path(link.resolved_path))) {
+                last_out = known_source ? out : graph.outgoing.try_emplace(out, link.path);
+                last_in = known_target ? in : graph.incoming.try_emplace(in, link.resolved_path);
+                source = &last_out->first;
+                destination = &last_in->first;
             }
         }
         const bool connected = source != nullptr;
@@ -509,7 +558,8 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         graph.links.push_back({*source, kind, display, spelling(link.target),
             status, *destination, spelling(link.source_symbol), resolution(link),
             link.line, link.target_start_line, link.target_end_line, link.source_start_line});
-        const auto& edge = graph.links.back();
+        auto& edge = graph.links.back();
+        if (connected) files.append(edge, index, last_out->second, last_in->second);
         if (!edge.source_symbol.empty() && (edge.kind == "source-call" || edge.kind == "source-construct"))
             graph.calls_by_owner.push_back(index);
         if (connected && !edge.source_symbol.empty() &&
@@ -528,6 +578,7 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
             const auto end = bytes.find('\n', start);
             const auto line = bytes.substr(start, end - start);
             if (line.find_first_not_of(" \t\r") != line.npos) append(line);
+            else graph.skipped_blank_row = true;
             if (end == bytes.npos) break;
             start = end + 1;
         }
@@ -541,6 +592,7 @@ SourceGraph read_graph(const RuntimeOptions& options, LinkText text) {
         }
         for_each_jsonl_line_if_exists(path, append);
     }
+    files.finish(graph);
     // Keep consumer order stable within a declaration, independent of
     // the order used by file inspection and its pagination cursors.
     std::sort(graph.named_callers.begin(), graph.named_callers.end(), [&](auto a, auto b) {

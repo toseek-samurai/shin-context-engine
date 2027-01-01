@@ -11,6 +11,7 @@
 #include "shin/observer/local_registry.h"
 #include "shin/observer/model_usage.h"
 #include "shin/observer/local_telemetry.h"
+#include "shin/observer/local_refresh_stages.h"
 #include "shin/observer/resident_retention.h"
 #include "local_startup.h"
 #include "local_refresh_pool.h"
@@ -133,6 +134,7 @@ struct Resident {
     SelectionDemand selection_demand;
     bool retiring_selection = false;
     bool cache_requested = false;
+    bool opening_helper = false;
     bool unconfirmed() const { return preload != Preload::none && preload != Preload::confirmed; }
     Scope scope = Scope::current;
     bool ready = false;
@@ -571,7 +573,9 @@ public:
             std::string message;
             if (const auto* advice = refresh_recovery(code)) {
                 message = advice->message;
-            } else if (code == "refresh-timeout") {
+            } else if (code == "source-cache-busy") {
+                message = "Another operation is using the private search cache. Shin will retry verification automatically.";
+            } else if (verification_timeout(code)) {
                 message = std::string("This refresh exceeded its worker deadline. The service will retry qualification automatically.") + refresh_retry_advice;
             } else if (code == "route-revision-conflict") {
                 message = "Project settings changed and require owner review. Previous index preserved. "
@@ -759,6 +763,7 @@ private:
             // reader being replaced does not cancel it. Authority/lifecycle
             // retirement still stops the owned worker, with no automatic replay.
             const bool reader_loss = code == "project-updating" || code == "resident-disconnected" ||
+                retryable_preparation(code) ||
                 code == "client-disconnected" || code == "service-timeout";
             if (client->session_operation() && reader_loss) continue;
             client->account_selection_wait();
@@ -994,13 +999,22 @@ private:
             if (payload.dump().size() + 1 > request_limit) payload.erase("live_qualification");
         }
         if (payload.dump().size() + 32 <= request_limit) payload["retain_on_change"] = true;
-        // Offer one helper for a large private image or the ordered
-        // artifact stream. A burst of cold requests cannot multiply it.
+        // A completed reader returns the helper even when the other opening
+        // is still serial. A waiting startup may borrow it from its own
+        // verification budget while one execution slot is still free.
+        const bool waiting = startup_revision && std::ranges::any_of(connections, [&](const auto& client) {
+            return client->root == request.root && client->method == "query" && client->admission_pending &&
+                !client->done && Clock::now() < client->deadline;
+        });
         if ((startup_revision || (demanded && payload.contains("live_qualification"))) && !resident_memory_limited &&
-            refreshes.idle() && active_workers() == 0 &&
-            std::ranges::all_of(residents, [](const auto& entry) { return entry.second->ready; }) &&
-            payload.dump().size() + 32 <= request_limit)
+            refreshes.idle() && (waiting ? active_workers() < worker_limit : active_workers() == 0) &&
+            std::ranges::all_of(residents, [&](const auto& entry) {
+                const auto& other = *entry.second;
+                return other.ready || (waiting && other.startup_revision && !other.opening_helper);
+            }) && payload.dump().size() + 32 <= request_limit) {
             payload[startup_revision ? "parallel_cache" : "parallel_audit"] = true;
+            reader->opening_helper = true;
+        }
         reader->process.send(payload, Clock::now() + std::chrono::seconds(1));
         residents.emplace(root, std::move(reader));
     }
@@ -1275,8 +1289,8 @@ private:
             [](const auto& client) { return client->admission_pending || client->selecting(); }));
     }
 
-    // A timed-out root can retain one unexecuted query, even if several
-    // requests were already queued when the timeout arrived. Keep the oldest
+    // A recovering root can retain one unexecuted query, even if several
+    // requests were already queued when preparation failed. Keep the oldest
     // request's original deadline. Ordinary execution FIFO is independent.
     bool can_wait_for_retry(const Connection& client) const {
         if (!client.admission_pending && waiting_requests() >= waiting_limit) return false;
@@ -1436,6 +1450,10 @@ private:
                         error->second.code != "project-updating" && error->second.code != "resident-disconnected") {
                         project["active_issue"] = true;
                         project["error_code"] = error->second.code;
+                        if (retryable_preparation(error->second.code) && !project_blockers.contains(root)) {
+                            project["recovering"] = true;
+                            project["next_action"] = "wait-for-background-refresh";
+                        }
                         if (!error->second.diagnostic.is_null()) project["validation_diagnostic"] = error->second.diagnostic;
                     }
                     const auto blocker = project_blockers.find(root);
@@ -1500,16 +1518,23 @@ private:
             throw Error("service-executable-changed", "Restart the service after replacing the native executable.");
         if (const auto error = enrollment_errors.find(found->first); error != enrollment_errors.end())
             throw Error(error->second, "Project enrollment requires attention.");
-        if (const auto error = resident_errors.find(found->first); error != resident_errors.end() &&
-            error->second.code != "project-updating" && error->second.code != "resident-disconnected")
-            throw error->second;
+        const auto reader_error = resident_errors.find(found->first);
+        const bool reader_retryable = reader_error != resident_errors.end() &&
+            retryable_preparation(reader_error->second.code);
+        if (reader_error != resident_errors.end() && !reader_retryable &&
+            reader_error->second.code != "project-updating" && reader_error->second.code != "resident-disconnected")
+            throw reader_error->second;
         const auto blocker = project_blockers.find(found->first);
-        if (blocker != project_blockers.end()) {
-            // Only a fresh query can ask to wait out a transient timeout.
+        if (blocker != project_blockers.end() || reader_retryable) {
+            // A more recent project refusal takes precedence over a previous
+            // warmup failure. A failed reader grants no serving authority.
+            const auto& code = blocker != project_blockers.end()
+                ? blocker->second.at("code").get_ref<const std::string&>() : reader_error->second.code;
+            // Only a fresh query can ask to wait out a transient preparation failure.
             // Keep the blocker (and any original deadline) until the normal
             // watch qualifies. Status, snapshot reads and hard failures stay
             // immediate. A scheduling hint never starts or replays execution.
-            if (blocker->second.at("code") == "refresh-timeout" && !client.executed &&
+            if (retryable_preparation(code) && !client.executed &&
                 client.snapshot.empty() && can_wait_for_retry(client)) {
                 if (command == "query") {
                     wait_for_admission(client, AdmissionWait::preparation, true);
@@ -1520,12 +1545,13 @@ private:
                 if (command == "status" && !request.value("wait_for_ready", true)) {
                     // Only a bound, authorized route with available waiting
                     // capacity may advertise a query. A probe takes no slot.
-                    record_result(client, {{"error_code", "refresh-timeout"}, {"readiness_pending", true}});
-                    throw Error("refresh-timeout", "Verification timed out. One fresh query can wait for the automatic retry.",
+                    record_result(client, {{"error_code", code}, {"readiness_pending", true}});
+                    throw Error(code, "Verification is pending. One fresh query can wait for the automatic retry.",
                                 preparation_diagnostic(client));
                 }
             }
-            throw Error(blocker->second.at("code"), blocker->second.at("message"),
+            if (blocker == project_blockers.end()) throw reader_error->second;
+            throw Error(code, blocker->second.at("message"),
                         blocker->second.value("diagnostic", Json()));
         }
         const bool wait_for_ready = command != "status" || request.value("wait_for_ready",true);
@@ -1797,11 +1823,17 @@ private:
                     client.done = true; wake_admissions(); return;
                 }
                 const auto blocker = project_blockers.find(client.root.string());
+                const auto reader_error = resident_errors.find(client.root.string());
                 if (preparing && blocker != project_blockers.end()) {
                     const auto& error = blocker->second;
                     record_result(client, {{"error_code", error.at("code")}});
                     client.output = failure(client.request_id, error.at("code"), error.at("message"),
                                             error.value("diagnostic", Json())).dump() + '\n';
+                } else if (preparing && reader_error != resident_errors.end() &&
+                           retryable_preparation(reader_error->second.code)) {
+                    const auto& error = reader_error->second;
+                    record_result(client, {{"error_code", error.code}});
+                    client.output = failure(client.request_id, error.code, error.what(), error.diagnostic).dump() + '\n';
                 } else {
                     // Recording the request closes its last admission interval.
                     const auto last_wait = client.intervals.current();

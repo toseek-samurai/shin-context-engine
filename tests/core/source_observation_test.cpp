@@ -604,7 +604,7 @@ void medium_audit_matches_serial_discovery(const fs::path& parent) {
     VerifiedSnapshot hints;
     const auto initial = ProjectFiles::scan(profile, root);
     for (const auto& path : initial.sources.paths)
-        hints.source_facts.emplace(path, "never use this digest");
+        hints.source_facts.emplace(path, SIZE_MAX); // An audit must use only the key.
     expect(has_large_project_classification(root) && !has_large_project_classification(root / "src"),
            "medium audit did not isolate warm classifications by root");
     fs::rename(root / "lib-9/file-3", root / "lib-9/new");
@@ -691,7 +691,7 @@ void wide_reconciliation_matches_serial_discovery(const fs::path& parent) {
     const auto original = read(ProjectFiles::Scan::full, 1);
     expect(has_large_project_classification(root) && !has_large_project_classification(root.parent_path()) &&
            !has_large_project_classification(root / "group-93"), "another root supplied warm scheduling hints");
-    for (const auto& path : original.first.sources.paths) published.source_facts.emplace(path, "unused digest");
+    for (const auto& path : original.first.sources.paths) published.source_facts.emplace(path, SIZE_MAX);
     expect(compare() == original.second, "warm sibling lookup changed the inventory");
     // A late mismatch must release just the provisional names from this
     // directory. Later siblings may reuse that space immediately.
@@ -753,9 +753,9 @@ void wide_reconciliation_matches_serial_discovery(const fs::path& parent) {
     expect(!changed.contains("group-96/file-0") && changed.at("group-95/new.md") == "new" &&
            changed.contains("group-94/FILE-0") && !changed.contains("group-94/file-0") &&
            changed.at("group-93/file-0") == "edit", "a published name concealed a live edit or type change");
-    published.source_facts.emplace("../outside", "invalid");
-    published.source_facts.emplace(std::string("group-93/\0alias", 15), "invalid");
-    published.source_facts.emplace("group-93/file-0/child", "stale");
+    published.source_facts.emplace("../outside", SIZE_MAX);
+    published.source_facts.emplace(std::string("group-93/\0alias", 15), SIZE_MAX);
+    published.source_facts.emplace("group-93/file-0/child", SIZE_MAX);
     expect(cold(2).second == changed, "invalid or conflicting names affected the cold selection");
     const auto edit_after_selection = [&](ProjectFiles::Scan mode, const char* rule) {
         bool edited = false, refused = false;

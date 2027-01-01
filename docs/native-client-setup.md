@@ -757,9 +757,12 @@ follow-up, include the original `request_trace.request_id` as
 `parent_request_id`. See [parallel MCP searches](https://github.com/toseek-samurai/shin-context-engine/blob/main/docs/cli.md#parallel-mcp-searches).
 
 After a background timeout, `shin_status` can return `state=preparing`,
-`reason_code=refresh-timeout` and `query_available=true`. Submit one useful
+`reason_code=refresh-timeout` and `query_available=true`. The same recovery
+applies to `source-discovery-timeout`, `resident-preparation-timeout`
+and a temporarily occupied search cache (`source-cache-busy`) when the
+service reports `query_available=true`. Submit one useful
 `shin_query`. It can wait for verification within the usual 20-second budget.
-The status check reserves no capacity. Only one query per timed-out project
+The status check reserves no capacity. Only one query per affected project
 can wait for recovery. If the slot is occupied or the query cannot finish
 waiting, continue with authorized direct sources and try again at a later
 work checkpoint. Avoid polling, reconnecting the project or changing its

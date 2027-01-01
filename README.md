@@ -1,6 +1,6 @@
 # <img src="docs/images/shin-logo.png" align="absmiddle" width="48" height="48" alt="Shin logo"> Shin Context Engine
 
-[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.180)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52946699697)
+[![Preview build and tests](https://github.com/toseek-samurai/shin-context-engine/actions/workflows/ci.yml/badge.svg?branch=v2.0.5-dev.181)](https://github.com/toseek-samurai/shin-context-engine/actions/runs/53053448209)
 
 **Local code and documentation context for coding agents.**
 
@@ -14,8 +14,8 @@ Two can run at once while two wait.
 Local retrieval needs no account, model download, embedding service or cloud
 inference API. Your coding agent keeps its own model and workflow.
 
-**[Download preview 2.0.5-dev.180](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.180)** ·
-[Release notes](docs/releases/v2.0.5-dev.180.md) · [Documentation](docs/README.md) ·
+**[Download preview 2.0.5-dev.181](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.181)** ·
+[Release notes](docs/releases/v2.0.5-dev.181.md) · [Documentation](docs/README.md) ·
 [Connect your agent](docs/native-client-setup.md)
 
 <p align="center">
@@ -28,19 +28,17 @@ Storefront sample project · [File relationships](docs/images/README.md#file-rel
 
 ### Next preview in source
 
-The [dev.181 candidate](docs/releases/v2.0.5-dev.181.md) can show the
-start of a large method and trace a Java HTTP handler to the code it calls.
+The [dev.182 candidate](docs/releases/v2.0.5-dev.182.md) improves cold starts
+and helps reviewers trace a change to its callers and related tests.
 
-### What's new in dev.180
+### What's new in dev.181
 
-- **Find the test behind a behavior.** Ask which test rejects an overweight
-  parcel. Shin can show both the test declaration and a distant assertion.
-- **Trace a request across projects.** [Compare an HTTP client, an OpenAPI
-  specification and a handler](docs/native-client-setup.md#follow-an-http-request-through-openapi)
-  using a snapshot from each project.
-- **Explore the code graph.** In Monitor, open **Projects**, select a project
-  and choose **Code graph**. Use **Show nested links** to find connections
-  deeper in the project.
+- **Find a definition in a large file.** Ask where a method is defined to see
+  its declaration and opening lines. Read further on the same snapshot.
+- **Trace a Java HTTP request.** Follow a Spring handler through local helpers
+  to the code that reads stored data or resolves the caller's identity.
+- [Compare an HTTP client, an OpenAPI specification and a handler](docs/native-client-setup.md#follow-an-http-request-through-openapi)
+  across projects using a snapshot from each one.
 
 > [!IMPORTANT]
 > **Before upgrading to dev.171 or later**, review your project exclusions. Shin
@@ -52,7 +50,7 @@ start of a large method and trace a Java HTTP handler to the code it calls.
 On **macOS 15+ with Apple Silicon**, install the versioned native kit:
 
 ```sh
-curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.180/install.sh | sh
+curl -fsSL https://github.com/toseek-samurai/shin-context-engine/releases/download/v2.0.5-dev.181/install.sh | sh
 open "$HOME/.local/opt/shin-local/Shin Monitor.app"
 ```
 

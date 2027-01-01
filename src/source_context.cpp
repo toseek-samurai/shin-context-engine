@@ -927,7 +927,6 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         }
         const auto& materialized = read(path);
         const auto& content = materialized.text;
-        const auto offsets = source_line_offsets(content);
         bool excerpt = false;
         if (!selected_only && !incoming_terms && first == 0 && link->kind == "source-import" &&
             content.size() > kRelatedFileBytes && !query.empty()) {
@@ -948,6 +947,9 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
             }
         }
         const bool ranged = first > 0;
+        // An import may be omitted, already covered or delivered whole.
+        // Only a range needs random access to line starts.
+        const auto offsets = ranged ? source_line_offsets(content) : std::vector<std::size_t>{};
         const auto text = ranged ? source_physical_view(content, offsets, first, last) : std::string_view(content);
         const auto begin = ranged ? offsets.at(static_cast<std::size_t>(first - 1)) : 0;
         const auto end = begin + text.size();
@@ -992,7 +994,7 @@ Json collect_source_context(const RuntimeOptions& options, const std::string& sn
         if (text.size() > kRelatedFileBytes) { omit_related(ranged ? "related-range-too-large" : "related-file-too-large"); return; }
         ++attempted_related;
         const auto end_line = ranged ? static_cast<std::size_t>(last) : content.empty() ? std::size_t{1} :
-            static_cast<std::size_t>(std::upper_bound(offsets.begin(), offsets.end(), content.size() - 1) - offsets.begin());
+            1 + static_cast<std::size_t>(std::count(content.begin(), content.end() - 1, '\n'));
         const auto span_hash = fnv1a64(text);
         if (declaration && span_hash != declaration->span_hash)
             throw_index_error("source-read-span-mismatch", "Selected span does not match its source bytes.", false);

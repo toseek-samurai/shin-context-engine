@@ -3,8 +3,10 @@
 struct GraphLayout {
     struct Island { ImVec2 point; float radius; std::size_t degree = 0; };
     std::vector<Island> islands;
+    graph_ui::MapReview review;
     ImVec2 bounds{};
     void arrange(const graph_ui::Map& page) {
+        review = graph_ui::MapReview(page);
         islands.assign(page.groups.size(), {});
         std::vector<std::size_t> order;
         for (auto edge : page.flows) {
@@ -161,8 +163,9 @@ void MapCanvas::layer(const graph_ui::Map& page, const GraphLayout& layout, MapT
     const bool touring = graph_window.tour.active();
     for (auto it = page.flows.rbegin(); it != page.flows.rend(); ++it) {
         const auto from = project(islands[it->from].point), to = project(islands[it->to].point);
-        const bool connected = it->from == active || it->to == active;
-        const auto color = connected ? selected_color : blue;
+        const bool cycle = layout.review.in_cycle(active, it->from) && layout.review.in_cycle(active, it->to);
+        const bool connected = cycle || it->from == active || it->to == active;
+        const auto color = cycle ? amber : connected ? selected_color : blue;
         const float strength = std::min(1.f, std::log2(1.f + float(it->weight)) / 8);
         const float dx = to.x - from.x, dy = to.y - from.y;
         const ImVec2 bend{(from.x + to.x) / 2 - dy * .20f, (from.y + to.y) / 2 + dx * .20f};

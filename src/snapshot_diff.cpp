@@ -176,10 +176,9 @@ void append_record_changes(const VerifiedSnapshot& from, const VerifiedSnapshot&
     }
 }
 
-Json compare_digest_maps(const std::map<std::string, std::string>& from,
-                         const std::map<std::string, std::string>& to,
-                         int detail_limit,
-                         MapChangeSummary& summary) {
+template<class Map, class Equal = std::equal_to<>>
+Json compare_maps(const Map& from, const Map& to, int detail_limit,
+                  MapChangeSummary& summary, Equal equal = {}) {
     Json details = Json::array();
     auto left = from.begin();
     auto right = to.begin();
@@ -203,7 +202,7 @@ Json compare_digest_maps(const std::map<std::string, std::string>& from,
             append("added", right->first);
             ++right;
         } else {
-            if (left->second != right->second) {
+            if (!equal(left->second, right->second)) {
                 append("changed", left->first);
             }
             ++left;
@@ -264,15 +263,22 @@ int run_snapshot_diff(const std::vector<std::string>& args) {
         MapChangeSummary row_count_summary;
         MapChangeSummary source_summary;
         MapChangeSummary source_fact_summary;
-        Json metadata_changes = compare_digest_maps(from_metadata, to_metadata, options.limit,
-                                                     metadata_summary);
-        Json row_count_changes = compare_digest_maps(json_object_digests(from.row_counts),
-                                                      json_object_digests(to.row_counts), options.limit,
-                                                      row_count_summary);
-        Json source_changes = compare_digest_maps(from.sources, to.sources, options.limit,
-                                                   source_summary);
-        Json source_fact_changes = compare_digest_maps(from.source_facts, to.source_facts,
-                                                        options.limit, source_fact_summary);
+        Json metadata_changes = compare_maps(from_metadata, to_metadata, options.limit, metadata_summary);
+        Json row_count_changes = compare_maps(json_object_digests(from.row_counts),
+                                              json_object_digests(to.row_counts), options.limit, row_count_summary);
+        // Only a diff needs canonical row contents. Resolve the two positions
+        // independently so a reorder alone cannot look like an edit.
+        const auto compare_sources = [&](const char* field, const auto& before, const auto& after,
+                                         MapChangeSummary& summary) {
+            const auto& left = from.manifest.at(field);
+            const auto& right = to.manifest.at(field);
+            return compare_maps(before, after, options.limit, summary, [&](auto a, auto b) {
+                return left.at(a).dump() == right.at(b).dump();
+            });
+        };
+        Json source_changes = compare_sources("sources", from.sources, to.sources, source_summary);
+        Json source_fact_changes = compare_sources("source_fact_sources", from.source_facts, to.source_facts,
+                                                   source_fact_summary);
 
         Json file_changes = Json::array();
         int files_added = 0;

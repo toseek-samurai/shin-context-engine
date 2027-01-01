@@ -255,8 +255,7 @@ void MemberQuestion::refine(const RuntimeOptions& options, std::string_view ques
                 return other->symbol_name == fact.symbol_name;
             }) != 1) return false;
         if (offsets.empty()) {
-            offsets = source_line_offsets(masked);
-            offsets.push_back(masked.size());
+            offsets = source_line_offsets(masked, LineEnd::append);
         }
         if (fact.start_line < 1 || fact.end_line < fact.start_line || fact.end_line - fact.start_line >= MethodOpening::member_lines ||
             static_cast<std::size_t>(fact.end_line) >= offsets.size()) return false;

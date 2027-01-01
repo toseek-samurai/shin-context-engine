@@ -21,6 +21,13 @@ public:
     // The reader is valid only during the visit. Verify the opened file again
     // before accepting the caller's copy. Missing or oversized images are misses.
     bool read_image(const ReadImage& visit) const;
+    // A detached copy-on-write file can outlive the slot and its lock.
+    // The caller must still validate the SQLite image and its publication.
+    struct ReaderImage {
+        std::size_t size;
+        ReadRange read;
+    };
+    std::optional<ReaderImage> clone_for_reader(SteadyClock::time_point deadline) const;
     std::optional<std::string> load() const {
         std::optional<std::string> result;
         read_image([&](std::size_t size, const ReadRange& read) {

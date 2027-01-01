@@ -269,6 +269,22 @@ void check_candidate_plans() {
     };
     std::set<int> common;
     for (int i = 0; i < 2000; ++i) common.insert(i);
+    struct Counted : std::set<int> {
+        mutable int probes = 0;
+        bool contains(int id) const {
+            ++probes;
+            return std::set<int>::contains(id);
+        }
+    };
+    Counted rare, frequent;
+    rare.insert({0, 1024, 2001});
+    frequent.insert(common.begin(), common.end());
+    CandidatePlan<Counted> intersection({&frequent, &rare}, 2);
+    CandidateIds selected;
+    intersection.execute(selected);
+    if (intersection.strategy() != CandidateStrategy::probe || selected != CandidateIds{0, 1024} ||
+        rare.probes != 0 || frequent.probes != 3)
+        throw std::runtime_error("intersection must only verify the remaining votes");
     check({{0, 2001}, {}, common, {1, 2001}}, 2);
     const int high = std::numeric_limits<int>::max();
     check({{high, 1}, {high, 2}}, 2);

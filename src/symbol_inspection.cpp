@@ -267,7 +267,7 @@ void inspect_symbols(const RuntimeOptions& options, InspectionInputs& files, con
     else {
         std::size_t remaining = 2048;
         for (const auto* decl : targets) {
-            auto chains = symbol_chains(*graph, path, decl->name, 3, remaining, decl->start_line);
+            auto chains = symbol_chains(*graph, path, decl->name, 3, remaining, decl->start_line, true);
             if (chains.at("budget_exhausted") == true) rows.gaps.insert("chain-work-limit");
             if (chains.at("distinct_owners_by_hop")[1] == 0) continue;
             rows.add({{"role", "indirect"}, {"name", decl->name}, {"line", decl->line},

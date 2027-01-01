@@ -65,7 +65,13 @@ public:
             return;
         case CandidateStrategy::probe:
             if (lists_.size() == required_) {
-                for (int row : *lists_.front()) if (matches(row)) result.insert(row);
+                // The shortest posting already supplied this vote. A full
+                // intersection only needs to probe the other lists.
+                for (int row : *lists_.front()) {
+                    if (std::all_of(lists_.begin() + 1, lists_.end(),
+                                    [row](const Rows* rows) { return contains(*rows, row); }))
+                        result.insert(row);
+                }
             } else {
                 merge_votes(result, lists_.size() - required_ + 1, true);
             }

@@ -20,6 +20,28 @@ void expect(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error("source-read: " + message);
 }
 
+void line_offset_parity() {
+    const auto check = [](std::string_view text) {
+        std::vector<std::size_t> expected{0};
+        for (std::size_t i = 0; i < text.size(); ++i)
+            if (text[i] == '\n') expected.push_back(i + 1);
+        expect(source_line_offsets(text) == expected, "physical line starts differ");
+        expected.push_back(text.size());
+        expect(source_line_offsets(text, LineEnd::append) == expected, "missing end sentinel");
+    };
+    check({});
+    check("a\r\n\r\n\n");
+    check(std::string_view("a\0b\nc\0\n", 7));
+    check(std::string(262144, '\n'));
+    check(std::string(262144, 'a'));
+    for (const auto width : {1, 4, 15, 16, 17, 63, 128, 4097}) {
+        std::string input(5 + width * 33, 'x');
+        for (std::size_t i = 2; i < input.size(); i += width) input[i] = '\n';
+        for (int shift = 0; shift <= 4; ++shift)
+            check(std::string_view(input).substr(shift, width * 32));
+    }
+}
+
 template <typename Callback>
 void rejects(Callback callback, const std::string& code = "") {
     try { callback(); }
@@ -543,6 +565,7 @@ void whole_file_exact_text_and_limits(const fs::path& parent) {
 int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::runtime_error("expected fixture parent");
+        shin::context::line_offset_parity();
         shin::context::exact_bodies(argv[1]);
         shin::context::objective_c_bodies(argv[1]);
         shin::context::request_checks(argv[1]);

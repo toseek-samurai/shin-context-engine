@@ -3,6 +3,8 @@
 #include "shin/observer/local_service.h"
 #include "shin/observer/local_status.h"
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <iterator>
 #include <utility>
 #include <string_view>
@@ -51,6 +53,7 @@ struct Cluster {
 };
 struct Flow { std::size_t from, to, weight; };
 struct Map {
+    static constexpr std::size_t capacity = 24;
     std::vector<Cluster> groups;
     std::vector<Flow> flows;
     std::size_t files = 0, links = 0, pairs = 0, offset = 0, total = 0;
@@ -66,6 +69,34 @@ struct Map {
         if (!branch.empty()) return portal;
         for (std::size_t i = 0; i < groups.size(); ++i) if (groups[i].outside()) return i;
         return 0;
+    }
+};
+
+// Derived exclusively from the displayed directed pairs. A folder may
+// aggregate different files on the two legs of a return path.
+struct MapReview {
+    using Neighbors = std::bitset<Map::capacity>;
+    std::array<Neighbors, Map::capacity> incoming{}, outgoing{}, reachable{};
+    std::size_t most_incoming = 0;
+
+    explicit MapReview(const Map& page) {
+        for (const auto& edge : page.flows) {
+            incoming.at(edge.to).set(edge.from);
+            outgoing.at(edge.from).set(edge.to);
+        }
+        reachable = outgoing;
+        for (std::size_t k = 0; k < page.groups.size(); ++k) {
+            most_incoming = std::max(most_incoming, incoming[k].count());
+            for (std::size_t i = 0; i < page.groups.size(); ++i)
+                if (reachable[i][k]) reachable[i] |= reachable[k];
+        }
+    }
+    MapReview() = default;
+    bool in_cycle(std::size_t a, std::size_t b) const {
+        return reachable[a][b] && reachable[b][a];
+    }
+    bool high_fan_in(std::size_t i) const {
+        return most_incoming > 1 && incoming[i].count() == most_incoming;
     }
 };
 enum class Operation { search, inspect, preview, map };
@@ -104,7 +135,7 @@ inline Map decode_map(const Json& inventory, const Request& job, const Pin& pin)
     const auto& data = inventory.at("analysis");
     require(data.at("view") == "project-map" && data.at("offset") == job.offset &&
             data.at("scope") == "indexed-static-groups" && data.at("items").is_array() &&
-            data.at("items").size() <= 24 && data.at("edges").is_array() && data.at("edges").size() <= 64);
+            data.at("items").size() <= Map::capacity && data.at("edges").is_array() && data.at("edges").size() <= 64);
     Map map;
     map.files = data.at("files").get<std::size_t>();
     map.links = data.at("links").get<std::size_t>();

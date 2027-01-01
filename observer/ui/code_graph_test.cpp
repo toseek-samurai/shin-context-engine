@@ -22,6 +22,25 @@ Json edge(const std::string& other, bool inbound, const std::string& kind, int l
             {"source_path", inbound ? other : "core.ts"}, {"target_path", inbound ? "core.ts" : other},
             {"source_line", line}, {"path", other}};
 }
+void page_review() {
+    Map page;
+    page.groups.resize(Map::capacity);
+    page.flows = {{0, 1, 500}, {0, 2, 1}, {1, 3, 1}, {2, 3, 1}, {3, 23, 7}, {23, 4, 6},
+                  {4, 3, 1}, {5, 6, 2}, {6, 5, 2}};
+    page.groups[1].incoming = 900;
+    const MapReview view(page);
+    check(view.in_cycle(3, 4) && view.in_cycle(23, 23) && view.in_cycle(6, 5) &&
+          !view.in_cycle(1, 3) && !view.in_cycle(3, 6) && !view.in_cycle(0, 0),
+          "only visible, mutually reachable groups form a cycle");
+    check(view.high_fan_in(3) && !view.high_fan_in(1) && view.incoming[3].count() == 3 &&
+          view.outgoing[0].count() == 2, "count groups, not sites or off-page links");
+    page.flows = {{0, 1, 2}, {1, 2, 1}};
+    const MapReview next(page);
+    check(!next.in_cycle(23, 23) && !next.high_fan_in(1), "no stale cycles or single-link hotspots");
+    page.flows.insert(page.flows.end(), {{2, 1, 3}, {0, 2, 7}});
+    const MapReview ties(page);
+    check(ties.high_fan_in(1) && ties.high_fan_in(2), "equally connected groups");
+}
 void pages() {
     const Pin pin{"root", "project", "workspace", "binding", "snapshot"};
     const Focus focus{"core.ts", {}, {}};
@@ -303,6 +322,7 @@ void live(const char* home, const char* root) {
 int main(int argc, char** argv) {
     try {
         pages();
+        page_review();
         tours();
         branch_points();
         cancellation();

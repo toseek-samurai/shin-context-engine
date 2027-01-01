@@ -2334,8 +2334,9 @@ An automatic project can reuse work from its last qualified snapshot within
 the same kit. A new kit always rebuilds from source. The refresh worker
 checks the binding, policy, executable, snapshot and manifest before opening
 the previous private search image. The qualification receipt binds the image
-length and ordered SHA-256 block digests. The worker verifies the pinned
-file before copying it into a temporary SQLite database. Missing or damaged
+length and ordered SHA-256 block digests. The incremental writer verifies the
+pinned file before copying it into a writable temporary SQLite database.
+The detached reader path described below never supplies a writer. Missing or damaged
 derived data takes the ordinary full path. Unsafe paths and changes during
 verification still fail closed.
 
@@ -2768,13 +2769,24 @@ manifest byte for byte with the admitted copy and rechecks all file
 identities. This avoids parsing the same large manifest at every gate.
 The idle checkpoint retains neither the manifest bytes nor a parsed copy.
 
-Admission streams `links.jsonl` through the snapshot verifier. It decodes
-every row, buffering only a row split across reads, with the same generated
-row limit as the index reader. Only distinct local link targets survive
-the scan. Their existence is checked after the graph size, identity and
-content hash match the observation, then again at the closing fence.
-Both resolved and broken references remain dependencies. The graph never
-needs a second full in-memory copy for admission.
+Snapshot verification validates each source path and records its position
+in the manifest array. Directory predictions use only the keys. Only
+`snapshot-diff` needs canonical row contents. It compares matching paths
+at their respective positions, including fields outside the content hash.
+
+A full automatic reader uses the parsed manifest and immutable graph from
+its own verified load for admission. This requires the same route, manifest
+observation, snapshot ID and link file fingerprint. Reopening the same
+publication creates a distinct observation. Admission rejects blank records
+even if graph navigation would skip them. It rechecks the live manifest
+bytes and file identities and probes every distinct local target, including
+broken references. The closing inventory and full source and artifact byte
+checks still run before the session can serve requests.
+
+Publishers and document-only sessions stream `links.jsonl` during admission,
+buffering only a row split across reads. They check its size, identity and
+hash before consulting any target. Only the distinct dependencies survive
+this pass. Neither route uses an edge's declared status as proof of existence.
 
 The worker loads the published snapshot within the configured size limits.
 It verifies both output trees and their common inputs before and after
@@ -3270,10 +3282,12 @@ still run. The digest never enters a project, public request, history or disk
 cache. A normal worker refusal drops only that project's idle checkpoint.
 A hard timeout invalidates the worker's native watches and requires fresh
 content checks. A service restart also clears every comparison digest.
-While a project has a `refresh-timeout` blocker, its oldest waiting fresh
-query can request priority for the retry. Only one such query per affected
-root can occupy the four shared waiting slots. Extra queries for the same
-root receive the timeout immediately. The deadline remains anchored to the
+After a `refresh-timeout`, `source-discovery-timeout`,
+`resident-preparation-timeout` or `source-cache-busy`, the oldest waiting
+fresh query can request priority for the retry. Only one such query per
+affected root can occupy the four shared waiting slots. Extra queries for
+the same root receive the original refusal immediately. An occupied cache
+lock does not count as a timeout. The deadline remains anchored to the
 original request. A status probe can report the opportunity without reserving
 a slot. The service still requires qualification before dispatch and never
 replays executed work. Snapshot-bound reads and authority refusals remain immediate.
@@ -3363,11 +3377,11 @@ belongs to this reader and this lock. It cannot open a query session.
 
 The reader acknowledges its observation on its private channel. Once the
 publisher finishes cache transfer and starts qualification, the service may
-ask the waiting reader to copy the existing SQLite image and check its schema,
+ask the waiting reader to isolate the existing SQLite image and check its schema,
 pages and full-text index. This optional step cannot create the cache directory
 or lock file, recover pending writes or serve queries. It releases the image
-lock before waiting again. The copy uses SQLite's bounded page cache and
-temporary storage. Both acknowledgements share one 20-second deadline.
+lock before waiting again. The connection uses SQLite's bounded page cache
+and private temporary storage. Both acknowledgements share one 20-second deadline.
 
 The service sends the new snapshot and live check identity only after the
 reader acknowledges all requested work and publication succeeds. The reader
@@ -3389,12 +3403,12 @@ use ordinary admission within their original deadlines. A cancelled or
 failed publication never activates the reader.
 
 Successful preparation reports `publication_preloaded` with separate
-`preload-snapshot`, `preload-sources`, `preload-generation`, `preload-graph`
+`preload-snapshot`, `preload-sources`, `preload-graph`, `preload-generation`
 and `publication-wait` durations. The wait includes checking the committed
 binding. The remaining checks after confirmation still appear under
 `qualification-generation`, `reader-bindings` and `final-verification`.
 An optional `preload-cache` phase measures the attempt.
-`source_cache_preloaded` is true only when the reader consumed that copy.
+`source_cache_preloaded` is true only when the reader consumed that image.
 These phases overlap publication and are included in reader wall time.
 Use the request's `wait_ms` to measure admission latency.
 
@@ -3409,16 +3423,23 @@ A short search duration alone does not establish a fast cold response.
 On a cold automatic opening, `reader_preparation.source_audit_ms` measures
 the initial live source walk, content reads and closing inventory check.
 With `parallel_audit=true` it falls inside `qualification-snapshot`.
-Otherwise it falls inside `qualification-generation`. Compare the sum of
-the two phases across modes. Adding the nested duration would count it twice.
+Otherwise it falls inside `qualification-generation`. A full cold reader
+builds its graph during generation admission. The later `reader-bindings`
+phase reuses that graph. Compare the sum of all three phases across modes
+and versions. Adding the nested source duration would count it twice.
 
-An idle service can offer one helper to a cold automatic reader. For
-a sealed search image of at least 8 MiB the helper copies and checks
-the private image during qualification. The size is a scheduling hint.
+An idle service can offer one helper to a cold automatic reader. Once that
+reader is ready, a waiting startup query can use the helper while another
+startup reader opens serially. This requires a free execution slot, an idle
+refresh pool and no reader memory pressure. For a sealed search image of
+at least 8 MiB the helper prepares and checks the private image during
+qualification. The size is a scheduling hint.
 The service still checks the live inventory, generation and permissions.
 The reader requires a matching committed seal and a fresh pinned read
 before it can use the copy. It still checks every admitted source row.
 A failed speculative opening leaves normal cache verification in charge.
+If the required image copy runs out of time, the reader reports
+`source-discovery-timeout`. It does not rebuild the image on an expired budget.
 This work and the parallel source audit share the same helper slot.
 The helper counts against the verification worker limit. A single-worker
 opening stays serial.
@@ -3427,10 +3448,42 @@ The optional `reader_preparation.cache_overlap_ms` measures the helper's
 elapsed work on a prepared image, including any time the reader waited
 for it. The `reader-cache-join` phase records the wait alone. Do not add
 the helper duration to the reader total. Only `source_cache_preloaded`
-confirms that the reader actually used the copy.
+confirms that the reader actually used the prepared image.
+
+For existing images of at least 8 MiB, a reader can ask the filesystem
+for a private copy-on-write clone. On macOS it uses `fclonefileat` in the
+current user's private temporary directory and unlinks the clone as soon
+as it opens it. Linux can use `FICLONE` with an unnamed `O_TMPFILE`.
+Windows, smaller images and filesystems without clone support use the
+ordinary bounded SQLite backup. Neither path changes the database format.
+
+The clone must be a separate, private inode with no directory entry.
+The reader compares every byte with the pinned original in 64 KiB blocks
+and rechecks the file, directory and lock identities. It releases the
+original descriptor before serving queries. SQLite opens the detached
+main database read-only through a connection-local virtual filesystem.
+Only anonymous temporary files for query-local tables can spill through
+the system filesystem. Replacing or truncating the published file cannot
+change an open reader's bytes. Normal snapshot, authority and source
+checks still control whether that reader can serve a request.
+
+For both detached images and ordinary backups, Core checks the schema,
+connects the expected FTS5 table and runs `PRAGMA main.quick_check(1)`.
+The pinned SQLite runtime invokes the FTS5 `xIntegrity` method during
+this whole-database check. It compares indexed terms with the stored
+content. A separate FTS5 write command would repeat that scan. Publication
+keeps its own integrity checks. A matching receipt or seal alone cannot
+replace the reader's check. Only a single `ok` row followed by completion
+within the deadline passes. Header, binding, row and source checks follow.
+
+`reader_preparation.source_cache_cloned=true` identifies a restored reader
+using a filesystem clone. It can appear with or without speculative preload.
+When comparing the two paths, include integrity and query times as well as
+image preparation. An open clone can retain shared blocks from an older
+publication until its reader closes.
 
 For restored source indexes, `reader_preparation.cache_restore_ms` breaks
-down the work inside `reader-source-cache`. It records image copy or seal
+down the work inside `reader-source-cache`. It records image preparation or seal
 confirmation, SQLite and full-text integrity checks, row validation,
 freshness checks and terminology construction. A preloaded database ran
 its integrity checks earlier, so its restore has zero integrity time.
@@ -3442,9 +3495,22 @@ membership enumeration; selected-file metadata, links and environment checks
 still run. Missing, changed or unhealthy observation restores the full walk.
 An automatic qualification fingerprints each eligible file in a bounded,
 verified read. Any mismatch requires the ordinary checks.
-The qualification pass streams the verified artifacts into the reader's
-private backing and transfers ownership of the parsed manifest. Both use the
-same bounded read of each artifact.
+The qualification pass transfers the parsed manifest and streams verified
+artifacts into private storage. On macOS, an eligible artifact of at least
+8 MiB can use a separate copy-on-write file. The reader requires a private,
+single-link source, opens the clone exclusively in the user's private
+temporary directory and unlinks the clone before reading it. It hashes the
+original and compares the clone byte for byte in bounded blocks. Only the
+detached file can be mapped. The descriptor closes after mapping. Failure
+to create a clone selects the ordinary stream. A mismatch during verification
+rejects the load. Mixed snapshots retain the same file and total byte limits.
+
+`reader_preparation.snapshot_cloned_bytes` counts logical bytes held in
+detached artifact mappings when present. This metric is independent of the
+SQLite `source_cache_cloned` flag. Compare the full cold response and reader
+RSS as well as the snapshot phase. The filesystem can retain shared blocks
+until the old reader closes.
+
 Admission begins with a complete inventory and always ends with complete
 membership checks around source/output byte verification. This observation is
 not a persisted qualification certificate. Source bindings point into the held
@@ -3775,8 +3841,12 @@ retry rules. These intervals are scheduling floors. Publication still
 requires a matching second observation and all qualification checks.
 
 The private SQLite reader groups small reads in a window of up to 64 KiB per
-open image. It never shares bytes across handles or publications. Verification
-before and after transfer still covers the pinned image and source inventory.
+open image. On the backup path the one-pass input connection targets 128 KiB of page cache.
+Its limit is independent of the resident reader's search cache. Both
+connections use the same defensive settings, statement bounds and deadline
+checks. Each backup step transfers up to 256 pages. Verification before and
+after transfer still covers the pinned image and source inventory.
+Readers never share bytes across handles or publications.
 
 #### Executable identity
 

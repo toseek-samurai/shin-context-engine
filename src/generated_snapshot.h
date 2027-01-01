@@ -31,6 +31,9 @@ public:
     static std::shared_ptr<const GeneratedSnapshot> load_for_qualification(
         RuntimeOptions options, SnapshotLoadLimits limits, VerifiedSnapshot& observation,
         const ReaderSourceAudit& audit = {});
+    // Admission can borrow decoded relations only from the same verified
+    // load. A matching snapshot ID alone cannot establish that provenance.
+    bool owns_link_observation(const VerifiedSnapshot& observation) const;
 
     const RuntimeOptions& options() const noexcept { return options_; }
     const Json& manifest() const noexcept { return manifest_; }
@@ -41,6 +44,8 @@ public:
     IndexFreshness unassessed_freshness() const;
     const std::string& id() const noexcept { return id_; }
     std::uintmax_t payload_bytes() const noexcept { return payload_bytes_; }
+    // Logical payload in detached files, still charged to both load limits.
+    std::uintmax_t cloned_bytes() const noexcept;
     std::string_view file(const fs::path& path) const;
     bool contains(const fs::path& path) const;
     std::optional<std::vector<RowOffset>> row_offsets(const fs::path& path,
@@ -59,6 +64,8 @@ private:
     RuntimeOptions options_;
     Json manifest_;
     std::string id_;
+    std::weak_ptr<const std::string> qualification_manifest_;
+    FileFingerprint qualification_links_;
     std::unique_ptr<Backing> backing_;
     std::map<std::string, std::string_view> files_;
     std::map<std::string, SparseRowOffsets> row_indexes_;

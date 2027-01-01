@@ -6,6 +6,7 @@
 #include "generated_snapshot.h"
 #include "generated_row_decoder.h"
 #include "snapshot_verification.h"
+#include "source_relations.h"
 #include <exception>
 #include <future>
 
@@ -81,17 +82,21 @@ void verify_links(const RuntimeOptions& options, const Links& links) {
         if (observed_link_exists(options.profile.automatic_project_files, options.root, path) != exists) changed();
 }
 
-// The graph can be much larger than the set of paths whose existence
-// affects generation. Keep only a split row and the distinct dependencies.
-std::map<std::string, bool> read_link_dependencies(const RuntimeOptions& options,
-                                                   const fs::path& path, const FileFingerprint& expected) {
-    std::map<std::string, bool> dependencies;
+using LinkDependencies = std::map<std::string, bool>;
+
+template<class Link>
+void add_dependency(LinkDependencies& dependencies, Link&& link) {
+    if ((link.kind == "markdown-link" || link.kind == "path-reference") &&
+        (link.status == "ok" || link.status == "broken"))
+        dependencies.try_emplace(std::forward<Link>(link).resolved_path, false);
+}
+
+// Document-only sessions and publishers do not need a resident graph.
+// Keep only a split row and the distinct dependencies.
+void stream_dependencies(LinkDependencies& dependencies, const fs::path& path, const FileFingerprint& expected) {
     std::string partial;
     const auto decode = [&](std::string_view line) {
-        auto link = decode_generated_link_row(line);
-        if ((link.kind == "markdown-link" || link.kind == "path-reference") &&
-            (link.status == "ok" || link.status == "broken"))
-            dependencies.try_emplace(std::move(link.resolved_path), false);
+        add_dependency(dependencies, decode_generated_link_row(line));
     };
     const auto observed = stream_snapshot_file(path, expected.metadata.byte_count, [&](std::string_view bytes) {
         while (!bytes.empty()) {
@@ -114,8 +119,24 @@ std::map<std::string, bool> read_link_dependencies(const RuntimeOptions& options
     });
     if (observed.metadata != expected.metadata || observed.content_hash != expected.content_hash) changed();
     if (!partial.empty()) decode(partial);
-    // Do not consult paths from the stream until it matches the admission.
-    // The closing fence probes all dependencies again, including broken links.
+}
+
+LinkDependencies read_link_dependencies(const RuntimeOptions& options, const fs::path& path,
+    const FileFingerprint& expected, const std::shared_ptr<const GeneratedSnapshot>& reader) {
+    LinkDependencies dependencies;
+    if (reader) {
+        // The verified stream already checked every byte against this
+        // fingerprint. Decode it once for admission and subsequent queries.
+        auto route = reader->options();
+        route.generated_snapshot = reader;
+        const auto graph = reader_source_graph(route);
+        if (graph->skipped_blank_row)
+            throw_index_error("index-corrupt", "Generated link rows must be JSON objects.");
+        for (const auto& link : graph->links) add_dependency(dependencies, link);
+        if (file_metadata(path) != expected.metadata) changed();
+    } else stream_dependencies(dependencies, path, expected);
+    // Never infer existence from the graph. Probe even broken links and
+    // repeat at the closing fence, including the final artifact byte pass.
     for (auto& [target, exists] : dependencies)
         exists = observed_link_exists(options.profile.automatic_project_files, options.root, target);
     return dependencies;
@@ -180,7 +201,8 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
                                           bool audit_automatic_sources, const WorktreeInventory* expected_sources,
                                           std::function<bool()> unchanged_source_membership,
                                           std::unique_ptr<AuditedWorktree> observation,
-                                          const WorktreeInventory* transferred)
+                                          const WorktreeInventory* transferred,
+                                          const std::shared_ptr<const GeneratedSnapshot>& reader)
     : root_(options.root), out_root_(options.out_root),
       profile_hash_(profile_config_hash(options.profile)),
       source_audit_(observation ? std::optional(std::move(observation->audit)) :
@@ -192,8 +214,13 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
       unchanged_source_membership_(std::move(unchanged_source_membership)) {
     if (expected_sources && !same_inventory(sources_, *expected_sources))
         throw_source_changed_during_verification("verify-source-metadata");
-    const auto paths = expected_generated_relative_files(options);
+    if (reader && (!observed_snapshot || !reader->owns_link_observation(*observed_snapshot) ||
+                   reader->options().root != root_ || reader->options().out_root != out_root_ ||
+                   options.generated_snapshot || !audit_automatic_sources || !options.profile.automatic_project_files))
+        changed();
+    const auto paths = reader ? publication_paths(reader->manifest()) : expected_generated_relative_files(options);
     verify_snapshot_filesystem(out_root_, {paths.begin(), paths.end()});
+    if (reader) verify_manifest_bytes(out_root_, observed_snapshot->manifest_content());
     if (observed_snapshot && (observed_snapshot->out_root != out_root_ ||
         observed_snapshot->fingerprints.size() != paths.size())) changed();
     std::vector<FileFingerprint> measured;
@@ -226,7 +253,7 @@ GenerationAdmission::GenerationAdmission(const RuntimeOptions& options, const Ve
         outputs_.emplace(path, std::move(value));
     }
     const auto links_path = (kGeneratedDir / "links.jsonl").generic_string();
-    links_ = read_link_dependencies(options, out_root_ / links_path, outputs_.at(links_path));
+    links_ = read_link_dependencies(options, out_root_ / links_path, outputs_.at(links_path), reader);
     for (const auto& extractor : options.profile.source_fact_extractors) {
         if (extractor != "language" && extractor != "retool")
             throw_index_error("generation-admission-unsupported", "Extractor dependency closure is not known.");
@@ -276,13 +303,14 @@ bool GenerationAdmission::matches_qualification(const std::string& qualified_fin
 }
 
 GenerationAdmission::PendingReader::PendingReader(const RuntimeOptions& options, const VerifiedSnapshot& snapshot,
-    std::function<bool()> membership, std::unique_ptr<AuditedWorktree> sources) {
+    std::function<bool()> membership, std::unique_ptr<AuditedWorktree> sources,
+    const std::shared_ptr<const GeneratedSnapshot>& reader) {
     if (!sources || !options.profile.automatic_project_files || !options.profile.bootstrap_only ||
         options.generated_snapshot || options.generation_admission || !snapshot.manifest_bytes ||
         !worktree_observation_complete(sources->inventory) ||
         sources->audit.scanned_files != sources->inventory.source_facts.size()) changed();
     observation_.reset(new GenerationAdmission(options, &snapshot, true, nullptr,
-                                               std::move(membership), std::move(sources)));
+                                               std::move(membership), std::move(sources), nullptr, reader));
 }
 
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::PendingReader::confirm(
@@ -302,11 +330,11 @@ std::shared_ptr<const GenerationAdmission> GenerationAdmission::PendingReader::c
 std::shared_ptr<const GenerationAdmission> GenerationAdmission::reuse(
     const RuntimeOptions& options, const std::string& qualified_fingerprint, const VerifiedSnapshot* observed_snapshot,
     std::function<bool()> unchanged_source_membership, bool audit_automatic_sources,
-    std::unique_ptr<AuditedWorktree> observation) {
+    std::unique_ptr<AuditedWorktree> observation, const std::shared_ptr<const GeneratedSnapshot>& reader) {
     if (observation && (!audit_automatic_sources || !observed_snapshot || !options.profile.automatic_project_files))
         changed();
     auto observed = std::shared_ptr<GenerationAdmission>(new GenerationAdmission(options, observed_snapshot,
-        audit_automatic_sources, nullptr, std::move(unchanged_source_membership), std::move(observation)));
+        audit_automatic_sources, nullptr, std::move(unchanged_source_membership), std::move(observation), nullptr, reader));
     if (!observed->matches_qualification(qualified_fingerprint)) return {};
     return observed;
 }

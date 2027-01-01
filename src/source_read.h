@@ -40,7 +40,10 @@ private:
 
 std::string read_bound_source(const fs::path& root, const std::string& path,
                               const std::string& expected_hash, std::size_t maximum_bytes);
-std::vector<std::size_t> source_line_offsets(const std::string& content);
+// Zero and the position after every LF, even a final LF. Range consumers
+// that index the end of the last line also need a separate end sentinel.
+enum class LineEnd { omit, append };
+std::vector<std::size_t> source_line_offsets(std::string_view content, LineEnd end = LineEnd::omit);
 // Borrows the caller's already verified buffer.
 std::string_view source_physical_view(std::string_view content,
                                      const std::vector<std::size_t>& offsets, int start, int end);

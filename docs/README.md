@@ -8,12 +8,12 @@
 
 ## Current preview
 
-[Download preview dev.180](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.180)
-or read the [release notes](releases/v2.0.5-dev.180.md).
-The packages use Core **2.0.5-dev.62** and Observer, CLI and MCP **2.0.5-dev.180**.
-The desktop packages also include Monitor **2.0.5-dev.180**.
+[Download preview dev.181](https://github.com/toseek-samurai/shin-context-engine/releases/tag/v2.0.5-dev.181)
+or read the [release notes](releases/v2.0.5-dev.181.md).
+The packages use Core **2.0.5-dev.63** and Observer, CLI and MCP **2.0.5-dev.181**.
+The desktop packages also include Monitor **2.0.5-dev.181**.
 The macOS kit, Windows ZIP/MSI and Ubuntu 24.04 x86_64 terminal archive passed
-their [platform publication checks](https://github.com/toseek-samurai/shin-context-engine/actions/runs/52946699697).
+their [platform publication checks](https://github.com/toseek-samurai/shin-context-engine/actions/runs/53053448209).
 Each download group has a
 `shin-preview-PLATFORM.json` receipt binding its files to the qualified source,
 CI run, attempt and SHA-256 values.
@@ -23,8 +23,16 @@ There is no stable public release yet.
 
 ### Next preview in source
 
-The [dev.181 candidate](releases/v2.0.5-dev.181.md) adds verified openings
-for large methods and improves multi-step Java HTTP searches.
+The [dev.182 candidate](releases/v2.0.5-dev.182.md) improves reader startup,
+shows return paths between visible groups in Monitor and adds an
+[offline review tool](performance-and-review.md#review-saved-changes-locally)
+for saved change reports.
+
+### Changes in dev.181
+
+- Find a large method's declaration and opening statements with a qualified name.
+- Trace a Java HTTP handler through local calls to storage and request context.
+  Ambiguous overloads stay unresolved.
 
 ### Changes in dev.180
 
@@ -316,6 +324,7 @@ Finish action, saved results and unattended installation behavior.
 ## Development and evidence
 
 - [Reliable answers across projects](reliable-answers.md) covers the current epic, acceptance criteria and evidence still needed.
+- [Performance and change review](performance-and-review.md) tracks the comparative experiments, evidence for refactoring and graph views.
 - [Architecture](architecture.md), [domain glossary](../GLOSSARY.md), [contributing](../CONTRIBUTING.md) and [test ownership](../tests/README.md).
 - [Agent maintenance](agent-maintenance.md) covers managed discovery, authority and Core qualification.
 - [Machine-readable contracts](machine/README.md) cover source identities and protocol boundaries.

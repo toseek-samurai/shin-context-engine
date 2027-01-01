@@ -31,6 +31,9 @@ SourceCache::SourceCache(const fs::path& directory, const std::string& key, Open
                            "source-cache-invalid-directory");
 }
 SourceCache::~SourceCache() = default;
+std::optional<SourceCache::ReaderImage> SourceCache::clone_for_reader(SteadyClock::time_point) const {
+    return std::nullopt;
+}
 bool SourceCache::read_image(const ReadImage& visit) const {
     return checked([&] { return impl_->cache->read_image(maximum_bytes, visit); }, "source-cache-unsafe-file");
 }
